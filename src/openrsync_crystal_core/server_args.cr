@@ -150,6 +150,7 @@ module OpenRsyncCrystalCore
     del_excl : Bool = false,
     devices : Bool = false,
     force_delete : Bool = false,
+    from0 : Bool = false,
     hard_links : Bool = false,
     ignore_errors : Bool = false,
     ignore_existing : Bool = false,

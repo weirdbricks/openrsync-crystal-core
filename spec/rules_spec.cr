@@ -84,6 +84,29 @@ class RulesTest < Minitest::Test
     assert_empty rules.rules
   end
 
+  def test_rule_files_are_newline_separated_by_default
+    assert_equal '\n', Options.new.rule_delimiter
+  end
+
+  # `-0` (openrsync's `opts.from0`) says the rule files are NUL-separated,
+  # so a pattern may hold a newline of its own.
+  def test_from0_separates_rule_files_with_nul_bytes
+    path = File.join(Dir.tempdir, "rules-from0-#{Random::Secure.hex(4)}")
+    File.write(path, "- *.o\0+ keep.o\0- odd\nname\0")
+
+    options = Options.new(from0: true)
+    assert_equal '\0', options.rule_delimiter
+
+    rules = Rules.new
+    rules.add_file(path, RuleType::Exclude, delimiter: options.rule_delimiter)
+
+    assert_equal ["*.o", "keep.o", "odd\nname"], rules.rules.map(&.pattern)
+    assert_equal [RuleType::Exclude, RuleType::Include, RuleType::Exclude],
+      rules.rules.map(&.type)
+  ensure
+    File.delete(path) if path && File.file?(path)
+  end
+
   def test_base_resolves_absolute_rules
     rules = Rules.new
     rules.base = "/root"
