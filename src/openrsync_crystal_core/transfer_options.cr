@@ -28,14 +28,15 @@ module OpenRsyncCrystalCore
 
     # What separates the entries of a rule file, ported from the
     # `opts.from0 ? '\0' : '\n'` argument every `parse_file_rule()` call in
-    # openrsync `main.c` passes.
+    # openrsync `main.c` passes. The same switch delimits a `--files-from`
+    # name list.
     #
     # openrsync reads the flag where the option is parsed, so `-0` only
     # affects `-f` and `--exclude-from` that come after it on the command
     # line. Here the delimiter is read from the finished options, which is
     # what rsync's own `--from0` does; the difference only shows up for a
     # rule file named before the flag.
-    def rule_delimiter : Char
+    def from_delimiter : Char
       from0 ? '\0' : '\n'
     end
   end

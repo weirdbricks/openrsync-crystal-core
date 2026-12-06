@@ -85,7 +85,7 @@ class RulesTest < Minitest::Test
   end
 
   def test_rule_files_are_newline_separated_by_default
-    assert_equal '\n', Options.new.rule_delimiter
+    assert_equal '\n', Options.new.from_delimiter
   end
 
   # `-0` (openrsync's `opts.from0`) says the rule files are NUL-separated,
@@ -95,10 +95,10 @@ class RulesTest < Minitest::Test
     File.write(path, "- *.o\0+ keep.o\0- odd\nname\0")
 
     options = Options.new(from0: true)
-    assert_equal '\0', options.rule_delimiter
+    assert_equal '\0', options.from_delimiter
 
     rules = Rules.new
-    rules.add_file(path, RuleType::Exclude, delimiter: options.rule_delimiter)
+    rules.add_file(path, RuleType::Exclude, delimiter: options.from_delimiter)
 
     assert_equal ["*.o", "keep.o", "odd\nname"], rules.rules.map(&.pattern)
     assert_equal [RuleType::Exclude, RuleType::Include, RuleType::Exclude],
