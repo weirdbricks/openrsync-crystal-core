@@ -1,0 +1,398 @@
+# Copyright (c) Kristaps Dzonsons <kristaps@bsd.lv>
+# Copyright (c) 2024, Klara, Inc.
+#
+# Permission to use, copy, modify, and distribute this software for any
+# purpose with or without fee is hereby granted, provided that the above
+# copyright notice and this permission notice appear in all copies.
+#
+# THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+# WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+# MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+# ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+# WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+# ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+# OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+module OpenRsyncCrystalCore
+  # How numeric ids are carried, as openrsync's `enum nidsmode`.
+  enum NidsMode
+    # Ids are transmitted with their names so the peer can remap them.
+    Off = 0
+
+    # Ids are numeric, but the peer is not told (no names are sent).
+    Stealth = 1
+
+    # Ids are numeric on both sides and no list is sent at all.
+    Full = 2
+  end
+
+  # One entry of a transferred file list: the part of openrsync's `struct
+  # flist` that travels on the wire.
+  class FileEntry
+    # Mask and values for the file type bits of #mode.
+    FORMAT_MASK   = 0o170000_u32
+    FORMAT_FILE   = 0o100000_u32
+    FORMAT_DIR    = 0o040000_u32
+    FORMAT_LINK   = 0o120000_u32
+    FORMAT_CHAR   = 0o020000_u32
+    FORMAT_BLOCK  = 0o060000_u32
+    FORMAT_FIFO   = 0o010000_u32
+    FORMAT_SOCKET = 0o140000_u32
+
+    # Length of a whole-file checksum.
+    DIGEST_SIZE = 16
+
+    # Path as written on the wire, relative to the transfer root.
+    property name : String
+
+    # File length in bytes.
+    property size : Int64
+
+    # Modification time, seconds since the epoch.
+    property mtime : UInt32
+
+    # Permission and file type bits.
+    property mode : UInt32
+
+    # Owning user id.
+    property uid : UInt32
+
+    # Owning group id.
+    property gid : UInt32
+
+    # Device number, for character and block devices.
+    property rdev : Int32
+
+    # Symlink target, when the entry is a symlink.
+    property link : String?
+
+    # Device number of the containing filesystem, for hard links.
+    property device : Int64
+
+    # Inode number, for hard links.
+    property inode : Int64
+
+    # Whether this entry is a top-level argument rather than a child.
+    property? top_level : Bool
+
+    # Whole-file checksum, sent only with `checksum`.
+    property digest : Bytes
+
+    def initialize(
+      @name : String,
+      @size : Int64 = 0_i64,
+      @mtime : UInt32 = 0_u32,
+      @mode : UInt32 = 0_u32,
+      @uid : UInt32 = 0_u32,
+      @gid : UInt32 = 0_u32,
+      @rdev : Int32 = 0,
+      @link : String? = nil,
+      @device : Int64 = 0_i64,
+      @inode : Int64 = 0_i64,
+      @top_level : Bool = false,
+      @digest : Bytes = Bytes.new(DIGEST_SIZE),
+    )
+    end
+
+    def regular? : Bool
+      format == FORMAT_FILE
+    end
+
+    def directory? : Bool
+      format == FORMAT_DIR
+    end
+
+    def symlink? : Bool
+      format == FORMAT_LINK
+    end
+
+    def block_device? : Bool
+      format == FORMAT_BLOCK
+    end
+
+    def char_device? : Bool
+      format == FORMAT_CHAR
+    end
+
+    def fifo? : Bool
+      format == FORMAT_FIFO
+    end
+
+    def socket? : Bool
+      format == FORMAT_SOCKET
+    end
+
+    private def format : UInt32
+      @mode & FORMAT_MASK
+    end
+  end
+
+  # The file list one side hands the other before any data moves, ported from
+  # openrsync `flist_send()` and `flist_recv()`.
+  #
+  # Entries are sent one at a time, each prefixed by a flag byte whose zero
+  # value ends the list. The receiver validates every name as it arrives: the
+  # peer is assumed hostile, so empty, absolute and backtracking paths are all
+  # rejected.
+  class FileList
+    # Wire flags, part of the rsync protocol.
+    TOP_LEVEL  = 0x0001_u32
+    MODE_SAME  = 0x0002_u32
+    RDEV_SAME  = 0x0004_u32
+    UID_SAME   = 0x0008_u32
+    GID_SAME   = 0x0010_u32
+    NAME_SAME  = 0x0020_u32
+    NAME_LONG  = 0x0040_u32
+    TIME_SAME  = 0x0080_u32
+    HARDLINKED = 0x0200_u32
+
+    # Longest path the receiver accepts.
+    MAX_PATH = 4096
+
+    # A user or group name sent alongside the numeric ids.
+    record Ident, id : UInt32, name : String
+
+    # What a transfer preserves. The sender and receiver must agree, since
+    # these switch whole fields in and out of every entry.
+    record Options,
+      preserve_uids : Bool = true,
+      preserve_gids : Bool = true,
+      preserve_links : Bool = true,
+      devices : Bool = true,
+      specials : Bool = true,
+      hard_links : Bool = false,
+      checksum : Bool = false,
+      relative : Bool = false,
+      numeric_ids : NidsMode = NidsMode::Off
+
+    # Entries in the order they are sent.
+    getter entries : Array(FileEntry)
+
+    # User ids received with the list.
+    getter uids : Array(Ident)
+
+    # Group ids received with the list.
+    getter gids : Array(Ident)
+
+    def initialize(@entries : Array(FileEntry) = [] of FileEntry)
+      @uids = [] of Ident
+      @gids = [] of Ident
+    end
+
+    # Writes every entry, the terminating zero byte, and the id lists.
+    def write(wire : Wire, options : Options = Options.new) : Nil
+      @entries.each do |entry|
+        # The hardlink bit (0x200) does not fit the flag byte; both sides
+        # derive it from the options and the mode instead.
+        wire.write_byte((entry_flag(entry, options) & 0xff).to_u8)
+        wire.write_int(entry.name.bytesize)
+        wire.write_bytes(entry.name.to_slice)
+        wire.write_long(entry.size)
+        wire.write_uint(entry.mtime)
+        wire.write_uint(entry.mode)
+        wire.write_uint(entry.uid) if options.preserve_uids
+        wire.write_uint(entry.gid) if options.preserve_gids
+        wire.write_int(entry.rdev) if FileList.sends_device_number?(entry, options)
+        write_link(wire, entry) if entry.symlink? && options.preserve_links
+        if options.hard_links && entry.regular?
+          wire.write_long(entry.device)
+          wire.write_long(entry.inode)
+        end
+        wire.write_bytes(entry.digest) if options.checksum
+      end
+
+      wire.write_byte(0_u8)
+      write_idents(wire, options)
+    end
+
+    # Reads entries until the terminating zero byte, then the id lists.
+    def self.read(wire : Wire, options : Options = Options.new) : FileList
+      list = new
+      last_name = ""
+      previous : FileEntry? = nil
+
+      loop do
+        flag = wire.read_byte.to_u32
+        break if flag.zero?
+
+        entry = read_entry(wire, flag, last_name, previous, options)
+        last_name = entry.name
+        list.entries << entry
+        previous = entry
+      end
+
+      list.read_idents(wire, options)
+      list
+    end
+
+    private def self.read_entry(
+      wire : Wire,
+      flag : UInt32,
+      last_name : String,
+      previous : FileEntry?,
+      options : Options,
+    ) : FileEntry
+      entry = FileEntry.new(read_name(wire, flag, last_name, options))
+      entry.size = wire.read_long
+      entry.mtime = flag?(flag, TIME_SAME) ? previous.try(&.mtime) || 0_u32 : wire.read_uint
+      entry.mode = flag?(flag, MODE_SAME) ? previous.try(&.mode) || 0_u32 : wire.read_uint
+      entry.top_level = entry.directory? && flag?(flag, TOP_LEVEL)
+      read_ownership(wire, flag, previous, options, entry)
+      read_linkage(wire, flag, previous, options, entry)
+      entry.digest = wire.read_bytes(FileEntry::DIGEST_SIZE) if options.checksum
+      entry
+    end
+
+    # Reads the uid and gid, which stock rsync repeats for runs of files that
+    # share an owner.
+    private def self.read_ownership(
+      wire : Wire,
+      flag : UInt32,
+      previous : FileEntry?,
+      options : Options,
+      entry : FileEntry,
+    ) : Nil
+      if options.preserve_uids
+        entry.uid = flag?(flag, UID_SAME) ? previous.try(&.uid) || 0_u32 : wire.read_uint
+      end
+      if options.preserve_gids
+        entry.gid = flag?(flag, GID_SAME) ? previous.try(&.gid) || 0_u32 : wire.read_uint
+      end
+    end
+
+    # Reads the device number, symlink target and hard-link identity, each
+    # only when the mode and options call for it.
+    private def self.read_linkage(
+      wire : Wire,
+      flag : UInt32,
+      previous : FileEntry?,
+      options : Options,
+      entry : FileEntry,
+    ) : Nil
+      if sends_device_number?(entry, options)
+        entry.rdev = flag?(flag, RDEV_SAME) ? previous.try(&.rdev) || 0 : wire.read_int
+      end
+      entry.link = read_link(wire) if entry.symlink? && options.preserve_links
+      return unless options.hard_links && entry.regular?
+
+      entry.device = wire.read_long
+      entry.inode = wire.read_long
+    end
+
+    private def self.read_name(
+      wire : Wire,
+      flag : UInt32,
+      last_name : String,
+      options : Options,
+    ) : String
+      shared = flag?(flag, NAME_SAME) ? wire.read_byte.to_i32 : 0
+      length = flag?(flag, NAME_LONG) ? wire.read_size : wire.read_byte.to_i32
+      total = shared + length
+
+      raise ProtocolError.new("zero-length pathname") if total.zero?
+      raise ProtocolError.new("pathname too long (#{total} bytes)") if total >= MAX_PATH
+
+      name = Bytes.new(total)
+      if shared > 0
+        raise ProtocolError.new("name shares more than the last one") if shared > last_name.bytesize
+
+        name.to_unsafe.copy_from(last_name.to_slice.to_unsafe, shared)
+      end
+      suffix = wire.read_bytes(length)
+      (name.to_unsafe + shared).copy_from(suffix.to_unsafe, length) unless length.zero?
+      validate_path!(String.new(name), options)
+    end
+
+    private def self.validate_path!(name : String, options : Options) : String
+      if name.starts_with?('/')
+        raise ProtocolError.new("absolute pathname #{name}") unless options.relative
+
+        name = name.lchop('/')
+      end
+      while name.starts_with?('/')
+        name = name.lchop('/')
+      end
+
+      raise ProtocolError.new("zero-length pathname") if name.empty?
+      if name == ".." || name.starts_with?("../") || name.includes?("/../") || name.ends_with?("/..")
+        raise ProtocolError.new("backtracking pathname #{name}")
+      end
+
+      name
+    end
+
+    private def self.read_link(wire : Wire) : String
+      length = wire.read_size
+      raise ProtocolError.new("empty link name") if length.zero?
+      raise ProtocolError.new("link name too long (#{length} bytes)") if length >= MAX_PATH
+
+      String.new(wire.read_bytes(length))
+    end
+
+    def self.sends_device_number?(entry : FileEntry, options : Options) : Bool
+      if entry.block_device? || entry.char_device?
+        options.devices
+      elsif entry.fifo? || entry.socket?
+        options.specials
+      else
+        false
+      end
+    end
+
+    private def self.flag?(flag : UInt32, bit : UInt32) : Bool
+      (flag & bit) != 0
+    end
+
+    private def entry_flag(entry : FileEntry, options : Options) : UInt32
+      flag = NAME_LONG
+      flag |= TOP_LEVEL if entry.top_level?
+      flag |= HARDLINKED if options.hard_links && entry.regular?
+      flag
+    end
+
+    private def write_link(wire : Wire, entry : FileEntry) : Nil
+      target = entry.link || ""
+      raise Error.new("#{entry.name}: symlink entry without a target") if target.empty?
+
+      wire.write_int(target.bytesize)
+      wire.write_bytes(target.to_slice)
+    end
+
+    private def write_idents(wire : Wire, options : Options) : Nil
+      write_ident_list(wire, @uids) if sends_idents?(options.preserve_uids, options)
+      write_ident_list(wire, @gids) if sends_idents?(options.preserve_gids, options)
+    end
+
+    protected def read_idents(wire : Wire, options : Options) : Nil
+      read_ident_list(wire, @uids) if sends_idents?(options.preserve_uids, options)
+      read_ident_list(wire, @gids) if sends_idents?(options.preserve_gids, options)
+    end
+
+    private def sends_idents?(preserved : Bool, options : Options) : Bool
+      preserved && options.numeric_ids != NidsMode::Full
+    end
+
+    private def write_ident_list(wire : Wire, idents : Array(Ident)) : Nil
+      idents.each do |ident|
+        raise Error.new("identifier 0 cannot be sent") if ident.id.zero?
+        raise Error.new("#{ident.name}: identifier name too long") if ident.name.bytesize > 255
+
+        wire.write_uint(ident.id)
+        wire.write_byte(ident.name.bytesize.to_u8)
+        wire.write_bytes(ident.name.to_slice)
+      end
+      wire.write_int(0)
+    end
+
+    private def read_ident_list(wire : Wire, idents : Array(Ident)) : Nil
+      loop do
+        id = wire.read_uint
+        break if id.zero?
+
+        length = wire.read_byte.to_i32
+        name = length.zero? ? "" : String.new(wire.read_bytes(length))
+        idents << Ident.new(id, name)
+      end
+    end
+  end
+end
