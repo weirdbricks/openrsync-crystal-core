@@ -7,6 +7,7 @@ require "./openrsync_crystal_core/wire"
 require "./openrsync_crystal_core/blocks"
 require "./openrsync_crystal_core/file_list"
 require "./openrsync_crystal_core/session"
+require "./openrsync_crystal_core/server_args"
 require "./openrsync_crystal_core/md4"
 
 # Independent Crystal port of the kristapsdz/openrsync protocol core.
