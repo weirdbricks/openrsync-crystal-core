@@ -1,0 +1,92 @@
+# Copyright (c) Kristaps Dzonsons <kristaps@bsd.lv>
+# Copyright (c) 2024, Klara, Inc.
+#
+# Permission to use, copy, modify, and distribute this software for any
+# purpose with or without fee is hereby granted, provided that the above
+# copyright notice and this permission notice appear in all copies.
+#
+# THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+# WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+# MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+# ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+# WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+# ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+# OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+module OpenRsyncCrystalCore
+  # The negotiated parameters of one transfer: the stream both sides share and
+  # what the handshake settled on, ported from the preamble of openrsync
+  # `client.c` and `server.c`.
+  class Session
+    # Protocol version this port speaks. rsync negotiates down to the older
+    # side, and modern rsync accepts anything from 20 up.
+    PROTOCOL = 27
+
+    # The typed stream to the peer.
+    getter wire : Wire
+
+    # Protocol version we announced.
+    getter local_version : Int32
+
+    # Protocol version the peer announced.
+    getter remote_version : Int32
+
+    # Checksum seed chosen by the server, mixed into every strong checksum.
+    getter seed : Int32
+
+    def initialize(@wire : Wire, @local_version : Int32 = PROTOCOL)
+      @remote_version = 0
+      @seed = 0
+    end
+
+    # The version both sides will speak, once the handshake is done.
+    def protocol : Int32
+      @remote_version >= @local_version ? @local_version : @remote_version
+    end
+
+    # Records what the peer announced. A peer older than us cannot be talked
+    # to: every frame we send assumes our own version's layout.
+    def negotiate(remote_version : Int32, seed : Int32) : Nil
+      if remote_version < @local_version
+        raise ProtocolError.new(
+          "remote protocol #{remote_version} is older than our own #{@local_version}")
+      end
+
+      @remote_version = remote_version
+      @seed = seed
+    end
+  end
+
+  # The opening exchange of every rsync connection, ported from the preamble
+  # of openrsync `client.c` and `server.c`.
+  #
+  # The client states its version and the server answers with its own version
+  # and the checksum seed. Only then does framing start, and only the server
+  # frames its writes at this protocol, so a client reads framed messages but
+  # writes raw ones.
+  module Handshake
+    extend self
+
+    # Client side: announces our version, then learns the peer's version and
+    # the seed.
+    def client(session : Session) : Nil
+      session.wire.write_int(session.local_version)
+      remote_version = session.wire.read_int
+      seed = session.wire.read_int
+
+      session.negotiate(remote_version, seed)
+      session.wire.multiplex_reads = true
+    end
+
+    # Server side: reads the client's version, then answers with ours and the
+    # seed. `seed` comes from the caller so a transfer can be replayed.
+    def server(session : Session, seed : Int32) : Nil
+      remote_version = session.wire.read_int
+      session.wire.write_int(session.local_version)
+      session.wire.write_int(seed)
+
+      session.negotiate(remote_version, seed)
+      session.wire.multiplex_writes = true
+    end
+  end
+end

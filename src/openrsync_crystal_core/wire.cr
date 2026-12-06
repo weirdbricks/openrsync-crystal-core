@@ -22,15 +22,20 @@ module OpenRsyncCrystalCore
   # this way), otherwise as the marker -1 followed by 8 little-endian bytes.
   #
   # Both directions start raw, for the handshake, and switch to `Mplex`
-  # framing once the peer has negotiated multiplexing. Messages that do not
-  # carry data are collected in #peer_messages instead of being returned as
-  # data, as the reference reads and logs them out of band.
+  # framing once the peer has negotiated it, independently per direction.
+  # Messages that do not carry data are collected in #peer_messages instead of
+  # being returned as data, as the reference reads and logs them out of band.
   class Wire
     # Marker for "a 64-bit value follows" in place of a 32-bit one.
     INT32_MARKER = -1_i32
 
-    # Whether messages are framed with `Mplex`.
-    property? multiplexed : Bool
+    # Whether messages read from the peer are framed with `Mplex`. The
+    # direction is not symmetric: at protocol 27 only the server multiplexes
+    # its writes, so a client reads frames but writes raw.
+    property? multiplex_reads : Bool
+
+    # Whether messages written to the peer are framed with `Mplex`.
+    property? multiplex_writes : Bool
 
     # Bytes of payload written so far, excluding frame headers.
     getter total_write : Int64
@@ -46,7 +51,9 @@ module OpenRsyncCrystalCore
     @pending : Bytes
     @pending_pos : Int32
 
-    def initialize(@io : IO, @multiplexed = false)
+    def initialize(@io : IO, multiplexed = false)
+      @multiplex_reads = multiplexed
+      @multiplex_writes = multiplexed
       @total_write = 0_i64
       @total_read = 0_i64
       @peer_messages = [] of Mplex::Frame
@@ -57,7 +64,7 @@ module OpenRsyncCrystalCore
     # Writes `data` with `tag`. Only data may be written before multiplexing
     # starts, since untagged output has nowhere to carry a tag.
     def write_bytes(data : Bytes, tag : IOTag = IOTag::Data) : Nil
-      if @multiplexed
+      if @multiplex_writes
         Mplex.write(@io, tag, data)
       else
         raise Error.new("cannot tag #{tag} before multiplexing starts") unless tag.data?
@@ -113,7 +120,7 @@ module OpenRsyncCrystalCore
           next
         end
 
-        if @multiplexed
+        if @multiplex_reads
           frame = Mplex.read(@io)
           if frame.tag.data?
             @pending = frame.payload

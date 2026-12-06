@@ -5,6 +5,7 @@ require "./openrsync_crystal_core/rolling_checksum"
 require "./openrsync_crystal_core/mplex"
 require "./openrsync_crystal_core/wire"
 require "./openrsync_crystal_core/file_list"
+require "./openrsync_crystal_core/session"
 require "./openrsync_crystal_core/md4"
 
 # Independent Crystal port of the kristapsdz/openrsync protocol core.
