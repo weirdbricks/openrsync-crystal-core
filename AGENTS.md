@@ -25,6 +25,9 @@ for phases, gates, and scope. Read it before starting work.
   CVE list in the plan.
 - **No transport code here.** `ssh`, SSM, and process spawning live in the
   sibling shards.
+- **Framing is one-way per side at protocol 27.** Only the server multiplexes
+  its writes; the client reads frames but writes raw. `Wire` keeps the two
+  directions apart (`multiplex_reads?` / `multiplex_writes?`) for that reason.
 - **Protocol 27 first.** Newer-protocol features are gated on negotiation; do
   not send flags the peer did not advertise.
 
