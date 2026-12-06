@@ -206,6 +206,26 @@ class InteropTest < Minitest::Test
     end
   end
 
+  def test_pull_with_size_only_keeps_a_copy_of_the_same_size
+    with_trees do |source, dest|
+      pull = options(size_only: true)
+      pull_tree(pull, source, dest)
+      target = File.join(dest, "hello.txt")
+
+      # Same size, stale bytes, and an old timestamp: --size-only decides on
+      # the length alone.
+      File.write(target, "hella\n")
+      old = Time.unix(1_600_000_000)
+      File.utime(old, old, target)
+      before = File.info(target)
+
+      pull_tree(pull, source, dest)
+
+      assert before.same_file?(File.info(target)), "a size-only run rewrote the file"
+      assert_equal "hella\n", File.read(target)
+    end
+  end
+
   def test_pull_deletes_what_the_source_no_longer_holds
     with_trees do |source, dest|
       File.write(File.join(dest, "stale.txt"), "old\n")
@@ -300,6 +320,7 @@ class InteropTest < Minitest::Test
 
   private def options(files_from : Bool = false,
                       checksum : Bool = false,
+                      size_only : Bool = false,
                       del : OpenRsyncCrystalCore::DeleteMode = OpenRsyncCrystalCore::DeleteMode::None,
                       max_delete : Int64 = 0_i64,
                       dry_run : OpenRsyncCrystalCore::DryRun = OpenRsyncCrystalCore::DryRun::Disabled)
@@ -310,6 +331,7 @@ class InteropTest < Minitest::Test
       preserve_links: true,
       files_from: files_from,
       checksum: checksum,
+      size_only: size_only,
       del: del,
       max_delete: max_delete,
       dry_run: dry_run,

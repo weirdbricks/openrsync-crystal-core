@@ -193,14 +193,15 @@ module OpenRsyncCrystalCore
     end
 
     # Whether the file has to be asked for, ported from the quick check in
-    # `check_file()`: the size is compared first, then the digest that
-    # `--checksum` put in the list, then the timestamp. A digest match is
-    # final, even under `--ignore-times`, and under `--checksum` a size that
-    # differs settles it without hashing anything.
+    # `check_file()`: the size is compared first, then `--size-only`, then the
+    # digest that `--checksum` put in the list, then the timestamp. A digest
+    # or size-only match is final, even under `--ignore-times`, and under
+    # `--checksum` a size that differs settles it without hashing anything.
     private def transfer_needed?(entry : FileEntry) : Bool
       stat = File.info?(path_for(entry), follow_symlinks: false)
       return true unless stat && stat.file?
       return true if stat.size != entry.size
+      return false if @options.size_only
       return !digest_matches?(entry) if @options.checksum
       return true if @options.ignore_times
 
