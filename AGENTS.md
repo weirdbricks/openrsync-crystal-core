@@ -69,6 +69,16 @@ used for everything else.
   sends empty id lists: peers fall back to numeric ids, which is correct but
   loses cross-host remapping. Do not invent names for ids we did not look up.
 
+- **No per-file success ack.** openrsync's receiver sends an `IT_SUCCESS`
+  message after each file, but at protocol 27 the client does not multiplex
+  its writes, so the reference aborts on its own assert. Do not port that ack
+  below protocol 29; our receiver closes each phase with the plain `-1`
+  markers only.
+- **Whole-file and delta both work, but the receiver always offers blocks.**
+  It sends real block checksums when a copy exists, and the sender matches
+  them; nothing yet skips a file on `--checksum` or honours `--ignore-times`
+  beyond the quick check.
+
 ## Open decision
 
 Phase 1 needs the file I/O strategy settled before the multi-file transfer

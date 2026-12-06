@@ -25,8 +25,11 @@ Phase 1 (protocol 27 client) has started. Ported so far, each with golden
 tests captured from openrsync's own C: MD4 and the fast, seeded MD4 and rolling
 checksums (`hash.c`, plus the window `blocks.c` slides), the multiplexed
 framing (`Mplex`), the typed stream (`Wire`) from `io.c`, and the file list
-(`FileList`) from `flist.c`, and the version/seed handshake (`Session`).
-Next is the server argv builder (`fargs.c`) and block transfer (`blocks.c`). Everything
+(`FileList`) from `flist.c`, the version/seed handshake (`Session`), the
+remote argv builder (`fargs.c` from `server_args.cr`), block transfer
+(`blocks.c`), and both client roles (`sender.c`, `receiver.c`). Push and pull
+are tested end to end against stock rsync. Next are the remaining protocol-27
+edges: `--checksum`, `--delete`, hard links, and itemized output. Everything
 else is still to come; see the workspace plan in `../OPENRSYNC_PLAN.md`.
 
 ## Requirements
