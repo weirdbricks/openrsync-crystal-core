@@ -1,0 +1,122 @@
+#SECTION basic
+MATCH|foo|0|1|0|0
+MATCH|dir/foo|0|1|0|0
+RULE_OK|- foo
+MATCH|foo|0|1|0|-1
+MATCH|dir/foo|0|1|0|-1
+MATCH|foo.c|0|1|0|0
+MATCH|foo|0|0|0|-1
+MATCH|dir/x|1|1|0|0
+RULE_OK|- *.c
+MATCH|a.c|0|1|0|-1
+MATCH|dir/a.c|0|1|0|-1
+MATCH|a.h|0|1|0|0
+#SECTION clear
+RULE_OK|- a
+RULE_OK|- b
+MATCH|a|0|1|0|-1
+MATCH|b|0|1|0|-1
+RULE_OK|!
+MATCH|a|0|1|0|0
+MATCH|b|0|1|0|0
+RULE_OK|- c
+MATCH|c|0|1|0|-1
+MATCH|a|0|1|0|0
+#SECTION anchored
+RULE_OK|- /anchored
+MATCH|anchored|1|1|0|-1
+MATCH|sub/anchored|1|1|0|0
+MATCH|anchored/sub|1|1|0|0
+#SECTION tail
+RULE_OK|- tail/end
+MATCH|tail/end|1|1|0|-1
+MATCH|x/tail/end|1|1|0|-1
+MATCH|tail/end/x|1|1|0|0
+MATCH|xtail/end|1|1|0|0
+#SECTION leaddir
+RULE_OK|- dir/***
+MATCH|dir|1|1|0|-1
+MATCH|dir/x|1|1|0|-1
+MATCH|a/dir/x|1|1|0|-1
+MATCH|adir/x|1|1|0|0
+MATCH|dirx|1|1|0|0
+#SECTION onlydir
+RULE_OK|- onlydir/
+MATCH|onlydir|1|1|0|-1
+MATCH|onlydir|0|1|0|0
+MATCH|onlydir/x|1|1|0|0
+#SECTION starstar
+RULE_OK|- **/deep
+MATCH|deep|1|1|0|0
+MATCH|a/deep|1|1|0|-1
+MATCH|a/b/deep|1|1|0|-1
+MATCH|deep/a|1|1|0|0
+RULE_OK|- a/**/c
+MATCH|a/c|1|1|0|0
+MATCH|a/b/c|1|1|0|-1
+MATCH|a/b/d/c|1|1|0|-1
+RULE_OK|- **
+MATCH|a|0|1|0|-1
+MATCH|a/b|0|1|0|-1
+MATCH|.|1|1|0|0
+#SECTION segments
+RULE_OK|- a/*/c
+MATCH|a/b/c|1|1|0|-1
+MATCH|a/c|1|1|0|0
+MATCH|a/b/d/c|1|1|0|0
+MATCH|q/a/b/c|1|1|0|-1
+RULE_OK|- x/y/*
+MATCH|x/y/z|1|1|0|-1
+MATCH|x/y|1|1|0|0
+MATCH|q/x/y/z|1|1|0|-1
+MATCH|x/y/z/w|1|1|0|0
+#SECTION classes
+RULE_OK|- [abc]x
+MATCH|ax|0|1|0|-1
+MATCH|dx|0|1|0|0
+RULE_OK|- [[:digit:]]*
+MATCH|1a|0|1|0|-1
+MATCH|ab|0|1|0|0
+#SECTION negate
+RULE_OK|-! negate-me
+MATCH|negate-me|0|1|0|0
+MATCH|other|0|1|0|-1
+MATCH|sub/negate-me|0|1|0|0
+#SECTION sides
+RULE_OK|-s hide-me
+MATCH|hide-me|0|1|0|-1
+MATCH|hide-me|0|0|0|0
+RULE_OK|-r recover-me
+MATCH|recover-me|0|1|0|0
+MATCH|recover-me|0|0|0|-1
+RULE_OK|+r risk-me
+MATCH|risk-me|0|1|0|0
+MATCH|risk-me|0|0|0|1
+RULE_OK|-sr both
+MATCH|both|0|1|0|-1
+MATCH|both|0|0|0|-1
+#SECTION absolute
+RULE_OK|-/ abs
+MATCH|abs|0|1|0|-1
+MATCH|sub/abs|0|1|0|-1
+RULE_OK|-/ /root/leaf
+MATCH|leaf|0|1|0|0
+RULE_OK|- abs/***
+MATCH|abs/deep|0|1|0|-1
+#SECTION perishable
+RULE_OK|-p perish
+MATCH|perish|0|1|1|0
+MATCH|perish|0|1|0|-1
+#SECTION dirs
+RULE_OK|- .
+MATCH|.|1|1|0|0
+MATCH|./|1|1|0|0
+RULE_OK|- sub
+MATCH|sub|1|1|0|-1
+MATCH|sub|0|1|0|-1
+MATCH|sub/|1|1|0|0
+#SECTION order
+RULE_OK|- *.c
+RULE_OK|+ keep.c
+MATCH|keep.c|0|1|0|-1
+MATCH|other.c|0|1|0|-1

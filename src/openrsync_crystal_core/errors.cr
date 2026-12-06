@@ -8,6 +8,10 @@ module OpenRsyncCrystalCore
   class ProtocolError < Error
   end
 
+  # Raised when a filter rule cannot be understood.
+  class FilterError < Error
+  end
+
   # Raised when a streaming digest is used after it has been finalized.
   class FinalizedError < Error
   end

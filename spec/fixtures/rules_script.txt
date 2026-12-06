@@ -1,0 +1,137 @@
+#SECTION basic
+B /root
+M foo|0|1|0
+M dir/foo|0|1|0
+R - foo
+M foo|0|1|0
+M dir/foo|0|1|0
+M foo.c|0|1|0
+M foo|0|0|0
+M dir/x|1|1|0
+R - *.c
+M a.c|0|1|0
+M dir/a.c|0|1|0
+M a.h|0|1|0
+#SECTION clear
+B /root
+R - a
+R - b
+M a|0|1|0
+M b|0|1|0
+R !
+M a|0|1|0
+M b|0|1|0
+R - c
+M c|0|1|0
+M a|0|1|0
+#SECTION anchored
+B /root
+R - /anchored
+M anchored|1|1|0
+M sub/anchored|1|1|0
+M anchored/sub|1|1|0
+#SECTION tail
+B /root
+R - tail/end
+M tail/end|1|1|0
+M x/tail/end|1|1|0
+M tail/end/x|1|1|0
+M xtail/end|1|1|0
+#SECTION leaddir
+B /root
+R - dir/***
+M dir|1|1|0
+M dir/x|1|1|0
+M a/dir/x|1|1|0
+M adir/x|1|1|0
+M dirx|1|1|0
+#SECTION onlydir
+B /root
+R - onlydir/
+M onlydir|1|1|0
+M onlydir|0|1|0
+M onlydir/x|1|1|0
+#SECTION starstar
+B /root
+R - **/deep
+M deep|1|1|0
+M a/deep|1|1|0
+M a/b/deep|1|1|0
+M deep/a|1|1|0
+R - a/**/c
+M a/c|1|1|0
+M a/b/c|1|1|0
+M a/b/d/c|1|1|0
+R - **
+M a|0|1|0
+M a/b|0|1|0
+M .|1|1|0
+#SECTION segments
+B /root
+R - a/*/c
+M a/b/c|1|1|0
+M a/c|1|1|0
+M a/b/d/c|1|1|0
+M q/a/b/c|1|1|0
+R - x/y/*
+M x/y/z|1|1|0
+M x/y|1|1|0
+M q/x/y/z|1|1|0
+M x/y/z/w|1|1|0
+#SECTION classes
+B /root
+R - [abc]x
+M ax|0|1|0
+M dx|0|1|0
+R - [[:digit:]]*
+M 1a|0|1|0
+M ab|0|1|0
+#SECTION negate
+B /root
+R -! negate-me
+M negate-me|0|1|0
+M other|0|1|0
+M sub/negate-me|0|1|0
+#SECTION sides
+B /root
+R -s hide-me
+M hide-me|0|1|0
+M hide-me|0|0|0
+R -r recover-me
+M recover-me|0|1|0
+M recover-me|0|0|0
+R +r risk-me
+M risk-me|0|1|0
+M risk-me|0|0|0
+R -sr both
+M both|0|1|0
+M both|0|0|0
+#SECTION absolute
+B /root
+R -/ abs
+M abs|0|1|0
+M sub/abs|0|1|0
+R -/ /root/leaf
+M leaf|0|1|0
+R - abs/***
+M abs/deep|0|1|0
+#SECTION perishable
+B /root
+R -p perish
+M perish|0|1|1
+M perish|0|1|0
+#SECTION dirs
+B /root
+R - .
+M .|1|1|0
+M ./|1|1|0
+R - sub
+M sub|1|1|0
+M sub|0|1|0
+M sub/|1|1|0
+#SECTION order
+B /root
+R - *.c
+R + keep.c
+M keep.c|0|1|0
+M other.c|0|1|0
