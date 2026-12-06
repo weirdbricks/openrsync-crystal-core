@@ -1,4 +1,5 @@
 require "./openrsync_crystal_core/errors"
+require "./openrsync_crystal_core/checksum"
 require "./openrsync_crystal_core/md4"
 
 # Independent Crystal port of the kristapsdz/openrsync protocol core.
