@@ -64,9 +64,12 @@ one, asks the peer for the leader only and links the rest to it once the
 transfer is done. `--checksum` puts each file's seedless whole-file MD4 in the
 list and skips a destination copy whose digest matches, even when its
 timestamp moved; `--size-only` and attribute repair on a skipped file follow.
+`--update`, `--ignore-existing` and `--ignore-non-existing` rule a file out
+completely, attributes included, and `-x` bounds the delete scan to the sink's
+own filesystem.
 
 Not ported yet: `--safe-links`/`-K`/`-L` symlink policies, itemized output,
-stats and progress, `--bwlimit`, sparse files, `-x` on the delete scan, and
+stats and progress, `--bwlimit`, sparse files, `-x` on the sending walk, and
 the redo phase for files that fail their checksum. Files are read whole into
 memory for now.
 
