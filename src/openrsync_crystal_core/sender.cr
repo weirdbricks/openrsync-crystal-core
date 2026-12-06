@@ -17,18 +17,36 @@ module OpenRsyncCrystalCore
     # them when the peer will delete, because otherwise it never sees them.
     getter rules : Rules
 
+    # The names a `--files-from` list asked for, relative to the single
+    # source directory, or nil to send everything the sources hold.
+    getter names : Array(FilesFrom::Name)?
+
     def initialize(@session : Session, @options : Options, @sources : Array(String),
-                   @rules : Rules = Rules.new)
+                   @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil)
     end
 
     # Sends the file list and serves requests until the peer is done.
     def run : Nil
       send_rules
-      nodes = LocalTree.scan(@sources, @options.recursive, @rules)
+      nodes = local_nodes
       nodes.sort! { |a, b| FileList.compare_names(a.entry.name, b.entry.name) }
 
       send_file_list(nodes)
       serve_requests(nodes)
+    end
+
+    # What this side has to offer: an explicit name list is resolved against
+    # the source directory, otherwise the sources are walked.
+    private def local_nodes : Array(LocalTree::Node)
+      names = @names
+      return LocalTree.scan(@sources, @options.recursive, @rules) unless names
+
+      unless @sources.size == 1
+        raise ArgumentError.new(
+          "--files-from takes one source directory, got #{@sources.size}")
+      end
+
+      LocalTree.from_list(@sources.first, names, @options.recursive, @rules)
     end
 
     # Hands the peer our rules so it can delete what they exclude, ported from
