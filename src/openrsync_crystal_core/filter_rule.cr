@@ -1,0 +1,360 @@
+# Copyright (c) 2021 Claudio Jeker <claudio@openbsd.org>
+# Copyright (c) 2024 Klara, Inc.
+# Copyright (c) Kristaps Dzonsons <kristaps@bsd.lv>
+#
+# Permission to use, copy, modify, and distribute this software for any
+# purpose with or without fee is hereby granted, provided that the above
+# copyright notice and this permission notice appear in all copies.
+#
+# THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+# WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+# MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+# ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+# WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+# ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+# OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+module OpenRsyncCrystalCore
+  # The kinds of rule a filter list can hold, ported from `enum rule_type`.
+  enum RuleType
+    None
+    Exclude
+    Include
+    Clear
+    Merge
+    DirMerge
+    Show
+    Hide
+    Protect
+    Risk
+  end
+
+  # Rule modifiers, ported from the C's `MOD_*` mask. The order matters: it
+  # fixes each flag's bit, so a set of flags can be masked the way the C
+  # masks its `unsigned int`.
+  @[Flags]
+  enum RuleModifier : UInt32
+    Absolute
+    Negate
+    CvsExclude
+    Sending
+    Receiving
+    Perishable
+    MergeExclude
+    MergeInclude
+    MergeCvsCompat
+    MergeExcludeFile
+    MergeNoInherit
+    MergeWordSplit
+  end
+
+  # One filter rule, ported from `struct rule` in `rules.h`, plus the parsing
+  # the C spreads over `parse_command`, `parse_modifiers`, `parse_pattern`,
+  # `modifiers_valid`, `pattern_valid` and `rule_modified`.
+  struct FilterRule
+    # Modifiers that mean "this side only", stripped once the promotion in
+    # #promote has run.
+    SEND_RECV_MASK = RuleModifier::Sending | RuleModifier::Receiving
+
+    # Modifiers that only a merge directive understands.
+    MERGE_MASK = RuleModifier::MergeExclude | RuleModifier::MergeInclude |
+                 RuleModifier::MergeCvsCompat | RuleModifier::MergeExcludeFile |
+                 RuleModifier::MergeNoInherit | RuleModifier::MergeWordSplit
+
+    # Every modifier the parser knows.
+    VALID_MASK = RuleModifier::Absolute | RuleModifier::Negate |
+                 RuleModifier::CvsExclude | SEND_RECV_MASK |
+                 RuleModifier::Perishable | MERGE_MASK
+
+    private COMMA = ','.ord.to_u8
+    private SLASH = '/'.ord.to_u8
+    private STAR  = '*'.ord.to_u8
+    private QUERY = '?'.ord.to_u8
+    private LBRK  = '['.ord.to_u8
+
+    # A command as it appears in a rule: its long and short spellings.
+    private record Command, type : RuleType, short : UInt8, long : String
+
+    # In the order the C probes them: a long name first, then the short one.
+    private COMMANDS = [
+      Command.new(RuleType::Exclude, '-'.ord.to_u8, "exclude"),
+      Command.new(RuleType::Include, '+'.ord.to_u8, "include"),
+      Command.new(RuleType::Clear, '!'.ord.to_u8, "clear"),
+      Command.new(RuleType::Merge, '.'.ord.to_u8, "merge"),
+      Command.new(RuleType::DirMerge, ':'.ord.to_u8, "dir-merge"),
+      Command.new(RuleType::Show, 'S'.ord.to_u8, "show"),
+      Command.new(RuleType::Hide, 'H'.ord.to_u8, "hide"),
+      Command.new(RuleType::Protect, 'P'.ord.to_u8, "protect"),
+      Command.new(RuleType::Risk, 'R'.ord.to_u8, "risk"),
+    ]
+
+    # 'C' sets both the exclude and the merge spelling of the same modifier;
+    # the parser unset the one that does not apply to the rule's type.
+    private MODIFIERS = {
+      '/'.ord.to_u8 => RuleModifier::Absolute,
+      '!'.ord.to_u8 => RuleModifier::Negate,
+      'C'.ord.to_u8 => RuleModifier::CvsExclude | RuleModifier::MergeCvsCompat,
+      's'.ord.to_u8 => RuleModifier::Sending,
+      'r'.ord.to_u8 => RuleModifier::Receiving,
+      'p'.ord.to_u8 => RuleModifier::Perishable,
+      '-'.ord.to_u8 => RuleModifier::MergeExclude,
+      '+'.ord.to_u8 => RuleModifier::MergeInclude,
+      'e'.ord.to_u8 => RuleModifier::MergeExcludeFile,
+      'n'.ord.to_u8 => RuleModifier::MergeNoInherit,
+      'w'.ord.to_u8 => RuleModifier::MergeWordSplit,
+    }
+
+    # The rule's kind.
+    getter type : RuleType
+
+    # The modifiers in effect, after promotion and masking.
+    getter modifiers : RuleModifier
+
+    # The modifiers as parsed, which is what travels to the peer.
+    getter original_modifiers : RuleModifier
+
+    # The pattern, stripped of the markers #analyze turns into flags.
+    getter pattern : String
+
+    # The pattern was written with a leading '/', so it matches from the
+    # transfer root rather than at any depth.
+    getter? anchored : Bool
+
+    # The pattern has a single segment and is not anchored, so it matches the
+    # basename alone.
+    getter? file_only : Bool
+
+    # The pattern holds no wildcard, so it is compared literally.
+    getter? no_wild : Bool
+
+    # The pattern was written with a trailing '/', so it only matches
+    # directories.
+    getter? only_dir : Bool
+
+    # The pattern was written with a trailing `/***`, so it matches the
+    # directory and everything below it.
+    getter? leading_dir : Bool
+
+    # How many path segments the pattern covers, or -1 when a '**' lets it
+    # cover any number.
+    getter num_segments : Int32
+
+    def initialize(@type : RuleType, @modifiers : RuleModifier,
+                   @original_modifiers : RuleModifier, @pattern : String,
+                   @anchored : Bool, @file_only : Bool, @no_wild : Bool,
+                   @only_dir : Bool, @leading_dir : Bool,
+                   @num_segments : Int32)
+    end
+
+    # Builds a rule the way the C's `parse_rule_impl` fills in a `struct
+    # rule`: a merge directive keeps its path verbatim, anything else has its
+    # pattern analysed.
+    def self.build(type : RuleType, pattern : String,
+                   modifiers : RuleModifier,
+                   original_modifiers : RuleModifier = modifiers) : self
+      if type.merge? || type.dir_merge?
+        return new(type, modifiers, original_modifiers, pattern,
+          false, false, false, false, false, 1)
+      end
+
+      analyse(pattern).with(type, modifiers, original_modifiers)
+    end
+
+    # Splits the first field of a rule into its command and modifiers,
+    # ported from `parse_command` and `parse_modifiers`. The returned
+    # modifiers are meaningless when the type is `None`.
+    def self.parse_command(command : Bytes) : Tuple(RuleType, RuleModifier)
+      length = command.size
+      return {RuleType::None, RuleModifier::None} if length == 0
+
+      comma = command.index(COMMA)
+      command_length = comma || length
+
+      found = find_command(command, command_length)
+      return {RuleType::None, RuleModifier::None} unless found
+
+      # A comma introduces modifiers. Without one, only the short spelling may
+      # be followed by them directly, so "excl" stays a bare "exclude".
+      modifiers_start = comma ? comma + 1 : nil
+      modifiers_start = 1 if modifiers_start.nil? && found[1] && length > 1
+      type = found[0].type
+      return {type, RuleModifier::None} unless modifiers_start
+
+      modifiers, remaining = parse_modifiers(
+        command[modifiers_start, length - modifiers_start])
+      return {RuleType::None, RuleModifier::None} if remaining != 0
+      {type, modifiers}
+    end
+
+    # Finds the command a rule starts with, probing the long name before the
+    # short one, as the C does. Returns the command and whether it matched on
+    # its short spelling.
+    private def self.find_command(command : Bytes,
+                                  length : Int32) : Tuple(Command, Bool)?
+      index = 0
+      while index < COMMANDS.size
+        candidate = COMMANDS[index]
+        return {candidate, false} if long_prefix?(candidate.long, command, length)
+        return {candidate, true} if candidate.short == command[0]
+        index += 1
+      end
+      nil
+    end
+
+    # Consumes the modifiers at the front of `command`. Returns them and how
+    # many bytes were left unconsumed, which the caller treats as an error.
+    def self.parse_modifiers(command : Bytes) : Tuple(RuleModifier, Int32)
+      modifiers = RuleModifier::None
+      index = 0
+      while index < command.size
+        parsed = MODIFIERS[command[index]]?
+        break unless parsed
+        modifiers |= parsed
+        index += 1
+      end
+      {modifiers, command.size - index}
+    end
+
+    # Drops modifiers that do not apply to `type`, the way `modifiers_valid`
+    # does. Returns nil for the one combination the C rejects: a merge
+    # directive asking to both exclude and include.
+    def self.restrict_modifiers(type : RuleType,
+                                modifiers : RuleModifier) : RuleModifier?
+      valid = case type
+              when RuleType::Merge, RuleType::DirMerge
+                both = RuleModifier::MergeExclude | RuleModifier::MergeInclude
+                return if (modifiers & both) == both
+                VALID_MASK
+              when RuleType::Exclude, RuleType::Include, RuleType::Show,
+                   RuleType::Hide, RuleType::Risk, RuleType::Protect
+                VALID_MASK & ~MERGE_MASK
+              else
+                RuleModifier::None
+              end
+      modifiers & valid
+    end
+
+    # Whether the pattern suits the rule, ported from `pattern_valid`: a clear
+    # rule and a CVS exclude take no pattern, every other rule needs one.
+    def self.pattern_valid?(type : RuleType, modifiers : RuleModifier,
+                            pattern : String) : Bool
+      needs_empty = case type
+                    when RuleType::Clear
+                      true
+                    when RuleType::Exclude
+                      modifiers.cvs_exclude?
+                    else
+                      false
+                    end
+      pattern.empty? == needs_empty
+    end
+
+    # Applies the send/receive modifiers, which respell an exclude as a hide
+    # or protect (and an include as a show or risk), then strips every
+    # modifier the peer does not need. Ported from `rule_modified`.
+    def self.promote(type : RuleType,
+                     modifiers : RuleModifier) : Tuple(RuleType, RuleModifier)
+      return {type, modifiers} if modifiers == RuleModifier::None
+
+      case type
+      when RuleType::Exclude
+        {promote_direction(type, modifiers, RuleType::Hide, RuleType::Protect),
+         modifiers & ~SEND_RECV_MASK}
+      when RuleType::Hide, RuleType::Protect
+        {type, modifiers & ~SEND_RECV_MASK}
+      when RuleType::Include
+        {promote_direction(type, modifiers, RuleType::Show, RuleType::Risk),
+         modifiers & ~SEND_RECV_MASK}
+      when RuleType::Show, RuleType::Risk
+        {type, modifiers & ~SEND_RECV_MASK}
+      when RuleType::Merge, RuleType::DirMerge
+        # Merge directives travel with their modifiers intact: the other side
+        # needs them to merge the same way.
+        {type, modifiers}
+      else
+        {type, RuleModifier::None}
+      end
+    end
+
+    # Both directions set means no respelling; otherwise the sending
+    # spelling is preferred, as in the C's else-if chain.
+    private def self.promote_direction(type : RuleType, modifiers : RuleModifier,
+                                       sending : RuleType,
+                                       receiving : RuleType) : RuleType
+      return type if (modifiers & SEND_RECV_MASK) == SEND_RECV_MASK
+      return sending if modifiers.sending?
+      return receiving if modifiers.receiving?
+      type
+    end
+
+    private def self.long_prefix?(long : String, command : Bytes,
+                                  length : Int32) : Bool
+      return false if length > long.bytesize
+      long.to_slice[0, length] == command[0, length]
+    end
+
+    # The strip of a pattern that is left once its markers are gone, plus the
+    # flags those markers stood for.
+    private record Analysis, pattern : String, anchored : Bool, file_only : Bool,
+      no_wild : Bool, only_dir : Bool, leading_dir : Bool, num_segments : Int32 do
+      def with(type : RuleType, modifiers : RuleModifier,
+               original_modifiers : RuleModifier) : FilterRule
+        FilterRule.new(type, modifiers, original_modifiers, pattern, anchored,
+          file_only, no_wild, only_dir, leading_dir, num_segments)
+      end
+    end
+
+    # The pattern left once its markers are stripped, plus the flags the
+    # markers stood for.
+    private record Markers, bytes : Bytes, anchored : Bool, only_dir : Bool,
+      leading_dir : Bool
+
+    # Analyses a pattern the way `parse_pattern` does: a leading '/' anchors
+    # it, a trailing '/' makes it directory-only, a trailing `/***` makes it
+    # lead into the directory, and the remaining shape decides between
+    # basename, tail and full-path matching.
+    private def self.analyse(pattern : String) : Analysis
+      markers = strip_markers(pattern.to_slice)
+      bytes = markers.bytes
+
+      num_segments = 1
+      bytes.each { |b| num_segments += 1 if b == SLASH }
+
+      # The C decides basename matching before `**` rewrites the segment
+      # count, so a bare `**` still counts as one segment here.
+      file_only = num_segments == 1 && !markers.anchored && !markers.leading_dir
+
+      no_wild = !bytes.any? { |b| b == STAR || b == QUERY || b == LBRK }
+      # `**` defeats the segment count: the pattern can span any depth.
+      num_segments = -1 if !no_wild && contains_double_star?(bytes)
+
+      Analysis.new(String.new(bytes), markers.anchored, file_only, no_wild,
+        markers.only_dir, markers.leading_dir, num_segments)
+    end
+
+    private def self.strip_markers(pattern : Bytes) : Markers
+      anchored = !pattern.empty? && pattern[0] == SLASH
+      bytes = anchored ? pattern[1, pattern.size - 1] : pattern
+
+      only_dir = false
+      if bytes.size > 1 && bytes[bytes.size - 1] == SLASH
+        only_dir = true
+        bytes = bytes[0, bytes.size - 1]
+      end
+
+      leading_dir = false
+      if !only_dir && bytes.size > 4 &&
+         bytes[bytes.size - 4, 4] == "/***".to_slice
+        leading_dir = true
+        bytes = bytes[0, bytes.size - 4]
+      end
+
+      Markers.new(bytes, anchored, only_dir, leading_dir)
+    end
+
+    private def self.contains_double_star?(bytes : Bytes) : Bool
+      return false if bytes.size < 2
+      (0..bytes.size - 2).any? { |i| bytes[i] == STAR && bytes[i + 1] == STAR }
+    end
+  end
+end
