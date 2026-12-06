@@ -124,6 +124,17 @@ class DeleteTest < Minitest::Test
 
   # The sender's list: the whole sink as the top-level directory, plus one
   # entry per name it still offers.
+  # openrsync turns an unqualified --delete into a before-run, and the modes
+  # that come after the transfer say so themselves.
+  def test_only_the_before_modes_delete_up_front
+    assert DeleteMode::Unspecified.deletes_first?
+    assert DeleteMode::Before.deletes_first?
+    refute DeleteMode::During.deletes_first?
+    refute DeleteMode::Delay.deletes_first?
+    refute DeleteMode::After.deletes_first?
+    refute DeleteMode::None.deletes_first?
+  end
+
   private def list(*names : String) : FileList
     entries = [FileEntry.new(".", mode: FileEntry::FORMAT_DIR, top_level: true)]
     names.each { |name| entries << FileEntry.new(name) }
