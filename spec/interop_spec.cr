@@ -185,6 +185,25 @@ class InteropTest < Minitest::Test
     end
   end
 
+  def test_pull_with_hard_links_makes_one_inode_of_the_group
+    with_trees do |source, dest|
+      File.link(File.join(source, "hello.txt"), File.join(source, "hello.again.txt"))
+
+      pull_tree(options(hard_links: true), source, dest)
+
+      first = File.info(File.join(dest, "hello.txt"))
+      second = File.info(File.join(dest, "hello.again.txt"))
+      assert first.same_file?(second), "the pair is still two separate files"
+      assert_equal "hello\n", File.read(File.join(dest, "hello.again.txt"))
+      assert_equal File.info(File.join(source, "hello.txt")).permissions, second.permissions
+
+      # A second run finds the pair already linked and leaves it alone.
+      pull_tree(options(hard_links: true), source, dest)
+      assert first.same_file?(File.info(File.join(dest, "hello.txt"))),
+        "a run recreated a link that was already right"
+    end
+  end
+
   def test_pull_with_checksum_skips_a_copy_we_already_have
     with_trees do |source, dest|
       pull = options(checksum: true)

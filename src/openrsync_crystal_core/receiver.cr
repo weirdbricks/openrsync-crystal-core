@@ -44,6 +44,11 @@ module OpenRsyncCrystalCore
       prepare_directories(list)
       prepare_links(list)
 
+      # With -H the list says which names are one file: neither copy of the
+      # bytes crosses the wire, and the rest of the group is linked to the
+      # first name afterwards.
+      links = @options.hard_links ? HardLinks.build(list) : nil
+
       # The scan runs up front whatever the timing: it needs the file list and
       # nothing else, so only the deletions themselves move. openrsync walks
       # each directory as it transfers it under --delete-during, which needs
@@ -52,7 +57,7 @@ module OpenRsyncCrystalCore
       deletions = @options.del.none? ? nil : Delete.scan(@sink, list, @rules, @options)
       Delete.apply(deletions, @options) if deletions && @options.del.deletes_first?
 
-      requested = request_files(list)
+      requested = request_files(list, links)
       @session.wire.write_int(-1)
 
       requested.times do
@@ -63,6 +68,7 @@ module OpenRsyncCrystalCore
         receive_file(entry)
       end
 
+      link_followers(links) if links
       Delete.apply(deletions, @options) if deletions && !@options.del.deletes_first?
 
       # The sender closes the first phase with its own marker, then waits for
@@ -153,10 +159,11 @@ module OpenRsyncCrystalCore
     # A copy that already matches is left as it is but still gets the
     # attributes the transfer asked for, which is what the reference does
     # with its "up to date" outcome.
-    private def request_files(list : FileList) : Int32
+    private def request_files(list : FileList, links : HardLinks?) : Int32
       count = 0
       list.entries.each_with_index do |entry, index|
         next unless entry.regular?
+        next if links.try(&.follows?(entry.name))
 
         unless transfer_needed?(entry)
           apply_metadata(entry, path_for(entry))
@@ -297,8 +304,44 @@ module OpenRsyncCrystalCore
       File.utime(stamp, stamp, path)
     end
 
+    # Turns every follower of a hard-link group into a link to its leader.
+    # openrsync does this once the transfer is done, so a leader that only
+    # arrives during this run is already in place.
+    private def link_followers(links : HardLinks) : Nil
+      return unless @options.dry_run.disabled?
+
+      links.followers.each do |follower, leader|
+        follower_path = path_for_name(follower)
+        leader_path = path_for_name(leader)
+
+        leader_info = File.info?(leader_path)
+        follower_info = File.info?(follower_path, follow_symlinks: false)
+        next if leader_info && follower_info && follower_info.same_file?(leader_info)
+
+        clear_for_link(follower_path)
+        File.link(leader_path, follower_path)
+      end
+    end
+
+    # Empties the follower's name so the link can take it: openrsync unlinks
+    # the path first, and removes a directory only when it is empty.
+    private def clear_for_link(path : String) : Nil
+      info = File.info?(path, follow_symlinks: false)
+      return unless info
+
+      if info.directory?
+        Dir.delete(path) if Dir.empty?(path)
+      else
+        File.delete(path)
+      end
+    end
+
     private def path_for(entry : FileEntry) : String
-      entry.name == "." ? @sink : File.join(@sink, entry.name)
+      path_for_name(entry.name)
+    end
+
+    private def path_for_name(name : String) : String
+      name == "." ? @sink : File.join(@sink, name)
     end
   end
 end
