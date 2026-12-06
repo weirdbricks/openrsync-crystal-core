@@ -135,6 +135,24 @@ class DeleteTest < Minitest::Test
     refute DeleteMode::None.deletes_first?
   end
 
+  # -x leaves another filesystem whole. A device other than the sink's stands
+  # in for a mount boundary that a test cannot create.
+  def test_one_file_system_keeps_the_other_device_whole
+    Dir.mkdir_p(File.join(@sink, "mnt"))
+    File.write(File.join(@sink, "mnt", "old.txt"), "old\n")
+    File.write(File.join(@sink, "stale.txt"), "stale\n")
+
+    options = Options.new(recursive: true, del: DeleteMode::Before, one_file_system: 1)
+    candidates = Delete.scan(@sink, list("keep.txt"), Rules.new, options,
+      walk_device: FileIdentity.of(@sink).first + 1)
+
+    assert_equal ["stale.txt"], candidates.map(&.name)
+    assert_equal ["mnt"], Dir.children(@sink) - ["stale.txt"]
+    Delete.apply(candidates, options)
+    refute File.exists?(File.join(@sink, "stale.txt"))
+    assert File.exists?(File.join(@sink, "mnt", "old.txt"))
+  end
+
   private def list(*names : String) : FileList
     entries = [FileEntry.new(".", mode: FileEntry::FORMAT_DIR, top_level: true)]
     names.each { |name| entries << FileEntry.new(name) }

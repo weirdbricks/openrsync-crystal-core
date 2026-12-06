@@ -40,8 +40,12 @@ module OpenRsyncCrystalCore
     #
     # Only a recursive transfer scans: openrsync asks for `--recursive` or
     # `--dirs`, and this port has no `--dirs` option.
+    #
+    # `walk_device` is the filesystem the walk stays on under `-x`, and is
+    # read from the sink when it is nil; taking it as an argument lets a test
+    # stand in for a mount boundary it cannot create.
     def scan(root : String, list : FileList, rules : Rules,
-             options : Options) : Array(Candidate)
+             options : Options, walk_device : Int64? = nil) : Array(Candidate)
       candidates = [] of Candidate
       return candidates unless options.recursive
 
@@ -57,12 +61,17 @@ module OpenRsyncCrystalCore
       # for the same reason.
       tops = ["."] if tops.includes?(".")
 
+      # openrsync walks with FTS_XDEV: another filesystem is not ours to
+      # clean out, so a directory mounted below the sink is left whole.
+      device = walk_device
+      device = FileIdentity.of(root).first if device.nil? && options.one_file_system > 0
+
       tops.each do |top|
         path = top == "." ? root : File.join(root, top)
         next unless File.directory?(path)
 
         scan_directory(candidates, path, top == "." ? "" : top,
-          wanted, rules, options, perishing: false)
+          wanted, rules, options, perishing: false, device: device)
       end
 
       candidates
@@ -73,7 +82,8 @@ module OpenRsyncCrystalCore
     # never scheduled.
     private def scan_directory(candidates : Array(Candidate), path : String,
                                prefix : String, wanted : Set(String), rules : Rules,
-                               options : Options, perishing : Bool) : Bool
+                               options : Options, perishing : Bool,
+                               device : Int64?) : Bool
       survivors = false
 
       Dir.children(path).each do |child|
@@ -87,7 +97,8 @@ module OpenRsyncCrystalCore
           # A directory the sender offered still has to be searched: what it
           # holds may be gone from the sender.
           if directory
-            scan_directory(candidates, child_path, name, wanted, rules, options, perishing)
+            scan_directory(candidates, child_path, name, wanted, rules, options,
+              perishing, device)
           end
           next
         end
@@ -105,7 +116,15 @@ module OpenRsyncCrystalCore
           next
         end
 
-        if scan_directory(candidates, child_path, name, wanted, rules, options, perishing: true)
+        # A directory on another filesystem is left alone under `-x`: what it
+        # holds belongs to a tree this transfer does not own.
+        if device && FileIdentity.of(child_path).first != device
+          survivors = true
+          next
+        end
+
+        if scan_directory(candidates, child_path, name, wanted, rules, options,
+             perishing: true, device: device)
           survivors = true
         else
           candidates << Candidate.new(name, child_path, true)
