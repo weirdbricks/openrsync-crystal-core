@@ -1,0 +1,131 @@
+require "./spec_helper"
+require "file_utils"
+
+class InteropTest < Minitest::Test
+  # Files the fixture tree covers: plain, empty, nested, a file big enough to
+  # span several literal chunks, and a symlink.
+  NESTED_TEXT = "nested line\n" * 2500
+  DEEP_TEXT   = "deeper\n" * 400
+
+  def test_push_to_stock_rsync_receiver
+    with_trees do |source, dest|
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: dest)) do |session|
+        OpenRsyncCrystalCore::Sender.new(session, options, ["#{source}/"]).run
+      end
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_pull_from_stock_rsync_sender
+    with_trees do |source, dest|
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :receiver, sources: ["#{source}/"])) do |session|
+        OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
+      end
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_pull_reusing_the_local_copy
+    with_trees do |source, dest|
+      # A same-size copy with a different middle and an old timestamp forces
+      # the receiver to offer real block checksums instead of asking for the
+      # file whole.
+      target = File.join(dest, "sub", "nested.txt")
+      Dir.mkdir_p(File.dirname(target))
+      File.write(target, NESTED_TEXT.sub("nested line", "changed line"))
+      old = Time.unix(1_600_000_000)
+      File.utime(old, old, target)
+
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :receiver, sources: ["#{source}/"])) do |session|
+        OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
+      end
+
+      assert_same_tree source, dest
+    end
+  end
+
+  private def options : OpenRsyncCrystalCore::Options
+    OpenRsyncCrystalCore::Options.new(
+      recursive: true,
+      preserve_times: true,
+      preserve_perms: true,
+      preserve_links: true,
+    )
+  end
+
+  # Starts stock rsync with `argv`, handshakes, runs the block, and insists on
+  # a clean exit with nothing on stderr.
+  private def run_client(argv : Array(String), &) : Nil
+    child = OpenRsyncCrystalCore::Transport::Child.new(argv)
+    session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child))
+    OpenRsyncCrystalCore::Handshake.client(session)
+    yield session
+    child.close_write
+    # Read the peer's diagnostics to EOF first: it closes them as it exits, and
+    # waiting first would close the stream under us.
+    stderr = child.stderr.gets_to_end
+    status = child.wait(30.seconds)
+    assert_equal 0, status, "rsync exited #{status}: #{stderr}"
+    assert_equal "", stderr
+  end
+
+  private def with_trees(&)
+    root = File.join(Dir.tempdir, "openrsync-interop-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    begin
+      build_fixture(source)
+      Dir.mkdir_p(dest)
+      yield source, dest
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  private def build_fixture(root : String) : Nil
+    {
+      "hello.txt"         => "hello\n",
+      "empty.txt"         => "",
+      "sub/nested.txt"    => NESTED_TEXT,
+      "sub/deep/more.txt" => DEEP_TEXT,
+    }.each do |name, content|
+      path = File.join(root, name)
+      Dir.mkdir_p(File.dirname(path))
+      File.write(path, content)
+    end
+    File.symlink("hello.txt", File.join(root, "hello.link"))
+  end
+
+  private def assert_same_tree(expected : String, actual : String) : Nil
+    assert_equal tree(expected), tree(actual)
+  end
+
+  # Paths, contents, symlink targets and permission bits, plus file mtimes,
+  # which only match when both sides preserved them.
+  private def tree(root : String) : Hash(String, String)
+    entries = {} of String => String
+    prefix = root.ends_with?("/") ? root : "#{root}/"
+
+    Dir.glob("#{prefix}**/*").sort!.each do |path|
+      relative = path[prefix.size..]
+      entries[relative] =
+        if File.symlink?(path)
+          "link:#{File.readlink(path)}"
+        elsif File.directory?(path)
+          "dir:#{perms(path)}"
+        else
+          info = File.info(path)
+          "file:#{perms(path)}:#{info.modification_time.to_unix}:#{File.read(path)}"
+        end
+    end
+
+    entries
+  end
+
+  private def perms(path : String) : String
+    (File.info(path).permissions.value & 0o777).to_s(8)
+  end
+end
