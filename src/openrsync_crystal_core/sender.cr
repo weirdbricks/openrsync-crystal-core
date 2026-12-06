@@ -1,0 +1,97 @@
+module OpenRsyncCrystalCore
+  # The sending half of a transfer, ported from openrsync `sender.c`.
+  #
+  # The sender announces a sorted file list, then answers the receiver's
+  # requests one at a time: for each it echoes the request's index and block
+  # prologue, sends the token stream that rebuilds the file on the other side,
+  # and finishes with the whole-file digest.
+  class Sender
+    # Largest literal run sent in one token, matching the reference's chunk
+    # size so the peer never has to buffer an entire file.
+    MAX_LITERAL = 32768
+
+    # Number of end-of-phase markers that close the transfer.
+    MARKERS = 2
+
+    def initialize(@session : Session, @options : Options, @sources : Array(String))
+    end
+
+    # Sends the file list and serves requests until the peer is done.
+    def run : Nil
+      nodes = LocalTree.scan(@sources, @options.recursive)
+      nodes.sort! { |a, b| FileList.compare_names(a.entry.name, b.entry.name) }
+
+      send_file_list(nodes)
+      serve_requests(nodes)
+    end
+
+    private def send_file_list(nodes : Array(LocalTree::Node)) : Nil
+      FileList.new(nodes.map(&.entry)).write(@session.wire, @options.flist_options)
+      # A count of I/O errors the receiver should know about; zero for now.
+      @session.wire.write_int(0)
+    end
+
+    private def serve_requests(nodes : Array(LocalTree::Node)) : Nil
+      markers = 0
+      while markers < MARKERS
+        index = @session.wire.read_int
+        if index == -1
+          markers += 1
+          @session.wire.write_int(-1)
+          next
+        end
+
+        node = nodes[index]?
+        raise ProtocolError.new("peer requested unknown file index #{index}") unless node
+
+        answer(index, node)
+      end
+
+      tail = @session.wire.read_int
+      raise ProtocolError.new("expected the end of the transfer, got #{tail}") unless tail == -1
+    end
+
+    private def answer(index : Int32, node : LocalTree::Node) : Nil
+      unless node.entry.regular?
+        raise ProtocolError.new("peer asked for #{node.entry.name}, which is not a regular file")
+      end
+
+      # The request is a block prologue followed by one checksum per block;
+      # the echo must be byte-identical, so it is rebuilt from what was read.
+      blocks = BlkSetReader.new(@session.wire, node.path).read
+      data = File.read(node.path).to_slice
+
+      @session.wire.write_int(index)
+      @session.wire.write_bytes(blocks.ack_bytes)
+      send_tokens(blocks, data, node.path)
+      @session.wire.write_bytes(Checksum.file(data, @session.seed))
+    end
+
+    private def send_tokens(blocks : BlkSet, data : Bytes, path : String) : Nil
+      if blocks.blksz.zero?
+        # Nothing to match against: the whole file goes as one literal run.
+        write_literals(data)
+        @session.wire.write_int(0)
+        return
+      end
+
+      matcher = BlkMatcher.new(blocks, data, @session.seed, path)
+      loop do
+        step = matcher.next_step
+        write_literals(step.literal)
+        @session.wire.write_int(step.token)
+        break if step.terminator?
+      end
+    end
+
+    private def write_literals(data : Bytes) : Nil
+      offset = 0
+      while offset < data.size
+        count = Math.min(MAX_LITERAL, data.size - offset)
+        @session.wire.write_int(count)
+        @session.wire.write_bytes(data[offset, count])
+        offset += count
+      end
+    end
+  end
+end
