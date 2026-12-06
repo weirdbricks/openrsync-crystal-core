@@ -204,6 +204,23 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # The delete scan reads the same list, so a follower is a wanted name and
+  # never a candidate, whatever the timing of the deletions.
+  def test_pull_with_hard_links_and_delete_leaves_the_group_alone
+    with_trees do |source, dest|
+      File.link(File.join(source, "hello.txt"), File.join(source, "hello.again.txt"))
+      File.write(File.join(dest, "stale.txt"), "old\n")
+
+      pull_tree(options(hard_links: true, del: OpenRsyncCrystalCore::DeleteMode::Before),
+        source, dest)
+
+      first = File.info(File.join(dest, "hello.txt"))
+      second = File.info(File.join(dest, "hello.again.txt"))
+      assert first.same_file?(second), "the deletions broke the group"
+      refute File.exists?(File.join(dest, "stale.txt"))
+    end
+  end
+
   def test_pull_with_checksum_skips_a_copy_we_already_have
     with_trees do |source, dest|
       pull = options(checksum: true)
