@@ -152,3 +152,42 @@ MATCH|a.h|0|1|0|0
 RULE_OK|-C
 MATCH|x.zzz|0|1|0|-1
 MATCH|zzzcustom|0|1|0|-1
+#SECTION dirmerge
+RULE_OK|dir-merge,- .excl
+MATCH|a.log|0|1|0|0
+PUSH|.|0
+MATCH|a.log|0|1|0|-1
+MATCH|a.c|0|1|0|0
+MATCH|sub/b.tmp|0|1|0|0
+PUSH|sub|0
+MATCH|sub/b.tmp|0|1|0|-1
+MATCH|sub/b.log|0|1|0|-1
+PUSH|sub/deep|0
+MATCH|sub/deep/x.log|0|1|0|-1
+MATCH|sub/deep/x.tmp|0|1|0|-1
+POP|sub/deep|0
+MATCH|sub/deep/x.log|0|1|0|-1
+POP|sub|0
+MATCH|sub/b.tmp|0|1|0|0
+POP|.|0
+MATCH|a.log|0|1|0|0
+#SECTION dirmerge_no_inherit
+RULE_OK|dir-merge,-n .excl
+PUSH|.|0
+MATCH|a.log|0|1|0|-1
+PUSH|sub|0
+MATCH|sub/b.log|0|1|0|0
+MATCH|sub/b.tmp|0|1|0|-1
+POP|sub|0
+POP|.|0
+#SECTION dirmerge_nested
+RULE_OK|dir-merge .excl
+PUSH|.|0
+MATCH|a.log|0|1|0|-1
+MATCH|a.tmp|0|1|0|0
+PUSH|sub|0
+MATCH|sub/a.tmp|0|1|0|-1
+MATCH|sub/a.log|0|1|0|-1
+POP|sub|0
+MATCH|sub/a.tmp|0|1|0|0
+POP|.|0

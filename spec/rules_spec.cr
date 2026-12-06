@@ -6,22 +6,39 @@ class RulesTest < Minitest::Test
   # The script and the output beside it were produced by driving openrsync's
   # own `rules.c` through the same commands, so the golden pins the matching
   # behaviour rule by rule. Each section starts from an empty rule list.
-  # The merge files the script reads, with the contents the C saw.
+  # The files the script reads, with the contents the C saw.
   MERGE_FILES = {
-    "/tmp/rules-merge-excl.txt" => "*.o\ntmp/\n",
-    "/tmp/rules-merge-inc.txt"  => "*.c\n",
-    "/tmp/rules-merge-cmds.txt" => "- a\n+ b\n",
+    "/tmp/rules-merge-excl.txt"   => "*.o\ntmp/\n",
+    "/tmp/rules-merge-inc.txt"    => "*.c\n",
+    "/tmp/rules-merge-cmds.txt"   => "- a\n+ b\n",
+    "/tmp/rules-tree/.excl"       => "*.log\n",
+    "/tmp/rules-tree/sub/.excl"   => "*.tmp\n",
+    "/tmp/rules-tree3/.excl"      => ": .extra\n- *.log\n",
+    "/tmp/rules-tree3/sub/.extra" => "- *.tmp\n",
   }
 
+  # Directories the script walks into; the files above live in them.
+  TREES = ["/tmp/rules-tree/sub/deep", "/tmp/rules-tree3/sub"]
+
+  def setup
+    MERGE_FILES.each do |path, contents|
+      Dir.mkdir_p(File.dirname(path))
+      File.write(path, contents)
+    end
+    TREES.each { |path| Dir.mkdir_p(path) }
+  end
+
   def test_matches_the_c_on_the_generated_script
+    setup
     script = File.read(File.join(__DIR__, "fixtures", "rules_script.txt"))
     golden = File.read(File.join(__DIR__, "fixtures", "rules_match_golden.txt"))
-    MERGE_FILES.each { |path, contents| File.write(path, contents) }
 
     saved = {"HOME" => ENV["HOME"]?, "CVSIGNORE" => ENV["CVSIGNORE"]?}
+    cwd = Dir.current
     begin
       assert_equal golden, replay(script)
     ensure
+      Dir.cd(cwd)
       saved.each do |name, value|
         if value
           ENV[name] = value
@@ -30,12 +47,6 @@ class RulesTest < Minitest::Test
         end
       end
     end
-  end
-
-  def test_a_merge_directive_is_refused_for_now
-    rules = Rules.new
-    error = assert_raises(FilterError) { rules.add("dir-merge .exclude") }
-    assert_match "dir-merge directives", error.message.to_s
   end
 
   def test_a_rule_without_a_command_needs_a_default
@@ -113,6 +124,12 @@ class RulesTest < Minitest::Test
         ENV[name] = value
       when 'U'
         ENV.delete(argument)
+      when 'W'
+        Dir.cd(argument)
+      when 'P'
+        replay_dir_push(rules, argument, output)
+      when 'Q'
+        replay_dir_pop(rules, argument, output)
       when 'R'
         replay_rule(rules, argument, output)
       when 'M'
@@ -121,6 +138,20 @@ class RulesTest < Minitest::Test
     end
 
     output.to_s
+  end
+
+  private def replay_dir_push(rules : Rules, query : String,
+                              output : String::Builder) : Nil
+    path, strip_dir = query.split('|')
+    rules.dir_push(path, strip_dir.to_i)
+    output << "PUSH|" << query << '\n'
+  end
+
+  private def replay_dir_pop(rules : Rules, query : String,
+                             output : String::Builder) : Nil
+    path, strip_dir = query.split('|')
+    rules.dir_pop(path, strip_dir.to_i)
+    output << "POP|" << query << '\n'
   end
 
   private def replay_rule(rules : Rules, rule : String, output : String::Builder) : Nil

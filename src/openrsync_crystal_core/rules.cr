@@ -51,11 +51,20 @@ module OpenRsyncCrystalCore
     # Index of the newest clear rule, or -1 when the list has none.
     @clear_index : Int32
 
-    def initialize
+    # The lists each dir-merge rule has pulled in so far, by rule index, in
+    # the order the directories were walked.
+    @chains : Hash(Int32, Array(MergeRule))
+
+    # Depth shared by every list this one merges in, openrsync's
+    # `rule_dir_depth`.
+    @state : RulesState
+
+    def initialize(@state : RulesState = RulesState.new)
       @rules = [] of FilterRule
       @clear_index = -1
       @base = ""
       @cwd_end = nil
+      @chains = {} of Int32 => Array(MergeRule)
     end
 
     # Sets the transfer root that rules with the absolute modifier resolve
@@ -153,10 +162,15 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # Reads a merge file into this list, ported from `ruleset_do_merge`. Its
-    # exclude or include modifier says what a line without a command means.
+    # Reads a merge file into this list, ported from `ruleset_do_merge`.
     private def load_merge(rule : FilterRule, delimiter : Char) : Nil
-      modifiers = rule.original_modifiers
+      load_file(rule.pattern, rule.original_modifiers, delimiter)
+    end
+
+    # Reads a rules file whose exclude or include modifier says what a line
+    # without a command means.
+    def load_file(file : String, modifiers : RuleModifier,
+                  delimiter : Char) : Nil
       default_type = if modifiers.merge_exclude?
                        RuleType::Exclude
                      elsif modifiers.merge_include?
@@ -165,7 +179,7 @@ module OpenRsyncCrystalCore
                        RuleType::None
                      end
 
-      add_file(rule.pattern, default_type, modifiers, delimiter: delimiter)
+      add_file(file, default_type, modifiers, delimiter: delimiter)
     end
 
     # Appends the CVS ignore list: the built-in names, then `~/.cvsignore`,
@@ -193,10 +207,6 @@ module OpenRsyncCrystalCore
       field = field_end(line, pos)
       type, modifiers, pattern_start =
         parse_prefix(line, pos, field, default_type)
-
-      if type.dir_merge?
-        raise FilterError.new("dir-merge directives are not supported yet: #{line.inspect}")
-      end
 
       modifiers &= ~RuleModifier::MergeCvsCompat
       restricted = FilterRule.restrict_modifiers(type, modifiers)
@@ -245,20 +255,153 @@ module OpenRsyncCrystalCore
       return 0 if is_dir && (path == "." || path == "./")
 
       context = MatchContext.new(path, is_dir, side, perishing)
-      @rules.each_with_index do |rule, index|
-        # A clear rule only retires the rules before it; it never decides
-        # anything itself, which #actionable? reports.
-        next if cleared?(index) || !actionable?(rule, side, perishing)
+      result = 0
+
+      walk(path, nil, post_order: false) do |ruleset, rule, index|
+        # A clear rule retires the rules before it and stops the list it sits
+        # in from being merged any further; it never decides anything itself.
+        next Iteration::Skip if ruleset.cleared?(index)
+        next Iteration::HaltChain if rule.type.clear?
+        next Iteration::Continue unless actionable?(rule, side, perishing)
 
         result = match_action(rule, context)
-        return result if result != 0
+        result == 0 ? Iteration::Continue : Iteration::Halt
       end
 
-      0
+      result
     end
 
-    private def cleared?(index : Int32) : Bool
+    # Loads the rule file each dir-merge directive names inside `path`, ported
+    # from `rules_dir_push`. A directive anywhere in the merged lists counts,
+    # so a file can add a directive of its own for deeper directories.
+    def dir_push(path : String, strip_dir : Int32 = 0,
+                 delimiter : Char = '\n') : Nil
+      @state.depth += 1
+
+      walk(path, RuleType::DirMerge, post_order: false) do |ruleset, rule, index|
+        next Iteration::Skip if ruleset.cleared?(index)
+
+        ruleset.dir_push_rule(rule, index, path, strip_dir, delimiter)
+        Iteration::Continue
+      end
+    end
+
+    # Drops the rule files `path` contributed, ported from `rules_dir_pop`.
+    # Directories are pushed and popped in order, so the head of a chain is
+    # the list this directory loaded.
+    def dir_pop(path : String, strip_dir : Int32 = 0) : Nil
+      stripped = path.byte_slice(strip_dir)
+
+      walk(stripped, RuleType::DirMerge, post_order: true) do |ruleset, _, index|
+        ruleset.dir_pop_rule(index, stripped)
+        Iteration::Continue
+      end
+
+      @state.depth -= 1
+    end
+
+    # Whether the rule at `index` was retired by a later clear rule. Internal
+    # to the list walk, but the walk crosses into merged lists.
+    def cleared?(index : Int32) : Bool
       @clear_index >= 0 && index < @clear_index
+    end
+
+    # Loads one dir-merge file for the directory being walked. A directory
+    # without the file is normal, so a missing name is not an error.
+    def dir_push_rule(rule : FilterRule, index : Int32, path : String,
+                      strip_dir : Int32, delimiter : Char) : Nil
+      file = "#{path}/#{rule.pattern}"
+      return unless File.info?(file)
+
+      merged = Rules.new(@state)
+      chain = MergeRule.new(merged, path.byte_slice(strip_dir), @state.depth,
+        !rule.modifiers.merge_no_inherit?)
+      chains = @chains[index] ||= [] of MergeRule
+      chains.unshift(chain)
+
+      merged.load_file(file, rule.modifiers, delimiter)
+    end
+
+    # Drops the newest list a directive pulled in for `path`. Directories are
+    # popped in the order they were walked, so it is always the chain head.
+    def dir_pop_rule(index : Int32, path : String) : Nil
+      chains = @chains[index]?
+      return unless chains
+
+      head = chains.first?
+      chains.shift if head && head.path == path
+    end
+
+    # Walks this list and the lists its dir-merge directives pulled in, in the
+    # order the C's `rule_iter_impl` visits them. `filter` restricts the walk
+    # to one kind of rule, which is how a directory push and pop reach the
+    # directives; `post_order` visits a directive only after its own lists,
+    # which is the order a directory pop needs.
+    #
+    # Internal to this class: the block returns an Iteration, and the walk
+    # crosses into merged lists of the same class.
+    def walk(path : String, filter : RuleType?, post_order : Bool,
+             &block : Rules, FilterRule, Int32 -> Iteration) : Iteration
+      state = WalkState.new
+
+      @rules.each_with_index do |rule, index|
+        next unless filter.nil? || rule.type == filter
+
+        action = visit(rule, index, path, filter, post_order, state, &block)
+        return action unless action.continue?
+      end
+
+      state.halt_chain? ? Iteration::HaltChain : Iteration::Continue
+    end
+
+    # Visits one rule: the pre-order call, the lists it merges in, then the
+    # post-order call. Returns Halt only when the whole walk is over.
+    private def visit(rule : FilterRule, index : Int32, path : String,
+                      filter : RuleType?, post_order : Bool, state : WalkState,
+                      &block : Rules, FilterRule, Int32 -> Iteration) : Iteration
+      unless post_order && rule.type.dir_merge?
+        action = block.call(self, rule, index)
+        return Iteration::Halt if action.halt?
+        # A skipped rule does not get its lists walked either.
+        return Iteration::Continue if action.skip?
+        state.halt_chain = true if action.halt_chain?
+      end
+
+      if rule.type.dir_merge?
+        chain_action = walk_chains(index, path, filter, post_order, &block)
+        return chain_action if chain_action.halt?
+        # A list that ended its chain only stops this directive's other
+        # lists from being walked.
+        state.halt_chain = true if chain_action.halt_chain?
+      end
+
+      return Iteration::Continue unless post_order
+
+      post = block.call(self, rule, index)
+      state.halt_chain = true if post.halt_chain?
+      post.halt? ? Iteration::Halt : Iteration::Continue
+    end
+
+    # Visits the lists one directive has pulled in, newest first. A list that
+    # opts out of inheritance is skipped once the walk is deeper than the
+    # directory it was loaded for.
+    private def walk_chains(index : Int32, path : String, filter : RuleType?,
+                            post_order : Bool,
+                            &block : Rules, FilterRule, Int32 -> Iteration) : Iteration
+      chains = @chains[index]?
+      return Iteration::Continue unless chains
+
+      chains.each do |chain|
+        next if !chain.inherited && @state.depth > chain.depth
+
+        action = chain.ruleset.walk(path, filter, post_order, &block)
+        # A clear rule inside a merged list ends that list's chain, but the
+        # list that merged it in carries on.
+        return Iteration::Continue if action.halt_chain?
+        return action unless action.continue?
+      end
+
+      Iteration::Continue
     end
 
     # Whether the rule can decide anything on this side, from
@@ -442,6 +585,34 @@ module OpenRsyncCrystalCore
     private def blank?(byte : UInt8) : Bool
       byte == 0x20 || (0x09 <= byte <= 0x0d)
     end
+  end
+
+  # What a walk over the rules should do next, from `enum rule_iter_action`.
+  private enum Iteration
+    # Keep walking.
+    Continue
+    # A rule decided the answer; stop the whole walk.
+    Halt
+    # Stop walking this list, the parent list may still have rules.
+    HaltChain
+    # Skip the rest of this rule, including any list it merges in.
+    Skip
+  end
+
+  # The C's local `haltchain` during a walk.
+  private class WalkState
+    property? halt_chain : Bool = false
+  end
+
+  # One directory's worth of rules merged into a dir-merge directive, from
+  # `struct merge_rule`.
+  private record MergeRule, ruleset : Rules, path : String, depth : Int32,
+    inherited : Bool
+
+  # What every list in one tree of merged rules shares, openrsync's
+  # `rule_dir_depth`.
+  private class RulesState
+    property depth : Int32 = 0
   end
 
   # The path under test with the pieces every rule needs, from `struct
