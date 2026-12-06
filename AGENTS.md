@@ -33,6 +33,9 @@ for phases, gates, and scope. Read it before starting work.
 
 ## Commands
 
+The suite spawns stock `rsync` as the reference peer, so it must be on
+`PATH`.
+
 ```sh
 shards install                             # once per clone; builds lib/ameba
 crystal run spec/all_spec.cr               # full suite (minitest fork)

@@ -21,21 +21,39 @@ The shard deliberately ships **no transport and no CLI**:
 
 ## Status
 
-Phase 1 (protocol 27 client) has started. Ported so far, each with golden
-tests captured from openrsync's own C: MD4 and the fast, seeded MD4 and rolling
-checksums (`hash.c`, plus the window `blocks.c` slides), the multiplexed
-framing (`Mplex`), the typed stream (`Wire`) from `io.c`, and the file list
-(`FileList`) from `flist.c`, the version/seed handshake (`Session`), the
-remote argv builder (`fargs.c` from `server_args.cr`), block transfer
-(`blocks.c`), and both client roles (`sender.c`, `receiver.c`). Push and pull
-are tested end to end against stock rsync. Next are the remaining protocol-27
-edges: `--checksum`, `--delete`, hard links, and itemized output. Everything
-else is still to come; see the workspace plan in `../OPENRSYNC_PLAN.md`.
+Phase 1 (protocol 27 client) works in both roles: push and pull against stock
+rsync 3.5, including a delta pull that reuses the destination's existing copy.
+The suite drives a real `rsync --server` over pipes and compares whole trees,
+exit status and stderr.
+
+Ported so far, each with byte-level goldens captured from openrsync's own C:
+
+| openrsync | Crystal | Notes |
+|---|---|---|
+| `md4.c` | `MD4` | RFC 1320 vectors plus reference goldens |
+| `hash.c` | `Checksum` | fast sum, seeded block and whole-file digests |
+| `blocks.c` | `BlockBuilder`, `BlkSet`, `BlkSetReader`, `BlkMatcher` | no append mode, no `fmap` |
+| `io.c` | `Mplex`, `Wire` | no `iobuf`; reads block on a fiber instead |
+| `flist.c` | `FileEntry`, `FileList` | send/recv only; no `fts` walk, dedupe, or deletes |
+| `fargs.c` | `ServerArgs`, `Options` | remote-shell mode only |
+| `client.c` | `Session`, `Handshake` | version, seed, framing directions |
+| `sender.c`, `receiver.c`, `uploader.c`, `downloader.c` | `Sender`, `Receiver`, `LocalTree` | whole-file and delta |
+
+Not ported yet: filter rules (`rules.c`, `rmatch.c`), `--files-from`,
+`--delete` on either side, hard links applied locally, `--checksum`
+comparison, `--safe-links`/`-K`/`-L` symlink policies, itemized output,
+stats and progress, `--bwlimit`, sparse files, and the redo phase for files
+that fail their checksum. Files are read whole into memory for now.
+
+The phased plan lives in the workspace at `../OPENRSYNC_PLAN.md`.
 
 ## Requirements
 
 Crystal >= 1.20.0. Syscalls the stdlib lacks (the `*at` family, xattrs, ACLs)
 are declared through `lib LibC`, as the stdlib does itself.
+
+The test suite spawns stock `rsync` (3.x, protocol 27 or newer) as the
+reference peer, so it must be on `PATH`.
 
 ## Commands
 
