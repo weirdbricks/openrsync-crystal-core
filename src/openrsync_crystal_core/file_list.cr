@@ -205,6 +205,18 @@ module OpenRsyncCrystalCore
       write_idents(wire, options)
     end
 
+    # Orders names the way protocol 27 requires: a plain byte-wise comparison
+    # (openrsync `flist_cmp`). Both sides sort with it, because the indices on
+    # the wire are positions in the sorted list.
+    def self.compare_names(a : String, b : String) : Int32
+      a.to_slice <=> b.to_slice
+    end
+
+    # Sorts the entries into the order their wire indices refer to.
+    def sort_by_name! : Nil
+      @entries.sort! { |a, b| FileList.compare_names(a.name, b.name) }
+    end
+
     # Reads entries until the terminating zero byte, then the id lists.
     def self.read(wire : Wire, options : Options = Options.new) : FileList
       list = new
