@@ -9,6 +9,9 @@ require "./openrsync_crystal_core/file_list"
 require "./openrsync_crystal_core/session"
 require "./openrsync_crystal_core/server_args"
 require "./openrsync_crystal_core/transport"
+require "./openrsync_crystal_core/transfer_options"
+require "./openrsync_crystal_core/local_tree"
+require "./openrsync_crystal_core/block_builder"
 require "./openrsync_crystal_core/md4"
 
 # Independent Crystal port of the kristapsdz/openrsync protocol core.
