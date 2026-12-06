@@ -24,15 +24,28 @@ module OpenRsyncCrystalCore
     # Describes `sources` for the wire. A recursive source directory is itself
     # sent as ".", like openrsync's `flist_gen_dirs`, so the peer creates the
     # transfer root rather than a directory named after the local path.
-    def scan(sources : Array(String), recursive : Bool) : Array(Node)
+    #
+    # With a rule list, entries the sender's rules hide are left out and never
+    # walked into, and each directory's own rule file is loaded as it is
+    # entered and dropped when it is left.
+    def scan(sources : Array(String), recursive : Bool,
+             rules : Rules? = nil) : Array(Node)
       nodes = [] of Node
 
       sources.each do |source|
         stat = File.info(source, follow_symlinks: false)
         root = source.ends_with?('/') && stat.directory?
         name = root ? "." : File.basename(source.rstrip('/'))
-        nodes << node(name, source, stat, top_level: true)
-        collect(nodes, source, name == "." ? "" : name, recursive, stat) if stat.directory?
+        nodes << node(name, source, stat, top_level: true) unless hidden?(rules, name, stat)
+        next unless stat.directory?
+
+        strip = strip_offset(source, root)
+        rules.try(&.dir_push(source, strip))
+        begin
+          collect(nodes, source, name == "." ? "" : name, recursive, rules)
+        ensure
+          rules.try(&.dir_pop(source, strip))
+        end
       end
 
       nodes
@@ -40,16 +53,37 @@ module OpenRsyncCrystalCore
 
     # Adds the children of `path` beneath `prefix`, depth first.
     private def collect(nodes : Array(Node), path : String, prefix : String,
-                        recursive : Bool, stat : File::Info) : Nil
-      return unless stat.directory?
-
+                        recursive : Bool, rules : Rules?) : Nil
       Dir.children(path).each do |child|
         child_path = File.join(path, child)
         child_stat = File.info(child_path, follow_symlinks: false)
         name = prefix.empty? ? child : "#{prefix}/#{child}"
+        next if hidden?(rules, name, child_stat)
+
         nodes << node(name, child_path, child_stat, top_level: false)
-        collect(nodes, child_path, name, recursive, child_stat) if recursive
+        next unless recursive && child_stat.directory?
+
+        strip = child_path.bytesize - name.bytesize
+        rules.try(&.dir_push(child_path, strip))
+        begin
+          collect(nodes, child_path, name, recursive, rules)
+        ensure
+          rules.try(&.dir_pop(child_path, strip))
+        end
       end
+    end
+
+    # Where the transfer-relative name starts inside the local path. The
+    # transfer root is named ".", which is not a suffix of its own path, so
+    # its whole path is stripped, exactly as openrsync's `stripdir` does.
+    private def strip_offset(path : String, root : Bool) : Int32
+      root ? path.bytesize : path.bytesize - File.basename(path.rstrip('/')).bytesize
+    end
+
+    # Whether the sender's rules leave this entry out of the transfer.
+    private def hidden?(rules : Rules?, name : String, stat : File::Info) : Bool
+      return false unless rules
+      rules.match(name, stat.directory?, Side::Sender) == -1
     end
 
     private def node(name : String, path : String, stat : File::Info,

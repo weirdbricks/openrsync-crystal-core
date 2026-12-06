@@ -13,16 +13,33 @@ module OpenRsyncCrystalCore
     # Number of end-of-phase markers that close the transfer.
     MARKERS = 2
 
-    def initialize(@session : Session, @options : Options, @sources : Array(String))
+    # The rules that shape the file list. A client sender only has to forward
+    # them when the peer will delete, because otherwise it never sees them.
+    getter rules : Rules
+
+    def initialize(@session : Session, @options : Options, @sources : Array(String),
+                   @rules : Rules = Rules.new)
     end
 
     # Sends the file list and serves requests until the peer is done.
     def run : Nil
-      nodes = LocalTree.scan(@sources, @options.recursive)
+      send_rules
+      nodes = LocalTree.scan(@sources, @options.recursive, @rules)
       nodes.sort! { |a, b| FileList.compare_names(a.entry.name, b.entry.name) }
 
       send_file_list(nodes)
       serve_requests(nodes)
+    end
+
+    # Hands the peer our rules so it can delete what they exclude, ported from
+    # the preamble of openrsync `sender.c`: without --delete the list is only
+    # needed locally, and --delete-excluded removes even the excluded files,
+    # so the list is not sent either.
+    private def send_rules : Nil
+      return if @options.del == DeleteMode::None
+      return if @options.del_excl
+
+      @rules.write(@session.wire, Side::Sender, @session.protocol, @options.del_excl)
     end
 
     private def send_file_list(nodes : Array(LocalTree::Node)) : Nil

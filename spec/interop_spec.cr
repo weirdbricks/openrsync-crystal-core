@@ -46,6 +46,54 @@ class InteropTest < Minitest::Test
     end
   end
 
+  def test_push_honours_exclude_rules
+    with_trees do |source, dest|
+      rules = OpenRsyncCrystalCore::Rules.new
+      rules.add("- sub/deep")
+      rules.add("- empty.txt")
+
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: dest)) do |session|
+        OpenRsyncCrystalCore::Sender.new(session, options, ["#{source}/"], rules).run
+      end
+
+      expected = tree(source).reject do |name, _|
+        name == "empty.txt" || name.starts_with?("sub/deep")
+      end
+      assert_equal expected, tree(dest)
+    end
+  end
+
+  def test_pull_honours_exclude_rules
+    with_trees do |source, dest|
+      rules = OpenRsyncCrystalCore::Rules.new
+      rules.add("- hello.link")
+      rules.add("- sub/deep")
+
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :receiver, sources: ["#{source}/"])) do |session|
+        OpenRsyncCrystalCore::Receiver.new(session, options, dest, rules).run
+      end
+
+      expected = tree(source).reject do |name, _|
+        name == "hello.link" || name.starts_with?("sub/deep")
+      end
+      assert_equal expected, tree(dest)
+    end
+  end
+
+  def test_a_cleared_rule_list_does_not_filter_anything
+    with_trees do |source, dest|
+      rules = OpenRsyncCrystalCore::Rules.new
+      rules.add("- *.txt")
+      rules.add("!")
+
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: dest)) do |session|
+        OpenRsyncCrystalCore::Sender.new(session, options, ["#{source}/"], rules).run
+      end
+
+      assert_same_tree source, dest
+    end
+  end
+
   private def options : OpenRsyncCrystalCore::Options
     OpenRsyncCrystalCore::Options.new(
       recursive: true,

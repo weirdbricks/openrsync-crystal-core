@@ -10,14 +10,20 @@ module OpenRsyncCrystalCore
     # Largest strong checksum the protocol carries.
     DIGEST_SIZE = FileEntry::DIGEST_SIZE
 
-    def initialize(@session : Session, @options : Options, @sink : String)
+    # The rules that shape what the peer offers us. They go out before the
+    # file list, so the sending peer never even lists what we protect.
+    getter rules : Rules
+
+    def initialize(@session : Session, @options : Options, @sink : String,
+                   @rules : Rules = Rules.new)
     end
 
     # Reads the file list and writes everything the sender offers.
     def run : Nil
       # The receiver always sends its filter rules first; an empty list is a
       # single zero, and stock rsync desyncs without it.
-      @session.wire.write_int(0)
+      @rules.write(@session.wire, Side::Receiver, @session.protocol,
+        @options.del_excl)
 
       list = FileList.read(@session.wire, @options.flist_options)
       errors = @session.wire.read_int
