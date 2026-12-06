@@ -221,6 +221,73 @@ class InteropTest < Minitest::Test
     end
   end
 
+  def test_pull_with_update_keeps_a_newer_copy
+    with_trees do |source, dest|
+      pull = options(update: true)
+      pull_tree(pull, source, dest)
+      target = File.join(dest, "hello.txt")
+
+      # Newer and different: --update leaves the destination's version, and
+      # does not even repair its timestamp.
+      File.write(target, "hella\n")
+      newer = File.info(File.join(source, "hello.txt")).modification_time + 1.hour
+      File.utime(newer, newer, target)
+      before = File.info(target)
+
+      pull_tree(pull, source, dest)
+
+      after = File.info(target)
+      assert before.same_file?(after)
+      assert_equal "hella\n", File.read(target)
+      assert_equal newer.to_unix, after.modification_time.to_unix
+    end
+  end
+
+  def test_pull_with_update_still_sends_an_older_copy
+    with_trees do |source, dest|
+      pull = options(update: true)
+      pull_tree(pull, source, dest)
+      target = File.join(dest, "hello.txt")
+
+      File.write(target, "hella\n")
+      old = Time.unix(1_600_000_000)
+      File.utime(old, old, target)
+
+      pull_tree(pull, source, dest)
+
+      assert_equal "hello\n", File.read(target)
+    end
+  end
+
+  def test_pull_with_ignore_existing_leaves_the_destination_alone
+    with_trees do |source, dest|
+      pull = options(ignore_existing: true)
+      pull_tree(pull, source, dest)
+      target = File.join(dest, "hello.txt")
+
+      File.write(target, "hella\n")
+      old = Time.unix(1_600_000_000)
+      File.utime(old, old, target)
+
+      pull_tree(pull, source, dest)
+
+      assert_equal "hella\n", File.read(target)
+    end
+  end
+
+  def test_pull_with_ignore_non_existing_leaves_a_missing_file_missing
+    with_trees do |source, dest|
+      pull_tree(options, source, dest)
+      target = File.join(dest, "hello.txt")
+      File.delete(target)
+
+      pull_tree(options(ignore_non_existing: true), source, dest)
+
+      refute File.exists?(target)
+      assert_equal "nested line\n" * 2500, File.read(File.join(dest, "sub", "nested.txt"))
+    end
+  end
+
   def test_pull_with_checksum_skips_a_copy_we_already_have
     with_trees do |source, dest|
       pull = options(checksum: true)
@@ -394,6 +461,9 @@ class InteropTest < Minitest::Test
                       checksum : Bool = false,
                       size_only : Bool = false,
                       hard_links : Bool = false,
+                      update : Bool = false,
+                      ignore_existing : Bool = false,
+                      ignore_non_existing : Bool = false,
                       del : OpenRsyncCrystalCore::DeleteMode = OpenRsyncCrystalCore::DeleteMode::None,
                       max_delete : Int64 = 0_i64,
                       dry_run : OpenRsyncCrystalCore::DryRun = OpenRsyncCrystalCore::DryRun::Disabled)
@@ -406,6 +476,9 @@ class InteropTest < Minitest::Test
       checksum: checksum,
       size_only: size_only,
       hard_links: hard_links,
+      update: update,
+      ignore_existing: ignore_existing,
+      ignore_non_existing: ignore_non_existing,
       del: del,
       max_delete: max_delete,
       dry_run: dry_run,

@@ -158,20 +158,24 @@ module OpenRsyncCrystalCore
     #
     # A copy that already matches is left as it is but still gets the
     # attributes the transfer asked for, which is what the reference does
-    # with its "up to date" outcome.
+    # with its "up to date" outcome; a file one of the skip options rules out
+    # is left completely alone.
     private def request_files(list : FileList, links : HardLinks?) : Int32
       count = 0
       list.entries.each_with_index do |entry, index|
         next unless entry.regular?
         next if links.try(&.follows?(entry.name))
 
-        unless transfer_needed?(entry)
+        case verdict(entry)
+        when Verdict::Skip
+          next
+        when Verdict::Same
           apply_metadata(entry, path_for(entry))
           next
+        when Verdict::Transfer
+          request(index, entry)
+          count += 1
         end
-
-        request(index, entry)
-        count += 1
       end
       count
     end
@@ -207,20 +211,53 @@ module OpenRsyncCrystalCore
       BlkSet.new(0, 0, 0, 0)
     end
 
-    # Whether the file has to be asked for, ported from the quick check in
-    # `check_file()`: the size is compared first, then `--size-only`, then the
-    # digest that `--checksum` put in the list, then the timestamp. A digest
-    # or size-only match is final, even under `--ignore-times`, and under
-    # `--checksum` a size that differs settles it without hashing anything.
-    private def transfer_needed?(entry : FileEntry) : Bool
-      stat = File.info?(path_for(entry), follow_symlinks: false)
-      return true unless stat && stat.file?
-      return true if stat.size != entry.size
-      return false if @options.size_only
-      return !digest_matches?(entry) if @options.checksum
-      return true if @options.ignore_times
+    # What the receiver decides about one regular file, standing in for the
+    # return codes `check_file()` hands back.
+    private enum Verdict
+      # The destination already matches; its attributes still follow.
+      Same
 
-      stat.modification_time.to_unix.to_u32 != entry.mtime
+      # The file is left alone completely: `--update`,
+      # `--ignore-existing` or `--ignore-non-existing` ruled it out.
+      Skip
+
+      # Ask the sender for the file.
+      Transfer
+    end
+
+    # The decision for one regular file, ported from `check_file()`: the
+    # missing case first, then the options that rule a file out, then the
+    # quick check.
+    private def verdict(entry : FileEntry) : Verdict
+      stat = File.info?(path_for(entry), follow_symlinks: false)
+      if stat.nil?
+        return @options.ignore_non_existing ? Verdict::Skip : Verdict::Transfer
+      end
+      return Verdict::Skip if @options.update && newer?(stat, entry)
+      return Verdict::Skip if @options.ignore_existing
+      return Verdict::Transfer unless stat.file?
+
+      quick_check(entry, stat) ? Verdict::Same : Verdict::Transfer
+    end
+
+    # Whether the destination file matches what the sender described: the
+    # size comes first, then `--size-only`, then the digest that `--checksum`
+    # put in the list, then the timestamp. A digest or size-only match is
+    # final, even under `--ignore-times`, and under `--checksum` a size that
+    # differs settles it without hashing anything.
+    private def quick_check(entry : FileEntry, stat : File::Info) : Bool
+      return false if stat.size != entry.size
+      return true if @options.size_only
+      return digest_matches?(entry) if @options.checksum
+      return false if @options.ignore_times
+
+      stat.modification_time.to_unix.to_u32 == entry.mtime
+    end
+
+    # Whether the destination copy is newer than the sender's: `--update`
+    # keeps it.
+    private def newer?(stat : File::Info, entry : FileEntry) : Bool
+      stat.modification_time.to_unix > entry.mtime.to_i64
     end
 
     # Whether the copy at the destination holds the digest the sender listed.
