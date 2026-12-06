@@ -1,0 +1,213 @@
+module OpenRsyncCrystalCore
+  # The receiving half of a transfer, ported from openrsync `receiver.c` and
+  # the apply steps of `uploader.c`.
+  #
+  # The receiver opens with its (empty) filter-rule list, reads the file list,
+  # asks for every regular file it does not already have, then rebuilds each
+  # answered file from the sender's token stream and checks it against the
+  # digest that follows.
+  class Receiver
+    # Largest strong checksum the protocol carries.
+    DIGEST_SIZE = FileEntry::DIGEST_SIZE
+
+    def initialize(@session : Session, @options : Options, @sink : String)
+    end
+
+    # Reads the file list and writes everything the sender offers.
+    def run : Nil
+      # The receiver always sends its filter rules first; an empty list is a
+      # single zero, and stock rsync desyncs without it.
+      @session.wire.write_int(0)
+
+      list = FileList.read(@session.wire, @options.flist_options)
+      errors = @session.wire.read_int
+      raise ProtocolError.new("peer reported #{errors} I/O errors") unless errors.zero?
+
+      # The peer indexes files by their sorted position, so the order has to
+      # match the sender's before any request goes out.
+      list.sort_by_name!
+      prepare_directories(list)
+      prepare_links(list)
+      requested = request_files(list)
+      @session.wire.write_int(-1)
+
+      requested.times do
+        index = @session.wire.read_int
+        entry = list.entries[index]?
+        raise ProtocolError.new("peer answered unknown file index #{index}") unless entry
+
+        receive_file(entry)
+      end
+
+      # The sender closes the first phase with its own marker, then waits for
+      # ours; the second phase only redoes files that failed their check, so
+      # there is nothing to ask for and it closes that phase immediately.
+      expect_marker("the first phase")
+      @session.wire.write_int(-1)
+      expect_marker("the second phase")
+      3.times { @session.wire.read_long } # sent, received, and total size
+      @session.wire.write_int(-1)
+    end
+
+    private def expect_marker(what : String) : Nil
+      marker = @session.wire.read_int
+      return if marker == -1
+
+      raise ProtocolError.new("expected #{what} to end, got #{marker}")
+    end
+
+    private def prepare_directories(list : FileList) : Nil
+      list.entries.each do |entry|
+        next unless entry.directory?
+
+        Dir.mkdir_p(path_for(entry))
+      end
+    end
+
+    private def prepare_links(list : FileList) : Nil
+      return unless @options.preserve_links
+
+      list.entries.each do |entry|
+        next unless entry.symlink?
+        target = entry.link
+        raise ProtocolError.new("#{entry.name}: symlink without a target") unless target
+
+        path = path_for(entry)
+        File.delete(path) if File.symlink?(path) || File.file?(path)
+        File.symlink(target, path)
+      end
+    end
+
+    # Asks for every regular file that is missing or differs, and returns how
+    # many requests were sent so the answers can be collected.
+    private def request_files(list : FileList) : Int32
+      count = 0
+      list.entries.each_with_index do |entry, index|
+        next unless entry.regular?
+        next unless transfer_needed?(entry)
+
+        request(index, entry)
+        count += 1
+      end
+      count
+    end
+
+    private def request(index : Int32, entry : FileEntry) : Nil
+      @session.wire.write_int(index)
+
+      basis = basis_blocks(entry)
+      @session.wire.write_bytes(basis.ack_bytes)
+      basis.blks.each do |block|
+        @session.wire.write_int(block.chksum_short.unsafe_as(Int32))
+        @session.wire.write_bytes(block.chksum_long)
+      end
+    end
+
+    # Strong-checksum bytes the first phase keeps, `CSUM_LENGTH_PHASE1`.
+    PHASE_CSUM_SIZE = 2
+
+    # The blocks of the copy already at the destination, or an empty set when
+    # there is nothing to build on.
+    private def basis_blocks(entry : FileEntry) : BlkSet
+      path = path_for(entry)
+      return empty_blocks unless File.file?(path)
+
+      data = File.read(path).to_slice
+      return empty_blocks if data.empty?
+
+      BlockBuilder.build(data, @session.seed, block_size: @options.block_size.to_i32,
+        csum: PHASE_CSUM_SIZE)
+    end
+
+    private def empty_blocks : BlkSet
+      BlkSet.new(0, 0, 0, 0)
+    end
+
+    private def transfer_needed?(entry : FileEntry) : Bool
+      return true if @options.ignore_times
+
+      stat = File.info?(path_for(entry), follow_symlinks: false)
+      return true unless stat && stat.file?
+
+      stat.size != entry.size || stat.modification_time.to_unix.to_u32 != entry.mtime
+    end
+
+    private def receive_file(entry : FileEntry) : Nil
+      # The sender echoes the 16-byte prologue it was sent; the checksums are
+      # not repeated, only the geometry the tokens refer to.
+      blocks = BlkSet.from_ack(@session.wire.read_bytes(BlkSet::ACK_SIZE))
+      path = path_for(entry)
+      basis = basis_bytes(path)
+      temp = "#{path}.openrsync-#{::Process.pid}"
+
+      begin
+        digest = Checksum.file_stream(@session.seed)
+        File.open(temp, "w") { |file| write_tokens(file, blocks, basis, digest, entry.name) }
+        verify_digest(entry.name, digest.final)
+        File.delete(path) if File.symlink?(path)
+        File.rename(temp, path)
+      ensure
+        File.delete(temp) if File.file?(temp)
+      end
+
+      apply_metadata(entry, path)
+    end
+
+    # Reads the token stream into `file`, capitalising on the blocks the
+    # receiver already has. A token above zero is a literal run, below zero it
+    # points at one of the blocks just echoed.
+    private def write_tokens(file : IO, blocks : BlkSet, basis : Bytes,
+                             digest : MD4, name : String) : Nil
+      loop do
+        token = @session.wire.read_int
+        break if token.zero?
+
+        chunk = token > 0 ? @session.wire.read_bytes(token) : block_bytes(blocks, basis, -token - 1, name)
+        digest.update(chunk)
+        file.write(chunk)
+      end
+    end
+
+    private def block_bytes(blocks : BlkSet, basis : Bytes, index : Int32,
+                            name : String) : Bytes
+      unless index >= 0 && index < blocks.blksz
+        raise ProtocolError.new("#{name}: token refers to a block that was never offered")
+      end
+
+      length = index == blocks.blksz - 1 && blocks.rem > 0 ? blocks.rem : blocks.len
+      offset = index.to_i64 * blocks.len
+      if offset + length > basis.size
+        raise ProtocolError.new("#{name}: block #{index} lies outside the local copy")
+      end
+
+      basis[offset.to_i, length]
+    end
+
+    # The destination's current contents, which delta tokens copy from.
+    private def basis_bytes(path : String) : Bytes
+      return Bytes.empty unless File.file?(path)
+      return Bytes.empty if File.symlink?(path)
+
+      File.read(path).to_slice
+    end
+
+    private def verify_digest(name : String, actual : Bytes) : Nil
+      expected = @session.wire.read_bytes(DIGEST_SIZE)
+      return if actual == expected
+
+      raise ProtocolError.new("#{name}: received data does not match the sender's checksum")
+    end
+
+    private def apply_metadata(entry : FileEntry, path : String) : Nil
+      File.chmod(path, (entry.mode & 0o7777).to_i) if @options.preserve_perms
+      return unless @options.preserve_times
+
+      stamp = Time.unix(entry.mtime.to_i64)
+      File.utime(stamp, stamp, path)
+    end
+
+    private def path_for(entry : FileEntry) : String
+      entry.name == "." ? @sink : File.join(@sink, entry.name)
+    end
+  end
+end
