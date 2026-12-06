@@ -36,11 +36,13 @@ Ported so far, each with byte-level goldens captured from openrsync's own C:
 | `io.c` | `Mplex`, `Wire` | no `iobuf`; reads block on a fiber instead |
 | `flist.c` | `FileEntry`, `FileList` | send/recv only; no `fts` walk, dedupe, or deletes |
 | `fargs.c` | `ServerArgs`, `Options` | remote-shell mode only |
+| `rules.c`, `rmatch.c` | `Rules`, `FilterRule`, `RMatch` | include/exclude, merge and dir-merge, side-specific rules |
+| `rules.c` (wire) | `Rules#write`, `Rules#read` | the rule list both ends exchange before the file list |
 | `client.c` | `Session`, `Handshake` | version, seed, framing directions |
 | `sender.c`, `receiver.c`, `uploader.c`, `downloader.c` | `Sender`, `Receiver`, `LocalTree` | whole-file and delta |
 
-Not ported yet: filter rules (`rules.c`, `rmatch.c`), `--files-from`,
-`--delete` on either side, hard links applied locally, `--checksum`
+Not ported yet: `--files-from`, `--delete` on either side, hard links
+applied locally, `--checksum`
 comparison, `--safe-links`/`-K`/`-L` symlink policies, itemized output,
 stats and progress, `--bwlimit`, sparse files, and the redo phase for files
 that fail their checksum. Files are read whole into memory for now.
