@@ -1,0 +1,64 @@
+openrsync-crystal-core
+
+An independent Crystal port of the kristapsdz/openrsync protocol core.
+This project is not affiliated with, or endorsed by, the openrsync authors.
+
+The files in this repository are derived from kristapsdz/openrsync, which is
+distributed under the ISC license. The following copyright holders appear in
+the headers of the upstream sources, and their notices are reproduced in the
+header of every file ported from them:
+
+  Copyright (c) 2019, Kristaps Dzonsons <kristaps@bsd.lv>
+  Copyright (c) Kristaps Dzonsons <kristaps@bsd.lv>
+  Copyright (c) 2024, Klara, Inc.
+  Copyright (C) 2025 Klara, Inc.
+  Copyright (c) 2019 Florian Obser <florian@openbsd.org>
+  Copyright (c) 2021 Claudio Jeker <claudio@openbsd.org>
+  Copyright (c) 2015 Ingo Schwarze <schwarze@openbsd.org>
+  Copyright (c) 2017, 2008-2009 Todd C. Miller
+  Copyright (c) 2004, 2005 Darren Tucker (dtucker at zip com au).
+  Copyright (c) 2004 Ted Unangst and Todd Miller
+  Copyright (c) 2005 Pascal Gloor <pascal.gloor@spale.com>
+  Copyright (c) 2014 Ted Unangst <tedu@openbsd.org>
+  Copyright (c) 2014, Theo de Raadt <deraadt@openbsd.org>
+  Copyright (c) 1996-1998, 2008 Theo de Raadt
+  Copyright (c) 2005,2006 Damien Miller.  All rights reserved.
+  Copyright (c) 2008, Damien Miller <djm@openbsd.org>
+  Copyright (c) 2008, 2017 Otto Moerbeek <otto@drijf.net>
+  Copyright (c) 2016 Nicholas Marriott <nicholas.marriott@gmail.com>
+  Copyright (c) 2020 Stephen Gregoratto <dev@sgregoratto.me>
+  Copyright (c) 2015, Sudhi Herle <sudhi@herle.net>
+  Copyright (c) 2014 Google Inc.
+  Copyright (c) 2002 Networks Associates Technology, Inc.
+  Copyright (c) 1996 by Internet Software Consortium.
+  Copyright (c) 1996, David Mazieres <dm@uun.org>
+  Copyright (c) 1996 Peter Wemm <peter@FreeBSD.org>.
+  Copyright (c) 1997 Niels Provos <provos@umich.edu>
+  Copyright (c) 2000 Markus Friedl.  All rights reserved.
+  Copyright (c) 2013, Markus Friedl <markus@openbsd.org>
+  Copyright (c) 2000-2001, Aaron D. Gifford
+  Copyright (c) 2001, 2002, 2003 Ian F. Darwin.  All rights reserved.
+  Copyright (c) 1997, 1998, 1999, 2002 The NetBSD Foundation, Inc.
+  Copyright (c) 1983, 1992, 1993 The Regents of the University of California
+  Copyright (c) 1989, 1993, 1994 The Regents of the University of California
+  Copyright (c) 1990, 1993 The Regents of the University of California
+  Copyright (c) 1990, 1993, 1994 The Regents of the University of California
+  Copyright (c) 1993 The Regents of the University of California
+  Copyright (c) 2000-2002, 2007, 2010 The NetBSD Foundation, Inc.
+  Portions Copyright (c) 1995 by International Business Machines, Inc.
+  Copyright (c) 2001 Alexander Peslyak (placed in the public domain)
+
+Files carrying BSD rather than ISC terms, whose notices must also appear in
+binary redistributions:
+
+  misc.c  - Paul Vixie (ISC 1990), Ian F. Darwin / Internet Software
+            Consortium, Daniel Stenberg, Bjoern Hoehrmann, Henrik Nordstrom
+  mkpath.c - Copyright (c) 1983, 1992, 1993 The Regents of the
+            University of California (BSD-3-Clause)
+
+The MD4 implementation in src/openrsync_crystal_core/md4.cr descends from
+Alexander Peslyak's public-domain code as carried by openrsync.
+
+No copyright is claimed on upstream material. Changes made in this repository
+are Copyright (c) 2026 the openrsync-crystal-core contributors and are released
+under the ISC license; see LICENSE.
