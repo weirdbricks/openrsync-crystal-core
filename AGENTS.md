@@ -51,6 +51,16 @@ the whole repo plus a warning-free `crystal build --no-codegen` of
 inline `# ameba:disable`, deprecations included. The hook is bash; Crystal is
 used for everything else.
 
+## Deliberate divergences from the C
+
+- **No `iobuf`.** openrsync fills `struct iobuf` with non-blocking reads and
+  re-enters its parsers until enough bytes arrive. Crystal blocks a fiber
+  instead, so the wire reader (lib/openrsync_crystal_core/wire.cr) hands back
+  whole messages and parsers consume them in order. Do not port
+  `iobuf_fill`'s poll loop or repack thresholds; if a parse needs to pause
+  mid-message, that belongs in the reader fiber from the plan, not in a
+  re-entrant parser.
+
 ## Open decision
 
 Phase 1 needs the file I/O strategy settled before the multi-file transfer
