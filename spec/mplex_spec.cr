@@ -1,0 +1,95 @@
+require "./spec_helper"
+
+class MplexTest < Minitest::Test
+  # Captured from openrsync's `io.c` writing into a file descriptor with write
+  # multiplexing on. Columns: tag, payload length, header bytes on the wire,
+  # total bytes written.
+  GOLDEN = <<-TABLE
+    Data      5         05000007 9
+    Info      5         05000009 9
+    ErrorXfer 2         02000008 6
+    Success   5         0500006b 9
+    NoSend    1         0100006d 5
+    Deleted   9         0900006c 13
+    Data      0         none     0
+    Data      16777215  ffffff07 16777219
+    TABLE
+
+  def test_headers_and_sizes_match_openrsync
+    GOLDEN.each_line do |line|
+      tag_name, length, header, total = line.split
+      tag = OpenRsyncCrystalCore::IOTag.parse(tag_name)
+      payload = pattern(length.to_i)
+
+      io = IO::Memory.new
+      OpenRsyncCrystalCore::Mplex.write(io, tag, payload)
+      assert_equal total.to_i, io.size, "#{tag_name} #{length}"
+
+      next if header == "none"
+
+      wire = io.to_slice[0, 4]
+      assert_equal header, wire.hexstring, "#{tag_name} #{length}"
+      assert_equal({tag, length.to_i}, OpenRsyncCrystalCore::Mplex.decode_header(OpenRsyncCrystalCore::Mplex.header(tag, length.to_i)))
+    end
+  end
+
+  def test_oversized_payload_is_split_at_the_frame_limit
+    size = OpenRsyncCrystalCore::Mplex::MAX_PAYLOAD_SIZE + 3
+    payload = pattern(size)
+    io = IO::Memory.new
+    OpenRsyncCrystalCore::Mplex.write(io, OpenRsyncCrystalCore::IOTag::Data, payload)
+    assert_equal size + 8, io.size
+
+    io.rewind
+    first = OpenRsyncCrystalCore::Mplex.read(io)
+    assert_equal OpenRsyncCrystalCore::IOTag::Data, first.tag
+    assert_equal OpenRsyncCrystalCore::Mplex::MAX_PAYLOAD_SIZE, first.payload.size
+    assert_equal payload[0, OpenRsyncCrystalCore::Mplex::MAX_PAYLOAD_SIZE], first.payload
+
+    second = OpenRsyncCrystalCore::Mplex.read(io)
+    assert_equal OpenRsyncCrystalCore::IOTag::Data, second.tag
+    assert_equal 3, second.payload.size
+    assert_equal payload[OpenRsyncCrystalCore::Mplex::MAX_PAYLOAD_SIZE, 3], second.payload
+  end
+
+  def test_round_trip_of_every_tag
+    OpenRsyncCrystalCore::IOTag.each do |tag|
+      payload = pattern(37)
+      io = IO::Memory.new
+      OpenRsyncCrystalCore::Mplex.write(io, tag, payload)
+      io.rewind
+      frame = OpenRsyncCrystalCore::Mplex.read(io)
+      assert_equal tag, frame.tag
+      assert_equal payload, frame.payload
+    end
+  end
+
+  def test_decode_uses_the_low_three_bytes_for_the_length
+    assert_equal({OpenRsyncCrystalCore::IOTag::Data, 5}, OpenRsyncCrystalCore::Mplex.decode_header(0x07000005_u32))
+    assert_equal({OpenRsyncCrystalCore::IOTag::ErrorXfer, 0xFFFFFF}, OpenRsyncCrystalCore::Mplex.decode_header(0x08ffffff_u32))
+    assert_equal({OpenRsyncCrystalCore::IOTag::Success, 1}, OpenRsyncCrystalCore::Mplex.decode_header(0x6b000001_u32))
+    assert_equal({OpenRsyncCrystalCore::IOTag::NoSend, 0}, OpenRsyncCrystalCore::Mplex.decode_header(0x6d000000_u32))
+  end
+
+  def test_decode_rejects_undefined_tags
+    # 12 - 7 = 5 is not an rsync tag; nor is a tag byte below the offset.
+    assert_raises(OpenRsyncCrystalCore::ProtocolError) { OpenRsyncCrystalCore::Mplex.decode_header(0x0c000005_u32) }
+    assert_raises(OpenRsyncCrystalCore::ProtocolError) { OpenRsyncCrystalCore::Mplex.decode_header(0x00000005_u32) }
+  end
+
+  def test_header_rejects_unrepresentable_lengths
+    assert_raises(OpenRsyncCrystalCore::Error) { OpenRsyncCrystalCore::Mplex.header(OpenRsyncCrystalCore::IOTag::Data, OpenRsyncCrystalCore::Mplex::MAX_PAYLOAD_SIZE + 1) }
+    assert_raises(OpenRsyncCrystalCore::Error) { OpenRsyncCrystalCore::Mplex.header(OpenRsyncCrystalCore::IOTag::Data, -1) }
+  end
+
+  def test_raw_write_is_untagged
+    io = IO::Memory.new
+    OpenRsyncCrystalCore::Mplex.write_raw(io, "hello")
+    OpenRsyncCrystalCore::Mplex.write_raw(io, " world".to_slice)
+    assert_equal "hello world", io.to_s
+  end
+
+  private def pattern(size : Int32) : Bytes
+    Bytes.new(size) { |i| (i & 0x7f).to_u8 }
+  end
+end
