@@ -21,9 +21,11 @@ The shard deliberately ships **no transport and no CLI**:
 
 ## Status
 
-Phase 1 (protocol 27 client) has started: MD4 is ported and golden-tested.
-Everything else is still to come; see the workspace plan in
-`../OPENRSYNC_PLAN.md`.
+Phase 1 (protocol 27 client) has started. Ported so far, each with golden
+tests captured from openrsync's own C: MD4, the fast and seeded MD4 checksums
+(`hash.c`), and the rolling checksum window that block matching slides
+(`blocks.c`). Next is the multiplexed framing in `io.c`. Everything else is
+still to come; see the workspace plan in `../OPENRSYNC_PLAN.md`.
 
 ## Requirements
 
