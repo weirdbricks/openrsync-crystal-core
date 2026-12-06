@@ -192,13 +192,26 @@ module OpenRsyncCrystalCore
       BlkSet.new(0, 0, 0, 0)
     end
 
+    # Whether the file has to be asked for, ported from the quick check in
+    # `check_file()`: the size is compared first, then the digest that
+    # `--checksum` put in the list, then the timestamp. A digest match is
+    # final, even under `--ignore-times`, and under `--checksum` a size that
+    # differs settles it without hashing anything.
     private def transfer_needed?(entry : FileEntry) : Bool
-      return true if @options.ignore_times
-
       stat = File.info?(path_for(entry), follow_symlinks: false)
       return true unless stat && stat.file?
+      return true if stat.size != entry.size
+      return !digest_matches?(entry) if @options.checksum
+      return true if @options.ignore_times
 
-      stat.size != entry.size || stat.modification_time.to_unix.to_u32 != entry.mtime
+      stat.modification_time.to_unix.to_u32 != entry.mtime
+    end
+
+    # Whether the copy at the destination holds the digest the sender listed.
+    # That digest is the seedless whole-file MD4, unlike the seeded digest
+    # that follows every received file.
+    private def digest_matches?(entry : FileEntry) : Bool
+      Checksum.file(File.read(path_for(entry)).to_slice, nil) == entry.digest
     end
 
     private def receive_file(entry : FileEntry) : Nil
