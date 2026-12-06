@@ -1,0 +1,46 @@
+module OpenRsyncCrystalCore
+  # The hard-link groups a received file list describes, ported from
+  # openrsync's `struct hardlinks`, `build_for_hardlinks()` and `find_hl()`
+  # (`receiver.c` and the hard-link branch of `check_file()` in
+  # `uploader.c`).
+  #
+  # A group is the set of names that share a device and an inode. The first
+  # name of the group, in the order the list is sorted into, leads: its data
+  # is transferred as usual and the rest are linked to it once the transfer
+  # is done, so the peer never sends the same bytes twice.
+  class HardLinks
+    # The name each follower links to, by follower name.
+    getter followers : Hash(String, String)
+
+    # Builds the groups of a list that has already been sorted, since the
+    # leader is the first name of its group.
+    def self.build(list : FileList) : HardLinks
+      groups = {} of {Int64, Int64} => Array(String)
+
+      list.entries.each do |entry|
+        next unless entry.regular?
+        # At this protocol the identity travels for every regular file, so a
+        # pair of zeros means the peer said nothing about grouping.
+        next if entry.device.zero? && entry.inode.zero?
+
+        (groups[{entry.device, entry.inode}] ||= [] of String) << entry.name
+      end
+
+      followers = {} of String => String
+      groups.each_value do |names|
+        leader = names.first
+        names[1..].each { |name| followers[name] = leader }
+      end
+
+      new(followers)
+    end
+
+    def initialize(@followers : Hash(String, String))
+    end
+
+    # Whether this name only needs a link to its leader.
+    def follows?(name : String) : Bool
+      @followers.has_key?(name)
+    end
+  end
+end
