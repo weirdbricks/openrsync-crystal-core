@@ -300,6 +300,84 @@ module OpenRsyncCrystalCore
       @state.depth -= 1
     end
 
+    # Largest rule the peer may send us, matching the C's buffer.
+    MAX_RULE = 8191
+
+    # Sends the rules the peer can use, ported from `send_rules` and
+    # `check_send_rules`: each rule is a length and its spelling, and a zero
+    # length ends the list. A dir-merge directive needs protocol 29 because
+    # older peers would not know how to read it.
+    def write(wire : Wire, side : Side, protocol : Int32,
+              delta_excluded : Bool = false) : Nil
+      @rules.each do |rule|
+        next unless transferable?(rule, side, delta_excluded)
+
+        if rule.type.dir_merge? && protocol < 29
+          raise FilterError.new("dir-merge rules need protocol 29, peer speaks #{protocol}")
+        end
+
+        command = rule.wire_command
+        postfix = rule.wire_postfix
+        wire.write_int(command.bytesize + rule.pattern.bytesize + postfix.bytesize)
+        wire.write_bytes(command.to_slice)
+        wire.write_bytes(rule.pattern.to_slice)
+        wire.write_bytes(postfix.to_slice) unless postfix.empty?
+      end
+
+      wire.write_int(0)
+    end
+
+    # Reads the peer's rule list, ported from `recv_rules`. A rule the parser
+    # cannot make sense of is the peer's fault, so it is a protocol error
+    # rather than a local one.
+    def read(wire : Wire) : Nil
+      loop do
+        length = wire.read_size
+        return if length == 0
+        raise ProtocolError.new("received rule of #{length} bytes is too long") if length > MAX_RULE
+
+        received = String.new(wire.read_bytes(length))
+        type, modifiers, pattern = split_transfer_line(received)
+
+        begin
+          add(pattern, type, modifiers, delimiter: '\0')
+        rescue error : FilterError
+          raise ProtocolError.new("bad rule #{received.inspect} from peer: #{error.message}")
+        end
+      end
+    end
+
+    # Splits a received rule into its command, modifiers and pattern, ported
+    # from `rule_xfer_type`. A rule whose command does not parse is an
+    # exclude, which is how older peers send one.
+    private def split_transfer_line(line : String) : Tuple(RuleType, RuleModifier, String)
+      field = field_end(line, 0)
+      type, modifiers = FilterRule.parse_command(line.to_slice[0, field])
+      return {RuleType::Exclude, RuleModifier::None, line} if type.none?
+
+      # The C steps over the command and one separator unconditionally.
+      pattern = line.bytesize > field ? line.byte_slice(field + 1) : ""
+      {type, modifiers, pattern}
+    end
+
+    # Whether the peer can use this rule, from `rule_should_xfer`. A sender
+    # only forwards rules the receiver acts on, and with --delete-excluded it
+    # sends none of them at all.
+    private def transferable?(rule : FilterRule, side : Side,
+                              delta_excluded : Bool) : Bool
+      return false if side.sender? && delta_excluded && !rule.type.merge?
+
+      if side.sender?
+        return {RuleType::Include, RuleType::Exclude, RuleType::Protect,
+                RuleType::Risk}.includes?(rule.type)
+      end
+
+      # A merge directive that neither excludes nor includes is passed through
+      # for compatibility.
+      return true unless rule.type.merge?
+      !(rule.modifiers.merge_exclude? || rule.modifiers.merge_include?)
+    end
+
     # Whether the rule at `index` was retired by a later clear rule. Internal
     # to the list walk, but the walk crosses into merged lists.
     def cleared?(index : Int32) : Bool

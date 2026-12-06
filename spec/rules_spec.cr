@@ -101,6 +101,119 @@ class RulesTest < Minitest::Test
     assert_equal "#{Dir.current}/", rules.base
   end
 
+  def test_rules_round_trip_over_the_wire
+    lines = ["- *.c", "+ keep.c", "- /anchored", "- dir/", "- dir/***",
+             "-s hide-me", "+r risk-me", "-! negated", "- foo/bar", "- [abc]x"]
+    sent = Rules.new
+    lines.each { |line| sent.add(line) }
+
+    received = round_trip(sent, Side::Receiver, 27)
+
+    assert_equal sent.rules.map(&.type), received.rules.map(&.type)
+    assert_equal sent.rules.map(&.pattern), received.rules.map(&.pattern)
+    assert_equal sent.rules.map(&.anchored?), received.rules.map(&.anchored?)
+    assert_equal sent.rules.map(&.only_dir?), received.rules.map(&.only_dir?)
+    assert_equal sent.rules.map(&.leading_dir?), received.rules.map(&.leading_dir?)
+    assert_equal sent.rules.map(&.modifiers), received.rules.map(&.modifiers)
+  end
+
+  # A clear rule has no pattern, and the receiving parser ignores an empty
+  # line, so the C loses it in transit and so do we.
+  def test_a_clear_rule_does_not_survive_the_wire
+    sent = Rules.new
+    sent.add("!")
+    assert_equal RuleType::Clear, sent.rules.first.type
+
+    assert_empty round_trip(sent, Side::Receiver, 27).rules
+  end
+
+  def test_a_sender_only_forwards_the_rules_the_peer_acts_on
+    sent = Rules.new
+    ["- excluded", "+ included", "-s hidden", "-r protected", "+r risky",
+     "-sr both"].each { |line| sent.add(line) }
+
+    received = round_trip(sent, Side::Sender, 27)
+
+    assert_equal %w[excluded included protected risky both],
+      received.rules.map(&.pattern)
+  end
+
+  def test_delete_excluded_silences_a_sender
+    sent = Rules.new
+    ["- excluded", "+ included"].each { |line| sent.add(line) }
+
+    received = round_trip(sent, Side::Sender, 27, delta_excluded: true)
+
+    assert_empty received.rules
+  end
+
+  def test_a_dir_merge_directive_needs_protocol_29
+    rules = Rules.new
+    rules.add("dir-merge .excl")
+
+    error = assert_raises(FilterError) { round_trip(rules, Side::Receiver, 27) }
+    assert_match "protocol 29", error.message.to_s
+
+    # Protocol 29 carries it and the peer reads it back as a directive.
+    received = round_trip(rules, Side::Receiver, 29)
+    assert_equal RuleType::DirMerge, received.rules.first.type
+  end
+
+  # A merge directive the receiver cannot read is the peer's problem, not
+  # ours: the C exits on it, we report it as a protocol error.
+  def test_a_rule_the_peer_cannot_mean_is_a_protocol_error
+    io = IO::Memory.new
+    wire = Wire.new(io)
+    payload = "merge,- /nonexistent/rules-from-peer".to_slice
+    wire.write_int(payload.size)
+    wire.write_bytes(payload)
+    wire.write_int(0)
+    io.rewind
+
+    error = assert_raises(ProtocolError) { Rules.new.read(Wire.new(io)) }
+    assert_match "bad rule", error.message.to_s
+  end
+
+  def test_a_rule_frame_longer_than_the_buffer_is_refused
+    io = IO::Memory.new
+    wire = Wire.new(io)
+    wire.write_int(Rules::MAX_RULE + 1)
+    io.rewind
+
+    assert_raises(ProtocolError) { Rules.new.read(Wire.new(io)) }
+  end
+
+  def test_wire_spelling_of_commands_modifiers_and_markers
+    rule = FilterRule.build(RuleType::Hide, "x", RuleModifier::None,
+      RuleModifier::Sending)
+    assert_equal "Hs ", rule.wire_command
+
+    negated = FilterRule.build(RuleType::Exclude, "x", RuleModifier::Negate)
+    assert_equal "-! ", negated.wire_command
+
+    anchored = FilterRule.build(RuleType::Exclude, "/a/b", RuleModifier::None)
+    assert_equal "- /", anchored.wire_command
+    assert_equal "a/b", anchored.pattern
+
+    only_dir = FilterRule.build(RuleType::Exclude, "d/", RuleModifier::None)
+    assert_equal "- ", only_dir.wire_command
+    assert_equal "/", only_dir.wire_postfix
+
+    leading = FilterRule.build(RuleType::Exclude, "d/***", RuleModifier::None)
+    assert_equal "/***", leading.wire_postfix
+  end
+
+  private def round_trip(rules : Rules, side : Side, protocol : Int32,
+                         delta_excluded : Bool = false) : Rules
+    io = IO::Memory.new
+    rules.write(Wire.new(io), side, protocol, delta_excluded)
+    io.rewind
+
+    received = Rules.new
+    received.read(Wire.new(io))
+    received
+  end
+
   private def replay(script : String) : String
     output = String::Builder.new
     rules = Rules.new

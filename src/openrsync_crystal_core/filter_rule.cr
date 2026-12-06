@@ -215,6 +215,50 @@ module OpenRsyncCrystalCore
       {modifiers, command.size - index}
     end
 
+    # The command a rule travels as on the wire, without its pattern: the
+    # type's letter, the modifiers in the order the C's table spells them, a
+    # space, and the '/' an anchored pattern was stripped of. Ported from
+    # `send_command`.
+    def wire_command : String
+      String.build do |io|
+        io << type_letter
+        io << wire_modifiers(original_modifiers)
+        io << ' '
+        io << '/' if anchored?
+      end
+    end
+
+    # The suffix a pattern carries on the wire, from `postfix_command`: a
+    # directory-only pattern lost its '/', a leading one its `/***`.
+    def wire_postfix : String
+      return "/" if only_dir?
+      return "/***" if leading_dir?
+      ""
+    end
+
+    private def type_letter : Char
+      case type
+      when RuleType::Exclude  then '-'
+      when RuleType::Include  then '+'
+      when RuleType::Clear    then '!'
+      when RuleType::Merge    then '.'
+      when RuleType::DirMerge then ':'
+      when RuleType::Show     then 'S'
+      when RuleType::Hide     then 'H'
+      when RuleType::Protect  then 'P'
+      when RuleType::Risk     then 'R'
+      else                         raise FilterError.new("unknown rule type #{type}")
+      end
+    end
+
+    private def wire_modifiers(set : RuleModifier) : String
+      String.build do |io|
+        MODIFIERS.each do |letter, modifier|
+          io << letter.chr if (set & modifier) != RuleModifier::None
+        end
+      end
+    end
+
     # Drops modifiers that do not apply to `type`, the way `modifiers_valid`
     # does. Returns nil for the one combination the C rejects: a merge
     # directive asking to both exclude and include.
