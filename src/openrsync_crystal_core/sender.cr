@@ -29,6 +29,7 @@ module OpenRsyncCrystalCore
     def run : Nil
       send_rules
       nodes = local_nodes
+      fill_digests(nodes)
       nodes.sort! { |a, b| FileList.compare_names(a.entry.name, b.entry.name) }
 
       send_file_list(nodes)
@@ -58,6 +59,21 @@ module OpenRsyncCrystalCore
       return if @options.del_excl
 
       @rules.write(@session.wire, Side::Sender, @session.protocol, @options.del_excl)
+    end
+
+    # `--checksum` puts each regular file's whole-file digest into the list so
+    # the peer can skip a copy it already has. The list's form is seedless,
+    # unlike the digest that follows a transferred file; directories, links
+    # and special files keep the zero digest they always carry at this
+    # protocol.
+    private def fill_digests(nodes : Array(LocalTree::Node)) : Nil
+      return unless @options.checksum
+
+      nodes.each do |node|
+        next unless node.entry.regular?
+
+        node.entry.digest = Checksum.file(File.read(node.path).to_slice, nil)
+      end
     end
 
     private def send_file_list(nodes : Array(LocalTree::Node)) : Nil

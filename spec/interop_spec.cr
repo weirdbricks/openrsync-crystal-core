@@ -128,6 +128,48 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # The peer compares its copy against the digest in our file list, so this
+  # only passes when that digest is the seedless whole-file MD4 stock rsync
+  # expects.
+  def test_push_with_checksum_skips_a_copy_the_peer_already_has
+    with_trees do |source, dest|
+      push = options(checksum: true)
+      push_tree(push, source, dest)
+      target = File.join(dest, "hello.txt")
+
+      # Same bytes, different timestamp: only the digest can say they match.
+      old = Time.unix(1_600_000_000)
+      File.utime(old, old, target)
+      before = File.info(target)
+
+      push_tree(push, source, dest)
+
+      after = File.info(target)
+      assert before.same_file?(after), "the peer rewrote a file it already had"
+      assert_equal File.info(File.join(source, "hello.txt")).modification_time.to_unix,
+        after.modification_time.to_unix
+      assert_equal "hello\n", File.read(target)
+    end
+  end
+
+  def test_push_with_checksum_still_sends_a_copy_that_differs
+    with_trees do |source, dest|
+      push = options(checksum: true)
+      push_tree(push, source, dest)
+      target = File.join(dest, "hello.txt")
+
+      # Same length and the same mtime as the source: only the digest tells
+      # the peer that the bytes are stale.
+      File.write(target, "hella\n")
+      stamp = File.info(File.join(source, "hello.txt")).modification_time
+      File.utime(stamp, stamp, target)
+
+      push_tree(push, source, dest)
+
+      assert_equal "hello\n", File.read(target)
+    end
+  end
+
   def test_pull_deletes_what_the_source_no_longer_holds
     with_trees do |source, dest|
       File.write(File.join(dest, "stale.txt"), "old\n")
@@ -221,6 +263,7 @@ class InteropTest < Minitest::Test
   end
 
   private def options(files_from : Bool = false,
+                      checksum : Bool = false,
                       del : OpenRsyncCrystalCore::DeleteMode = OpenRsyncCrystalCore::DeleteMode::None,
                       max_delete : Int64 = 0_i64,
                       dry_run : OpenRsyncCrystalCore::DryRun = OpenRsyncCrystalCore::DryRun::Disabled)
@@ -230,6 +273,7 @@ class InteropTest < Minitest::Test
       preserve_perms: true,
       preserve_links: true,
       files_from: files_from,
+      checksum: checksum,
       del: del,
       max_delete: max_delete,
       dry_run: dry_run,
@@ -238,6 +282,13 @@ class InteropTest < Minitest::Test
 
   # Starts stock rsync with `argv`, handshakes, runs the block, and insists on
   # a clean exit with nothing on stderr.
+  private def push_tree(options : OpenRsyncCrystalCore::Options, source : String,
+                        dest : String) : Nil
+    run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: dest)) do |session|
+      OpenRsyncCrystalCore::Sender.new(session, options, ["#{source}/"]).run
+    end
+  end
+
   private def run_client(argv : Array(String), &) : Nil
     child = OpenRsyncCrystalCore::Transport::Child.new(argv)
     session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child))
