@@ -61,6 +61,11 @@ used for everything else.
   mid-message, that belongs in the reader fiber from the plan, not in a
   re-entrant parser.
 
+- **No id-name resolution yet.** openrsync's sender resolves each uid/gid to a
+  name (`ids.c`) so the peer can remap it. Until that is ported, `FileList`
+  sends empty id lists: peers fall back to numeric ids, which is correct but
+  loses cross-host remapping. Do not invent names for ids we did not look up.
+
 ## Open decision
 
 Phase 1 needs the file I/O strategy settled before the multi-file transfer

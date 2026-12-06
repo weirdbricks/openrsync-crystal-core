@@ -24,8 +24,8 @@ The shard deliberately ships **no transport and no CLI**:
 Phase 1 (protocol 27 client) has started. Ported so far, each with golden
 tests captured from openrsync's own C: MD4 and the fast, seeded MD4 and rolling
 checksums (`hash.c`, plus the window `blocks.c` slides), the multiplexed
-framing (`Mplex`) and the typed stream (`Wire`) from `io.c`. Next is the file
-list in `flist.c`. Everything
+framing (`Mplex`), the typed stream (`Wire`) from `io.c`, and the file list
+(`FileList`) from `flist.c`. Next is the handshake and session setup. Everything
 else is still to come; see the workspace plan in `../OPENRSYNC_PLAN.md`.
 
 ## Requirements
