@@ -77,6 +77,19 @@ used for everything else.
   its writes, so the reference aborts on its own assert. Do not port that ack
   below protocol 29; our receiver closes each phase with the plain `-1`
   markers only.
+- **Filter rules are per-transfer state.** openrsync keeps one global
+  `ruleset` plus a global `rule_dir_depth`; here `Rules` is an object the
+  caller owns and passes to `Sender`/`Receiver`, and a dir-merge tree shares
+  its depth through one internal state object. Do not go back to module-level
+  mutable state, and do not spawn a second `Rules` for a single transfer: the
+  wires and the directory stack would diverge.
+
+- **A clear rule does not survive the wire.** A `!` rule has no pattern, and
+  the receiving parser ignores an empty line, so both openrsync and this port
+  drop it in transit. That is faithful, not a bug to fix. The receiver's rules
+  are only exchanged so far: nothing deletes, so `--delete` does not yet
+  consume them.
+
 - **Whole-file and delta both work, but the receiver always offers blocks.**
   It sends real block checksums when a copy exists, and the sender matches
   them; nothing yet skips a file on `--checksum` or honours `--ignore-times`

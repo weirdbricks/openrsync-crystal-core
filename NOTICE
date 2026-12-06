@@ -55,6 +55,9 @@ binary redistributions:
             Consortium, Daniel Stenberg, Bjoern Hoehrmann, Henrik Nordstrom
   mkpath.c - Copyright (c) 1983, 1992, 1993 The Regents of the
             University of California (BSD-3-Clause)
+  rmatch.c - Copyright (c) 1989, 1993, 1994 The Regents of the
+            University of California (BSD-3-Clause), derived from Berkeley
+            fnmatch via Guido van Rossum
 
 The MD4 implementation in src/openrsync_crystal_core/md4.cr descends from
 Alexander Peslyak's public-domain code as carried by openrsync.

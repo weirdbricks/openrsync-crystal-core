@@ -41,11 +41,18 @@ Ported so far, each with byte-level goldens captured from openrsync's own C:
 | `client.c` | `Session`, `Handshake` | version, seed, framing directions |
 | `sender.c`, `receiver.c`, `uploader.c`, `downloader.c` | `Sender`, `Receiver`, `LocalTree` | whole-file and delta |
 
+Filter rules cover what the reference client does at this protocol:
+`-`/`+`, `!`, the long command names, every modifier, merge files,
+dir-merge files with per-directory inheritance, CVS ignores, and the
+show/hide/protect/risk split between sender and receiver. The list travels
+between the two ends before the file list. A dir-merge directive needs
+protocol 29 and is refused below it, as openrsync's `check_send_rules` does.
+
 Not ported yet: `--files-from`, `--delete` on either side, hard links
-applied locally, `--checksum`
-comparison, `--safe-links`/`-K`/`-L` symlink policies, itemized output,
-stats and progress, `--bwlimit`, sparse files, and the redo phase for files
-that fail their checksum. Files are read whole into memory for now.
+applied locally, `--checksum` comparison, `--safe-links`/`-K`/`-L` symlink
+policies, itemized output, stats and progress, `--bwlimit`, sparse files,
+and the redo phase for files that fail their checksum. Files are read whole
+into memory for now.
 
 The phased plan lives in the workspace at `../OPENRSYNC_PLAN.md`.
 
@@ -87,7 +94,8 @@ git config core.hooksPath .githooks
 
 ISC, inherited from openrsync; see `LICENSE` and `NOTICE`. Every ported file
 keeps the copyright header of the C file it came from. BSD-licensed upstream
-files (`misc.c` Friedl/Miller, `mkpath.c` Regents of the University of
-California) additionally require their notice in binary distributions.
+files (`misc.c` Friedl/Miller, `mkpath.c` and `rmatch.c` Regents of the
+University of California) additionally require their notice in binary
+distributions.
 
 [openrsync]: https://github.com/kristapsdz/openrsync
