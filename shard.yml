@@ -1,0 +1,23 @@
+name: openrsync-crystal-core
+version: 0.1.0
+
+description: |
+  Independent Crystal port of the kristapsdz/openrsync protocol core: rsync
+  wire protocol handshake, file list, checksums, delta algorithm, filter
+  rules, sender and receiver roles, and the remote server argv builder. Works
+  on any IO; ships no transport and no CLI.
+
+authors:
+  - Weirdbricks Contributors
+
+crystal: ">= 1.20.0"
+
+license: ISC
+
+development_dependencies:
+  ameba:
+    github: crystal-ameba/ameba
+    version: "1.7.0"
+  minitest:
+    github: weirdbricks/minitest.cr
+    tag: v1.8.2-weirdbricks.1
