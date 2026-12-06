@@ -29,6 +29,7 @@ module OpenRsyncCrystalCore
     def run : Nil
       send_rules
       nodes = local_nodes
+      fill_identities(nodes)
       fill_digests(nodes)
       nodes.sort! { |a, b| FileList.compare_names(a.entry.name, b.entry.name) }
 
@@ -59,6 +60,21 @@ module OpenRsyncCrystalCore
       return if @options.del_excl
 
       @rules.write(@session.wire, Side::Sender, @session.protocol, @options.del_excl)
+    end
+
+    # `-H` carries each regular file's device and inode so the peer can group
+    # the names that share one. Every regular file needs a real pair: the
+    # reference groups by inode, and zero is a key it refuses.
+    private def fill_identities(nodes : Array(LocalTree::Node)) : Nil
+      return unless @options.hard_links
+
+      nodes.each do |node|
+        next unless node.entry.regular?
+
+        device, inode = FileIdentity.of(node.path)
+        node.entry.device = device
+        node.entry.inode = inode
+      end
     end
 
     # `--checksum` puts each regular file's whole-file digest into the list so

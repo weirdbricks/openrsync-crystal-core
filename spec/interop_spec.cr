@@ -170,6 +170,21 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # A zero inode is a key stock rsync's hard-link table refuses, so this only
+  # passes when the list carries the real device and inode of every file.
+  def test_push_with_hard_links_carries_the_identity_the_peer_groups_by
+    with_trees do |source, dest|
+      File.link(File.join(source, "hello.txt"), File.join(source, "hello.again.txt"))
+
+      push_tree(options(hard_links: true), source, dest)
+
+      first = File.info(File.join(dest, "hello.txt"))
+      second = File.info(File.join(dest, "hello.again.txt"))
+      assert first.same_file?(second), "the peer did not make one inode of the pair"
+      assert_equal "hello\n", File.read(File.join(dest, "hello.again.txt"))
+    end
+  end
+
   def test_pull_with_checksum_skips_a_copy_we_already_have
     with_trees do |source, dest|
       pull = options(checksum: true)
@@ -342,6 +357,7 @@ class InteropTest < Minitest::Test
   private def options(files_from : Bool = false,
                       checksum : Bool = false,
                       size_only : Bool = false,
+                      hard_links : Bool = false,
                       del : OpenRsyncCrystalCore::DeleteMode = OpenRsyncCrystalCore::DeleteMode::None,
                       max_delete : Int64 = 0_i64,
                       dry_run : OpenRsyncCrystalCore::DryRun = OpenRsyncCrystalCore::DryRun::Disabled)
@@ -353,6 +369,7 @@ class InteropTest < Minitest::Test
       files_from: files_from,
       checksum: checksum,
       size_only: size_only,
+      hard_links: hard_links,
       del: del,
       max_delete: max_delete,
       dry_run: dry_run,
