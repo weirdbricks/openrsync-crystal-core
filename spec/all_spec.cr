@@ -5,3 +5,4 @@
 require "./spec_helper"
 require "./md4_spec"
 require "./checksum_spec"
+require "./rolling_checksum_spec"
