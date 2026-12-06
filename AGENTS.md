@@ -82,13 +82,27 @@ used for everything else.
   them; nothing yet skips a file on `--checksum` or honours `--ignore-times`
   beyond the quick check.
 
-## Open decision
+## File I/O strategy (decided)
 
-Phase 1 needs the file I/O strategy settled before the multi-file transfer
-loop exists: on Crystal's default single thread a blocking regular-file read
-stalls every fiber, including the reader fiber that must never stop draining
-the socket. Either run file I/O in a separate execution context
-(`Fiber::ExecutionContext::MultiThreaded` under `-Dpreview_mt`) or transfer in
-bounded chunks with `Fiber.yield`. Record the choice here when it is made.
+A blocking regular-file read on the default scheduler stalls every fiber,
+including the reader fiber that must never stop draining the peer. The choice
+is **bounded chunks with `Fiber.yield`**, not threading:
+
+- **Never `-Dpreview_mt`.** It is a legacy flag (Crystal now spells the real
+  API `Fiber::ExecutionContext::Parallel`, and the old
+  `MultiThreaded`/`preview_mt` pair is on its way out). Nothing in this repo
+  may depend on it, and the pre-commit hook builds without it.
+- **Do not spawn a parallel execution context** for file I/O unless a
+  measurement shows the chunked path starving the protocol. If that day
+  comes, use `Fiber::ExecutionContext::Parallel` directly; it needs no
+  preview flag.
+- **Chunk and yield.** Read and write in bounded pieces, calling
+  `Fiber.yield` between them, so the reader fiber keeps draining non-data
+  frames. This is also what keeps the peer's `MSG_INFO` traffic from filling
+  the pipe while a large file is in flight.
+
+Today `LocalTree`/`Sender`/`Receiver` still do whole-file `File.read`, which
+is acceptable only because a single fiber currently owns the whole session.
+Chunk them as soon as the dedicated reader fiber lands.
 
 [or]: https://github.com/kristapsdz/openrsync
