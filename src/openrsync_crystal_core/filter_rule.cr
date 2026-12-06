@@ -152,12 +152,12 @@ module OpenRsyncCrystalCore
     def self.build(type : RuleType, pattern : String,
                    modifiers : RuleModifier,
                    original_modifiers : RuleModifier = modifiers) : self
-      if type.merge? || type.dir_merge?
-        return new(type, modifiers, original_modifiers, pattern,
-          false, false, false, false, false, 1)
-      end
+      # Only a merge directive keeps its path as written: a dir-merge names a
+      # file through a pattern like any other rule, so it is analysed too.
+      analysis = type.merge? ? Analysis.verbatim(pattern) : analyse(pattern)
+      effective = type.merge? || type.dir_merge? ? modifiers & MERGE_MASK : modifiers
 
-      analyse(pattern).with(type, modifiers, original_modifiers)
+      analysis.with(type, effective, original_modifiers)
     end
 
     # Splits the first field of a rule into its command and modifiers,
@@ -297,6 +297,12 @@ module OpenRsyncCrystalCore
     # flags those markers stood for.
     private record Analysis, pattern : String, anchored : Bool, file_only : Bool,
       no_wild : Bool, only_dir : Bool, leading_dir : Bool, num_segments : Int32 do
+      # The analysis of a pattern that is not matched against paths at all,
+      # such as the path of a merge directive.
+      def self.verbatim(pattern : String) : Analysis
+        new(pattern, false, false, false, false, false, 1)
+      end
+
       def with(type : RuleType, modifiers : RuleModifier,
                original_modifiers : RuleModifier) : FilterRule
         FilterRule.new(type, modifiers, original_modifiers, pattern, anchored,

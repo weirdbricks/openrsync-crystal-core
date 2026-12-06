@@ -136,12 +136,22 @@ class FilterRuleTest < Minitest::Test
     assert_analysis("", pattern: "", file_only: true)
   end
 
-  def test_merge_directives_are_not_analysed
-    rule = FilterRule.build(RuleType::DirMerge, "a/b/***", RuleModifier::MergeExclude)
+  def test_only_a_merge_directive_skips_pattern_analysis
+    rule = FilterRule.build(RuleType::Merge, "a/b/***", RuleModifier::MergeExclude)
     assert_equal "a/b/***", rule.pattern
     refute rule.anchored?
     refute rule.leading_dir?
     assert_equal 1, rule.num_segments
+
+    # A dir-merge names a file through a pattern, so it is analysed and its
+    # modifiers are cut down to the merge ones.
+    rule = FilterRule.build(RuleType::DirMerge, ".excl",
+      RuleModifier::MergeExclude | RuleModifier::Perishable)
+    assert_equal ".excl", rule.pattern
+    assert rule.file_only?
+    assert_equal RuleModifier::MergeExclude, rule.modifiers
+    assert_equal RuleModifier::MergeExclude | RuleModifier::Perishable,
+      rule.original_modifiers
   end
 
   private def assert_analysis(input : String, **expected)

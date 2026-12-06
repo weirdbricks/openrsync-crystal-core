@@ -120,3 +120,35 @@ RULE_OK|- *.c
 RULE_OK|+ keep.c
 MATCH|keep.c|0|1|0|-1
 MATCH|other.c|0|1|0|-1
+#SECTION merge_exclude
+RULE_OK|merge,- /tmp/rules-merge-excl.txt
+MATCH|a.o|0|1|0|-1
+MATCH|a.c|0|1|0|0
+MATCH|tmp/x|0|1|0|0
+MATCH|sub/tmp|1|1|0|-1
+RULE_OK|merge,+ /tmp/rules-merge-inc.txt
+MATCH|b.c|0|1|0|1
+MATCH|b.o|0|1|0|-1
+#SECTION merge_bare
+RULE_OK|merge /tmp/rules-merge-cmds.txt
+MATCH|a|0|1|0|-1
+MATCH|b|0|1|0|1
+MATCH|c|0|1|0|0
+RULE_OK|merge,-e /tmp/rules-merge-excl.txt
+MATCH|d.o|0|1|0|-1
+#SECTION bad_rules
+RULE_FAIL|-C patterned
+RULE_FAIL|-x bad
+RULE_OK|
+RULE_FAIL|- 
+MATCH|anything|0|1|0|0
+#SECTION cvsignore
+RULE_OK|-C
+MATCH|a.o|0|1|0|-1
+MATCH|a.c|0|1|0|0
+MATCH|a~|0|1|0|-1
+MATCH|CVS|1|1|0|-1
+MATCH|a.h|0|1|0|0
+RULE_OK|-C
+MATCH|x.zzz|0|1|0|-1
+MATCH|zzzcustom|0|1|0|-1

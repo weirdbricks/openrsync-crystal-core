@@ -6,17 +6,36 @@ class RulesTest < Minitest::Test
   # The script and the output beside it were produced by driving openrsync's
   # own `rules.c` through the same commands, so the golden pins the matching
   # behaviour rule by rule. Each section starts from an empty rule list.
+  # The merge files the script reads, with the contents the C saw.
+  MERGE_FILES = {
+    "/tmp/rules-merge-excl.txt" => "*.o\ntmp/\n",
+    "/tmp/rules-merge-inc.txt"  => "*.c\n",
+    "/tmp/rules-merge-cmds.txt" => "- a\n+ b\n",
+  }
+
   def test_matches_the_c_on_the_generated_script
     script = File.read(File.join(__DIR__, "fixtures", "rules_script.txt"))
     golden = File.read(File.join(__DIR__, "fixtures", "rules_match_golden.txt"))
+    MERGE_FILES.each { |path, contents| File.write(path, contents) }
 
-    assert_equal golden, replay(script)
+    saved = {"HOME" => ENV["HOME"]?, "CVSIGNORE" => ENV["CVSIGNORE"]?}
+    begin
+      assert_equal golden, replay(script)
+    ensure
+      saved.each do |name, value|
+        if value
+          ENV[name] = value
+        else
+          ENV.delete(name)
+        end
+      end
+    end
   end
 
   def test_a_merge_directive_is_refused_for_now
     rules = Rules.new
     error = assert_raises(FilterError) { rules.add("dir-merge .exclude") }
-    assert_match "merge directives", error.message.to_s
+    assert_match "dir-merge directives", error.message.to_s
   end
 
   def test_a_rule_without_a_command_needs_a_default
@@ -41,6 +60,17 @@ class RulesTest < Minitest::Test
       inherited: RuleModifier::MergeWordSplit)
     assert_equal %w[a.c b.c *.o], rules.rules.map(&.pattern)
     assert_equal(-1, rules.match("b.c", false, Side::Sender))
+  end
+
+  def test_a_missing_merge_file_is_an_error
+    rules = Rules.new
+    assert_raises(FilterError) { rules.add("merge,- /nonexistent/rules") }
+  end
+
+  def test_a_missing_optional_rule_file_is_skipped
+    rules = Rules.new
+    rules.add_file("/nonexistent/rules", RuleType::Exclude, must_exist: false)
+    assert_empty rules.rules
   end
 
   def test_base_resolves_absolute_rules
@@ -72,13 +102,21 @@ class RulesTest < Minitest::Test
         next
       end
 
-      case line[0]?
+      command = line[0]?
+      argument = line.bytesize > 2 ? line.byte_slice(2) : ""
+
+      case command
       when 'B'
-        rules.base = line.byte_slice(2)
+        rules.base = argument
+      when 'E'
+        name, value = argument.split('=', 2)
+        ENV[name] = value
+      when 'U'
+        ENV.delete(argument)
       when 'R'
-        replay_rule(rules, line.byte_slice(2), output)
+        replay_rule(rules, argument, output)
       when 'M'
-        replay_match(rules, line.byte_slice(2), output)
+        replay_match(rules, argument, output)
       end
     end
 

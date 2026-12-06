@@ -135,3 +135,44 @@ R - *.c
 R + keep.c
 M keep.c|0|1|0
 M other.c|0|1|0
+#SECTION merge_exclude
+B /root
+E HOME=/nonexistent
+U CVSIGNORE
+R merge,- /tmp/rules-merge-excl.txt
+M a.o|0|1|0
+M a.c|0|1|0
+M tmp/x|0|1|0
+M sub/tmp|1|1|0
+R merge,+ /tmp/rules-merge-inc.txt
+M b.c|0|1|0
+M b.o|0|1|0
+#SECTION merge_bare
+B /root
+R merge /tmp/rules-merge-cmds.txt
+M a|0|1|0
+M b|0|1|0
+M c|0|1|0
+R merge,-e /tmp/rules-merge-excl.txt
+M d.o|0|1|0
+#SECTION bad_rules
+B /root
+R -C patterned
+R -x bad
+R
+R - 
+M anything|0|1|0
+#SECTION cvsignore
+B /root
+E HOME=/nonexistent
+U CVSIGNORE
+R -C
+M a.o|0|1|0
+M a.c|0|1|0
+M a~|0|1|0
+M CVS|1|1|0
+M a.h|0|1|0
+E CVSIGNORE=*.zzz zzzcustom
+R -C
+M x.zzz|0|1|0
+M zzzcustom|0|1|0

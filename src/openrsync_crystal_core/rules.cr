@@ -87,7 +87,8 @@ module OpenRsyncCrystalCore
     # of the dir-merge directive that points at the line, including word
     # splitting, where each blank-separated word is a rule of its own.
     def add(line : String, default_type : RuleType = RuleType::None,
-            inherited : RuleModifier = RuleModifier::None) : Nil
+            inherited : RuleModifier = RuleModifier::None,
+            delimiter : Char = '\n') : Nil
       word_split = inherited.merge_word_split?
       inherited &= ~FilterRule::MERGE_MASK
 
@@ -100,6 +101,87 @@ module OpenRsyncCrystalCore
         rule, pos = parse_one(line, pos, default_type, inherited, word_split)
         @clear_index = @rules.size if rule.type.clear?
         @rules << rule
+
+        # A directive changes what the rest of the list holds, and does so
+        # after itself so that its own rules come in place.
+        apply_directive(rule, delimiter)
+      end
+    end
+
+    # Adds the rules a file holds, ported from `parse_file_impl`. A missing
+    # file is only an error when `must_exist` is set, which is what lets a
+    # dir-merge directive point at a name most directories do not have.
+    def add_file(file : String, default_type : RuleType = RuleType::None,
+                 inherited : RuleModifier = RuleModifier::None,
+                 must_exist : Bool = true, delimiter : Char = '\n') : Nil
+      contents =
+        if file == "-"
+          STDIN.gets_to_end
+        else
+          begin
+            File.read(file)
+          rescue error : File::NotFoundError
+            return unless must_exist
+            raise FilterError.new("cannot read rules from #{file}: #{error.message}")
+          end
+        end
+
+      contents.split(delimiter).each do |line|
+        add(line, default_type, inherited, delimiter)
+      end
+    end
+
+    # The ignore list CVS users expect, which the `C` modifier turns on.
+    CVSIGNORE = "RCS SCCS CVS CVS.adm RCSLOG cvslog.* tags TAGS " \
+                ".make.state .nse.depinfo *~ #* .#* ,* _$* *$ *.old *.bak " \
+                "*.BAK *.orig *.rej .del-* *.a *.olb *.o *.obj *.so *.exe " \
+                "*.Z *.elc *.ln core .svn/ "
+
+    # Acts on a directive after it has joined the list, ported from the tail
+    # of `parse_rule_impl`: the `e` modifier reads the pattern as a rule of
+    # its own, a merge reads its file in place, and the CVS modifier appends
+    # the ignore list.
+    private def apply_directive(rule : FilterRule, delimiter : Char) : Nil
+      directive = rule.type.merge? || rule.type.dir_merge?
+      if directive
+        if rule.original_modifiers.merge_exclude_file?
+          add(rule.pattern, RuleType::Exclude, delimiter: delimiter)
+        end
+        load_merge(rule, delimiter) if rule.type.merge?
+      elsif rule.original_modifiers.cvs_exclude?
+        add_cvsignore_rules
+      end
+    end
+
+    # Reads a merge file into this list, ported from `ruleset_do_merge`. Its
+    # exclude or include modifier says what a line without a command means.
+    private def load_merge(rule : FilterRule, delimiter : Char) : Nil
+      modifiers = rule.original_modifiers
+      default_type = if modifiers.merge_exclude?
+                       RuleType::Exclude
+                     elsif modifiers.merge_include?
+                       RuleType::Include
+                     else
+                       RuleType::None
+                     end
+
+      add_file(rule.pattern, default_type, modifiers, delimiter: delimiter)
+    end
+
+    # Appends the CVS ignore list: the built-in names, then `~/.cvsignore`,
+    # then `$CVSIGNORE`, ported from `add_cvsignore_rules`.
+    private def add_cvsignore_rules : Nil
+      add(CVSIGNORE, RuleType::Exclude, RuleModifier::MergeWordSplit)
+
+      home = ENV["HOME"]?
+      unless home.nil? || home.empty?
+        add_file("#{home}/.cvsignore", RuleType::Exclude,
+          RuleModifier::MergeWordSplit, must_exist: false)
+      end
+
+      cvsignore = ENV["CVSIGNORE"]?
+      unless cvsignore.nil? || cvsignore.empty?
+        add(cvsignore, RuleType::Exclude, RuleModifier::MergeWordSplit)
       end
     end
 
@@ -112,8 +194,8 @@ module OpenRsyncCrystalCore
       type, modifiers, pattern_start =
         parse_prefix(line, pos, field, default_type)
 
-      if type.merge? || type.dir_merge?
-        raise FilterError.new("merge directives are not supported yet: #{line.inspect}")
+      if type.dir_merge?
+        raise FilterError.new("dir-merge directives are not supported yet: #{line.inspect}")
       end
 
       modifiers &= ~RuleModifier::MergeCvsCompat
