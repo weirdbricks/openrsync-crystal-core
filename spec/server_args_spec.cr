@@ -345,18 +345,38 @@ class ServerArgsTest < Minitest::Test
       argv = ServerArgs.build(entry.options, entry.mode,
         sources: entry.sources, sink: entry.sink, host: entry.host, verbose: entry.verbose)
 
-      process = Process.new("rsync", remote_argv(argv),
-        input: Process::Redirect::Close,
-        output: Process::Redirect::Close,
-        error: Process::Redirect::Pipe)
-      stderr = process.error.gets_to_end
-      status = process.wait
-
-      refute stderr.includes?("unknown option"), "#{entry.name}: #{stderr}"
-      refute stderr.includes?("syntax or usage error"), "#{entry.name}: #{stderr}"
-      # Parsed and started: the run only dies because stdin is empty.
-      refute status.success?, "#{entry.name}: rsync ran without a protocol stream"
+      assert_rsync_parses(entry.name, argv)
     end
+  end
+
+  # --files-from has no openrsync counterpart, so there is no captured argv to
+  # compare against: this is rsync's own contract, where a pull tells the
+  # remote sender to read the names from the wire before building its list.
+  # A push builds the list itself, so its command line is untouched.
+  def test_files_from_only_reaches_the_remote_sender
+    options = Options.new(recursive: true, files_from: true)
+
+    assert_equal %w[ssh example.com rsync --server --sender -r --files-from=- --from0 . src/],
+      ServerArgs.build(options, :receiver, sources: ["src/"], host: REMOTE)
+    assert_equal %w[ssh example.com rsync --server -r . /var/www],
+      ServerArgs.build(options, :sender, sink: "/var/www", host: REMOTE)
+
+    assert_rsync_parses("files_from_pull",
+      ServerArgs.build(options, :receiver, sources: ["src/"], host: REMOTE))
+  end
+
+  private def assert_rsync_parses(name : String, argv : Array(String)) : Nil
+    process = Process.new("rsync", remote_argv(argv),
+      input: Process::Redirect::Close,
+      output: Process::Redirect::Close,
+      error: Process::Redirect::Pipe)
+    stderr = process.error.gets_to_end
+    status = process.wait
+
+    refute stderr.includes?("unknown option"), "#{name}: #{stderr}"
+    refute stderr.includes?("syntax or usage error"), "#{name}: #{stderr}"
+    # Parsed and started: the run only dies because stdin is empty.
+    refute status.success?, "#{name}: rsync ran without a protocol stream"
   end
 
   # Deliberate divergence: openrsync's strsep() loop walks one byte too far

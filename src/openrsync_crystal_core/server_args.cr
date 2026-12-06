@@ -151,6 +151,7 @@ module OpenRsyncCrystalCore
     devices : Bool = false,
     force_delete : Bool = false,
     from0 : Bool = false,
+    files_from : Bool = false,
     hard_links : Bool = false,
     ignore_errors : Bool = false,
     ignore_existing : Bool = false,
@@ -241,6 +242,7 @@ module OpenRsyncCrystalCore
       append_size_flags(args, options)
       append_wire_flags(args, options, receiver, verbose)
       append_direction_flags(args, options, receiver)
+      append_list_flags(args, options, receiver)
 
       args << DOT
       append_paths(args, receiver, sources, sink)
@@ -476,6 +478,20 @@ module OpenRsyncCrystalCore
         "--link-dest"
       when BaseMode::Off
       end
+    end
+
+    # `--files-from` has no counterpart in openrsync, whose `fargs_cmdline()`
+    # knows nothing about it; this is rsync's own argv contract. Only a pull
+    # needs it: the remote end is the sender, and this side forwards the
+    # names over the wire, so the sender has to be told to read them before
+    # it builds the list. They travel NUL separated, which is why `--from0`
+    # rides along, and a push needs neither because this side builds the list
+    # itself.
+    private def append_list_flags(args : Array(String), options : Options, receiver : Bool) : Nil
+      return unless receiver && options.files_from
+
+      args << "--files-from=-"
+      args << "--from0"
     end
 
     # The paths the remote end works on: the receiver's sources, or the

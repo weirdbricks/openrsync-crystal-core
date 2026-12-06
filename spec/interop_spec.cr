@@ -78,6 +78,23 @@ class InteropTest < Minitest::Test
     end
   end
 
+  def test_pull_takes_only_the_names_an_explicit_list_holds
+    with_trees do |source, dest|
+      pull = options(files_from: true)
+      names = OpenRsyncCrystalCore::FilesFrom.parse_all("hello.txt\nsub/\n")
+
+      argv = OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver, sources: ["#{source}/"])
+      run_client(argv) do |session|
+        OpenRsyncCrystalCore::Receiver.new(session, pull, dest, names: names).run
+      end
+
+      expected = tree(source).select do |name, _|
+        name == "hello.txt" || name == "sub" || name.starts_with?("sub/")
+      end
+      assert_equal expected, tree(dest)
+    end
+  end
+
   def test_pull_honours_exclude_rules
     with_trees do |source, dest|
       rules = OpenRsyncCrystalCore::Rules.new
@@ -109,12 +126,13 @@ class InteropTest < Minitest::Test
     end
   end
 
-  private def options : OpenRsyncCrystalCore::Options
+  private def options(files_from : Bool = false) : OpenRsyncCrystalCore::Options
     OpenRsyncCrystalCore::Options.new(
       recursive: true,
       preserve_times: true,
       preserve_perms: true,
       preserve_links: true,
+      files_from: files_from,
     )
   end
 

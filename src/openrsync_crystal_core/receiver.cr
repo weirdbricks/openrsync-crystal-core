@@ -14,8 +14,12 @@ module OpenRsyncCrystalCore
     # file list, so the sending peer never even lists what we protect.
     getter rules : Rules
 
+    # The names a `--files-from` list asked for, which a pull hands to the
+    # remote sender before the file list arrives.
+    getter names : Array(FilesFrom::Name)?
+
     def initialize(@session : Session, @options : Options, @sink : String,
-                   @rules : Rules = Rules.new)
+                   @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil)
     end
 
     # Reads the file list and writes everything the sender offers.
@@ -25,7 +29,12 @@ module OpenRsyncCrystalCore
       @rules.write(@session.wire, Side::Receiver, @session.protocol,
         @options.del_excl)
 
+      # A pull with --files-from sends the names while the list comes back,
+      # so neither side can fill its pipe and block the other.
+      forwarding = forward_names
+
       list = FileList.read(@session.wire, @options.flist_options)
+      wait_for(forwarding)
       errors = @session.wire.read_int
       raise ProtocolError.new("peer reported #{errors} I/O errors") unless errors.zero?
 
@@ -53,6 +62,49 @@ module OpenRsyncCrystalCore
       expect_marker("the second phase")
       3.times { @session.wire.read_long } # sent, received, and total size
       @session.wire.write_int(-1)
+    end
+
+    # Starts writing the name list to the peer and returns the channel that
+    # reports how it went, or nil when there is no list to forward.
+    private def forward_names : Channel(Exception?)?
+      names = @names
+      return unless names
+
+      data = names_bytes(names)
+      written = Channel(Exception?).new(1)
+      spawn do
+        exception = nil
+        begin
+          @session.wire.write_bytes(data)
+        rescue error
+          exception = error
+        end
+        written.send(exception)
+      end
+      written
+    end
+
+    private def wait_for(written : Channel(Exception?)?) : Nil
+      return unless written
+
+      if exception = written.receive
+        raise exception
+      end
+    end
+
+    # The list as the remote sender reads it: one name per NUL, a directory's
+    # contents asked for by a trailing slash, and an empty entry that ends it.
+    # rsync always separates a list that arrives over the wire with NULs,
+    # whatever --from0 says.
+    private def names_bytes(names : Array(FilesFrom::Name)) : Bytes
+      io = IO::Memory.new
+      names.each do |name|
+        io << (name.path.empty? ? "." : name.path)
+        io << '/' if name.contents? && !name.path.empty?
+        io.write_byte(0_u8)
+      end
+      io.write_byte(0_u8)
+      io.to_slice
     end
 
     private def expect_marker(what : String) : Nil
