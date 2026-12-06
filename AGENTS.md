@@ -112,8 +112,31 @@ used for everything else.
 
 - **Whole-file and delta both work, but the receiver always offers blocks.**
   It sends real block checksums when a copy exists, and the sender matches
-  them; nothing yet skips a file on `--checksum` or honours `--ignore-times`
-  beyond the quick check.
+  them.
+
+- **Two digests, never interchangeable.** The digest that travels in the file
+  list under `--checksum` is the seedless whole-file MD4, and every entry
+  carries 16 bytes at protocol 27 (zeros for anything but a regular file).
+  The digest that follows a transferred file is seeded, seed first. Mixing
+  them up desynchronises nothing but makes every peer re-send everything.
+
+- **`--checksum` implements what the C meant, not what it does.** openrsync's
+  `check_file()` tests a `bool` hash result as `== 0`, so a matching digest
+  never returns "same", and the digest-filling path inside its recursive walk
+  is broken too. Both are upstream bugs; the port compares the digest and
+  skips, which is what stock rsync does.
+
+- **Hard links are made once the transfer is done.** openrsync builds its
+  `struct hardlinks` table before the transfer and links at phase completion,
+  but its `make_hardlinks()` call sits after a loop that breaks first, so
+  followers never appear at all. The port keeps the grouping and linking and
+  wires them to its own end of the transfer: followers are never asked for,
+  and their paths are unlinked and relinked to the leader afterwards.
+
+- **Device and inode travel for every regular file.** At protocol 27 the
+  identity is sent for all regular entries, not only for names with `nlink >
+  1`, and stock rsync refuses a zero inode outright. `FileIdentity` reads the
+  pair with `lstat()`, because Crystal's `File::Info` keeps it private.
 
 ## File I/O strategy (decided)
 

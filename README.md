@@ -31,16 +31,17 @@ Ported so far, each with byte-level goldens captured from openrsync's own C:
 | openrsync | Crystal | Notes |
 |---|---|---|
 | `md4.c` | `MD4` | RFC 1320 vectors plus reference goldens |
-| `hash.c` | `Checksum` | fast sum, seeded block and whole-file digests |
+| `hash.c` | `Checksum` | fast sum, seeded block and whole-file digests, seedless list digest |
 | `blocks.c` | `BlockBuilder`, `BlkSet`, `BlkSetReader`, `BlkMatcher` | no append mode, no `fmap` |
 | `io.c` | `Mplex`, `Wire` | no `iobuf`; reads block on a fiber instead |
-| `flist.c` | `FileEntry`, `FileList` | send/recv only; no `fts` walk, dedupe, or deletes |
+| `flist.c` | `FileEntry`, `FileList`, `LocalTree` | send/recv plus the argv and explicit-name walks; no `fts` |
 | `fargs.c` | `ServerArgs`, `Options` | remote-shell mode only |
 | `rules.c`, `rmatch.c` | `Rules`, `FilterRule`, `RMatch` | include/exclude, merge and dir-merge, side-specific rules |
 | `rules.c` (wire) | `Rules#write`, `Rules#read` | the rule list both ends exchange before the file list |
 | `client.c` | `Session`, `Handshake` | version, seed, framing directions |
 | `sender.c`, `receiver.c`, `uploader.c`, `downloader.c` | `Sender`, `Receiver`, `LocalTree` | whole-file and delta |
 | `flist.c` (deletes) | `Delete` | scan and apply, before or after the transfer |
+| `receiver.c` (`-H`) | `HardLinks`, `FileIdentity` | group by device and inode, link followers afterwards |
 | none | `FilesFrom` | `--files-from`, modelled on rsync: openrsync has no such option |
 
 Filter rules cover what the reference client does at this protocol:
@@ -58,11 +59,16 @@ sender no longer offers, keeping whatever the rules protect unless
 `--delete-during` deletes after the transfer rather than per directory, since
 this port has no uploader state machine to interleave with.
 
-Not ported yet: hard links applied locally, `--checksum` comparison,
-`--safe-links`/`-K`/`-L` symlink policies, itemized output, stats and
-progress, `--bwlimit`, sparse files, `-x` on the delete scan, and the redo
-phase for files that fail their checksum. Files are read whole into memory
-for now.
+`-H` sends every regular file's device and inode, groups the names that share
+one, asks the peer for the leader only and links the rest to it once the
+transfer is done. `--checksum` puts each file's seedless whole-file MD4 in the
+list and skips a destination copy whose digest matches, even when its
+timestamp moved; `--size-only` and attribute repair on a skipped file follow.
+
+Not ported yet: `--safe-links`/`-K`/`-L` symlink policies, itemized output,
+stats and progress, `--bwlimit`, sparse files, `-x` on the delete scan, and
+the redo phase for files that fail their checksum. Files are read whole into
+memory for now.
 
 The phased plan lives in the workspace at `../OPENRSYNC_PLAN.md`.
 
