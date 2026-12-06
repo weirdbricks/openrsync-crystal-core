@@ -95,6 +95,100 @@ class InteropTest < Minitest::Test
     end
   end
 
+  def test_push_deletes_what_the_source_no_longer_holds
+    with_trees do |source, dest|
+      File.write(File.join(dest, "stale.txt"), "old\n")
+      Dir.mkdir_p(File.join(dest, "gone"))
+      File.write(File.join(dest, "gone", "old.txt"), "old\n")
+
+      push = options(del: OpenRsyncCrystalCore::DeleteMode::Before)
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(push, :sender, sink: dest)) do |session|
+        OpenRsyncCrystalCore::Sender.new(session, push, ["#{source}/"]).run
+      end
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_push_keeps_what_the_rules_protect_from_deletion
+    with_trees do |source, dest|
+      File.write(File.join(dest, "protected.txt"), "kept\n")
+      File.write(File.join(dest, "stale.txt"), "old\n")
+
+      rules = OpenRsyncCrystalCore::Rules.new
+      rules.add("- protected.txt")
+
+      push = options(del: OpenRsyncCrystalCore::DeleteMode::Before)
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(push, :sender, sink: dest)) do |session|
+        OpenRsyncCrystalCore::Sender.new(session, push, ["#{source}/"], rules).run
+      end
+
+      assert_equal "kept\n", File.read(File.join(dest, "protected.txt"))
+      refute File.exists?(File.join(dest, "stale.txt"))
+    end
+  end
+
+  def test_pull_deletes_what_the_source_no_longer_holds
+    with_trees do |source, dest|
+      File.write(File.join(dest, "stale.txt"), "old\n")
+      Dir.mkdir_p(File.join(dest, "gone"))
+      File.write(File.join(dest, "gone", "old.txt"), "old\n")
+
+      pull = options(del: OpenRsyncCrystalCore::DeleteMode::Before)
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver, sources: ["#{source}/"])) do |session|
+        OpenRsyncCrystalCore::Receiver.new(session, pull, dest).run
+      end
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_pull_keeps_what_the_rules_protect_from_deletion
+    with_trees do |source, dest|
+      File.write(File.join(dest, "protected.txt"), "kept\n")
+      File.write(File.join(dest, "stale.txt"), "old\n")
+
+      rules = OpenRsyncCrystalCore::Rules.new
+      rules.add("- protected.txt")
+
+      pull = options(del: OpenRsyncCrystalCore::DeleteMode::Before)
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver, sources: ["#{source}/"])) do |session|
+        OpenRsyncCrystalCore::Receiver.new(session, pull, dest, rules).run
+      end
+
+      assert_equal "kept\n", File.read(File.join(dest, "protected.txt"))
+      refute File.exists?(File.join(dest, "stale.txt"))
+    end
+  end
+
+  def test_pull_max_delete_caps_the_run
+    with_trees do |source, dest|
+      stale = %w[stale1.txt stale2.txt]
+      stale.each { |name| File.write(File.join(dest, name), "old\n") }
+
+      pull = options(del: OpenRsyncCrystalCore::DeleteMode::Before, max_delete: 1_i64)
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver, sources: ["#{source}/"])) do |session|
+        OpenRsyncCrystalCore::Receiver.new(session, pull, dest).run
+      end
+
+      assert_equal 1, stale.count { |name| File.exists?(File.join(dest, name)) }
+    end
+  end
+
+  def test_pull_dry_run_deletes_nothing
+    with_trees do |source, dest|
+      File.write(File.join(dest, "stale.txt"), "old\n")
+
+      pull = options(del: OpenRsyncCrystalCore::DeleteMode::Before,
+        dry_run: OpenRsyncCrystalCore::DryRun::TransferOnly)
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver, sources: ["#{source}/"])) do |session|
+        OpenRsyncCrystalCore::Receiver.new(session, pull, dest).run
+      end
+
+      assert File.exists?(File.join(dest, "stale.txt"))
+    end
+  end
+
   def test_pull_honours_exclude_rules
     with_trees do |source, dest|
       rules = OpenRsyncCrystalCore::Rules.new
@@ -126,13 +220,19 @@ class InteropTest < Minitest::Test
     end
   end
 
-  private def options(files_from : Bool = false) : OpenRsyncCrystalCore::Options
+  private def options(files_from : Bool = false,
+                      del : OpenRsyncCrystalCore::DeleteMode = OpenRsyncCrystalCore::DeleteMode::None,
+                      max_delete : Int64 = 0_i64,
+                      dry_run : OpenRsyncCrystalCore::DryRun = OpenRsyncCrystalCore::DryRun::Disabled)
     OpenRsyncCrystalCore::Options.new(
       recursive: true,
       preserve_times: true,
       preserve_perms: true,
       preserve_links: true,
       files_from: files_from,
+      del: del,
+      max_delete: max_delete,
+      dry_run: dry_run,
     )
   end
 

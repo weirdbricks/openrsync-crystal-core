@@ -34,6 +34,12 @@ module OpenRsyncCrystalCore
 
     # `DMODE_AFTER`: compute and delete after the transfer.
     After
+
+    # Whether the deletions happen before the transfer starts. openrsync
+    # turns an unqualified `--delete` into `DMODE_BEFORE` in `main.c`.
+    def deletes_first? : Bool
+      before? || unspecified?
+    end
   end
 
   # How much of a run to skip, ported from `enum dryrun` in openrsync

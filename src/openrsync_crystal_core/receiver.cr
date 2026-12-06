@@ -43,6 +43,12 @@ module OpenRsyncCrystalCore
       list.sort_by_name!
       prepare_directories(list)
       prepare_links(list)
+
+      # The scan runs up front whatever the timing: it needs the file list and
+      # nothing else, so only the deletions themselves move.
+      deletions = @options.del.none? ? nil : Delete.scan(@sink, list, @rules, @options)
+      Delete.apply(deletions, @options) if deletions && @options.del.deletes_first?
+
       requested = request_files(list)
       @session.wire.write_int(-1)
 
@@ -53,6 +59,8 @@ module OpenRsyncCrystalCore
 
         receive_file(entry)
       end
+
+      Delete.apply(deletions, @options) if deletions && !@options.del.deletes_first?
 
       # The sender closes the first phase with its own marker, then waits for
       # ours; the second phase only redoes files that failed their check, so
