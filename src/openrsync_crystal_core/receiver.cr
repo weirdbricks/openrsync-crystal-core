@@ -149,11 +149,19 @@ module OpenRsyncCrystalCore
 
     # Asks for every regular file that is missing or differs, and returns how
     # many requests were sent so the answers can be collected.
+    #
+    # A copy that already matches is left as it is but still gets the
+    # attributes the transfer asked for, which is what the reference does
+    # with its "up to date" outcome.
     private def request_files(list : FileList) : Int32
       count = 0
       list.entries.each_with_index do |entry, index|
         next unless entry.regular?
-        next unless transfer_needed?(entry)
+
+        unless transfer_needed?(entry)
+          apply_metadata(entry, path_for(entry))
+          next
+        end
 
         request(index, entry)
         count += 1

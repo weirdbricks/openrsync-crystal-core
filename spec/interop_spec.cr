@@ -226,6 +226,27 @@ class InteropTest < Minitest::Test
     end
   end
 
+  def test_pull_fixes_the_metadata_of_a_file_it_skips
+    with_trees do |source, dest|
+      pull = options
+      pull_tree(pull, source, dest)
+      target = File.join(dest, "hello.txt")
+      origin = File.info(File.join(source, "hello.txt"))
+
+      # Right bytes and timestamp, wrong permissions: nothing to transfer,
+      # but the attributes still have to follow the source.
+      File.chmod(target, 0o600)
+      before = File.info(target)
+      assert_equal origin.modification_time.to_unix, before.modification_time.to_unix
+
+      pull_tree(pull, source, dest)
+
+      after = File.info(target)
+      assert before.same_file?(after), "the file was rewritten instead of fixed"
+      assert_equal origin.permissions, after.permissions
+    end
+  end
+
   def test_pull_deletes_what_the_source_no_longer_holds
     with_trees do |source, dest|
       File.write(File.join(dest, "stale.txt"), "old\n")
