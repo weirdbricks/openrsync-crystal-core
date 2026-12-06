@@ -45,14 +45,18 @@ module OpenRsyncCrystalCore
 
       # Waits for the peer to exit and returns its status.
       def wait : Int32
-        @process.wait.exit_code
+        status = @process.wait
+        status.normal_exit? ? status.exit_code : -1
       end
 
       # Waits with a deadline, then kills the peer and returns -1. Used by
       # tests so a wedged peer cannot hang the suite.
       def wait(timeout : Time::Span) : Int32
         channel = Channel(Int32).new(1)
-        spawn { channel.send(@process.wait.exit_code) }
+        spawn do
+          status = @process.wait
+          channel.send(status.normal_exit? ? status.exit_code : -1)
+        end
 
         select
         when code = channel.receive
