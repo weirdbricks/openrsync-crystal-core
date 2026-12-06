@@ -40,6 +40,8 @@ Ported so far, each with byte-level goldens captured from openrsync's own C:
 | `rules.c` (wire) | `Rules#write`, `Rules#read` | the rule list both ends exchange before the file list |
 | `client.c` | `Session`, `Handshake` | version, seed, framing directions |
 | `sender.c`, `receiver.c`, `uploader.c`, `downloader.c` | `Sender`, `Receiver`, `LocalTree` | whole-file and delta |
+| `flist.c` (deletes) | `Delete` | scan and apply, before or after the transfer |
+| none | `FilesFrom` | `--files-from`, modelled on rsync: openrsync has no such option |
 
 Filter rules cover what the reference client does at this protocol:
 `-`/`+`, `!`, the long command names, every modifier, merge files,
@@ -48,11 +50,19 @@ show/hide/protect/risk split between sender and receiver. The list travels
 between the two ends before the file list. A dir-merge directive needs
 protocol 29 and is refused below it, as openrsync's `check_send_rules` does.
 
-Not ported yet: `--files-from`, `--delete` on either side, hard links
-applied locally, `--checksum` comparison, `--safe-links`/`-K`/`-L` symlink
-policies, itemized output, stats and progress, `--bwlimit`, sparse files,
-and the redo phase for files that fail their checksum. Files are read whole
-into memory for now.
+`--files-from` keeps the place of every name under the source directory,
+adds the implied directories it hangs off, and hands a pull's list to the
+remote sender over the wire. `--delete` removes what the sink holds and the
+sender no longer offers, keeping whatever the rules protect unless
+`--delete-excluded` says otherwise; `--max-delete` and dry runs are honoured.
+`--delete-during` deletes after the transfer rather than per directory, since
+this port has no uploader state machine to interleave with.
+
+Not ported yet: hard links applied locally, `--checksum` comparison,
+`--safe-links`/`-K`/`-L` symlink policies, itemized output, stats and
+progress, `--bwlimit`, sparse files, `-x` on the delete scan, and the redo
+phase for files that fail their checksum. Files are read whole into memory
+for now.
 
 The phased plan lives in the workspace at `../OPENRSYNC_PLAN.md`.
 

@@ -124,27 +124,30 @@ module OpenRsyncCrystalCore
     def apply(candidates : Array(Candidate), options : Options) : Nil
       limit = options.max_delete
       return if limit < 0
+      return unless options.dry_run.disabled?
 
       count = 0
       candidates.each do |candidate|
         break if limit > 0 && count.to_i64 >= limit
 
-        remove(candidate) if options.dry_run.disabled?
-        count += 1
+        count += 1 if remove(candidate)
       end
     end
 
-    private def remove(candidate : Candidate) : Nil
+    # Removes one candidate and reports whether it really went away.
+    private def remove(candidate : Candidate) : Bool
       if candidate.directory?
         # A protected entry inside kept the directory alive, which is not an
         # error: openrsync warns "not empty, cannot delete" and moves on.
-        return unless Dir.empty?(candidate.path)
+        return false unless Dir.empty?(candidate.path)
 
         Dir.delete(candidate.path)
       else
         File.delete(candidate.path)
       end
+      true
     rescue File::NotFoundError
+      false
     end
 
     # The name a scan compares against, without the leading "./" a list may

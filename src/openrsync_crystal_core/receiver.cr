@@ -45,7 +45,10 @@ module OpenRsyncCrystalCore
       prepare_links(list)
 
       # The scan runs up front whatever the timing: it needs the file list and
-      # nothing else, so only the deletions themselves move.
+      # nothing else, so only the deletions themselves move. openrsync walks
+      # each directory as it transfers it under --delete-during, which needs
+      # the uploader's state machine; here that mode deletes afterwards, which
+      # reaches the same entries and so the same result.
       deletions = @options.del.none? ? nil : Delete.scan(@sink, list, @rules, @options)
       Delete.apply(deletions, @options) if deletions && @options.del.deletes_first?
 

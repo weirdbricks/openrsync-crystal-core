@@ -86,9 +86,29 @@ used for everything else.
 
 - **A clear rule does not survive the wire.** A `!` rule has no pattern, and
   the receiving parser ignores an empty line, so both openrsync and this port
-  drop it in transit. That is faithful, not a bug to fix. The receiver's rules
-  are only exchanged so far: nothing deletes, so `--delete` does not yet
-  consume them.
+  drop it in transit. That is faithful, not a bug to fix.
+
+- **`--files-from` has no openrsync counterpart.** `fargs.c` and `flist.c`
+  know nothing about it, so the behaviour follows stock rsync's documentation
+  and `sanitize_path()`: names stay relative to the source directory, leading
+  slashes and surplus `..` components are folded away, and a trailing slash
+  keeps asking for the directory's contents. A pull forwards the names to the
+  remote sender NUL separated, told by `--files-from=-` and `--from0`, and
+  writes them from a fiber so neither side fills its pipe. Do not model this
+  on the C; there is nothing to model it on.
+
+- **`--delete-during` deletes after the transfer.** openrsync interleaves the
+  scan with the uploader's per-directory state machine. This port has no
+  uploader, so the scan runs up front and the deletions land at the end; the
+  entries reached are the same. `--delete-before`, `--delete-after`,
+  `--delete-delay` and an unqualified `--delete` (which `main.c` turns into
+  `DMODE_BEFORE`) keep their timing.
+
+- **The delete scan has no `fts`.** `Delete` walks the sink itself instead of
+  porting `flist_gen_dels()`'s `fts` loop: no `--dirs` gate (a transfer has to
+  be recursive), and no `-x` device check. A directory is only scheduled once
+  nothing inside it survived, so a protected entry keeps its parents alive;
+  a removal that finds a directory non-empty is not an error.
 
 - **Whole-file and delta both work, but the receiver always offers blocks.**
   It sends real block checksums when a copy exists, and the sender matches
