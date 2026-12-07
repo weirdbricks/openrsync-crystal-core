@@ -51,8 +51,9 @@ them from an `at_exit` hook, so a new spec file has to be required from
 
 ## Gates
 
-`git config core.hooksPath .githooks` enables the pre-commit hook: ameba over
-the whole repo plus a warning-free `crystal build --no-codegen` of
+`git config core.hooksPath .githooks` enables the pre-commit hook: a
+`crystal tool format --check src spec` that reports no drift, ameba over the
+whole repo, and a warning-free `crystal build --no-codegen` of
 `src/openrsync_crystal_core.cr` and `spec/all_spec.cr`. No exclusions, no
 inline `# ameba:disable`, deprecations included. The hook is bash; Crystal is
 used for everything else.

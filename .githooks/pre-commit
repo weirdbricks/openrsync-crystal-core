@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Pre-commit gate: ameba must be clean and the compiler must print no warnings
-# (deprecations included), over the whole repo, no exceptions. ameba does not see
-# compiler warnings, so both run. Commits that touch no Crystal or shard files
-# skip the gate. Enabled by `git config core.hooksPath .githooks`.
+# Pre-commit gate: the formatter must report no drift, ameba must be clean and
+# the compiler must print no warnings (deprecations included), over the whole
+# repo, no exceptions. ameba does not see compiler warnings and the formatter
+# only sees layout, so all three run. Commits that touch no Crystal or shard
+# files skip the gate. Enabled by `git config core.hooksPath .githooks`.
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"
 if ! git diff --cached --name-only --diff-filter=ACMR | grep -qE '\.cr$|(^|/)shard\.(yml|lock)$|^\.ameba\.yml$'; then
@@ -11,6 +12,11 @@ fi
 AMEBA=lib/ameba/bin/ameba
 ENTRIES=(src/openrsync_crystal_core.cr spec/all_spec.cr)
 fail=0
+if ! out=$(crystal tool format --check src spec 2>&1); then
+  echo "$out" | tail -40
+  echo "pre-commit: run \`crystal tool format src spec\` and re-add" >&2
+  fail=1
+fi
 if [ ! -x "$AMEBA" ]; then
   echo "pre-commit: $AMEBA missing; run \`shards install\` (and build ameba if needed)" >&2
   exit 1
