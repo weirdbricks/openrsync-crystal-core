@@ -221,6 +221,41 @@ class InteropTest < Minitest::Test
     end
   end
 
+  def test_pull_with_safe_links_drops_a_link_that_leaves_the_tree
+    with_trees do |source, dest|
+      File.symlink("/etc/hostname", File.join(source, "abs.link"))
+      File.symlink("../secret", File.join(source, "escape.link"))
+
+      pull_tree(options(safe_links: true), source, dest)
+
+      refute File.symlink?(File.join(dest, "abs.link"))
+      refute File.symlink?(File.join(dest, "escape.link"))
+      assert File.symlink?(File.join(dest, "hello.link"))
+      assert_equal "hello\n", File.read(File.join(dest, "hello.txt"))
+    end
+  end
+
+  # The peer applies --safe-links itself when it receives, so the same tree
+  # arrives without the links that could leave it.
+  def test_push_with_safe_links_lets_the_peer_drop_an_escaping_link
+    with_trees do |source, dest|
+      File.symlink("/etc/hostname", File.join(source, "abs.link"))
+      File.symlink("../secret", File.join(source, "escape.link"))
+
+      push_tree(options, source, dest)
+      assert File.symlink?(File.join(dest, "abs.link"))
+
+      FileUtils.rm_rf(dest)
+      Dir.mkdir_p(dest)
+
+      push_tree(options(safe_links: true), source, dest)
+
+      refute File.symlink?(File.join(dest, "abs.link"))
+      refute File.symlink?(File.join(dest, "escape.link"))
+      assert File.symlink?(File.join(dest, "hello.link"))
+    end
+  end
+
   def test_pull_with_update_keeps_a_newer_copy
     with_trees do |source, dest|
       pull = options(update: true)
@@ -461,6 +496,8 @@ class InteropTest < Minitest::Test
                       checksum : Bool = false,
                       size_only : Bool = false,
                       hard_links : Bool = false,
+                      safe_links : Bool = false,
+                      keep_dirlinks : Bool = false,
                       update : Bool = false,
                       ignore_existing : Bool = false,
                       ignore_non_existing : Bool = false,
@@ -476,6 +513,8 @@ class InteropTest < Minitest::Test
       checksum: checksum,
       size_only: size_only,
       hard_links: hard_links,
+      safe_links: safe_links,
+      keep_dirlinks: keep_dirlinks,
       update: update,
       ignore_existing: ignore_existing,
       ignore_non_existing: ignore_non_existing,

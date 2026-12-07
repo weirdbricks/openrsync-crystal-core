@@ -147,6 +147,11 @@ module OpenRsyncCrystalCore
         target = entry.link
         raise ProtocolError.new("#{entry.name}: symlink without a target") unless target
 
+        # --safe-links drops a link whose target could leave the tree, and
+        # drops it silently: the reference creates nothing and reports
+        # nothing, since the peer is the one that offered the target.
+        next if @options.safe_links && LinkTarget.unsafe?(target, entry.name)
+
         path = path_for(entry)
         File.delete(path) if File.symlink?(path) || File.file?(path)
         File.symlink(target, path)
