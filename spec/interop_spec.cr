@@ -273,6 +273,37 @@ class InteropTest < Minitest::Test
     end
   end
 
+  def test_pull_with_keep_dirlinks_writes_through_a_link_inside_the_sink
+    with_trees do |source, dest|
+      real = File.join(dest, "real")
+      Dir.mkdir_p(real)
+      File.symlink("real", File.join(dest, "sub"))
+
+      pull_tree(options(keep_dirlinks: true), source, dest)
+
+      assert File.symlink?(File.join(dest, "sub"))
+      assert_equal "nested line\n" * 2500, File.read(File.join(real, "nested.txt"))
+      assert_equal "deeper\n" * 400, File.read(File.join(real, "deep", "more.txt"))
+    end
+  end
+
+  # openrsync would write through a link that leaves the sink; stock rsync
+  # refuses. This port replaces the link, so the subtree stays inside.
+  def test_pull_with_keep_dirlinks_refuses_to_write_outside_the_sink
+    with_trees do |source, dest|
+      elsewhere = File.join(File.dirname(dest), "elsewhere")
+      Dir.mkdir_p(elsewhere)
+      File.symlink(elsewhere, File.join(dest, "sub"))
+
+      pull_tree(options(keep_dirlinks: true), source, dest)
+
+      refute File.symlink?(File.join(dest, "sub"))
+      assert File.directory?(File.join(dest, "sub"))
+      assert_equal "nested line\n" * 2500, File.read(File.join(dest, "sub", "nested.txt"))
+      assert_empty Dir.children(elsewhere)
+    end
+  end
+
   def test_pull_with_update_keeps_a_newer_copy
     with_trees do |source, dest|
       pull = options(update: true)

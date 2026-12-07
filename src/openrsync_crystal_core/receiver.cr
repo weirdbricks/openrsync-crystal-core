@@ -143,10 +143,41 @@ module OpenRsyncCrystalCore
         next if entry.name == "."
 
         path = path_for(entry)
+        next if keep_dirlink?(path)
+
         info = File.info?(path, follow_symlinks: false)
         File.delete(path) if info && !info.directory?
         Dir.mkdir_p(path)
       end
+    end
+
+    # `-K` keeps a destination symlink that points at a directory, ported from
+    # `keep_dirlinks_applies()`, and the subtree is then written through the
+    # link instead of replacing it.
+    #
+    # Deliberate divergence: a link whose target resolves outside the sink is
+    # not written through. openrsync follows one anywhere on Linux, because
+    # the `AT_RESOLVE_BENEATH` guard it leans on is not defined there, while
+    # stock rsync refuses; this port replaces the link instead, which keeps
+    # the subtree where the sink is.
+    private def keep_dirlink?(path : String) : Bool
+      return false unless @options.keep_dirlinks
+      return false unless File.symlink?(path)
+
+      target = File.info?(path)
+      return false unless target && target.directory?
+
+      inside_sink?(path)
+    end
+
+    # Whether `path` resolves to the sink or below it. The sink is resolved
+    # too, since a relative one is perfectly normal.
+    private def inside_sink?(path : String) : Bool
+      resolved = File.realpath(path)
+      root = File.realpath(@sink)
+      resolved == root || resolved.starts_with?("#{root}/")
+    rescue File::Error
+      false
     end
 
     private def prepare_links(list : FileList) : Nil
