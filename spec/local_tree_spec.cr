@@ -158,6 +158,19 @@ class LocalTreeTest < Minitest::Test
     refute_includes names(nodes), "sub/back/a.txt"
   end
 
+  # -x lists a mount point but does not enter it. A device other than the
+  # source's stands in for a mount boundary a test cannot create.
+  def test_one_file_system_lists_a_mount_point_without_entering_it
+    Dir.mkdir_p(File.join(@root, "mnt"))
+    File.write(File.join(@root, "mnt", "old.txt"), "old\n")
+
+    nodes = LocalTree.scan(["#{@root}/"], recursive: true, one_file_system: true,
+      walk_device: FileIdentity.of(@root).first + 1)
+
+    assert_includes names(nodes), "mnt"
+    refute_includes names(nodes), "mnt/old.txt"
+  end
+
   def test_a_walked_source_keeps_its_root_top_level
     nodes = LocalTree.scan(["#{@root}/"], recursive: true, rules: nil)
 

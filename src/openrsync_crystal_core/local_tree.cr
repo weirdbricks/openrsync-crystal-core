@@ -46,8 +46,14 @@ module OpenRsyncCrystalCore
     # With a rule list, entries the sender's rules hide are left out and never
     # walked into, and each directory's own rule file is loaded as it is
     # entered and dropped when it is left.
+    #
+    # `-x` keeps the walk on the filesystem it started from: a directory
+    # mounted below a source is listed but not entered. `walk_device` is that
+    # filesystem, read from the source when it is nil; taking it as an
+    # argument lets a test stand in for a mount it cannot create.
     def scan(sources : Array(String), recursive : Bool, rules : Rules? = nil,
-             follow : Follow = Follow.new) : Array(Node)
+             follow : Follow = Follow.new, one_file_system : Bool = false,
+             walk_device : Int64? = nil) : Array(Node)
       nodes = [] of Node
       contents = Set(String).new
 
@@ -58,10 +64,15 @@ module OpenRsyncCrystalCore
         name = "." if root
         next if hidden?(rules, name, stat)
 
+        device = walk_device
+        if device.nil? && one_file_system
+          device = FileIdentity.of(source, follow: follow.enabled?).first
+        end
+
         nodes << node(name, source, stat)
         contents << name if root
         walk(nodes, source, name == "." ? "" : name, recursive, rules, follow,
-          Ancestors.new) if stat.directory?
+          Ancestors.new, device) if stat.directory?
       end
 
       mark_top_dirs(nodes, recursive, contents)
@@ -74,7 +85,8 @@ module OpenRsyncCrystalCore
     # entries of their own, and a name that asked for a directory's contents
     # brings them along.
     def from_list(root : String, names : Array(FilesFrom::Name), recursive : Bool,
-                  rules : Rules? = nil, follow : Follow = Follow.new) : Array(Node)
+                  rules : Rules? = nil, follow : Follow = Follow.new,
+                  one_file_system : Bool = false, walk_device : Int64? = nil) : Array(Node)
       nodes = [] of Node
       seen = Set(String).new
       walked = Set(String).new
@@ -93,8 +105,13 @@ module OpenRsyncCrystalCore
         next unless stat.directory?
         next unless walked.add?(wire)
 
+        device = walk_device
+        if device.nil? && one_file_system
+          device = FileIdentity.of(root, follow: follow.enabled?).first
+        end
+
         walk(nodes, path, wire == "." ? "" : wire, recursive, rules, follow,
-          Ancestors.new)
+          Ancestors.new, device)
       end
 
       mark_top_dirs(nodes, recursive, contents)
@@ -128,7 +145,7 @@ module OpenRsyncCrystalCore
     # stops a link pointing back at its own ancestor.
     private def walk(nodes : Array(Node), path : String, prefix : String,
                      recursive : Bool, rules : Rules?, follow : Follow,
-                     ancestors : Ancestors) : Nil
+                     ancestors : Ancestors, device : Int64?) : Nil
       identity = FileIdentity.of(path, follow: follow.enabled?)
       return if ancestors.includes?(identity)
 
@@ -136,7 +153,7 @@ module OpenRsyncCrystalCore
       rules.try(&.dir_push(path, strip))
       ancestors << identity
       begin
-        collect(nodes, path, prefix, recursive, rules, follow, ancestors)
+        collect(nodes, path, prefix, recursive, rules, follow, ancestors, device)
       ensure
         ancestors.delete(identity)
         rules.try(&.dir_pop(path, strip))
@@ -146,7 +163,7 @@ module OpenRsyncCrystalCore
     # Adds the children of `path` beneath `prefix`, depth first.
     private def collect(nodes : Array(Node), path : String, prefix : String,
                         recursive : Bool, rules : Rules?, follow : Follow,
-                        ancestors : Ancestors) : Nil
+                        ancestors : Ancestors, device : Int64?) : Nil
       Dir.children(path).each do |child|
         child_path = File.join(path, child)
         name = prefix.empty? ? child : "#{prefix}/#{child}"
@@ -155,8 +172,10 @@ module OpenRsyncCrystalCore
 
         nodes << node(name, child_path, stat)
         next unless recursive && stat.directory?
+        # -x: the entry is listed, but another filesystem is not walked.
+        next if device && FileIdentity.of(child_path, follow: follow.enabled?).first != device
 
-        walk(nodes, child_path, name, recursive, rules, follow, ancestors)
+        walk(nodes, child_path, name, recursive, rules, follow, ancestors, device)
       end
     end
 

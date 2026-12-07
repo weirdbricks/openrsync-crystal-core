@@ -42,14 +42,18 @@ module OpenRsyncCrystalCore
     private def local_nodes : Array(LocalTree::Node)
       names = @names
       follow = @options.link_following
-      return LocalTree.scan(@sources, @options.recursive, @rules, follow) unless names
+      unless names
+        return LocalTree.scan(@sources, @options.recursive, @rules, follow,
+          @options.one_file_system > 0)
+      end
 
       unless @sources.size == 1
         raise ArgumentError.new(
           "--files-from takes one source directory, got #{@sources.size}")
       end
 
-      LocalTree.from_list(@sources.first, names, @options.recursive, @rules, follow)
+      LocalTree.from_list(@sources.first, names, @options.recursive, @rules, follow,
+        @options.one_file_system > 0)
     end
 
     # Hands the peer our rules so it can delete what they exclude, ported from
