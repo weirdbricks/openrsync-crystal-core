@@ -115,8 +115,8 @@ module OpenRsyncCrystalCore
 
     # Port of the C's pointer walk. The C reads NUL past the end of a pattern
     # or a path and jumps back into its loops with `goto`; here the offsets
-    # live on the walker and the jump is #failed, which the caller re-enters
-    # #inner with.
+    # live on the walker and the jump is #retry_from_mismatch, which the
+    # caller re-enters #inner with.
     private class Walker
       # The three ways openrsync's inner loops finish.
       private enum Outcome
@@ -184,7 +184,7 @@ module OpenRsyncCrystalCore
           # re-enters the string loop at the C's `failed_match` label.
           loop do
             break unless trailing_mismatch?
-            return false unless failed && @si < @segend
+            return false unless retry_from_mismatch && @si < @segend
             return false if inner == Outcome::Fail
           end
         end
@@ -284,13 +284,14 @@ module OpenRsyncCrystalCore
             return Outcome::Done
           end
 
-          return Outcome::Fail unless failed && @si < @segend
+          return Outcome::Fail unless retry_from_mismatch && @si < @segend
         end
       end
 
       # The `failed_match` label: retry from the last '**' in the next
-      # segment. Returns whether the string loop has anything left to try.
-      private def failed : Bool
+      # segment. Rewinds the walk and returns whether the string loop has
+      # anything left to try.
+      private def retry_from_mismatch : Bool
         return false if @mismatch < 0
 
         @pi = @mismatch

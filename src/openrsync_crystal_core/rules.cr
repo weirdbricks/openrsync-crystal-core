@@ -468,9 +468,9 @@ module OpenRsyncCrystalCore
       !(rule.modifiers.merge_exclude? || rule.modifiers.merge_include?)
     end
 
-    # Whether the rule at `index` was retired by a later clear rule. Internal
-    # to the list walk, but the walk crosses into merged lists.
-    def cleared?(index : Int32) : Bool
+    # Whether the rule at `index` was retired by a later clear rule. Protected
+    # because the walk calls it through another instance's merged lists.
+    protected def cleared?(index : Int32) : Bool
       @clear_index >= 0 && index < @clear_index
     end
 
@@ -484,8 +484,8 @@ module OpenRsyncCrystalCore
     # let `/a` match `/ab`), and the same test is repeated once symlinks are
     # resolved, because a name that stays inside as a spelling can leave as a
     # link. See #confined_rule_file.
-    def dir_push_rule(rule : FilterRule, index : Int32, path : String,
-                      strip_dir : Int32, delimiter : Char) : Nil
+    protected def dir_push_rule(rule : FilterRule, index : Int32, path : String,
+                                strip_dir : Int32, delimiter : Char) : Nil
       file = confined_rule_file(path, rule.pattern)
       # A directory without the rule file is normal; anything else stat
       # reports is the caller's problem, as `rule_dir_push` has it in the C.
@@ -564,7 +564,7 @@ module OpenRsyncCrystalCore
 
     # Drops the newest list a directive pulled in for `path`. Directories are
     # popped in the order they were walked, so it is always the chain head.
-    def dir_pop_rule(index : Int32, path : String) : Nil
+    protected def dir_pop_rule(index : Int32, path : String) : Nil
       chains = @chains[index]?
       return unless chains
 
@@ -578,10 +578,10 @@ module OpenRsyncCrystalCore
     # directives; `post_order` visits a directive only after its own lists,
     # which is the order a directory pop needs.
     #
-    # Internal to this class: the block returns an Iteration, and the walk
-    # crosses into merged lists of the same class.
-    def walk(filter : RuleType?, post_order : Bool,
-             &block : Rules, FilterRule, Int32 -> Iteration) : Iteration
+    # Protected, not private: the walk crosses into merged lists of the same
+    # class, and a private method cannot be called through another instance.
+    protected def walk(filter : RuleType?, post_order : Bool,
+                       &block : Rules, FilterRule, Int32 -> Iteration) : Iteration
       state = WalkState.new
 
       @rules.each_with_index do |rule, index|

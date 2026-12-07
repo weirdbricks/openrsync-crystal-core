@@ -149,6 +149,15 @@ used for everything else.
   the receiving parser ignores an empty line, so both openrsync and this port
   drop it in transit. That is faithful, not a bug to fix.
 
+- **A pattern that opens like a command is re-read as one on the wire.** The
+  receiving parser re-probes a pattern that begins with `- ` or `+ `, or
+  equals `!`, exactly as `parse_rule_impl` in the C does whenever a default
+  type is set (and `recv_rules` always sets one), so an exclude of `- foo`
+  arrives as an exclude of `foo` and an exclude of `!` arrives as a clear
+  rule. That is faithful, not a bug to fix: escaping the pattern on this end
+  would speak a grammar the peer's parser does not. The round trip is pinned
+  in the specs.
+
 - **`--files-from` has no openrsync counterpart.** `fargs.c` and `flist.c`
   know nothing about it, so the behaviour follows stock rsync's documentation
   and `sanitize_path()`: names stay relative to the source directory, leading
@@ -194,9 +203,10 @@ used for everything else.
   scheduled for deletion once nothing inside it survived, so a protected entry
   keeps its parents alive; a removal that finds a directory non-empty is not an
   error. The delete scan folds names into one canonical form on both sides
-  (the wire accepts `./`, doubled and trailing slashes that a name met on disk
-  never has), stops at a mount boundary even for a directory the sender named,
-  and treats a symlink as a leaf so a kept dirlink is not walked as a subtree.
+  (the wire accepts `./` and doubled slashes, and a trailing slash on a
+  directory, that a name met on disk never has), stops at a mount boundary
+  even for a directory the sender named, and treats a symlink as a leaf so a
+  kept dirlink is not walked as a subtree.
 
 - **Wire names never backtrack.** `LocalTree.normalise` folds `..` away the way
   `FilesFrom.parse` and `sanitize_path` do, rather than keeping it as

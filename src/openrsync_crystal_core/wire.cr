@@ -65,7 +65,17 @@ module OpenRsyncCrystalCore
     # openrsync sleeps in the sender's data loop once the average rate passes
     # the cap; stock rsync's `sleep_for_bwlimit()` sits in the buffered write
     # path, which is where this is too, so either role stays under it.
-    property bwlimit : Int64
+    getter bwlimit : Int64
+
+    # Sets the cap for the rest of the transfer. The pacing period starts
+    # over here, so bytes written before the cap was in effect are not
+    # charged against it: a limit introduced mid-stream must not owe for a
+    # burst it never governed.
+    def bwlimit=(limit : Int64) : Int64
+      @write_started = nil
+      @paced_from = @total_write
+      @bwlimit = limit
+    end
 
     # Frames the reader fiber has taken off the wire and not handed out yet.
     # Sixteen is far more than a quiet protocol needs, and keeps a peer that
@@ -105,6 +115,7 @@ module OpenRsyncCrystalCore
     @pending : Bytes
     @pending_pos : Int32
     @write_started : Time::Instant?
+    @paced_from : Int64
     @reader : Channel(Mplex::Frame?)?
     @reader_error : Exception?
     @write_pending : Bool
@@ -119,6 +130,7 @@ module OpenRsyncCrystalCore
       @pending = Bytes.empty
       @pending_pos = 0
       @bwlimit = 0_i64
+      @paced_from = 0_i64
       @write_started = nil
       @reader = nil
       @reader_error = nil
@@ -233,8 +245,8 @@ module OpenRsyncCrystalCore
       @io.close unless @io.closed?
     end
 
-    # Waits long enough that the bytes written so far have not averaged more
-    # than #bwlimit per second since the first write.
+    # Waits long enough that the bytes written since the cap took effect have
+    # not averaged more than #bwlimit per second.
     private def throttle : Nil
       limit = @bwlimit
       return unless limit > 0
@@ -242,7 +254,7 @@ module OpenRsyncCrystalCore
       now = Time.instant
       started = @write_started ||= now
       elapsed = (now - started).total_seconds
-      owed = @total_write / limit - elapsed
+      owed = (@total_write - @paced_from) / limit - elapsed
       sleep(owed.seconds) if owed > 0
     end
 

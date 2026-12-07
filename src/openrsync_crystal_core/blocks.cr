@@ -39,6 +39,40 @@ module OpenRsyncCrystalCore
     end
   end
 
+  # The cut both block builders make: blocks of `length` bytes with a short
+  # last one. `BlockBuilder.build()` runs it over an image it already holds and
+  # `BlkSet.build_file()` over a file it reads one block at a time, so the
+  # count, the offsets and the short final block only have to be right once;
+  # each builder supplies the bytes.
+  module BlockCutter
+    extend self
+
+    # Number of blocks `size` bytes are cut into at `length` bytes each. An
+    # Int64 because a huge file's count does not fit the Int32 a set stores:
+    # every caller bounds it before narrowing.
+    def block_count(size : Int64, length : Int32) : Int64
+      size // length + (size % length > 0 ? 1 : 0)
+    end
+
+    # Length of the last block when it is shorter than `length`, else zero.
+    def remainder(size : Int64, length : Int32) : Int32
+      (size % length).to_i32
+    end
+
+    # Yields the offset in the data, the index and the length of every block
+    # `size` bytes are cut into at `length` bytes each, in order.
+    def each_block(size : Int64, length : Int32, & : Int64, Int32, Int32 ->) : Nil
+      count = block_count(size, length).to_i32
+      short = remainder(size, length)
+      offset = 0_i64
+      count.times do |index|
+        room = index == count - 1 && !short.zero? ? short : length
+        yield offset, index, room
+        offset += room
+      end
+    end
+  end
+
   # The receiver's block list for a single file: how the copy it already has
   # is cut up, and the checksums of every piece. Ported from
   # `struct blkset`, which is what `blk_recv()` fills in and what the
@@ -135,7 +169,12 @@ module OpenRsyncCrystalCore
     # The C version also takes the file index, but only to keep the signature
     # symmetrical with its call site; it never looks at it, so neither do we.
     def ack_bytes : Bytes
-      int_bytes(@blksz) + int_bytes(@len) + int_bytes(@csum) + int_bytes(@rem)
+      bytes = Bytes.new(ACK_SIZE)
+      IO::ByteFormat::LittleEndian.encode(@blksz, bytes[0, 4])
+      IO::ByteFormat::LittleEndian.encode(@len, bytes[4, 4])
+      IO::ByteFormat::LittleEndian.encode(@csum, bytes[8, 4])
+      IO::ByteFormat::LittleEndian.encode(@rem, bytes[12, 4])
+      bytes
     end
 
     # Reads the same 16 bytes back off the wire. Ported from `blk_send_ack()`
@@ -228,9 +267,7 @@ module OpenRsyncCrystalCore
                         csum : Int32 = MAX_CSUM) : BlkSet
       Chunks::Reader.open(path) do |reader|
         length = BlockBuilder.block_length(reader.size, block_size)
-        total = reader.size // length
-        remainder = (reader.size % length).to_i32
-        total += 1 if remainder > 0
+        total = BlockCutter.block_count(reader.size, length)
         # The count is bounded before it becomes the Int32 the set stores, so
         # a huge file overflows nothing.
         check_bounds(total, length, "#{path}: ")
@@ -238,9 +275,7 @@ module OpenRsyncCrystalCore
 
         blocks = Array(Blk).new(count)
         buffer = Bytes.new(length)
-        offset = 0_i64
-        count.times do |index|
-          size = index == count - 1 && remainder > 0 ? remainder : length
+        BlockCutter.each_block(reader.size, length) do |offset, index, size|
           read = reader.read(offset, buffer[0, size])
           if read < size
             raise Error.new("#{path}: file ended while its blocks were being built")
@@ -254,10 +289,10 @@ module OpenRsyncCrystalCore
             Checksum.fast(piece),
             Checksum.block(piece, seed)[0, csum],
           )
-          offset += size
         end
 
-        new(count, length, csum, remainder, blocks, reader.size)
+        new(count, length, csum, BlockCutter.remainder(reader.size, length),
+          blocks, reader.size)
       end
     end
 
@@ -268,11 +303,6 @@ module OpenRsyncCrystalCore
       raise ProtocolError.new("negative block ack value #{value}") if value < 0
 
       value
-    end
-
-    private def int_bytes(value : Int32) : Bytes
-      unsigned = value.unsafe_as(UInt32)
-      Bytes.new(4) { |i| ((unsigned >> (8 * i)) & 0xff).to_u8 }
     end
   end
 

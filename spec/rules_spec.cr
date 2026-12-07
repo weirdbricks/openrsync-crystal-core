@@ -164,6 +164,25 @@ class RulesTest < Minitest::Test
     assert_empty round_trip(sent, Side::Receiver, 27).rules
   end
 
+  # The receiving parser re-probes a pattern that begins with `- ` or `+ `,
+  # or equals `!`, because `parse_rule_impl` in the C does the same whenever
+  # a default type is set, and `recv_rules` always sets one. So an exclude of
+  # `- foo` arrives as an exclude of `foo`, an exclude of `+ b` arrives as an
+  # include of `b`, and an exclude of `!` arrives as a clear rule. That is
+  # faithful, not a bug to fix: escaping the pattern here would make this end
+  # speak a grammar the peer's parser does not.
+  def test_a_pattern_that_opens_like_a_command_is_reread_as_one
+    sent = Rules.new
+    ["- - foo", "- + b", "- !"].each { |line| sent.add(line) }
+    assert_equal ["- foo", "+ b", "!"], sent.rules.map(&.pattern)
+
+    received = round_trip(sent, Side::Receiver, 29)
+
+    assert_equal ["foo", "b", ""], received.rules.map(&.pattern)
+    assert_equal [RuleType::Exclude, RuleType::Include, RuleType::Clear],
+      received.rules.map(&.type)
+  end
+
   def test_a_sender_only_forwards_the_rules_the_peer_acts_on
     sent = Rules.new
     ["- excluded", "+ included", "-s hidden", "-r protected", "+r risky",

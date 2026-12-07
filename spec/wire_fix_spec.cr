@@ -157,6 +157,22 @@ class WireFixTest < Minitest::Test
     assert marked?(frame.payload)
   end
 
+  # A cap that arrives mid-stream charges only the bytes written under it. The
+  # pacer used to average everything already sent, so a limit introduced after
+  # a burst owed for that burst and stalled the writer.
+  def test_a_limit_set_mid_stream_does_not_charge_earlier_bytes
+    io = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    wire.write_bytes(Bytes.new(20_000))
+    wire.bwlimit = 10_000_i64
+
+    started = Time.instant
+    wire.write_bytes(Bytes.new(100))
+    elapsed = (Time.instant - started).total_seconds
+
+    assert elapsed < 0.5, "a 10kB/s cap set after 20kB waited #{elapsed}s for 100 bytes"
+  end
+
   # A small non-data payload is stashed whole: the truncation only touches
   # frames too large for the stash.
   def test_small_non_data_payloads_are_kept_whole

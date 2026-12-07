@@ -136,6 +136,57 @@ class SparseWriterTest < Minitest::Test
     assert allocated(path) < BLOCK * 8, "the huge trailing hole was written out"
   end
 
+  # The receiver hands the writer the descriptor its exclusive create
+  # returned, not a `File` reopened by name, so the writer has to work from a
+  # bare `IO::FileDescriptor` opened for writing. Content, length and
+  # sparseness come out the same as through a `File`.
+  def test_a_writer_over_a_bare_descriptor_writes_the_created_file
+    hole = BLOCK * 4
+    path = File.join(@root, "fd.bin")
+    fd = LibC.open(path, LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL, 0o600)
+    refute fd.negative?, "the exclusive create failed"
+
+    io = IO::FileDescriptor.new(fd)
+    writer = OpenRsyncCrystalCore::SparseWriter.new(io, BLOCK)
+    writer.write("head".to_slice)
+    writer.write(Bytes.new(hole))
+    writer.finish(4 + hole)
+    io.close
+
+    assert_equal 4 + hole, File.size(path)
+    assert_equal Bytes.new(hole), File.read(path).to_slice[4..]
+    assert allocated(path) < hole, "the trailing zeros were written out"
+  end
+
+  # A stream that ran on past the size the sender described is refused on the
+  # exact path, where every byte of the file went through the writer.
+  def test_an_over_run_is_refused_without_a_hole
+    path = File.join(@root, "over.bin")
+    File.open(path, "w") do |file|
+      writer = OpenRsyncCrystalCore::SparseWriter.new(file, 0)
+      writer.write("abc".to_slice)
+
+      error = assert_raises(OpenRsyncCrystalCore::Error) { writer.finish(2) }
+      assert_match(/bytes arrived where the sender described/, error.message)
+    end
+  end
+
+  # The same refusal on the trailing-hole path, where the length comes from
+  # `size`: the hole branch stays lenient on the short side, never on the
+  # long one.
+  def test_an_over_run_is_refused_before_a_trailing_hole
+    hole = BLOCK * 4
+    path = File.join(@root, "over-hole.bin")
+    File.open(path, "w") do |file|
+      writer = OpenRsyncCrystalCore::SparseWriter.new(file, BLOCK)
+      writer.write("head".to_slice)
+      writer.write(Bytes.new(hole))
+
+      error = assert_raises(OpenRsyncCrystalCore::Error) { writer.finish(4 + hole - 1) }
+      assert_match(/bytes arrived where the sender described/, error.message)
+    end
+  end
+
   # Blocks the file actually occupies, in bytes.
   private def allocated(path : String) : Int64
     stat = LibC::Stat.new

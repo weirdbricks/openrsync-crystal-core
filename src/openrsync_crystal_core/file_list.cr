@@ -297,6 +297,7 @@ module OpenRsyncCrystalCore
       entry.size = wire.read_long
       entry.mtime = flag?(flag, TIME_SAME) ? previous.try(&.mtime) || 0_u32 : wire.read_uint
       entry.mode = flag?(flag, MODE_SAME) ? previous.try(&.mode) || 0_u32 : wire.read_uint
+      check_name_shape!(entry)
       entry.top_level = entry.directory? && flag?(flag, TOP_LEVEL)
       read_ownership(wire, flag, previous, options, entry)
       read_linkage(wire, flag, previous, options, entry)
@@ -393,8 +394,26 @@ module OpenRsyncCrystalCore
       if name == ".." || name.starts_with?("../") || name.includes?("/../") || name.ends_with?("/..")
         raise ProtocolError.new("backtracking pathname #{name}")
       end
+      # A doubled slash names no component a sink can create: every path
+      # built from it would reach the filesystem and fail there as a bare
+      # `File::Error` instead of being refused here.
+      if name.includes?("//")
+        raise ProtocolError.new("doubled slash in pathname #{name}")
+      end
 
       name
+    end
+
+    # A trailing slash is the marker of a directory's contents, so it is
+    # tolerated on a directory and refused on anything else, where it names a
+    # path no sink can open. The mode travels after the name, and may be
+    # inherited from the entry before, so this cannot live in
+    # `.validate_path!` with the rest of the name checks.
+    private def self.check_name_shape!(entry : FileEntry) : Nil
+      return unless entry.name.ends_with?('/')
+      return if entry.directory?
+
+      raise ProtocolError.new("pathname #{entry.name} ends with a slash but is not a directory")
     end
 
     private def self.read_link(wire : Wire) : String

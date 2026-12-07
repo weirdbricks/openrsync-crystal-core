@@ -25,6 +25,11 @@ module OpenRsyncCrystalCore
   module Delete
     extend self
 
+    # The deepest directory level the scan descends to, shared with the
+    # sending walk (`LocalTree::MAX_DEPTH`), for the same reason: a tree
+    # deeper than it raises instead of exhausting the fiber stack.
+    MAX_DEPTH = LocalTree::MAX_DEPTH
+
     # One path set for deletion: its transfer-relative name, where it lives
     # in the sink, and whether it is a directory.
     struct Candidate
@@ -43,9 +48,12 @@ module OpenRsyncCrystalCore
     #
     # `walk_device` is the filesystem the walk stays on under `-x`, and is
     # read from the sink when it is nil; taking it as an argument lets a test
-    # stand in for a mount boundary it cannot create.
+    # stand in for a mount boundary it cannot create. `max_depth` is the
+    # scan's depth ceiling, `MAX_DEPTH` by default; a sink deeper than it
+    # raises instead of exhausting the fiber stack.
     def scan(root : String, list : FileList, rules : Rules,
-             options : Options, walk_device : Int64? = nil) : Array(Candidate)
+             options : Options, walk_device : Int64? = nil,
+             max_depth : Int32 = MAX_DEPTH) : Array(Candidate)
       candidates = [] of Candidate
       return candidates unless options.recursive
 
@@ -80,7 +88,8 @@ module OpenRsyncCrystalCore
         next unless path
 
         scan_directory(candidates, path, top == "." ? "" : top,
-          wanted, rules, options, perishing: false, device: device)
+          wanted, rules, options, perishing: false, device: device,
+          depth: 0, max_depth: max_depth)
       end
 
       candidates
@@ -116,11 +125,15 @@ module OpenRsyncCrystalCore
 
     # Walks one directory of the sink, appending what should go, and reports
     # whether anything in it survived: a directory still holding something is
-    # never scheduled.
+    # never scheduled. A descent past `max_depth` levels raises instead of
+    # exhausting the fiber stack.
     private def scan_directory(candidates : Array(Candidate), path : String,
                                prefix : String, wanted : Set(String), rules : Rules,
                                options : Options, perishing : Bool,
-                               device : Int64?) : Bool
+                               device : Int64?, depth : Int32,
+                               max_depth : Int32) : Bool
+      check_depth!(path, depth, max_depth)
+
       survivors = false
 
       children = readable_children(path)
@@ -150,7 +163,7 @@ module OpenRsyncCrystalCore
           # parent is already a survivor, so the mount stays put.
           if directory && same_device?(device, child_path)
             scan_directory(candidates, child_path, name, wanted, rules, options,
-              perishing, device)
+              perishing, device, depth + 1, max_depth)
           end
           next
         end
@@ -176,7 +189,8 @@ module OpenRsyncCrystalCore
         end
 
         if scan_directory(candidates, child_path, name, wanted, rules, options,
-             perishing: true, device: device)
+             perishing: true, device: device, depth: depth + 1,
+             max_depth: max_depth)
           survivors = true
         else
           candidates << Candidate.new(name, child_path, true)
@@ -184,6 +198,15 @@ module OpenRsyncCrystalCore
       end
 
       survivors
+    end
+
+    # Refuses a descent past the ceiling, so a pathological sink fails with
+    # the house error instead of exhausting the fiber stack.
+    private def check_depth!(path : String, depth : Int32, max_depth : Int32) : Nil
+      return if depth < max_depth
+
+      raise Error.new("#{path}: directory nesting is deeper than the " \
+                      "#{max_depth} levels a scan descends")
     end
 
     # The children of `path`, or nil when the directory cannot be read.
@@ -267,6 +290,11 @@ module OpenRsyncCrystalCore
     # on disk only line up once both are folded this way. `..` cannot reach
     # here, because the receiving side refuses a backtracking name before it
     # enters the list.
+    #
+    # One of three near-twins: like `LocalTree.normalise` it folds to "." when
+    # everything folds away, but unlike it this leaves a `..` alone; unlike
+    # `FilesFrom.resolve` it keeps a surplus `..` and returns "." where that
+    # returns "".
     private def normalise(name : String) : String
       parts = name.split('/').reject { |part| part.empty? || part == "." }
       parts.empty? ? "." : parts.join('/')

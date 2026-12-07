@@ -153,6 +153,20 @@ class DeleteTest < Minitest::Test
     assert File.exists?(File.join(@sink, "mnt", "old.txt"))
   end
 
+  # A sink deeper than the scan's ceiling raises instead of exhausting the
+  # fiber stack; the small cap stands in for the real bound, which no tree
+  # that fits PATH_MAX can reach.
+  def test_a_sink_deeper_than_the_ceiling_raises
+    Dir.mkdir_p(File.join(@sink, "d1", "d2", "d3"))
+    File.write(File.join(@sink, "d1", "d2", "d3", "stale.txt"), "stale\n")
+
+    error = assert_raises(Error) do
+      Delete.scan(@sink, list("keep.txt"), Rules.new, scan_options, max_depth: 1)
+    end
+
+    assert_includes error.message, "deeper than"
+  end
+
   # A candidate that is already gone is not an error: something else may have
   # removed it between the scan and the delete.
   def test_a_candidate_that_vanished_is_not_an_error
@@ -163,10 +177,11 @@ class DeleteTest < Minitest::Test
     refute File.exists?(missing)
   end
 
-  # `validate_path!` lets `./`, a doubled slash and a trailing one through, so
-  # a sender can name a file that way. The scan has to fold the list side into
-  # the same form as the names it meets on disk, or it deletes a file the
-  # sender did name (often the one just transferred).
+  # `validate_path!` lets `./` and a doubled slash through on an entry it is
+  # handed, and a trailing slash on a directory, so a sender can name a file
+  # that way. The scan has to fold the list side into the same form as the
+  # names it meets on disk, or it deletes a file the sender did name (often
+  # the one just transferred).
   def test_a_wire_name_with_path_noise_still_matches_the_sink
     ["./a//b", "a/b/", "a/./b"].each do |wire|
       reset_sink
@@ -182,7 +197,9 @@ class DeleteTest < Minitest::Test
 
   # A top directory named with a trailing slash must not leak the empty part
   # into the names below it: a doubled slash there would fail every match and
-  # the `-i` line would report a path the sink does not have.
+  # the `-i` line would report a path the sink does not have. The wire refuses
+  # a doubled slash and a trailing slash on anything but a directory, but the
+  # scan folds whatever an entry in hand carries.
   def test_a_top_directory_name_is_normalised_for_the_walk
     Dir.mkdir_p(File.join(@sink, "a"))
     File.write(File.join(@sink, "a", "b"), "b\n")

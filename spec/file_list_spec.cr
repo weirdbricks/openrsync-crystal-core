@@ -131,6 +131,32 @@ class FileListTest < Minitest::Test
     assert_raises(OpenRsyncCrystalCore::ProtocolError) { decode(entry_stream(""), options_numeric) }
   end
 
+  # A trailing slash is the marker of a directory's contents, so a directory
+  # may carry one, but on anything else it names a path no sink can open: the
+  # failure would arrive later as a raw `File::Error` from `File.open`
+  # instead of a refusal here.
+  def test_a_trailing_slash_is_refused_on_a_non_directory
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      decode(entry_stream("a/"), options_numeric)
+    end
+    assert error.message.to_s.includes?("slash"), error.message.to_s
+
+    list = decode(entry_stream("a/", 0o040755_u32), options_numeric)
+    assert_equal "a/", list.entries[0].name
+    assert list.entries[0].directory?
+  end
+
+  # A doubled slash names no component a sink can create, whatever the entry's
+  # type, so it is refused while the name is being read.
+  def test_a_doubled_slash_is_refused
+    ["a//b", "a//", "a///b"].each do |name|
+      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+        decode(entry_stream(name), options_numeric)
+      end
+      assert error.message.to_s.includes?("doubled slash"), "#{name}: #{error.message}"
+    end
+  end
+
   def test_relative_mode_strips_the_leading_slash
     options = options_numeric(relative: true)
     list = decode(entry_stream("/etc/passwd"), options)
@@ -399,7 +425,7 @@ class FileListTest < Minitest::Test
     File.read("#{FIXTURES}/#{name}.hex").strip.hexbytes
   end
 
-  private def entry_stream(name : String) : Bytes
+  private def entry_stream(name : String, mode : UInt32 = 0o100644_u32) : Bytes
     io = IO::Memory.new
     wire = OpenRsyncCrystalCore::Wire.new(io)
     wire.write_byte(0x40_u8)
@@ -407,7 +433,7 @@ class FileListTest < Minitest::Test
     wire.write_bytes(name.to_slice)
     wire.write_long(1_i64)
     wire.write_uint(0_u32)
-    wire.write_uint(0o100644_u32)
+    wire.write_uint(mode)
     wire.write_uint(0_u32)
     wire.write_uint(0_u32)
     wire.write_byte(0_u8)

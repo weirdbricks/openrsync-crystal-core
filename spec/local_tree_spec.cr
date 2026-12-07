@@ -324,6 +324,29 @@ class LocalTreeTest < Minitest::Test
     assert_equal (-100_000_i64 & 0xffff_ffff_i64), node.entry.mtime.to_i64
   end
 
+  # A tree deeper than the walk's ceiling raises instead of exhausting the
+  # fiber stack; the small cap stands in for the real bound, which no tree
+  # that fits PATH_MAX can reach.
+  def test_a_scan_into_a_deeper_tree_raises
+    Dir.mkdir_p(File.join(@root, "d1", "d2", "d3"))
+
+    error = assert_raises(Error) do
+      LocalTree.scan(["#{@root}/"], recursive: true, max_depth: 2)
+    end
+
+    assert_includes error.message, "deeper than"
+  end
+
+  def test_a_listed_walk_into_a_deeper_tree_raises
+    Dir.mkdir_p(File.join(@root, "d1", "d2", "d3"))
+
+    error = assert_raises(Error) do
+      LocalTree.from_list(@root, FilesFrom.parse_all("d1/"), true, max_depth: 1)
+    end
+
+    assert_includes error.message, "deeper than"
+  end
+
   private def from_list(*paths : String, recursive : Bool = false, rules : Rules? = nil)
     names = paths.flat_map { |path| FilesFrom.parse_all(path) }
     LocalTree.from_list(@root, names, recursive, rules)

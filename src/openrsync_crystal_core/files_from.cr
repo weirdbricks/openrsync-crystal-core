@@ -74,6 +74,11 @@ module OpenRsyncCrystalCore
     # rise above the source directory; that is what rsync's `sanitize_path()`
     # does with a depth of zero, which is how it cleans a `--files-from`
     # entry ("../foo" becomes "foo").
+    #
+    # One of three near-twins: like `LocalTree.normalise` it drops a surplus
+    # `..`, but returns "" where that returns "."; like `Delete.normalise`
+    # the empty result is the whole directory, but this one folds a `..`
+    # away where that leaves one alone.
     private def resolve(line : String) : String
       parts = [] of String
       line.split('/').each do |part|

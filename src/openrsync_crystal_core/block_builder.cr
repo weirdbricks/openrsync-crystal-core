@@ -32,28 +32,25 @@ module OpenRsyncCrystalCore
     # strong-checksum bytes travel per block: two in the first phase.
     def build(data : Bytes, seed : Int32, block_size : Int32 = 0,
               csum : Int32 = BlkSet::MAX_CSUM) : BlkSet
-      length = block_length(data.size.to_i64, block_size)
-      count = data.size // length
-      remainder = data.size % length
-      count += 1 if remainder > 0
+      size = data.size.to_i64
+      length = block_length(size, block_size)
+      count = BlockCutter.block_count(size, length)
       BlkSet.check_bounds(count, length)
 
-      blocks = [] of Blk
-      offset = 0
-      count.times do |index|
-        size = index == count - 1 && remainder > 0 ? remainder : length
-        chunk = data[offset, size]
+      blocks = Array(Blk).new(count.to_i32)
+      BlockCutter.each_block(size, length) do |offset, index, room|
+        chunk = data[offset.to_i32, room]
         blocks << Blk.new(
-          offset.to_i64,
+          offset,
           index,
-          size,
+          room,
           Checksum.fast(chunk),
           Checksum.block(chunk, seed)[0, csum],
         )
-        offset += size
       end
 
-      BlkSet.new(count, length, csum, remainder, blocks, data.size.to_i64)
+      BlkSet.new(count.to_i32, length, csum, BlockCutter.remainder(size, length),
+        blocks, size)
     end
   end
 end

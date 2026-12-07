@@ -1,0 +1,142 @@
+# Copyright (c) Kristaps Dzonsons <kristaps@bsd.lv>
+# Copyright (c) 2019 Florian Obser <florian@openbsd.org>
+# Copyright (c) 2024, Klara, Inc.
+#
+# Permission to use, copy, modify, and distribute this software for any
+# purpose with or without fee is hereby granted, provided that the above
+# copyright notice and this permission notice appear in all copies.
+#
+# THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+# WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+# MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+# ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+# WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+# ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+# OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+module OpenRsyncCrystalCore
+  # The intake half of `Receiver`: what an answer's tokens are read through
+  # and where their bytes go. Split out of receiver.cr to keep that file
+  # walkable; this reopens the same class, so everything here is as private
+  # to `Receiver` as it was before the split.
+  class Receiver
+    # The copy an answer's block tokens copy from: the destination file as it
+    # stood when the answer arrived, read one block at a time.
+    #
+    # The C reads the basis through an mmap and this port used to read the
+    # whole file into one `Bytes`, which refuses anything at or above 2 GiB.
+    # A token names exactly one block, so one block is all that has to be
+    # held, and the buffer below is reused for every token of the file. Its
+    # size comes from the prologue, which BlkSet checks against
+    # MAX_BLOCK_LEN before anything is allocated from it.
+    private class Basis
+      # Length of the copy, as it was when the answer arrived.
+      getter size : Int64
+
+      @reader : Chunks::Reader?
+      @buffer : Bytes
+
+      def initialize(path : String, blocks : BlkSet)
+        # A set whose blocks claim no length can be parsed off the wire (the
+        # C's ack reader accepts it), but no block of it can be served: the
+        # remainder would read past a buffer sized to zero. Refuse it here,
+        # before anything reads the basis, rather than where the ack is
+        # parsed, which the goldens keep lenient.
+        if blocks.blksz > 0 && blocks.len.zero?
+          raise ProtocolError.new("#{path}: #{blocks.blksz} offered blocks of zero length")
+        end
+
+        # A symlink is not a copy to build on: the transfer replaces it, and
+        # following it would let a link in the sink steer this read outside.
+        reader =
+          if File.symlink?(path) || !File.file?(path)
+            nil
+          else
+            Chunks::Reader.new(path)
+          end
+
+        @reader = reader
+        @size = reader ? reader.size : 0_i64
+        @buffer = Bytes.new(Math.max(blocks.len, 1))
+      end
+
+      # Block `index` of the set, read out of the basis. A block that reaches
+      # past the end of the file - or a file that shrank under the transfer -
+      # is a protocol error, exactly as it was when the basis was one image.
+      def block(blocks : BlkSet, index : Int32, name : String) : Bytes
+        length = index == blocks.blksz - 1 && blocks.rem > 0 ? blocks.rem : blocks.len
+        offset = index.to_i64 * blocks.len
+
+        reader = @reader
+        if reader.nil? || offset + length > @size
+          raise ProtocolError.new("#{name}: block #{index} lies outside the local copy")
+        end
+
+        read = reader.read(offset, @buffer[0, length])
+        if read < length
+          raise ProtocolError.new("#{name}: block #{index} lies outside the local copy")
+        end
+
+        @buffer[0, length]
+      end
+
+      def close : Nil
+        @reader.try(&.close)
+      end
+    end
+
+    # The sink a dry run's bytes go to: they are counted and thrown away.
+    private class Discard
+      def write(chunk : Bytes) : Nil
+      end
+
+      def finish(size : Int64) : Nil
+      end
+    end
+
+    # Reads the token stream into `writer`, capitalising on the blocks the
+    # receiver already has. A token above zero is a literal run, below zero it
+    # points at one of the blocks just echoed.
+    #
+    # A literal run is bounded by what a sender may write, so a token of its
+    # own choosing cannot make this side allocate a buffer before a byte of
+    # payload arrives, and cannot do it again for every token that follows.
+    # The block reference is the mirror case: `Int32::MIN` has no negation, and
+    # computing the index from it would raise an overflow where the token
+    # deserves the protocol error. A block token is copied out of the basis one
+    # block at a time, so the memory it costs is the block the prologue named.
+    private def write_tokens(writer : SparseWriter | Discard, blocks : BlkSet, basis : Basis,
+                             digest : MD4, name : String) : Nil
+      loop do
+        token = @session.wire.read_int
+        break if token.zero?
+
+        chunk =
+          if token > 0
+            if token > MAX_LITERAL
+              raise ProtocolError.new("#{name}: literal run of #{token} bytes, longer than the #{MAX_LITERAL} a sender writes")
+            end
+
+            @stats.unmatched += token
+            @session.wire.read_bytes(token)
+          else
+            if token == Int32::MIN
+              raise ProtocolError.new("#{name}: token #{token} names no block")
+            end
+
+            index = -token - 1
+            unless index >= 0 && index < blocks.blksz
+              raise ProtocolError.new("#{name}: token refers to a block that was never offered")
+            end
+
+            block = basis.block(blocks, index, name)
+            @stats.matched += block.size
+            block
+          end
+
+        digest.update(chunk)
+        Chunks.each_piece(chunk) { |piece| writer.write(piece) }
+      end
+    end
+  end
+end

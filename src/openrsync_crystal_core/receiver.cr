@@ -50,6 +50,11 @@ module OpenRsyncCrystalCore
     # past every one of them.
     getter errors : Int64
 
+    # The sink as `realpath` resolves it, filled on first use. The prefix test
+    # that keeps a write inside the sink runs per entry and per component, so
+    # resolving the root every time paid a syscall for each one.
+    @sink_root : String?
+
     def initialize(@session : Session, @options : Options, @sink : String,
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil)
       @stats = TransferStats.new
@@ -353,30 +358,19 @@ module OpenRsyncCrystalCore
     # through a link in the sink would compare against a file outside it - and
     # the block checksums the request then offers would carry that file's
     # contents out to the peer. Requiring the file's directory to resolve to
-    # the sink or below it is the same test #inside_sink? makes.
+    # the sink or below it is what #below_sink? decides.
     #
     # A copy that fails the test is simply not usable: the entry is reported
     # as one this run transfers, which is what happens to it, since the write
     # side refuses to reach through the link. Nothing is raised here, because
     # a link already in the sink is the destination's own state rather than a
-    # name the peer sent, and -i still has to print the line.
+    # name the peer sent, and -i still has to print the line. A name that does
+    # not resolve - a missing directory, or a sink that is gone - is not
+    # readable either, and the entry simply counts as one to transfer.
     private def digest_readable?(entry : FileEntry) : Bool
       return true unless @options.checksum && entry.regular?
 
-      readable?(entry)
-    end
-
-    # Whether the file reached through `entry`'s name resolves to the sink or
-    # below it: a realpath comparison, the same shape #inside_sink? uses, so a
-    # link in the sink cannot make this pass read through it. A name that does
-    # not resolve - a missing directory, or a sink that is gone - is not
-    # readable either, and the entry simply counts as one to transfer.
-    private def readable?(entry : FileEntry) : Bool
-      directory = File.realpath(File.dirname(path_for(entry)))
-      root = File.realpath(@sink)
-      directory == root || directory.starts_with?("#{root}/")
-    rescue File::Error
-      false
+      below_sink?(File.dirname(path_for(entry)))
     end
 
     # What changed about one entry, from the sink's current state against what
@@ -437,17 +431,28 @@ module OpenRsyncCrystalCore
       target = File.info?(path)
       return false unless target && target.directory?
 
-      inside_sink?(path)
+      below_sink?(path)
     end
 
-    # Whether `path` resolves to the sink or below it. The sink is resolved
-    # too, since a relative one is perfectly normal.
-    private def inside_sink?(path : String) : Bool
+    # Whether `path` resolves to the sink or below it: the one realpath-prefix
+    # test both the `-i` digest pass and the `-K` dirlink check need. The
+    # sink's own root is resolved once and reused (see `@sink_root`), since a
+    # relative sink is perfectly normal but resolving it per component is not.
+    private def below_sink?(path : String) : Bool
+      root = sink_root
       resolved = File.realpath(path)
-      root = File.realpath(@sink)
       resolved == root || resolved.starts_with?("#{root}/")
     rescue File::Error
       false
+    end
+
+    private def sink_root : String
+      root = @sink_root
+      return root if root
+
+      root = File.realpath(@sink)
+      @sink_root = root
+      root
     end
 
     # Refuses a received name whose parent path is not made of real
@@ -843,86 +848,19 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # The copy an answer's block tokens copy from: the destination file as it
-    # stood when the answer arrived, read one block at a time.
-    #
-    # The C reads the basis through an mmap and this port used to read the
-    # whole file into one `Bytes`, which refuses anything at or above 2 GiB.
-    # A token names exactly one block, so one block is all that has to be
-    # held, and the buffer below is reused for every token of the file. Its
-    # size comes from the prologue, which BlkSet checks against
-    # MAX_BLOCK_LEN before anything is allocated from it.
-    private class Basis
-      # Length of the copy, as it was when the answer arrived.
-      getter size : Int64
-
-      @reader : Chunks::Reader?
-      @buffer : Bytes
-
-      def initialize(path : String, blocks : BlkSet)
-        # A set whose blocks claim no length can be parsed off the wire (the
-        # C's ack reader accepts it), but no block of it can be served: the
-        # remainder would read past a buffer sized to zero. Refuse it here,
-        # before anything reads the basis, rather than where the ack is
-        # parsed, which the goldens keep lenient.
-        if blocks.blksz > 0 && blocks.len.zero?
-          raise ProtocolError.new("#{path}: #{blocks.blksz} offered blocks of zero length")
-        end
-
-        # A symlink is not a copy to build on: the transfer replaces it, and
-        # following it would let a link in the sink steer this read outside.
-        reader =
-          if File.symlink?(path) || !File.file?(path)
-            nil
-          else
-            Chunks::Reader.new(path)
-          end
-
-        @reader = reader
-        @size = reader ? reader.size : 0_i64
-        @buffer = Bytes.new(Math.max(blocks.len, 1))
-      end
-
-      # Block `index` of the set, read out of the basis. A block that reaches
-      # past the end of the file - or a file that shrank under the transfer -
-      # is a protocol error, exactly as it was when the basis was one image.
-      def block(blocks : BlkSet, index : Int32, name : String) : Bytes
-        length = index == blocks.blksz - 1 && blocks.rem > 0 ? blocks.rem : blocks.len
-        offset = index.to_i64 * blocks.len
-
-        reader = @reader
-        if reader.nil? || offset + length > @size
-          raise ProtocolError.new("#{name}: block #{index} lies outside the local copy")
-        end
-
-        read = reader.read(offset, @buffer[0, length])
-        if read < length
-          raise ProtocolError.new("#{name}: block #{index} lies outside the local copy")
-        end
-
-        @buffer[0, length]
-      end
-
-      def close : Nil
-        @reader.try(&.close)
-      end
-    end
-
-    # The sink a dry run's bytes go to: they are counted and thrown away.
-    private class Discard
-      def write(chunk : Bytes) : Nil
-      end
-
-      def finish(size : Int64) : Nil
-      end
-    end
-
     # Creates the file the received bytes are built in, beside the target so
     # that the rename into place stays atomic. The name is random and the
     # create is exclusive, so a peer that pre-created a file or a link there
     # cannot make this write somewhere else; that is what openrsync's
     # `mkstempat()` guards against.
-    private def open_temp(path : String) : {String, File}
+    #
+    # The descriptor the create returned is the one the bytes are written
+    # through. Reopening the name instead would leave a window in which the
+    # name could be swapped for something else before the write, undoing the
+    # exclusivity the create just established. A regular file descriptor
+    # always blocks, so wrapping it in an `IO::FileDescriptor` is the whole
+    # adoption.
+    private def open_temp(path : String) : {String, IO::FileDescriptor}
       loop do
         name = "#{path}.openrsync.#{Random::Secure.hex(8)}"
         fd = LibC.open(name, LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL, 0o600)
@@ -933,64 +871,18 @@ module OpenRsyncCrystalCore
             file: name)
         end
 
-        LibC.close(fd)
-        return {name, File.open(name, "w", 0o600)}
+        return {name, IO::FileDescriptor.new(fd)}
       end
     end
 
     # The filesystem's preferred block size, which is the shortest run of
     # zeros worth leaving as a hole. openrsync takes it from `fstat()` and
     # then from `fpathconf()`; on Linux the second has nothing to say.
-    private def hole_size(file : File) : Int64
+    private def hole_size(file : IO::FileDescriptor) : Int64
       stat = LibC::Stat.new
       return 0_i64 unless LibC.fstat(file.fd, pointerof(stat)).zero?
 
       stat.st_blksize.to_i64
-    end
-
-    # Reads the token stream into `writer`, capitalising on the blocks the
-    # receiver already has. A token above zero is a literal run, below zero it
-    # points at one of the blocks just echoed.
-    #
-    # A literal run is bounded by what a sender may write, so a token of its
-    # own choosing cannot make this side allocate a buffer before a byte of
-    # payload arrives, and cannot do it again for every token that follows.
-    # The block reference is the mirror case: `Int32::MIN` has no negation, and
-    # computing the index from it would raise an overflow where the token
-    # deserves the protocol error. A block token is copied out of the basis one
-    # block at a time, so the memory it costs is the block the prologue named.
-    private def write_tokens(writer : SparseWriter | Discard, blocks : BlkSet, basis : Basis,
-                             digest : MD4, name : String) : Nil
-      loop do
-        token = @session.wire.read_int
-        break if token.zero?
-
-        chunk =
-          if token > 0
-            if token > MAX_LITERAL
-              raise ProtocolError.new("#{name}: literal run of #{token} bytes, longer than the #{MAX_LITERAL} a sender writes")
-            end
-
-            @stats.unmatched += token
-            @session.wire.read_bytes(token)
-          else
-            if token == Int32::MIN
-              raise ProtocolError.new("#{name}: token #{token} names no block")
-            end
-
-            index = -token - 1
-            unless index >= 0 && index < blocks.blksz
-              raise ProtocolError.new("#{name}: token refers to a block that was never offered")
-            end
-
-            block = basis.block(blocks, index, name)
-            @stats.matched += block.size
-            block
-          end
-
-        digest.update(chunk)
-        Chunks.each_piece(chunk) { |piece| writer.write(piece) }
-      end
     end
 
     private def matches_digest?(actual : Bytes) : Bool

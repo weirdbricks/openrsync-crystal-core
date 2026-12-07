@@ -39,6 +39,12 @@ module OpenRsyncCrystalCore
     # points back at one of them ends the walk instead of spiralling.
     private alias Ancestors = Set({Int64, Int64})
 
+    # The deepest directory level a walk descends to. A path of this many
+    # components does not fit in PATH_MAX anyway, so the ceiling only catches
+    # a pathological structure before it exhausts the fiber stack; taking it
+    # as an argument lets a test trip the guard without building such a tree.
+    MAX_DEPTH = 4096
+
     # Describes `sources` for the wire. A recursive source directory is itself
     # sent as ".", like openrsync's `flist_gen_dirs`, so the peer creates the
     # transfer root rather than a directory named after the local path.
@@ -62,15 +68,18 @@ module OpenRsyncCrystalCore
     # records the failure, carries on with the sources it can read and
     # reports the errors at the end (its exit 23). When `errors` is given,
     # every skip is collected there as "source: reason", one per source.
+    #
+    # `max_depth` is the walk's depth ceiling, `MAX_DEPTH` by default; a tree
+    # deeper than it raises instead of exhausting the fiber stack.
     def scan(sources : Array(String), recursive : Bool, rules : Rules? = nil,
              follow : Follow = Follow.new, one_file_system : Bool = false,
              walk_device : Int64? = nil, relative : Bool = false,
-             no_implied_dirs : Bool = false,
+             no_implied_dirs : Bool = false, max_depth : Int32 = MAX_DEPTH,
              errors : Array(String)? = nil) : Array(Node)
       nodes = [] of Node
       contents = Set(String).new
       settings = Settings.new(recursive, rules, follow, one_file_system,
-        walk_device, relative, no_implied_dirs)
+        walk_device, relative, no_implied_dirs, max_depth)
 
       sources.each do |source|
         add_source(nodes, contents, source, settings)
@@ -90,7 +99,8 @@ module OpenRsyncCrystalCore
       one_file_system : Bool,
       walk_device : Int64?,
       relative : Bool,
-      no_implied_dirs : Bool
+      no_implied_dirs : Bool,
+      max_depth : Int32
 
     # One source argument: the entry it becomes, the directories `--relative`
     # implies for it, and the walk into it when it is a directory.
@@ -115,7 +125,7 @@ module OpenRsyncCrystalCore
 
       walk(nodes, source, name == "." ? "" : name, settings.recursive,
         settings.rules, follow, Ancestors.new,
-        walk_device_for(source, settings))
+        walk_device_for(source, settings), 0, settings.max_depth)
     end
 
     # The name an entry travels under: its own last component, or the whole
@@ -196,6 +206,11 @@ module OpenRsyncCrystalCore
     # transfer root, and a conforming receiver rejects one that backtracks.
     # This follows `FilesFrom.parse()` and `sanitize_path()`, where a surplus
     # `..` with nothing left to fold is dropped, so `../x` travels as `x`.
+    #
+    # One of three near-twins: like `Delete.normalise` it folds to "." when
+    # everything folds away, but unlike it this drops a surplus `..`; like
+    # `FilesFrom.resolve` it folds a surplus `..`, but this returns "." where
+    # that returns "".
     def normalise(path : String) : String
       parts = [] of String
       path.split('/').each do |part|
@@ -214,10 +229,13 @@ module OpenRsyncCrystalCore
     # `send_file_list()` reads a `--files-from` list: every name keeps its
     # place under the transfer root, the directories it hangs off are added as
     # entries of their own, and a name that asked for a directory's contents
-    # brings them along.
+    # brings them along. `max_depth` is the walk's depth ceiling, `MAX_DEPTH`
+    # by default; a tree deeper than it raises instead of exhausting the
+    # fiber stack.
     def from_list(root : String, names : Array(FilesFrom::Name), recursive : Bool,
                   rules : Rules? = nil, follow : Follow = Follow.new,
                   one_file_system : Bool = false, walk_device : Int64? = nil,
+                  max_depth : Int32 = MAX_DEPTH,
                   errors : Array(String)? = nil) : Array(Node)
       nodes = [] of Node
       seen = Set(String).new
@@ -226,7 +244,8 @@ module OpenRsyncCrystalCore
 
       names.each do |name|
         add_listed_name(nodes, seen, walked, contents, root, name,
-          recursive, rules, follow, one_file_system, walk_device, errors)
+          recursive, rules, follow, one_file_system, walk_device, max_depth,
+          errors)
       rescue error : File::Error
         errors.try(&.<<("#{name.path}: #{error.message}"))
       end
@@ -243,7 +262,7 @@ module OpenRsyncCrystalCore
                                 root : String, name : FilesFrom::Name,
                                 recursive : Bool, rules : Rules?,
                                 follow : Follow, one_file_system : Bool,
-                                walk_device : Int64?,
+                                walk_device : Int64?, max_depth : Int32,
                                 errors : Array(String)?) : Nil
       wire = name.path.empty? ? "." : name.path
       path = name.path.empty? ? root : File.join(root, name.path)
@@ -262,7 +281,7 @@ module OpenRsyncCrystalCore
       device = listed_device(root, follow, one_file_system, walk_device, errors)
 
       walk(nodes, path, wire == "." ? "" : wire, recursive, rules, follow,
-        Ancestors.new, device)
+        Ancestors.new, device, 0, max_depth)
     end
 
     # The filesystem the listed names stay on under -x, or nil when -x is
@@ -306,10 +325,17 @@ module OpenRsyncCrystalCore
 
     # Walks a directory, loading its own rule file while inside it. A
     # directory already on the way here is not entered again, which is what
-    # stops a link pointing back at its own ancestor.
+    # stops a link pointing back at its own ancestor, and a descent past
+    # `max_depth` levels raises instead of exhausting the fiber stack.
     private def walk(nodes : Array(Node), path : String, prefix : String,
                      recursive : Bool, rules : Rules?, follow : Follow,
-                     ancestors : Ancestors, device : Int64?) : Nil
+                     ancestors : Ancestors, device : Int64?, depth : Int32,
+                     max_depth : Int32) : Nil
+      if depth >= max_depth
+        raise Error.new("#{path}: directory nesting is deeper than the " \
+                        "#{max_depth} levels a walk descends")
+      end
+
       identity = begin
         FileIdentity.of(path, follow: follow.enabled?)
       rescue File::Error
@@ -327,7 +353,8 @@ module OpenRsyncCrystalCore
       rules.try(&.dir_push(path, strip))
       ancestors << identity
       begin
-        collect(nodes, path, prefix, recursive, rules, follow, ancestors, device)
+        collect(nodes, path, prefix, recursive, rules, follow, ancestors, device,
+          depth, max_depth)
       ensure
         ancestors.delete(identity)
         rules.try(&.dir_pop(path, strip))
@@ -341,7 +368,8 @@ module OpenRsyncCrystalCore
     # on". The skipped names simply do not appear in the list.
     private def collect(nodes : Array(Node), path : String, prefix : String,
                         recursive : Bool, rules : Rules?, follow : Follow,
-                        ancestors : Ancestors, device : Int64?) : Nil
+                        ancestors : Ancestors, device : Int64?, depth : Int32,
+                        max_depth : Int32) : Nil
       children = begin
         Dir.children(path)
       rescue File::Error
@@ -372,7 +400,8 @@ module OpenRsyncCrystalCore
           next if child_device != device
         end
 
-        walk(nodes, child_path, name, recursive, rules, follow, ancestors, device)
+        walk(nodes, child_path, name, recursive, rules, follow, ancestors,
+          device, depth + 1, max_depth)
       end
     end
 

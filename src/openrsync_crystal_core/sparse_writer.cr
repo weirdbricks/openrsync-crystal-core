@@ -14,9 +14,9 @@
 # OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 module OpenRsyncCrystalCore
-  # Writes the bytes of a received file into an open file, leaving a hole in
-  # place of a run of zeros, ported from the `--sparse` branch of openrsync's
-  # `buf_copy()` (`downloader.c`) and of rsync's `write_sparse()`.
+  # Writes the bytes of a received file into an open file descriptor, leaving
+  # a hole in place of a run of zeros, ported from the `--sparse` branch of
+  # openrsync's `buf_copy()` (`downloader.c`) and of rsync's `write_sparse()`.
   #
   # The run has to be at least a filesystem block long to be worth a hole, so
   # a short run is written out as zeros. The file still has to end at the size
@@ -34,14 +34,19 @@ module OpenRsyncCrystalCore
     # run and every writer in the process.
     ZERO_PIECE_BYTES = Bytes.new(ZERO_PIECE)
 
-    # The file being written.
-    @file : File
+    # The file being written. Any `IO::FileDescriptor` opened for writing
+    # works, a `File` included: the receiver holds the descriptor its
+    # exclusive create returned, and a `File` is one of these. Resizing goes
+    # through `ftruncate` directly, because `IO::FileDescriptor` has no
+    # `truncate` of its own and both a `File` and a bare descriptor truncate
+    # through the same call.
+    @file : IO::FileDescriptor
 
     @hole_size : Int64
     @zeros : Int64
     @written : Int64
 
-    def initialize(@file : File, @hole_size : Int64 = 0_i64)
+    def initialize(@file : IO::FileDescriptor, @hole_size : Int64 = 0_i64)
       @zeros = 0_i64
       @written = 0_i64
     end
@@ -73,14 +78,20 @@ module OpenRsyncCrystalCore
     # The length is checked on both paths now, not only by the truncate below.
     # Where every byte of the file went to the writer the stream has to add up
     # to the size it claims, which is what a stream that stopped early or ran
-    # on never did; where the tail is the hole the caller described, the length
-    # comes from `size` and only a stream longer than the file is refused.
+    # on never did; where the tail is the hole the caller described, the
+    # length comes from `size` and only a stream longer than the file is
+    # refused. The hole branch stays lenient on the short side on purpose: a
+    # trailing hole means the length is whatever `size` says, and a stream
+    # that stopped early is caught anyway by the digest over the bytes that
+    # arrived, which the truncated zeros contribute nothing to.
     def finish(size : Int64) : Nil
       if @zeros >= @hole_size && @hole_size > 0
         @written += @zeros
         @zeros = 0_i64
         @file.seek(size)
-        @file.truncate(size)
+        if LibC.ftruncate(@file.fd, size) != 0
+          raise Error.new("cannot set the length to #{size} bytes (errno #{Errno.value})")
+        end
         check_length(size, exact: false)
         return
       end
