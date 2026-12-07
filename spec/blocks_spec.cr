@@ -500,4 +500,42 @@ class BlocksTest < Minitest::Test
     # A prologue-only set is legitimate: that is all the ack carries.
     assert_equal 2, BlkSet.new(2, 8, 16, 0).blksz
   end
+
+  # The geometry the receiver offers is what the sender matches against, so
+  # the block length and the count have to be the reference's.
+  def test_block_length_follows_the_size_unless_one_was_given
+    builder = OpenRsyncCrystalCore::BlockBuilder
+
+    assert_equal 1024, builder.block_length(1_000_000_i64, 1024)
+    assert_equal 700, builder.block_length(1000_i64)
+    assert_equal 700, builder.block_length(489_999_i64)
+    # The square root rounded up to a multiple of eight.
+    assert_equal 704, builder.block_length(490_000_i64)
+    assert_equal 1000, builder.block_length(1_000_000_i64)
+  end
+
+  def test_a_built_set_covers_the_file_in_whole_blocks
+    data = Bytes.new(10, &.to_u8)
+    set = OpenRsyncCrystalCore::BlockBuilder.build(data, seed: 0, block_size: 4, csum: 2)
+
+    assert_equal 3, set.blksz
+    assert_equal 4, set.len
+    assert_equal 2, set.rem
+    assert_equal 2, set.csum
+    assert_equal [0_i64, 4_i64, 8_i64], set.blks.map(&.offs)
+    assert_equal [4, 4, 2], set.blks.map(&.len)
+    assert_equal [0, 1, 2], set.blks.map(&.idx)
+    set.blks.each { |blk| assert_equal 2, blk.chksum_long.size }
+    set.blks.each { |blk| assert_equal OpenRsyncCrystalCore::Checksum.fast(data[blk.offs.to_i, blk.len]), blk.chksum_short }
+  end
+
+  def test_a_built_set_matches_the_whole_file_when_it_fits_one_block
+    data = "hullo".to_slice
+    set = OpenRsyncCrystalCore::BlockBuilder.build(data, seed: 0, block_size: 100)
+
+    assert_equal 1, set.blksz
+    assert_equal 5, set.rem
+    assert_equal 5, set.blks.first.len
+    assert_equal 16, set.csum
+  end
 end

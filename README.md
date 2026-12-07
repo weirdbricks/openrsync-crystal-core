@@ -110,7 +110,9 @@ Crystal >= 1.20.0. Syscalls the stdlib lacks (the `*at` family, xattrs, ACLs)
 are declared through `lib LibC`, as the stdlib does itself.
 
 The test suite spawns stock `rsync` (3.x, protocol 27 or newer) as the
-reference peer, so it must be on `PATH`.
+reference peer, so it must be on `PATH`. The paths a cooperative peer never
+takes, a corrupt answer, a redo, a stray block token, are covered by specs that
+drive a fake peer over a pair of pipes in a fiber.
 
 ## Commands
 

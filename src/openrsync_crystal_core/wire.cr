@@ -104,15 +104,6 @@ module OpenRsyncCrystalCore
       channel.send(nil) rescue nil
     end
 
-    # Stops the reader fiber, if one is running. The peer's side of the stream
-    # is the caller's to close.
-    def stop_reader : Nil
-      fiber = @reader_fiber
-      @reader = nil
-      @reader_fiber = nil
-      fiber.try(&.cancel)
-    end
-
     # Writes `data` with `tag`. Only data may be written before multiplexing
     # starts, since untagged output has nowhere to carry a tag.
     def write_bytes(data : Bytes, tag : IOTag = IOTag::Data) : Nil

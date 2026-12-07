@@ -159,4 +159,25 @@ class WireTest < Minitest::Test
     assert_equal "done", String.new(wire.read_bytes(4))
     assert_equal 50, wire.peer_messages.size
   end
+
+  # A peer that hangs up while the reader fiber is running reaches the caller
+  # as an end of file, not as a hang.
+  def test_the_reader_fiber_reports_the_end_of_the_stream
+    reader, writer = IO.pipe
+    wire = OpenRsyncCrystalCore::Wire.new(reader, multiplexed: true)
+    wire.start_reader
+    writer.close
+
+    assert_raises(IO::EOFError) { wire.read_bytes(4) }
+  end
+
+  def test_a_negative_long_is_refused
+    io = IO::Memory.new
+    OpenRsyncCrystalCore::Wire.new(io).write_int(-5)
+    io.rewind
+
+    assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::Wire.new(io).read_long
+    end
+  end
 end

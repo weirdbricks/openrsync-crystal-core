@@ -42,6 +42,13 @@ class ChunksTest < Minitest::Test
     assert_equal "abcdefgh", io.to_s
   end
 
+  def test_writing_nothing_writes_nothing
+    io = IO::Memory.new
+    OpenRsyncCrystalCore::Chunks.write(io, Bytes.empty, 4)
+
+    assert_empty io.to_s
+  end
+
   def test_a_piece_fits_the_limit_and_keeps_the_whole
     pieces = [] of Int32
     OpenRsyncCrystalCore::Chunks.each_piece(Bytes.new(10), 4) { |piece| pieces << piece.size }

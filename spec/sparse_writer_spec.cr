@@ -64,6 +64,21 @@ class SparseWriterTest < Minitest::Test
     assert_equal "a#{String.new(Bytes.new(10))}b", File.read(path)
   end
 
+  # A short run at the very end is not a hole either: it has to be written
+  # before the file is closed.
+  def test_a_short_run_at_the_end_is_written
+    path = File.join(@root, "tail-short.bin")
+    File.open(path, "w") do |file|
+      writer = OpenRsyncCrystalCore::SparseWriter.new(file, BLOCK)
+      writer.write("a".to_slice)
+      writer.write(Bytes.new(10))
+      writer.finish(11)
+    end
+
+    assert_equal 11, File.size(path)
+    assert_equal "a#{String.new(Bytes.new(10))}", File.read(path)
+  end
+
   def test_no_hole_size_writes_every_byte
     path = File.join(@root, "plain.bin")
     File.open(path, "w") do |file|

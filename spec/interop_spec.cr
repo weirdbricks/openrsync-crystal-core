@@ -761,6 +761,21 @@ class InteropTest < Minitest::Test
       end
 
       assert_empty second.to_s.lines
+
+      # A link whose target changed is a local change, not a transfer.
+      File.delete(File.join(source, "hello.link"))
+      File.symlink("empty.txt", File.join(source, "hello.link"))
+      third = IO::Memory.new
+
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
+        sources: ["#{source}/"])) do |session|
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest)
+        receiver.itemize_io = third
+        receiver.run
+      end
+
+      assert third.to_s.lines.any? { |line| line.starts_with?("cL") && line.ends_with?("hello.link") }
+      assert_equal "empty.txt", File.readlink(File.join(dest, "hello.link"))
     end
   end
 
@@ -823,6 +838,40 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # --ignore-times throws the quick check away: a file whose size and
+  # timestamp already match is still sent.
+  def test_pull_with_ignore_times_replaces_a_matching_copy
+    with_trees do |source, dest|
+      pull_tree(options, source, dest)
+      target = File.join(dest, "hello.txt")
+      before = File.info(target)
+
+      pull_tree(options(ignore_times: true), source, dest)
+
+      refute before.same_file?(File.info(target)), "the file was skipped"
+      assert_equal "hello\n", File.read(target)
+    end
+  end
+
+  # -O leaves a directory's timestamp alone while everything else still
+  # follows the sender.
+  def test_pull_with_omit_dir_times_skips_the_directory_time
+    with_trees do |source, dest|
+      old = Time.unix(1_600_000_000)
+      File.utime(old, old, File.join(source, "sub"))
+
+      pull_tree(options(omit_dir_times: true), source, dest)
+      sub = File.join(dest, "sub")
+
+      refute_equal old.to_unix, File.info(sub).modification_time.to_unix
+      assert_equal perms(File.join(source, "sub")), perms(sub)
+
+      # Without the flag the same directory does take the sender's time.
+      pull_tree(options, source, dest)
+      assert_equal old.to_unix, File.info(sub).modification_time.to_unix
+    end
+  end
+
   def test_a_cleared_rule_list_does_not_filter_anything
     with_trees do |source, dest|
       rules = OpenRsyncCrystalCore::Rules.new
@@ -843,6 +892,8 @@ class InteropTest < Minitest::Test
                       relative : Bool = false,
                       noimpdirs : Bool = false,
                       sparse : Bool = false,
+                      ignore_times : Bool = false,
+                      omit_dir_times : Bool = false,
                       checksum : Bool = false,
                       size_only : Bool = false,
                       hard_links : Bool = false,
@@ -867,6 +918,8 @@ class InteropTest < Minitest::Test
       relative: relative,
       noimpdirs: noimpdirs,
       sparse: sparse,
+      ignore_times: ignore_times,
+      omit_dir_times: omit_dir_times,
       files_from: files_from,
       checksum: checksum,
       size_only: size_only,
@@ -941,6 +994,11 @@ class InteropTest < Minitest::Test
       File.write(path, content)
     end
     File.symlink("hello.txt", File.join(root, "hello.link"))
+
+    # An old stamp on the directories, so a transfer that fails to restore
+    # them is visible even when both runs land in the same second.
+    old = Time.unix(1_600_000_000)
+    %w[. sub sub/deep].each { |dir| File.utime(old, old, File.join(root, dir)) }
   end
 
   private def assert_same_tree(expected : String, actual : String) : Nil

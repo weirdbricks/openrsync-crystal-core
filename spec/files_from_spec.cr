@@ -68,6 +68,18 @@ class FilesFromTest < Minitest::Test
     assert_equal ["a", "b"], names.map(&.path)
   end
 
+  def test_a_name_list_is_read_from_a_file
+    path = File.join(Dir.tempdir, "openrsync-names-#{Random::Secure.hex(6)}")
+    File.write(path, "a.txt\nsub/\n")
+    begin
+      names = FilesFrom.read_file(path)
+      assert_equal ["a.txt", "sub"], names.map(&.path)
+      assert names.last.contents?
+    ensure
+      File.delete(path)
+    end
+  end
+
   def test_a_missing_name_list_is_an_error
     assert_raises(File::NotFoundError) do
       FilesFrom.read_file("/nonexistent/files-from")

@@ -1,5 +1,6 @@
 require "./spec_helper"
 require "file_utils"
+require "socket"
 
 class LocalTreeTest < Minitest::Test
   include OpenRsyncCrystalCore
@@ -211,6 +212,24 @@ class LocalTreeTest < Minitest::Test
     assert_equal "a/../b", LocalTree.normalise("a/./../b")
     assert_equal ".", LocalTree.normalise("./")
     assert_equal "tmp/x", LocalTree.normalise("/tmp/x")
+  end
+
+  # A fifo and a socket are described as the things they are, so the peer
+  # knows what to make on its side.
+  def test_special_files_carry_their_own_type_bits
+    assert_equal 0, LibC.mkfifo(File.join(@root, "pipe"), 0o644)
+    server = UNIXServer.new(File.join(@root, "sock"))
+
+    begin
+      nodes = LocalTree.scan(["#{@root}/"], recursive: true, rules: nil)
+      by_name = {} of String => FileEntry
+      nodes.each { |node| by_name[node.entry.name] = node.entry }
+
+      assert_equal FileEntry::FORMAT_FIFO, by_name["pipe"].mode & FileEntry::FORMAT_MASK
+      assert_equal FileEntry::FORMAT_SOCKET, by_name["sock"].mode & FileEntry::FORMAT_MASK
+    ensure
+      server.close
+    end
   end
 
   private def from_list(*paths : String, recursive : Bool = false, rules : Rules? = nil)

@@ -53,4 +53,18 @@ class FileIdentityTest < Minitest::Test
     error = assert_raises(File::Error) { FileIdentity.of(File.join(@root, "gone")) }
     assert_includes error.message.to_s, "ENOENT"
   end
+
+  # A walk that follows links describes the target, so it asks for the
+  # target's identity.
+  def test_following_a_link_reports_the_target
+    target = File.join(@root, "target.txt")
+    File.write(target, "target\n")
+    link = File.join(@root, "link.txt")
+    File.symlink("target.txt", link)
+
+    assert_equal OpenRsyncCrystalCore::FileIdentity.of(target),
+      OpenRsyncCrystalCore::FileIdentity.of(link, follow: true)
+    refute_equal OpenRsyncCrystalCore::FileIdentity.of(target),
+      OpenRsyncCrystalCore::FileIdentity.of(link)
+  end
 end

@@ -94,6 +94,7 @@ module OpenRsyncCrystalCore
       expect_marker("the first phase")
       redo_files(list, failed)
       link_followers(links) if links
+      apply_directory_metadata(list)
       @session.wire.write_int(-1)
       expect_marker("the second phase")
       read_peer_stats

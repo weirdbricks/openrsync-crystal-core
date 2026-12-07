@@ -153,6 +153,35 @@ class DeleteTest < Minitest::Test
     assert File.exists?(File.join(@sink, "mnt", "old.txt"))
   end
 
+  # A candidate that is already gone is not an error: something else may have
+  # removed it between the scan and the delete.
+  def test_a_candidate_that_vanished_is_not_an_error
+    missing = File.join(@sink, "gone.txt")
+    candidate = Delete::Candidate.new("gone.txt", missing, false)
+
+    Delete.apply([candidate], Options.new(del: DeleteMode::Before))
+    refute File.exists?(missing)
+  end
+
+  # -i names what actually went, with the trailing slash a directory carries,
+  # and says nothing about a candidate that was already gone.
+  def test_the_report_names_what_was_removed
+    file = File.join(@sink, "stale.txt")
+    File.write(file, "stale\n")
+    empty = File.join(@sink, "empty")
+    Dir.mkdir_p(empty)
+
+    report = IO::Memory.new
+    candidates = [
+      Delete::Candidate.new("gone.txt", File.join(@sink, "gone.txt"), false),
+      Delete::Candidate.new("stale.txt", file, false),
+      Delete::Candidate.new("empty", empty, true),
+    ]
+    Delete.apply(candidates, Options.new(del: DeleteMode::Before), report)
+
+    assert_equal "*deleting stale.txt\n*deleting empty/\n", report.to_s
+  end
+
   private def list(*names : String) : FileList
     entries = [FileEntry.new(".", mode: FileEntry::FORMAT_DIR, top_level: true)]
     names.each { |name| entries << FileEntry.new(name) }
