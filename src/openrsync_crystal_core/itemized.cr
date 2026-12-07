@@ -19,8 +19,10 @@ module OpenRsyncCrystalCore
   #
   # Eleven slots, read as `YXcstpoguax`:
   #
-  # * `Y` what happened to the item: `>` received, `<` sent, `c` changed
-  #   locally, `h` a hard link, or `.` for nothing but attributes.
+  # * `Y` what happened to the item: `>` received, `c` changed locally, `h` a
+  #   hard link, or `.` for nothing but attributes. The `<` that marks an item
+  #   sent rather than received has no producer here: a pushing sender does not
+  #   itemize.
   # * `X` the file type: `f`, `d`, `L`, `D` or `S`.
   # * then one letter per attribute that moved: checksum, size, time, perms,
   #   owner, group, and the two slots for ACLs and extended attributes, which
@@ -29,6 +31,12 @@ module OpenRsyncCrystalCore
   # A brand new item fills every attribute slot with `+`, and an item whose
   # attributes are all unchanged leaves those slots blank, so the line stays
   # readable.
+  #
+  # Deliberate divergence: openrsync's downloader hardcodes
+  # `IT_TRANSFER | IT_MISSING_DATA` for every item it transfers ("this tool
+  # currently doesn't support itemisation"), so its `-i` prints `>f?????????`
+  # for all of them. This port fills the flags in from what it actually
+  # compared, which is what stock rsync does.
   struct Itemized
     # Slots after the first two, the ones that report a changed attribute.
     SLOTS = 9
@@ -63,12 +71,6 @@ module OpenRsyncCrystalCore
     # The owning group differs.
     getter? group : Bool
 
-    # The item is not here at all.
-    getter? missing_data : Bool
-
-    # Whether this side is receiving, which decides between `>` and `<`.
-    getter? receiving : Bool
-
     # Whether the transfer keeps modification times; when it does not, a time
     # that moved is reported as `T` rather than `t`.
     getter? preserving_times : Bool
@@ -78,7 +80,6 @@ module OpenRsyncCrystalCore
                    @checksum : Bool = false, @size : Bool = false,
                    @time : Bool = false, @perms : Bool = false,
                    @owner : Bool = false, @group : Bool = false,
-                   @missing_data : Bool = false, @receiving : Bool = true,
                    @preserving_times : Bool = true)
     end
 
@@ -88,9 +89,8 @@ module OpenRsyncCrystalCore
       chars[0] = action
       chars[1] = type(mode)
 
-      if @new_file || @missing_data
-        fill = @new_file ? '+' : '?'
-        (2...(2 + SLOTS)).each { |index| chars[index] = fill }
+      if @new_file
+        (2...(2 + SLOTS)).each { |index| chars[index] = '+' }
       else
         chars[2] = mark(@checksum, 'c')
         chars[3] = mark(@size, 's')
@@ -122,7 +122,7 @@ module OpenRsyncCrystalCore
       return 'c' if @local_change
       return '.' unless @transfer
 
-      @receiving ? '>' : '<'
+      '>'
     end
 
     private def type(mode : UInt32) : Char

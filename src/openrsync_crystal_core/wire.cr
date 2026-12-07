@@ -63,7 +63,6 @@ module OpenRsyncCrystalCore
     @pending_pos : Int32
     @write_started : Time::Instant?
     @reader : Channel(Mplex::Frame?)?
-    @reader_fiber : Fiber?
 
     def initialize(@io : IO, multiplexed = false)
       @multiplex_reads = multiplexed
@@ -76,7 +75,6 @@ module OpenRsyncCrystalCore
       @bwlimit = 0_i64
       @write_started = nil
       @reader = nil
-      @reader_fiber = nil
     end
 
     # Starts the fiber that drains the peer, ported from the `poll()` loop in
@@ -91,7 +89,7 @@ module OpenRsyncCrystalCore
       channel = Channel(Mplex::Frame?).new(READER_BUFFER)
       @reader = channel
       io = @io
-      @reader_fiber = spawn { read_frames(io, channel) }
+      spawn { read_frames(io, channel) }
     end
 
     # Feeds every framed message into the channel until the stream ends, so a

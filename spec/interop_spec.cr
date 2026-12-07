@@ -872,6 +872,31 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # A follower of a hard-link group has no data of its own, so its -i line
+  # names a hard link rather than a transfer.
+  def test_a_pull_itemizes_a_hard_link_follower
+    with_trees do |source, dest|
+      File.link(File.join(source, "hello.txt"), File.join(source, "hello.again.txt"))
+
+      pull = options(hard_links: true)
+      io = IO::Memory.new
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
+        sources: ["#{source}/"])) do |session|
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest)
+        receiver.itemize_io = io
+        receiver.run
+      end
+
+      # The sorted order makes "hello.again.txt" the leader of the group, so
+      # its data is the one that travels and "hello.txt" is the follower.
+      lines = io.to_s.lines
+      assert_includes lines, ">f+++++++++ hello.again.txt"
+      assert_includes lines, "hf+++++++++ hello.txt"
+      assert File.info(File.join(dest, "hello.txt"))
+        .same_file?(File.info(File.join(dest, "hello.again.txt")))
+    end
+  end
+
   def test_a_cleared_rule_list_does_not_filter_anything
     with_trees do |source, dest|
       rules = OpenRsyncCrystalCore::Rules.new

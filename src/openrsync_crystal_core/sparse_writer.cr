@@ -26,9 +26,7 @@ module OpenRsyncCrystalCore
     # The file being written.
     @file : File
 
-    # Smallest zero run turned into a hole, or zero to write every byte.
-    getter hole_size : Int64
-
+    @hole_size : Int64
     @zeros : Int64
 
     def initialize(@file : File, @hole_size : Int64 = 0_i64)

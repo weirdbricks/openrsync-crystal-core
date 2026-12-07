@@ -74,10 +74,13 @@ used for everything else.
   all, and its stealth form sends the numbers without saying so. Do not
   fabricate a name for an id the system did not return.
 
-- **`-i` is the receiving side's report.** Only the generator can compare the
-  sink as it was against what the sender described, so `Itemized` is filled by
-  `Receiver`. A pushing sender knows nothing but that a file was asked for,
-  and does not itemize.
+- **`-i` is the receiving side's report, and it computes its flags.** Only
+  the generator can compare the sink as it was against what the sender
+  described, so `Itemized` is filled by `Receiver`; a pushing sender knows
+  nothing but that a file was asked for. openrsync's downloader hardcodes
+  `IT_TRANSFER | IT_MISSING_DATA` for every item it transfers, so its `-i`
+  prints `>f?????????` for all of them, which is the one thing this port
+  deliberately does not copy.
 
 - **Stats and progress are pulled, not pushed.** `TransferStats` and
   `Progress` hold and print the numbers openrsync keeps in `struct sess`, but
@@ -203,13 +206,14 @@ the bytes a peer sends while this side is writing a file are already off the
 pipe. Keep new file I/O on `Chunks`; a whole-file `File.read` in a transfer
 path is a bug, not a shortcut.
 
-## Two smaller notes
+## Smaller notes
 
 - **The temporary file is created exclusively.** `Receiver` builds a received
   file at a random name beside its target, with `O_CREAT|O_EXCL` and mode
   `0600`, so a peer cannot pre-create a link there and redirect the write
   (openrsync's `mkstempat()`). `--temp-dir` is not honoured on the receiving
   side yet: the rename into place has to stay within one filesystem.
+
 - **A dry run changes nothing on disk.** `--dry-run` creates no directory,
   link or file, applies no attributes and deletes nothing. Its full form does
   not even ask the peer for a file (`-n` is on the peer's command line too);

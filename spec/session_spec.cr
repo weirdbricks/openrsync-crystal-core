@@ -1,19 +1,5 @@
 require "./spec_helper"
 
-# A duplex stream over two one-directional IOs, standing in for a socket.
-private class DuplexIO < IO
-  def initialize(@input : IO, @output : IO)
-  end
-
-  def read(slice : Bytes) : Int32
-    @input.read(slice)
-  end
-
-  def write(slice : Bytes) : Nil
-    @output.write(slice)
-  end
-end
-
 class SessionTest < Minitest::Test
   def test_client_handshake_against_stock_rsync
     process = Process.new("rsync",
@@ -24,7 +10,7 @@ class SessionTest < Minitest::Test
 
     begin
       session = OpenRsyncCrystalCore::Session.new(
-        OpenRsyncCrystalCore::Wire.new(DuplexIO.new(process.output, process.input)))
+        OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(process.output, process.input)))
       OpenRsyncCrystalCore::Handshake.client(session)
 
       assert_equal 27, session.local_version
@@ -49,7 +35,7 @@ class SessionTest < Minitest::Test
     peer.rewind
 
     session = OpenRsyncCrystalCore::Session.new(
-      OpenRsyncCrystalCore::Wire.new(DuplexIO.new(peer, IO::Memory.new)))
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, IO::Memory.new)))
     OpenRsyncCrystalCore::Handshake.client(session)
 
     assert_equal 31, session.remote_version
@@ -65,7 +51,7 @@ class SessionTest < Minitest::Test
     peer.rewind
 
     session = OpenRsyncCrystalCore::Session.new(
-      OpenRsyncCrystalCore::Wire.new(DuplexIO.new(peer, IO::Memory.new)))
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, IO::Memory.new)))
     assert_raises(OpenRsyncCrystalCore::ProtocolError) do
       OpenRsyncCrystalCore::Handshake.client(session)
     end
@@ -79,7 +65,7 @@ class SessionTest < Minitest::Test
     output = IO::Memory.new
 
     session = OpenRsyncCrystalCore::Session.new(
-      OpenRsyncCrystalCore::Wire.new(DuplexIO.new(peer, output)))
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, output)))
     OpenRsyncCrystalCore::Handshake.server(session, 0x1234)
 
     assert_equal 29, session.remote_version
@@ -96,7 +82,7 @@ class SessionTest < Minitest::Test
     peer.rewind
 
     session = OpenRsyncCrystalCore::Session.new(
-      OpenRsyncCrystalCore::Wire.new(DuplexIO.new(peer, IO::Memory.new)))
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, IO::Memory.new)))
     assert_raises(OpenRsyncCrystalCore::ProtocolError) do
       OpenRsyncCrystalCore::Handshake.server(session, 1)
     end

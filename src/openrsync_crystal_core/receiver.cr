@@ -62,15 +62,16 @@ module OpenRsyncCrystalCore
       # match the sender's before any request goes out.
       list.sort_by_name!
       list.assign_idents(@options.flist_options)
-      create_implied_dirs(list)
-      report_items(list)
-      prepare_directories(list)
-      prepare_links(list)
 
       # With -H the list says which names are one file: neither copy of the
       # bytes crosses the wire, and the rest of the group is linked to the
       # first name afterwards.
       links = @options.hard_links ? HardLinks.build(list) : nil
+
+      create_implied_dirs(list)
+      report_items(list, links)
+      prepare_directories(list)
+      prepare_links(list)
 
       # The scan runs up front whatever the timing: it needs the file list and
       # nothing else, so only the deletions themselves move. openrsync walks
@@ -244,7 +245,7 @@ module OpenRsyncCrystalCore
     # the sender described it, comparing the state before anything is written.
     # The sending side of a push has no such state to compare, so it has
     # nothing to itemize.
-    private def report_items(list : FileList) : Nil
+    private def report_items(list : FileList, links : HardLinks?) : Nil
       io = @itemize_io
       return unless io
 
@@ -253,8 +254,11 @@ module OpenRsyncCrystalCore
 
         path = path_for(entry)
         stat = File.info?(path, follow_symlinks: false)
-        moved = entry.regular? && verdict(entry, stat).transfer?
-        flags = item_flags(entry, stat, moved, path)
+        # A follower of a hard-link group has no data of its own to move: the
+        # name is linked to its leader at the end, which is what `h` says.
+        follower = links.try(&.follows?(entry.name)) || false
+        moved = entry.regular? && !follower && verdict(entry, stat).transfer?
+        flags = item_flags(entry, stat, moved, path, follower)
         next unless flags.changed?(entry.mode)
 
         io.puts "#{flags.render(entry.mode)} #{entry.name}#{entry.directory? ? "/" : ""}"
@@ -264,17 +268,18 @@ module OpenRsyncCrystalCore
     # What changed about one entry, from the sink's current state against what
     # the sender described, ported from `itemize()` in rsync's `generator.c`.
     private def item_flags(entry : FileEntry, stat : File::Info?, moved : Bool,
-                           path : String) : Itemized
+                           path : String, follower : Bool) : Itemized
       times = @options.preserve_times
       if stat.nil?
         # A new file came from the peer, so it is a transfer; a new directory
         # or link was made here, so it is a local change.
         return Itemized.new(new_file: true, transfer: moved, local_change: !moved,
-          preserving_times: times)
+          hard_link: follower, preserving_times: times)
       end
 
       Itemized.new(
-        local_change: entry.symlink? && link_moved?(path, entry),
+        hard_link: follower,
+        local_change: !follower && entry.symlink? && link_moved?(path, entry),
         transfer: moved,
         checksum: moved && @options.checksum,
         size: entry.regular? && stat.size != entry.size,

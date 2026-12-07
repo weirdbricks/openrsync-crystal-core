@@ -24,12 +24,6 @@ class ItemizedTest < Minitest::Test
     assert_equal "cL+++++++++", flags.render(LINK)
   end
 
-  def test_a_missing_item_is_question_marked
-    flags = OpenRsyncCrystalCore::Itemized.new(missing_data: true)
-
-    assert_equal ".f?????????", flags.render(FILE)
-  end
-
   # Nothing moved and nothing changed: the report slots go blank, and the line
   # is not worth printing.
   def test_an_unchanged_item_says_nothing
@@ -60,12 +54,6 @@ class ItemizedTest < Minitest::Test
     flags = OpenRsyncCrystalCore::Itemized.new(time: true)
 
     assert_equal ".L..T......", flags.render(LINK)
-  end
-
-  def test_sending_uses_the_other_arrow
-    flags = OpenRsyncCrystalCore::Itemized.new(transfer: true, receiving: false)
-
-    assert_equal "<f.........", flags.render(FILE)
   end
 
   def test_a_hard_link_is_its_own_action

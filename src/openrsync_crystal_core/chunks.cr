@@ -16,8 +16,10 @@ module OpenRsyncCrystalCore
     SIZE = 64 * 1024
 
     # Hands the file at `path` to the block one bounded piece at a time,
-    # yielding between pieces. A file that vanished under us ends the walk,
-    # which is what `File#read` would have reported as a short file anyway.
+    # yielding between pieces. The slice is reused for the next piece, so a
+    # caller that keeps it has to copy it. A file that vanished under us ends
+    # the walk, which is what `File#read` would have reported as a short file
+    # anyway.
     def each(path : String, size : Int32 = SIZE, &) : Nil
       File.open(path, "r") do |file|
         buffer = Bytes.new(size)
