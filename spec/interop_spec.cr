@@ -256,6 +256,23 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # A destination symlink to a directory would be written through, so the
+  # entry replaces it with the directory the sender described instead.
+  def test_pull_replaces_a_destination_dirlink_with_a_real_directory
+    with_trees do |source, dest|
+      elsewhere = File.join(File.dirname(dest), "elsewhere")
+      Dir.mkdir_p(elsewhere)
+      File.symlink(elsewhere, File.join(dest, "sub"))
+
+      pull_tree(options, source, dest)
+
+      refute File.symlink?(File.join(dest, "sub"))
+      assert File.directory?(File.join(dest, "sub"))
+      assert_equal "nested line\n" * 2500, File.read(File.join(dest, "sub", "nested.txt"))
+      assert_empty Dir.children(elsewhere)
+    end
+  end
+
   def test_pull_with_update_keeps_a_newer_copy
     with_trees do |source, dest|
       pull = options(update: true)

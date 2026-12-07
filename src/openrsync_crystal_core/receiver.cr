@@ -131,11 +131,21 @@ module OpenRsyncCrystalCore
       raise ProtocolError.new("expected #{what} to end, got #{marker}")
     end
 
+    # Makes every directory the sender offered, in list order so a parent
+    # comes before its children. Something else in the way, a symlink to a
+    # directory included, is removed rather than followed, as openrsync's
+    # `pre_dir()` does: keeping it would write the transfer through a path
+    # the sender never described, which can lead out of the sink.
     private def prepare_directories(list : FileList) : Nil
       list.entries.each do |entry|
         next unless entry.directory?
+        # The sink itself is the caller's, not something a list creates.
+        next if entry.name == "."
 
-        Dir.mkdir_p(path_for(entry))
+        path = path_for(entry)
+        info = File.info?(path, follow_symlinks: false)
+        File.delete(path) if info && !info.directory?
+        Dir.mkdir_p(path)
       end
     end
 
