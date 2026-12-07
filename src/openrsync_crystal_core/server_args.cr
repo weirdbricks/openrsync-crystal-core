@@ -48,10 +48,13 @@ module OpenRsyncCrystalCore
     # `DRY_DISABLED`: transfer for real.
     Disabled
 
-    # `DRY_XFER`: transfer no data, but act on the file list.
+    # `DRY_XFER`: read the sender's data and throw it away. Nothing on disk
+    # changes, but the peer was not told `-n`, so its bytes have to be
+    # consumed for the stream to stay in step.
     TransferOnly
 
-    # `DRY_FULL`: `-n`, change nothing on either side.
+    # `DRY_FULL`: `-n`, change nothing on either side, and ask the peer for
+    # no file at all.
     Full
   end
 

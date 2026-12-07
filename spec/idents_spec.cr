@@ -1,0 +1,140 @@
+require "./spec_helper"
+require "system/user"
+require "system/group"
+
+class IdentsTest < Minitest::Test
+  private def me : System::User
+    System::User.find_by(id: LibC.getuid.to_s)
+  end
+
+  private def my_group : System::Group?
+    System::Group.find_by?(id: LibC.getuid.to_s)
+  end
+
+  private def options(preserve_uids : Bool = true,
+                      preserve_gids : Bool = true,
+                      numeric_ids : OpenRsyncCrystalCore::NidsMode = OpenRsyncCrystalCore::NidsMode::Off)
+    OpenRsyncCrystalCore::FileList::Options.new(
+      preserve_uids: preserve_uids,
+      preserve_gids: preserve_gids,
+      numeric_ids: numeric_ids,
+    )
+  end
+
+  def test_collect_names_every_id_once_and_never_root
+    entries = [
+      entry("a", uid: 0_u32, gid: 0_u32),
+      entry("b", uid: LibC.getuid, gid: 0_u32),
+      entry("c", uid: LibC.getuid, gid: 0_u32),
+    ]
+
+    uids = OpenRsyncCrystalCore::Idents.collect(entries)
+    assert_equal [LibC.getuid], uids.map(&.id)
+    assert_equal [me.username], uids.map(&.name)
+  end
+
+  def test_collect_leaves_out_an_id_with_no_name
+    # Ids no host is likely to own resolve to nothing, so the peer keeps the
+    # number it was given instead of being handed a name.
+    uids = OpenRsyncCrystalCore::Idents.collect([entry("a", uid: 4_294_967_294_u32)])
+    assert_empty uids
+  end
+
+  def test_collect_names_groups_from_the_group_database
+    group = my_group
+    skip "no group for the current id" unless group
+
+    gids = OpenRsyncCrystalCore::Idents.collect([entry("a", gid: LibC.getuid)], is_gid: true)
+    assert_equal [group.name], gids.map(&.name)
+  end
+
+  def test_assign_maps_a_known_name_to_the_local_id
+    entries = [entry("a", uid: 12_345_u32), entry("b", uid: 0_u32)]
+    idents = [OpenRsyncCrystalCore::FileList::Ident.new(12_345_u32, me.username)]
+
+    OpenRsyncCrystalCore::Idents.assign(entries, idents)
+
+    assert_equal LibC.getuid, entries[0].uid
+    assert_equal 0_u32, entries[1].uid
+  end
+
+  def test_assign_keeps_a_number_whose_name_the_host_does_not_know
+    entries = [entry("a", uid: 12_345_u32)]
+    idents = [OpenRsyncCrystalCore::FileList::Ident.new(12_345_u32, "no-such-user-openrsync")]
+
+    OpenRsyncCrystalCore::Idents.assign(entries, idents)
+
+    assert_equal 12_345_u32, entries[0].uid
+  end
+
+  def test_assign_keeps_a_number_that_came_without_a_name
+    entries = [entry("a", uid: 12_345_u32)]
+    idents = [OpenRsyncCrystalCore::FileList::Ident.new(12_345_u32, "")]
+
+    OpenRsyncCrystalCore::Idents.assign(entries, idents)
+
+    assert_equal 12_345_u32, entries[0].uid
+  end
+
+  def test_the_id_lists_survive_the_wire_and_remap_the_entries
+    list = OpenRsyncCrystalCore::FileList.new([
+      entry("a", uid: LibC.getuid, gid: LibC.getuid),
+      entry("b", uid: LibC.getuid, gid: LibC.getuid),
+    ])
+    list.resolve_idents(options)
+    refute_empty list.uids
+
+    io = IO::Memory.new
+    list.write(OpenRsyncCrystalCore::Wire.new(io), options)
+    io.rewind
+
+    received = OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io), options)
+    assert_equal list.uids, received.uids
+    received.assign_idents(options)
+
+    received.entries.each { |file| assert_equal LibC.getuid, file.uid }
+  end
+
+  def test_numeric_ids_sends_no_list_and_remaps_nothing
+    list = OpenRsyncCrystalCore::FileList.new([entry("a", uid: 12_345_u32)])
+    list.resolve_idents(options(numeric_ids: OpenRsyncCrystalCore::NidsMode::Full))
+    assert_empty list.uids
+
+    io = IO::Memory.new
+    list.write(OpenRsyncCrystalCore::Wire.new(io), options(numeric_ids: OpenRsyncCrystalCore::NidsMode::Full))
+    io.rewind
+
+    received = OpenRsyncCrystalCore::FileList.read(
+      OpenRsyncCrystalCore::Wire.new(io),
+      options(numeric_ids: OpenRsyncCrystalCore::NidsMode::Full))
+    assert_empty received.uids
+    received.assign_idents(options(numeric_ids: OpenRsyncCrystalCore::NidsMode::Full))
+    assert_equal 12_345_u32, received.entries[0].uid
+  end
+
+  def test_stealth_numeric_ids_are_not_remapped_either
+    list = OpenRsyncCrystalCore::FileList.new([entry("a", uid: 12_345_u32)])
+    list.resolve_idents(options(numeric_ids: OpenRsyncCrystalCore::NidsMode::Stealth))
+
+    io = IO::Memory.new
+    list.write(OpenRsyncCrystalCore::Wire.new(io), options(numeric_ids: OpenRsyncCrystalCore::NidsMode::Stealth))
+    io.rewind
+
+    received = OpenRsyncCrystalCore::FileList.read(
+      OpenRsyncCrystalCore::Wire.new(io),
+      options(numeric_ids: OpenRsyncCrystalCore::NidsMode::Stealth))
+    assert_empty received.uids
+    received.assign_idents(options(numeric_ids: OpenRsyncCrystalCore::NidsMode::Stealth))
+    assert_equal 12_345_u32, received.entries[0].uid
+  end
+
+  def test_an_owner_that_is_not_preserved_has_no_list
+    list = OpenRsyncCrystalCore::FileList.new([entry("a", uid: LibC.getuid)])
+    list.resolve_idents(options(preserve_uids: false))
+    assert_empty list.uids
+  end
+
+  private def entry(name : String, uid : UInt32 = 0_u32, gid : UInt32 = 0_u32) : OpenRsyncCrystalCore::FileEntry
+    OpenRsyncCrystalCore::FileEntry.new(name, size: 1_i64, mode: 0o100644_u32, uid: uid, gid: gid)
+  end
+end

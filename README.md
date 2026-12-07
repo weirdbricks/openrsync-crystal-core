@@ -43,6 +43,11 @@ Ported so far, each with byte-level goldens captured from openrsync's own C:
 | `flist.c` (deletes) | `Delete` | scan and apply, before or after the transfer |
 | `receiver.c` (`-H`) | `HardLinks`, `FileIdentity` | group by device and inode, link followers afterwards |
 | `copy.c` | `LinkTarget` | the textual test for a target that could leave the tree |
+| `ids.c` | `Idents` | uid and gid names travel with the list, the peer remaps them |
+| `downloader.c` (`-S`) | `SparseWriter` | a long run of zeros becomes a hole |
+| `log.c` (`-i`) | `Itemized` | the change string, filled in by the receiver |
+| `log.c`, `session.c` (`--stats`), `client.c` (`--progress`) | `TransferStats`, `Progress` | counters and lines, printed only where a caller points them |
+| none | `Chunks` | bounded file reads and writes with `Fiber.yield` |
 | none | `FilesFrom` | `--files-from`, modelled on rsync: openrsync has no such option |
 
 Filter rules cover what the reference client does at this protocol:
@@ -66,9 +71,21 @@ transfer is done. `--checksum` puts each file's seedless whole-file MD4 in the
 list and skips a destination copy whose digest matches, even when its
 timestamp moved; `--size-only` and attribute repair on a skipped file follow.
 `--update`, `--ignore-existing` and `--ignore-non-existing` rule a file out
-completely, attributes included. `-x` keeps both the sending walk and the
+completely, attributes included, and a dry run changes nothing on disk while
+still reporting what it would have done. `-x` keeps both the sending walk and the
 delete scan on the filesystem they started from: a mount point is listed but
 never entered.
+
+`--relative` keeps the whole named path on the wire and sends the directories
+it hangs off, attributes included; `--no-implied-dirs` leaves them out, and the
+receiving side makes them with default permissions. `-o`/`-g` name every owner
+in the lists that follow the file list, the receiving side looks those names up
+and uses its own numbers, and the file is handed over with `lchown` (`--numeric-ids`
+sends no list at all). A file whose bytes fail their checksum is dropped and
+asked for again in the redo phase, with the full-length strong checksums the
+second look needs. `-S` leaves a run of zeros at least a filesystem block long
+as a hole, `--bwlimit` paces the write side, and `-i`, `--stats` and
+`--progress` report what moved once a caller hands them somewhere to say it.
 
 Symlinks are handled on both sides: `-L`, `-k` and `--copy-unsafe-links`
 decide which links the sending walk describes by their target, `--safe-links`
@@ -76,10 +93,14 @@ drops a received target that could leave the tree, and a destination dirlink
 is replaced rather than written through unless `-K` keeps it, which it does
 only when the link resolves inside the sink.
 
-Not ported yet: `--no-implied-dirs` (and the `--relative` names it modifies),
-itemized output, stats and progress, `--bwlimit`, sparse files, and the redo
-phase for files that fail their checksum. Files are read whole into memory for
-now.
+File I/O runs in bounded chunks that yield the fiber between them, and the wire
+runs a reader fiber so a peer's log and error frames are drained while a large
+file is being written.
+
+Not ported yet: the alternate basis directories (`--compare-dest`,
+`--copy-dest`, `--link-dest`), `--temp-dir` on the receiving side (the rename
+into place has to stay on one filesystem), and the `fmap`/`copy`/`mkpath`
+helpers, for which stdlib file operations stand in.
 
 The phased plan lives in the workspace at `../OPENRSYNC_PLAN.md`.
 

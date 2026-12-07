@@ -47,9 +47,23 @@ module OpenRsyncCrystalCore
     # errors, and so on).
     getter peer_messages : Array(Mplex::Frame)
 
+    # Bytes per second this side keeps its writes below, or 0 for no limit.
+    # openrsync sleeps in the sender's data loop once the average rate passes
+    # the cap; stock rsync's `sleep_for_bwlimit()` sits in the buffered write
+    # path, which is where this is too, so either role stays under it.
+    property bwlimit : Int64
+
+    # Frames the reader fiber has taken off the wire and not handed out yet.
+    # Sixteen is far more than a quiet protocol needs, and keeps a peer that
+    # chatters while we write from stalling on an unbuffered channel.
+    READER_BUFFER = 16
+
     @io : IO
     @pending : Bytes
     @pending_pos : Int32
+    @write_started : Time::Instant?
+    @reader : Channel(Mplex::Frame?)?
+    @reader_fiber : Fiber?
 
     def initialize(@io : IO, multiplexed = false)
       @multiplex_reads = multiplexed
@@ -59,6 +73,44 @@ module OpenRsyncCrystalCore
       @peer_messages = [] of Mplex::Frame
       @pending = Bytes.empty
       @pending_pos = 0
+      @bwlimit = 0_i64
+      @write_started = nil
+      @reader = nil
+      @reader_fiber = nil
+    end
+
+    # Starts the fiber that drains the peer, ported from the `poll()` loop in
+    # openrsync's `io.c` that always keeps reading: a peer that fills its
+    # write side with log or error frames while we are writing a file would
+    # otherwise stall both sides. Only a framed read stream can be split into
+    # messages here, so a raw one is left to the caller.
+    def start_reader : Nil
+      return unless @multiplex_reads
+      return if @reader
+
+      channel = Channel(Mplex::Frame?).new(READER_BUFFER)
+      @reader = channel
+      io = @io
+      @reader_fiber = spawn { read_frames(io, channel) }
+    end
+
+    # Feeds every framed message into the channel until the stream ends, so a
+    # caller blocked on a file write never misses what the peer said.
+    private def read_frames(io : IO, channel : Channel(Mplex::Frame?)) : Nil
+      loop { channel.send(Mplex.read(io)) }
+    rescue
+      # A break in the stream is a sentinel, not a lost frame: a waiting
+      # reader fails the way a raw read would instead of hanging.
+      channel.send(nil) rescue nil
+    end
+
+    # Stops the reader fiber, if one is running. The peer's side of the stream
+    # is the caller's to close.
+    def stop_reader : Nil
+      fiber = @reader_fiber
+      @reader = nil
+      @reader_fiber = nil
+      fiber.try(&.cancel)
     end
 
     # Writes `data` with `tag`. Only data may be written before multiplexing
@@ -72,6 +124,20 @@ module OpenRsyncCrystalCore
         @io.write(data)
       end
       @total_write += data.size
+      throttle
+    end
+
+    # Waits long enough that the bytes written so far have not averaged more
+    # than #bwlimit per second since the first write.
+    private def throttle : Nil
+      limit = @bwlimit
+      return unless limit > 0
+
+      now = Time.instant
+      started = @write_started ||= now
+      elapsed = (now - started).total_seconds
+      owed = @total_write / limit - elapsed
+      sleep(owed.seconds) if owed > 0
     end
 
     # Writes a 32-bit integer.
@@ -121,7 +187,7 @@ module OpenRsyncCrystalCore
         end
 
         if @multiplex_reads
-          frame = Mplex.read(@io)
+          frame = next_frame
           if frame.tag.data?
             @pending = frame.payload
             @pending_pos = 0
@@ -136,6 +202,19 @@ module OpenRsyncCrystalCore
 
       @total_read += count
       buffer
+    end
+
+    # The next framed message, taken from the reader fiber when one is
+    # running and straight off the stream otherwise.
+    private def next_frame : Mplex::Frame
+      unless reader = @reader
+        return Mplex.read(@io)
+      end
+
+      frame = reader.receive
+      raise IO::EOFError.new("peer closed the stream") unless frame
+
+      frame
     end
 
     # Reads a 32-bit integer.

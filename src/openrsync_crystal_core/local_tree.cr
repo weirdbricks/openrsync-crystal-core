@@ -51,32 +51,113 @@ module OpenRsyncCrystalCore
     # mounted below a source is listed but not entered. `walk_device` is that
     # filesystem, read from the source when it is nil; taking it as an
     # argument lets a test stand in for a mount it cannot create.
+    #
+    # `--relative` keeps the whole named path on the wire instead of just the
+    # last component, and adds the directories the path hangs off so the peer
+    # can recreate them with their attributes; `--no-implied-dirs` leaves
+    # those directories out, and the peer then makes them itself with default
+    # permissions.
     def scan(sources : Array(String), recursive : Bool, rules : Rules? = nil,
              follow : Follow = Follow.new, one_file_system : Bool = false,
-             walk_device : Int64? = nil) : Array(Node)
+             walk_device : Int64? = nil, relative : Bool = false,
+             no_implied_dirs : Bool = false) : Array(Node)
       nodes = [] of Node
       contents = Set(String).new
+      settings = Settings.new(recursive, rules, follow, one_file_system,
+        walk_device, relative, no_implied_dirs)
 
-      sources.each do |source|
-        name = File.basename(source.rstrip('/'))
-        stat = resolved(source, name, follow)
-        root = source.ends_with?('/') && stat.directory?
-        name = "." if root
-        next if hidden?(rules, name, stat)
-
-        device = walk_device
-        if device.nil? && one_file_system
-          device = FileIdentity.of(source, follow: follow.enabled?).first
-        end
-
-        nodes << node(name, source, stat)
-        contents << name if root
-        walk(nodes, source, name == "." ? "" : name, recursive, rules, follow,
-          Ancestors.new, device) if stat.directory?
-      end
+      sources.each { |source| add_source(nodes, contents, source, settings) }
 
       mark_top_dirs(nodes, recursive, contents)
       nodes
+    end
+
+    # What one scan runs with, so the per-source step can be read on its own.
+    private record Settings,
+      recursive : Bool,
+      rules : Rules?,
+      follow : Follow,
+      one_file_system : Bool,
+      walk_device : Int64?,
+      relative : Bool,
+      no_implied_dirs : Bool
+
+    # One source argument: the entry it becomes, the directories `--relative`
+    # implies for it, and the walk into it when it is a directory.
+    private def add_source(nodes : Array(Node), contents : Set(String),
+                           source : String, settings : Settings) : Nil
+      follow = settings.follow
+      name = wire_name(source, settings.relative)
+      stat = resolved(source, name, follow)
+      root = source.ends_with?('/') && stat.directory?
+      name = "." if root && !settings.relative
+      return if hidden?(settings.rules, name, stat)
+
+      if settings.relative && !settings.no_implied_dirs
+        add_implied_dirs(nodes, source, name)
+      end
+
+      nodes << node(name, source, stat)
+      contents << name if root
+      return unless stat.directory?
+
+      walk(nodes, source, name == "." ? "" : name, settings.recursive,
+        settings.rules, follow, Ancestors.new,
+        walk_device_for(source, settings))
+    end
+
+    # The name an entry travels under: its own last component, or the whole
+    # named path under --relative.
+    private def wire_name(source : String, relative : Bool) : String
+      relative ? normalise(source) : File.basename(source.rstrip('/'))
+    end
+
+    # The filesystem the walk stays on under -x, or nil when -x is off.
+    private def walk_device_for(source : String, settings : Settings) : Int64?
+      device = settings.walk_device
+      return device unless device.nil? && settings.one_file_system
+
+      FileIdentity.of(source, follow: settings.follow.enabled?).first
+    end
+
+    # Adds the directories `name` hangs off, outermost first, each with its
+    # own attributes so the peer can restore them, ported from
+    # `flist_append_dirs()`. The path the entry names here is the same
+    # relative one that travels, so the local directory is the matching
+    # prefix of `source`.
+    private def add_implied_dirs(nodes : Array(Node), source : String, name : String) : Nil
+      parts = name.split('/')
+      return if parts.size < 2
+
+      seen = nodes.map(&.entry.name).to_set
+      prefix = ""
+      (parts.size - 1).times do |depth|
+        prefix = depth.zero? ? parts[depth] : "#{prefix}/#{parts[depth]}"
+        local = local_prefix(source, name, prefix)
+        stat = File.info?(local)
+        unless stat && stat.directory?
+          raise Error.new("#{local}: implied directory is not a directory")
+        end
+
+        nodes << node(prefix, local, stat) if seen.add?(prefix)
+      end
+    end
+
+    # The local path of the wire name `prefix`, which is a leading run of the
+    # components of `name`, itself the tail of `source`.
+    private def local_prefix(source : String, name : String, prefix : String) : String
+      source_parts = source.split('/')
+      drop = source_parts.size - name.split('/').size
+      source_parts[0, drop + prefix.split('/').size].join('/')
+    end
+
+    # Cleans a path the way `flist_path_normalize()` does: no leading slash or
+    # `./`, no trailing `/.`, and no doubled slashes. Unlike
+    # `FilesFrom.parse()`, `..` components are kept, because they name a real
+    # directory rather than backtracking inside a transfer root.
+    def normalise(path : String) : String
+      parts = path.split('/').reject { |part| part.empty? || part == "." }
+      parts.empty? ? "." : parts.join('/')
     end
 
     # Describes an explicit list of names below `root`, the way rsync's

@@ -61,16 +61,28 @@ used for everything else.
 
 - **No `iobuf`.** openrsync fills `struct iobuf` with non-blocking reads and
   re-enters its parsers until enough bytes arrive. Crystal blocks a fiber
-  instead, so the wire reader (lib/openrsync_crystal_core/wire.cr) hands back
+  instead, so the wire reader (src/openrsync_crystal_core/wire.cr) hands back
   whole messages and parsers consume them in order. Do not port
-  `iobuf_fill`'s poll loop or repack thresholds; if a parse needs to pause
-  mid-message, that belongs in the reader fiber from the plan, not in a
-  re-entrant parser.
+  `iobuf_fill`'s poll loop or repack thresholds; a parse that needs to pause
+  mid-message gets a message boundary, not a re-entrant parser.
 
-- **No id-name resolution yet.** openrsync's sender resolves each uid/gid to a
-  name (`ids.c`) so the peer can remap it. Until that is ported, `FileList`
-  sends empty id lists: peers fall back to numeric ids, which is correct but
-  loses cross-host remapping. Do not invent names for ids we did not look up.
+- **Ids are named and remapped, never invented.** `Idents` resolves each
+  uid/gid a list carries to the name it has here and sends that name; the
+  receiving side looks the name up locally and uses its own number (port of
+  `ids.c`). Root, an id with no name and a name the receiving host does not
+  know all keep the number that was sent. `--numeric-ids` sends no list at
+  all, and its stealth form sends the numbers without saying so. Do not
+  fabricate a name for an id the system did not return.
+
+- **`-i` is the receiving side's report.** Only the generator can compare the
+  sink as it was against what the sender described, so `Itemized` is filled by
+  `Receiver`. A pushing sender knows nothing but that a file was asked for,
+  and does not itemize.
+
+- **Stats and progress are pulled, not pushed.** `TransferStats` and
+  `Progress` hold and print the numbers openrsync keeps in `struct sess`, but
+  nothing prints unless a caller hands them an `IO` (`Sender#progress`,
+  `Receiver#itemize_io`). This shard has no terminal.
 
 - **No per-file success ack.** openrsync's receiver sends an `IT_SUCCESS`
   message after each file, but at protocol 27 the client does not multiplex
@@ -96,6 +108,13 @@ used for everything else.
   remote sender NUL separated, told by `--files-from=-` and `--from0`, and
   writes them from a fiber so neither side fills its pipe. Do not model this
   on the C; there is nothing to model it on.
+
+- **`--no-implied-dirs` cannot work against stock rsync below protocol 30.**
+  A protocol 27 receiver insists that every entry's parent directory is in the
+  file list, so a peer refuses a list whose implied directories were left out.
+  The sending walk still honours the option, which is what our own receiver
+  (and a later server role) reads; the interop suite pins the receiving side
+  only.
 
 - **`--delete-during` deletes after the transfer.** openrsync interleaves the
   scan with the uploader's per-directory state machine. This port has no
@@ -177,8 +196,29 @@ is **bounded chunks with `Fiber.yield`**, not threading:
   frames. This is also what keeps the peer's `MSG_INFO` traffic from filling
   the pipe while a large file is in flight.
 
-Today `LocalTree`/`Sender`/`Receiver` still do whole-file `File.read`, which
-is acceptable only because a single fiber currently owns the whole session.
-Chunk them as soon as the dedicated reader fiber lands.
+`Chunks` is the only file reader and writer in the transfer paths: it is what
+`Sender`, `Receiver` and the `--checksum` digest walk use. `Wire#start_reader`
+runs the draining fiber, started by `Handshake.client` once framing begins, so
+the bytes a peer sends while this side is writing a file are already off the
+pipe. Keep new file I/O on `Chunks`; a whole-file `File.read` in a transfer
+path is a bug, not a shortcut.
+
+## Two smaller notes
+
+- **The temporary file is created exclusively.** `Receiver` builds a received
+  file at a random name beside its target, with `O_CREAT|O_EXCL` and mode
+  `0600`, so a peer cannot pre-create a link there and redirect the write
+  (openrsync's `mkstempat()`). `--temp-dir` is not honoured on the receiving
+  side yet: the rename into place has to stay within one filesystem.
+- **A dry run changes nothing on disk.** `--dry-run` creates no directory,
+  link or file, applies no attributes and deletes nothing. Its full form does
+  not even ask the peer for a file (`-n` is on the peer's command line too);
+  the transfer-only form does ask, reads the data to keep the stream in step
+  and drops it. The report still says what a real run would have done.
+
+- **Directory attributes are set last.** `Receiver` applies a directory's
+  mode and mtime once the transfer and the deletions are done, because writing
+  or removing a child puts the mtime back. `--omit-dir-times` skips the time
+  and keeps the mode.
 
 [or]: https://github.com/kristapsdz/openrsync

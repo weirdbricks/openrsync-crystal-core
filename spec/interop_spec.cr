@@ -569,6 +569,260 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # The id lists after the file list have to be what the peer expects, and a
+  # non-root run cannot give a file away, so only the group is really set.
+  def test_push_with_owners_names_the_ids_for_the_peer
+    with_trees do |source, dest|
+      push_tree(options(preserve_uids: true, preserve_gids: true), source, dest)
+
+      assert_same_tree source, dest
+      assert_equal File.info(File.join(source, "hello.txt")).owner_id,
+        File.info(File.join(dest, "hello.txt")).owner_id
+      assert_equal File.info(File.join(source, "hello.txt")).group_id,
+        File.info(File.join(dest, "hello.txt")).group_id
+    end
+  end
+
+  def test_pull_with_owners_remaps_the_ids_the_peer_names
+    with_trees do |source, dest|
+      pull_tree(options(preserve_uids: true, preserve_gids: true), source, dest)
+
+      assert_same_tree source, dest
+      assert_equal File.info(File.join(source, "hello.txt")).owner_id,
+        File.info(File.join(dest, "hello.txt")).owner_id
+      assert_equal File.info(File.join(source, "hello.txt")).group_id,
+        File.info(File.join(dest, "hello.txt")).group_id
+    end
+  end
+
+  # --relative keeps the whole named path, so the peer recreates the source
+  # directory inside the sink instead of copying just its contents.
+  def test_push_with_relative_keeps_the_named_path
+    with_trees do |source, dest|
+      Dir.cd(File.dirname(source)) do
+        push_tree(options(relative: true), "source", dest)
+      end
+
+      sub = File.join(dest, "source")
+      assert File.directory?(sub)
+      assert_equal "hello\n", File.read(File.join(sub, "hello.txt"))
+      assert_equal NESTED_TEXT, File.read(File.join(sub, "sub", "nested.txt"))
+      assert File.symlink?(File.join(sub, "hello.link"))
+      assert_equal ["source"], Dir.children(dest)
+    end
+  end
+
+  # The directories a --relative name hangs off are entries of their own, so
+  # their attributes travel; --no-implied-dirs leaves them out and the peer
+  # makes them with default permissions instead.
+  def test_push_with_relative_carries_the_attributes_of_implied_dirs
+    with_trees do |source, dest|
+      File.chmod(source, 0o700)
+      File.chmod(File.join(source, "sub"), 0o700)
+
+      push = options(relative: true)
+      Dir.cd(File.dirname(source)) do
+        run_client(OpenRsyncCrystalCore::ServerArgs.build(push, :sender, sink: dest)) do |session|
+          OpenRsyncCrystalCore::Sender.new(session, push, ["source/sub/nested.txt"]).run
+        end
+      end
+
+      assert_equal "700", perms(File.join(dest, "source"))
+      assert_equal "700", perms(File.join(dest, "source", "sub"))
+      assert_equal NESTED_TEXT, File.read(File.join(dest, "source", "sub", "nested.txt"))
+    end
+  end
+
+  # A pull with --relative asks the peer for the whole path too, and the
+  # receiver makes the directories the list names.
+  def test_pull_with_relative_keeps_the_named_path
+    with_trees do |source, dest|
+      root = File.dirname(source)
+      Dir.cd(root) do
+        run_client(OpenRsyncCrystalCore::ServerArgs.build(options(relative: true), :receiver,
+          sources: ["source/"])) do |session|
+          OpenRsyncCrystalCore::Receiver.new(session, options(relative: true), dest).run
+        end
+      end
+
+      sub = File.join(dest, "source")
+      assert File.directory?(sub)
+      assert_equal "hello\n", File.read(File.join(sub, "hello.txt"))
+      assert_equal NESTED_TEXT, File.read(File.join(sub, "sub", "nested.txt"))
+      assert File.symlink?(File.join(sub, "hello.link"))
+    end
+  end
+
+  def test_pull_with_no_implied_dirs_makes_the_parents_itself
+    with_trees do |source, dest|
+      File.chmod(File.join(source, "sub"), 0o700)
+      pull = options(relative: true, noimpdirs: true)
+      root = File.dirname(source)
+
+      Dir.cd(root) do
+        run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
+          sources: ["source/sub/nested.txt"])) do |session|
+          OpenRsyncCrystalCore::Receiver.new(session, pull, dest).run
+        end
+      end
+
+      assert_equal "755", perms(File.join(dest, "source"))
+      assert_equal "755", perms(File.join(dest, "source", "sub"))
+      assert_equal NESTED_TEXT, File.read(File.join(dest, "source", "sub", "nested.txt"))
+    end
+  end
+
+  # -S leaves a long run of zeros as a hole instead of writing it out.
+  def test_pull_with_sparse_leaves_the_zeros_unwritten
+    with_trees do |source, dest|
+      hole = 4096 * 64
+      File.write(File.join(source, "zeros.bin"), Bytes.new(hole) + "tail".to_slice)
+      target = File.join(dest, "zeros.bin")
+
+      pull_tree(options(sparse: true), source, dest)
+
+      assert_equal hole + 4, File.size(target)
+      assert_equal "tail", File.read(target)[-4..]
+      assert allocated(target) < hole, "the zeros were written out"
+    end
+  end
+
+  # The counters a caller reports on are filled as the transfer runs, and a
+  # pull also learns what the peer said it moved.
+  def test_a_pull_fills_in_the_transfer_stats
+    with_trees do |source, dest|
+      pull = options
+      captured = [] of OpenRsyncCrystalCore::TransferStats
+
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
+        sources: ["#{source}/"])) do |session|
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest)
+        receiver.run
+        captured << receiver.stats
+      end
+
+      stats = captured.first
+      assert_equal 4_i64, stats.files_transferred
+      assert stats.total_files > stats.files_transferred
+      assert stats.total_size > 0
+      assert stats.transferred_size >= stats.files_transferred
+      assert stats.unmatched > 0, "a fresh pull sends everything as literals"
+      assert stats.file_list_size > 0
+      assert stats.peer_sent > 0, "the sender never reported what it wrote"
+    end
+  end
+
+  def test_a_push_fills_in_the_transfer_stats
+    with_trees do |source, dest|
+      push = options
+      captured = [] of OpenRsyncCrystalCore::TransferStats
+
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(push, :sender, sink: dest)) do |session|
+        sender = OpenRsyncCrystalCore::Sender.new(session, push, ["#{source}/"])
+        sender.run
+        captured << sender.stats
+      end
+
+      stats = captured.first
+      assert_equal 4_i64, stats.files_transferred
+      assert stats.total_size > 0
+      assert stats.unmatched > 0
+      assert stats.file_list_size > 0
+      assert stats.sent > stats.received
+    end
+  end
+
+  # -i names every entry whose data or attributes moved, and says nothing
+  # about a second run that finds everything already right.
+  def test_a_pull_itemizes_what_it_changes
+    with_trees do |source, dest|
+      pull = options
+      first = IO::Memory.new
+
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
+        sources: ["#{source}/"])) do |session|
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest)
+        receiver.itemize_io = first
+        receiver.run
+      end
+
+      lines = first.to_s.lines
+      assert_includes lines, ">f+++++++++ hello.txt"
+      assert_includes lines, ">f+++++++++ empty.txt"
+      assert_includes lines, "cd+++++++++ sub/"
+      assert_includes lines, "cL+++++++++ hello.link"
+
+      second = IO::Memory.new
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
+        sources: ["#{source}/"])) do |session|
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest)
+        receiver.itemize_io = second
+        receiver.run
+      end
+
+      assert_empty second.to_s.lines
+    end
+  end
+
+  # -i marks a removal with a star, and a directory it removes with a slash.
+  def test_a_pull_itemizes_what_it_deletes
+    with_trees do |source, dest|
+      File.write(File.join(dest, "stale.txt"), "old\n")
+      Dir.mkdir_p(File.join(dest, "gone"))
+      File.write(File.join(dest, "gone", "old.txt"), "old\n")
+
+      pull = options(del: OpenRsyncCrystalCore::DeleteMode::Before)
+      io = IO::Memory.new
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
+        sources: ["#{source}/"])) do |session|
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest)
+        receiver.itemize_io = io
+        receiver.run
+      end
+
+      lines = io.to_s.lines
+      assert_includes lines, "*deleting stale.txt"
+      assert_includes lines, "*deleting gone/old.txt"
+      assert_includes lines, "*deleting gone/"
+      refute File.exists?(File.join(dest, "stale.txt"))
+    end
+  end
+
+  # -n changes nothing at all: no data, no directories, no metadata, but the
+  # report still says what a real run would have done.
+  def test_a_full_dry_run_pull_changes_nothing
+    with_trees do |source, dest|
+      pull = options(dry_run: OpenRsyncCrystalCore::DryRun::Full)
+      io = IO::Memory.new
+
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
+        sources: ["#{source}/"])) do |session|
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest)
+        receiver.itemize_io = io
+        receiver.run
+      end
+
+      assert_empty Dir.children(dest)
+      assert_includes io.to_s.lines, ">f+++++++++ hello.txt"
+      assert_includes io.to_s.lines, "cd+++++++++ sub/"
+    end
+  end
+
+  # The other dry mode reads the sender's data and throws it away: the peer
+  # was not told -n, so its bytes still have to be consumed.
+  def test_a_transfer_only_dry_run_consumes_without_writing
+    with_trees do |source, dest|
+      pull = options(dry_run: OpenRsyncCrystalCore::DryRun::TransferOnly)
+
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
+        sources: ["#{source}/"])) do |session|
+        OpenRsyncCrystalCore::Receiver.new(session, pull, dest).run
+      end
+
+      assert_empty Dir.children(dest)
+    end
+  end
+
   def test_a_cleared_rule_list_does_not_filter_anything
     with_trees do |source, dest|
       rules = OpenRsyncCrystalCore::Rules.new
@@ -584,6 +838,11 @@ class InteropTest < Minitest::Test
   end
 
   private def options(files_from : Bool = false,
+                      preserve_uids : Bool = false,
+                      preserve_gids : Bool = false,
+                      relative : Bool = false,
+                      noimpdirs : Bool = false,
+                      sparse : Bool = false,
                       checksum : Bool = false,
                       size_only : Bool = false,
                       hard_links : Bool = false,
@@ -603,6 +862,11 @@ class InteropTest < Minitest::Test
       preserve_times: true,
       preserve_perms: true,
       preserve_links: true,
+      preserve_uids: preserve_uids,
+      preserve_gids: preserve_gids,
+      relative: relative,
+      noimpdirs: noimpdirs,
+      sparse: sparse,
       files_from: files_from,
       checksum: checksum,
       size_only: size_only,
@@ -703,6 +967,13 @@ class InteropTest < Minitest::Test
     end
 
     entries
+  end
+
+  # Blocks the file actually occupies, in bytes.
+  private def allocated(path : String) : Int64
+    stat = LibC::Stat.new
+    LibC.stat(path, pointerof(stat))
+    stat.st_blocks.to_i64 * 512
   end
 
   private def perms(path : String) : String

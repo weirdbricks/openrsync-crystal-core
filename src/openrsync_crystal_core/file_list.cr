@@ -179,6 +179,26 @@ module OpenRsyncCrystalCore
       @gids = [] of Ident
     end
 
+    # Fills the id lists from the entries, so the peer can look the same
+    # names up and use its own numbers. `--numeric-ids` sends no list at all,
+    # and a side that does not preserve uids or gids has no owner to name.
+    def resolve_idents(options : Options = Options.new) : Nil
+      return if options.numeric_ids == NidsMode::Full
+
+      @uids = Idents.collect(@entries) if options.preserve_uids
+      @gids = Idents.collect(@entries, is_gid: true) if options.preserve_gids
+    end
+
+    # Rewrites the owners of the received entries from the id lists, ported
+    # from the tail of `flist_recv()`. `--numeric-ids` means both sides
+    # already agree on the numbers, so nothing is remapped.
+    def assign_idents(options : Options = Options.new) : Nil
+      return if options.numeric_ids != NidsMode::Off
+
+      Idents.assign(@entries, @uids) if options.preserve_uids
+      Idents.assign(@entries, @gids, is_gid: true) if options.preserve_gids
+    end
+
     # Writes every entry, the terminating zero byte, and the id lists.
     def write(wire : Wire, options : Options = Options.new) : Nil
       @entries.each do |entry|

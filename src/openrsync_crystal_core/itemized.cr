@@ -1,0 +1,164 @@
+# Copyright (c) 2019 Kristaps Dzonsons <kristaps@bsd.lv>
+# Copyright (c) 2024, Klara, Inc.
+#
+# Permission to use, copy, modify, and distribute this software for any
+# purpose with or without fee is hereby granted, provided that the above
+# copyright notice and this permission notice appear in all copies.
+#
+# THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+# WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+# MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+# ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+# WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+# ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+# OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+module OpenRsyncCrystalCore
+  # The change string `rsync -i` puts before a name, ported from the `'i'`
+  # branch of `log_format_type()` in openrsync `log.c`.
+  #
+  # Eleven slots, read as `YXcstpoguax`:
+  #
+  # * `Y` what happened to the item: `>` received, `<` sent, `c` changed
+  #   locally, `h` a hard link, or `.` for nothing but attributes.
+  # * `X` the file type: `f`, `d`, `L`, `D` or `S`.
+  # * then one letter per attribute that moved: checksum, size, time, perms,
+  #   owner, group, and the two slots for ACLs and extended attributes, which
+  #   this port never sets.
+  #
+  # A brand new item fills every attribute slot with `+`, and an item whose
+  # attributes are all unchanged leaves those slots blank, so the line stays
+  # readable.
+  struct Itemized
+    # Slots after the first two, the ones that report a changed attribute.
+    SLOTS = 9
+
+    # The item was created on this side.
+    getter? new_file : Bool
+
+    # The item changed without its data moving, as making a directory does.
+    getter? local_change : Bool
+
+    # The item is a hard link to another name.
+    getter? hard_link : Bool
+
+    # The item's data came from (or went to) the peer.
+    getter? transfer : Bool
+
+    # The whole-file checksum differs.
+    getter? checksum : Bool
+
+    # The length differs.
+    getter? size : Bool
+
+    # The modification time differs.
+    getter? time : Bool
+
+    # The permission bits differ.
+    getter? perms : Bool
+
+    # The owning user differs.
+    getter? owner : Bool
+
+    # The owning group differs.
+    getter? group : Bool
+
+    # The item is not here at all.
+    getter? missing_data : Bool
+
+    # Whether this side is receiving, which decides between `>` and `<`.
+    getter? receiving : Bool
+
+    # Whether the transfer keeps modification times; when it does not, a time
+    # that moved is reported as `T` rather than `t`.
+    getter? preserving_times : Bool
+
+    def initialize(@new_file : Bool = false, @local_change : Bool = false,
+                   @hard_link : Bool = false, @transfer : Bool = false,
+                   @checksum : Bool = false, @size : Bool = false,
+                   @time : Bool = false, @perms : Bool = false,
+                   @owner : Bool = false, @group : Bool = false,
+                   @missing_data : Bool = false, @receiving : Bool = true,
+                   @preserving_times : Bool = true)
+    end
+
+    # The eleven characters, for an item of `mode`.
+    def render(mode : UInt32) : String
+      chars = Array(Char).new(2 + SLOTS, '.')
+      chars[0] = action
+      chars[1] = type(mode)
+
+      if @new_file || @missing_data
+        fill = @new_file ? '+' : '?'
+        (2...(2 + SLOTS)).each { |index| chars[index] = fill }
+      else
+        chars[2] = mark(@checksum, 'c')
+        chars[3] = mark(@size, 's')
+        chars[4] = time_mark(mode)
+        chars[5] = mark(@perms, 'p')
+        chars[6] = mark(@owner, 'o')
+        chars[7] = mark(@group, 'g')
+        blank_if_unchanged(chars)
+      end
+
+      String.build { |io| chars.each { |char| io << char } }
+    end
+
+    # Whether the string says anything beyond "nothing happened": the line is
+    # not worth printing otherwise. The type slot is not a change, so it does
+    # not count.
+    def changed?(mode : UInt32) : Bool
+      text = render(mode)
+      (0...(2 + SLOTS)).any? do |index|
+        next false if index == 1
+
+        char = text[index]
+        char != '.' && char != ' '
+      end
+    end
+
+    private def action : Char
+      return 'h' if @hard_link
+      return 'c' if @local_change
+      return '.' unless @transfer
+
+      @receiving ? '>' : '<'
+    end
+
+    private def type(mode : UInt32) : Char
+      format = mode & FileEntry::FORMAT_MASK
+      case format
+      when FileEntry::FORMAT_DIR    then 'd'
+      when FileEntry::FORMAT_LINK   then 'L'
+      when FileEntry::FORMAT_BLOCK  then 'D'
+      when FileEntry::FORMAT_CHAR   then 'D'
+      when FileEntry::FORMAT_SOCKET then 'S'
+      when FileEntry::FORMAT_FIFO   then 'S'
+      else                               'f'
+      end
+    end
+
+    private def mark(set : Bool, letter : Char) : Char
+      set ? letter : '.'
+    end
+
+    private def time_mark(mode : UInt32) : Char
+      return '.' unless @time
+      return 'T' unless @preserving_times
+
+      (mode & FileEntry::FORMAT_MASK) == FileEntry::FORMAT_LINK ? 'T' : 't'
+    end
+
+    # An item that did not move and whose attributes did not move either
+    # leaves those slots blank, which is what the C does for a `.` action.
+    private def blank_if_unchanged(chars : Array(Char)) : Nil
+      return unless chars[0] == '.' || chars[0] == 'h' || (chars[0] == 'c' && chars[1] == 'f')
+
+      (2...(2 + SLOTS)).each do |index|
+        return unless chars[index] == '.'
+      end
+
+      (2...(2 + SLOTS)).each { |index| chars[index] = ' ' }
+    end
+  end
+end

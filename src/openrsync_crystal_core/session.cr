@@ -76,6 +76,9 @@ module OpenRsyncCrystalCore
 
       session.negotiate(remote_version, seed)
       session.wire.multiplex_reads = true
+      # From here on the peer frames everything it writes, so a fiber can
+      # drain it while this side is busy with a file.
+      session.wire.start_reader
     end
 
     # Server side: reads the client's version, then answers with ours and the

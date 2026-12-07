@@ -184,6 +184,35 @@ class LocalTreeTest < Minitest::Test
     assert_empty top_names(nodes)
   end
 
+  # --relative puts the whole named path on the wire, and adds the
+  # directories it hangs off with their own attributes.
+  def test_relative_keeps_the_whole_named_path
+    prefix = @root.lchop('/')
+    nodes = LocalTree.scan([File.join(@root, "sub/deep/c.txt")], recursive: true,
+      relative: true)
+
+    assert_equal ["tmp", "#{prefix}", "#{prefix}/sub", "#{prefix}/sub/deep",
+                  "#{prefix}/sub/deep/c.txt"].sort!, names(nodes)
+    assert nodes.find! { |node| node.entry.name == "#{prefix}/sub" }.entry.directory?
+  end
+
+  # --no-implied-dirs leaves those directories out, so the peer makes them
+  # itself with default permissions.
+  def test_no_implied_dirs_leaves_the_directories_out
+    prefix = @root.lchop('/')
+    nodes = LocalTree.scan([File.join(@root, "sub/deep/c.txt")], recursive: true,
+      relative: true, no_implied_dirs: true)
+
+    assert_equal ["#{prefix}/sub/deep/c.txt"], names(nodes)
+  end
+
+  def test_normalise_strips_the_path_noise
+    assert_equal "a/b", LocalTree.normalise("./a//b/")
+    assert_equal "a/../b", LocalTree.normalise("a/./../b")
+    assert_equal ".", LocalTree.normalise("./")
+    assert_equal "tmp/x", LocalTree.normalise("/tmp/x")
+  end
+
   private def from_list(*paths : String, recursive : Bool = false, rules : Rules? = nil)
     names = paths.flat_map { |path| FilesFrom.parse_all(path) }
     LocalTree.from_list(@root, names, recursive, rules)

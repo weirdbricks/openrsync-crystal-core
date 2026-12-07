@@ -10,6 +10,9 @@ module OpenRsyncCrystalCore
     # Largest strong checksum the protocol carries.
     DIGEST_SIZE = FileEntry::DIGEST_SIZE
 
+    # The "leave this owner as it is" id, `(uid_t)-1` in the reference.
+    NO_ID = UInt32::MAX
+
     # The rules that shape what the peer offers us. They go out before the
     # file list, so the sending peer never even lists what we protect.
     getter rules : Rules
@@ -18,12 +21,26 @@ module OpenRsyncCrystalCore
     # remote sender before the file list arrives.
     getter names : Array(FilesFrom::Name)?
 
+    # What this role moved, for a caller that wants to report on it.
+    getter stats : TransferStats
+
+    # Where `--progress` lines go, or nil for no progress reporting.
+    property progress : Progress?
+
+    # Where `-i` lines go, or nil to itemize nothing.
+    property itemize_io : IO?
+
     def initialize(@session : Session, @options : Options, @sink : String,
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil)
+      @stats = TransferStats.new
+      @progress = nil
+      @itemize_io = nil
     end
 
     # Reads the file list and writes everything the sender offers.
     def run : Nil
+      @session.wire.bwlimit = @options.bwlimit
+
       # The receiver always sends its filter rules first; an empty list is a
       # single zero, and stock rsync desyncs without it.
       @rules.write(@session.wire, Side::Receiver, @session.protocol,
@@ -33,7 +50,10 @@ module OpenRsyncCrystalCore
       # so neither side can fill its pipe and block the other.
       forwarding = forward_names
 
+      before = @session.wire.total_read
       list = FileList.read(@session.wire, @options.flist_options)
+      @stats.file_list_size = @session.wire.total_read - before
+      @stats.count_list(list.entries)
       wait_for(forwarding)
       errors = @session.wire.read_int
       raise ProtocolError.new("peer reported #{errors} I/O errors") unless errors.zero?
@@ -41,6 +61,9 @@ module OpenRsyncCrystalCore
       # The peer indexes files by their sorted position, so the order has to
       # match the sender's before any request goes out.
       list.sort_by_name!
+      list.assign_idents(@options.flist_options)
+      create_implied_dirs(list)
+      report_items(list)
       prepare_directories(list)
       prepare_links(list)
 
@@ -55,30 +78,73 @@ module OpenRsyncCrystalCore
       # the uploader's state machine; here that mode deletes afterwards, which
       # reaches the same entries and so the same result.
       deletions = @options.del.none? ? nil : Delete.scan(@sink, list, @rules, @options)
-      Delete.apply(deletions, @options) if deletions && @options.del.deletes_first?
+      Delete.apply(deletions, @options, @itemize_io) if deletions && @options.del.deletes_first?
 
       requested = request_files(list, links)
       @session.wire.write_int(-1)
 
-      requested.times do
+      failed = collect_files(list, requested)
+
+      Delete.apply(deletions, @options, @itemize_io) if deletions && !@options.del.deletes_first?
+
+      # The sender closes the first phase with its own marker. A file whose
+      # bytes did not match its digest is asked for again in the second phase,
+      # which has nothing else to do; the hard links are made once nothing
+      # else is going to rewrite a leader.
+      expect_marker("the first phase")
+      redo_files(list, failed)
+      link_followers(links) if links
+      @session.wire.write_int(-1)
+      expect_marker("the second phase")
+      read_peer_stats
+      @session.wire.write_int(-1)
+      @stats.count_wire(@session.wire)
+    end
+
+    # The sending side closes with how much it wrote, how much it read and the
+    # size of the whole transfer, ported from `sess_stats_send()`. Only a
+    # server sends them, which at this protocol means the sender of a pull.
+    private def read_peer_stats : Nil
+      @stats.peer_sent = @session.wire.read_long
+      @stats.peer_received = @session.wire.read_long
+      @session.wire.read_long # the sender's own total size
+    end
+
+    # Reads one answer per request the sender was sent, and reports the
+    # indexes whose bytes did not survive their checksum.
+    private def collect_files(list : FileList, count : Int32) : Array(Int32)
+      failed = [] of Int32
+      count.times do
         index = @session.wire.read_int
         entry = list.entries[index]?
         raise ProtocolError.new("peer answered unknown file index #{index}") unless entry
 
-        receive_file(entry)
+        failed << index unless receive_file(entry)
       end
+      failed
+    end
 
-      link_followers(links) if links
-      Delete.apply(deletions, @options) if deletions && !@options.del.deletes_first?
+    # Asks for the files that failed their checksum a second time, ported
+    # from the redo phase of openrsync's `receiver.c`. The second request
+    # carries the full-length strong checksums, since the short ones the first
+    # pass traded for speed already let a bad file through.
+    private def redo_files(list : FileList, failed : Array(Int32)) : Nil
+      return if failed.empty?
 
-      # The sender closes the first phase with its own marker, then waits for
-      # ours; the second phase only redoes files that failed their check, so
-      # there is nothing to ask for and it closes that phase immediately.
-      expect_marker("the first phase")
+      failed.each { |index| request(index, list.entries[index], FULL_CSUM_SIZE) }
       @session.wire.write_int(-1)
-      expect_marker("the second phase")
-      3.times { @session.wire.read_long } # sent, received, and total size
-      @session.wire.write_int(-1)
+
+      failed.each do |index|
+        answer = @session.wire.read_int
+        unless answer == index
+          raise ProtocolError.new("peer answered #{answer} where the redo of #{index} was asked for")
+        end
+
+        entry = list.entries[index]
+        next if receive_file(entry)
+
+        raise ProtocolError.new("#{entry.name}: received data does not match the sender's checksum")
+      end
     end
 
     # Starts writing the name list to the peer and returns the channel that
@@ -137,6 +203,8 @@ module OpenRsyncCrystalCore
     # `pre_dir()` does: keeping it would write the transfer through a path
     # the sender never described, which can lead out of the sink.
     private def prepare_directories(list : FileList) : Nil
+      return unless @options.dry_run.disabled?
+
       list.entries.each do |entry|
         next unless entry.directory?
         # The sink itself is the caller's, not something a list creates.
@@ -149,6 +217,83 @@ module OpenRsyncCrystalCore
         File.delete(path) if info && !info.directory?
         Dir.mkdir_p(path)
       end
+    end
+
+    # `--relative --no-implied-dirs` leaves the directories a name hangs off
+    # out of the list, so the receiver makes them itself with default
+    # permissions, ported from `createdirs()`. Without the pair the list
+    # already carries them and `prepare_directories()` makes them.
+    private def create_implied_dirs(list : FileList) : Nil
+      return unless @options.dry_run.disabled?
+      return unless @options.relative && @options.noimpdirs
+
+      list.entries.each do |entry|
+        next if entry.name == "."
+
+        parent = File.dirname(path_for(entry))
+        next if parent == @sink || parent == "."
+        # Nothing outside the sink is ours to create.
+        next unless parent.starts_with?("#{@sink}/")
+
+        Dir.mkdir_p(parent, 0o755)
+      end
+    end
+
+    # Prints the `-i` line for every entry the sink does not already hold as
+    # the sender described it, comparing the state before anything is written.
+    # The sending side of a push has no such state to compare, so it has
+    # nothing to itemize.
+    private def report_items(list : FileList) : Nil
+      io = @itemize_io
+      return unless io
+
+      list.entries.each do |entry|
+        next if entry.directory? && entry.name == "."
+
+        path = path_for(entry)
+        stat = File.info?(path, follow_symlinks: false)
+        moved = entry.regular? && verdict(entry, stat).transfer?
+        flags = item_flags(entry, stat, moved, path)
+        next unless flags.changed?(entry.mode)
+
+        io.puts "#{flags.render(entry.mode)} #{entry.name}#{entry.directory? ? "/" : ""}"
+      end
+    end
+
+    # What changed about one entry, from the sink's current state against what
+    # the sender described, ported from `itemize()` in rsync's `generator.c`.
+    private def item_flags(entry : FileEntry, stat : File::Info?, moved : Bool,
+                           path : String) : Itemized
+      times = @options.preserve_times
+      if stat.nil?
+        # A new file came from the peer, so it is a transfer; a new directory
+        # or link was made here, so it is a local change.
+        return Itemized.new(new_file: true, transfer: moved, local_change: !moved,
+          preserving_times: times)
+      end
+
+      Itemized.new(
+        local_change: entry.symlink? && link_moved?(path, entry),
+        transfer: moved,
+        checksum: moved && @options.checksum,
+        size: entry.regular? && stat.size != entry.size,
+        time: times && stat.modification_time.to_unix.to_u32 != entry.mtime,
+        perms: @options.preserve_perms &&
+               (entry.mode & 0o7777).to_i != stat.permissions.value.to_i,
+        owner: @options.preserve_uids && stat.owner_id.to_u32 != entry.uid,
+        group: @options.preserve_gids && stat.group_id.to_u32 != entry.gid,
+        preserving_times: times,
+      )
+    end
+
+    # Whether the link at `path` has to be replaced to name the sender's
+    # target.
+    private def link_moved?(path : String, entry : FileEntry) : Bool
+      return true unless File.symlink?(path)
+
+      File.readlink(path) != entry.link
+    rescue File::Error
+      true
     end
 
     # `-K` keeps a destination symlink that points at a directory, ported from
@@ -181,6 +326,7 @@ module OpenRsyncCrystalCore
     end
 
     private def prepare_links(list : FileList) : Nil
+      return unless @options.dry_run.disabled?
       return unless @options.preserve_links
 
       list.entries.each do |entry|
@@ -212,13 +358,18 @@ module OpenRsyncCrystalCore
         next unless entry.regular?
         next if links.try(&.follows?(entry.name))
 
-        case verdict(entry)
+        stat = File.info?(path_for(entry), follow_symlinks: false)
+        case verdict(entry, stat)
         when Verdict::Skip
           next
         when Verdict::Same
           apply_metadata(entry, path_for(entry))
           next
         when Verdict::Transfer
+          # A dry run still works out what it would do, but asks for nothing:
+          # there is no file to write, and the sender is told -n too.
+          next if @options.dry_run.full?
+
           request(index, entry)
           count += 1
         end
@@ -226,10 +377,10 @@ module OpenRsyncCrystalCore
       count
     end
 
-    private def request(index : Int32, entry : FileEntry) : Nil
+    private def request(index : Int32, entry : FileEntry, csum : Int32 = PHASE_CSUM_SIZE) : Nil
       @session.wire.write_int(index)
 
-      basis = basis_blocks(entry)
+      basis = basis_blocks(entry, csum)
       @session.wire.write_bytes(basis.ack_bytes)
       basis.blks.each do |block|
         @session.wire.write_int(block.chksum_short.unsafe_as(Int32))
@@ -240,17 +391,21 @@ module OpenRsyncCrystalCore
     # Strong-checksum bytes the first phase keeps, `CSUM_LENGTH_PHASE1`.
     PHASE_CSUM_SIZE = 2
 
+    # Strong-checksum bytes the redo phase keeps, rsync's `SUM_LENGTH`. A
+    # file that failed is checked against the whole thing, not a prefix.
+    FULL_CSUM_SIZE = DIGEST_SIZE
+
     # The blocks of the copy already at the destination, or an empty set when
     # there is nothing to build on.
-    private def basis_blocks(entry : FileEntry) : BlkSet
+    private def basis_blocks(entry : FileEntry, csum : Int32) : BlkSet
       path = path_for(entry)
       return empty_blocks unless File.file?(path)
 
-      data = File.read(path).to_slice
+      data = Chunks.read(path)
       return empty_blocks if data.empty?
 
       BlockBuilder.build(data, @session.seed, block_size: @options.block_size.to_i32,
-        csum: PHASE_CSUM_SIZE)
+        csum: csum)
     end
 
     private def empty_blocks : BlkSet
@@ -259,7 +414,7 @@ module OpenRsyncCrystalCore
 
     # What the receiver decides about one regular file, standing in for the
     # return codes `check_file()` hands back.
-    private enum Verdict
+    enum Verdict
       # The destination already matches; its attributes still follow.
       Same
 
@@ -269,13 +424,17 @@ module OpenRsyncCrystalCore
 
       # Ask the sender for the file.
       Transfer
+
+      # Whether the receiver is going to ask the sender for this file.
+      def transfer? : Bool
+        self == Transfer
+      end
     end
 
     # The decision for one regular file, ported from `check_file()`: the
     # missing case first, then the options that rule a file out, then the
     # quick check.
-    private def verdict(entry : FileEntry) : Verdict
-      stat = File.info?(path_for(entry), follow_symlinks: false)
+    private def verdict(entry : FileEntry, stat : File::Info?) : Verdict
       if stat.nil?
         return @options.ignore_non_existing ? Verdict::Skip : Verdict::Transfer
       end
@@ -310,42 +469,114 @@ module OpenRsyncCrystalCore
     # That digest is the seedless whole-file MD4, unlike the seeded digest
     # that follows every received file.
     private def digest_matches?(entry : FileEntry) : Bool
-      Checksum.file(File.read(path_for(entry)).to_slice, nil) == entry.digest
+      digest = Checksum.file_stream(nil)
+      Chunks.each(path_for(entry)) { |piece| digest.update(piece) }
+      digest.final == entry.digest
     end
 
-    private def receive_file(entry : FileEntry) : Nil
+    # Rebuilds one file from the sender's token stream and reports whether it
+    # arrived intact. A file that fails its checksum is dropped rather than
+    # written: the redo phase asks for it again.
+    private def receive_file(entry : FileEntry) : Bool
       # The sender echoes the 16-byte prologue it was sent; the checksums are
       # not repeated, only the geometry the tokens refer to.
       blocks = BlkSet.from_ack(@session.wire.read_bytes(BlkSet::ACK_SIZE))
       path = path_for(entry)
       basis = basis_bytes(path)
-      temp = "#{path}.openrsync-#{::Process.pid}"
+      digest = Checksum.file_stream(@session.seed)
+
+      # A dry run reads the data so the stream stays in step and then drops
+      # it: nothing on disk changes.
+      unless @options.dry_run.disabled?
+        write_tokens(Discard.new, blocks, basis, digest, entry.name)
+        return matches_digest?(digest.final)
+      end
+
+      temp, file = open_temp(path)
 
       begin
-        digest = Checksum.file_stream(@session.seed)
-        File.open(temp, "w") { |file| write_tokens(file, blocks, basis, digest, entry.name) }
-        verify_digest(entry.name, digest.final)
-        File.delete(path) if File.symlink?(path)
-        File.rename(temp, path)
+        writer = SparseWriter.new(file, @options.sparse ? hole_size(file) : 0_i64)
+        write_tokens(writer, blocks, basis, digest, entry.name)
+        writer.finish(entry.size)
+        file.close
+        intact = matches_digest?(digest.final)
+
+        if intact
+          File.delete(path) if File.symlink?(path)
+          File.rename(temp, path)
+        end
       ensure
+        file.close unless file.closed?
         File.delete(temp) if File.file?(temp)
       end
 
-      apply_metadata(entry, path)
+      if intact
+        @stats.files_transferred += 1
+        @stats.transferred_size += entry.size
+        apply_metadata(entry, path)
+        left = @stats.total_files - @stats.files_transferred
+        @progress.try(&.update(entry.size, entry.size, true, left))
+      end
+      intact
     end
 
-    # Reads the token stream into `file`, capitalising on the blocks the
+    # The sink a dry run's bytes go to: they are counted and thrown away.
+    private class Discard
+      def write(chunk : Bytes) : Nil
+      end
+
+      def finish(size : Int64) : Nil
+      end
+    end
+
+    # Creates the file the received bytes are built in, beside the target so
+    # that the rename into place stays atomic. The name is random and the
+    # create is exclusive, so a peer that pre-created a file or a link there
+    # cannot make this write somewhere else; that is what openrsync's
+    # `mkstempat()` guards against.
+    private def open_temp(path : String) : {String, File}
+      loop do
+        name = "#{path}.openrsync.#{Random::Secure.hex(8)}"
+        fd = LibC.open(name, LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL, 0o600)
+        if fd < 0
+          next if Errno.value == Errno::EEXIST
+
+          raise File::Error.new("Cannot create #{name} (errno #{Errno.value})",
+            file: name)
+        end
+
+        LibC.close(fd)
+        return {name, File.open(name, "w", 0o600)}
+      end
+    end
+
+    # The filesystem's preferred block size, which is the shortest run of
+    # zeros worth leaving as a hole. openrsync takes it from `fstat()` and
+    # then from `fpathconf()`; on Linux the second has nothing to say.
+    private def hole_size(file : File) : Int64
+      stat = LibC::Stat.new
+      return 0_i64 unless LibC.fstat(file.fd, pointerof(stat)).zero?
+
+      stat.st_blksize.to_i64
+    end
+
+    # Reads the token stream into `writer`, capitalising on the blocks the
     # receiver already has. A token above zero is a literal run, below zero it
     # points at one of the blocks just echoed.
-    private def write_tokens(file : IO, blocks : BlkSet, basis : Bytes,
+    private def write_tokens(writer : SparseWriter | Discard, blocks : BlkSet, basis : Bytes,
                              digest : MD4, name : String) : Nil
       loop do
         token = @session.wire.read_int
         break if token.zero?
 
         chunk = token > 0 ? @session.wire.read_bytes(token) : block_bytes(blocks, basis, -token - 1, name)
+        if token > 0
+          @stats.unmatched += chunk.size
+        else
+          @stats.matched += chunk.size
+        end
         digest.update(chunk)
-        file.write(chunk)
+        Chunks.each_piece(chunk) { |piece| writer.write(piece) }
       end
     end
 
@@ -369,22 +600,70 @@ module OpenRsyncCrystalCore
       return Bytes.empty unless File.file?(path)
       return Bytes.empty if File.symlink?(path)
 
-      File.read(path).to_slice
+      Chunks.read(path)
     end
 
-    private def verify_digest(name : String, actual : Bytes) : Nil
-      expected = @session.wire.read_bytes(DIGEST_SIZE)
-      return if actual == expected
-
-      raise ProtocolError.new("#{name}: received data does not match the sender's checksum")
+    private def matches_digest?(actual : Bytes) : Bool
+      actual == @session.wire.read_bytes(DIGEST_SIZE)
     end
 
     private def apply_metadata(entry : FileEntry, path : String) : Nil
+      return unless @options.dry_run.disabled?
+
+      apply_owner(entry, path)
       File.chmod(path, (entry.mode & 0o7777).to_i) if @options.preserve_perms
       return unless @options.preserve_times
 
       stamp = Time.unix(entry.mtime.to_i64)
       File.utime(stamp, stamp, path)
+    end
+
+    # Hands the file to the owner the sender named, ported from the
+    # `fchownat()` block of `receive_apply()`. Only a superuser may give a
+    # file away, so a non-root run never sets the uid; the group is set
+    # whenever `-g` asked for it. A permission failure is not fatal: it means
+    # this host cannot express the id, which the reference only warns about.
+    private def apply_owner(entry : FileEntry, path : String) : Nil
+      uid = if @options.preserve_uids && LibC.getuid.zero?
+              entry.uid
+            else
+              NO_ID
+            end
+      gid = @options.preserve_gids ? entry.gid : NO_ID
+      return if uid == NO_ID && gid == NO_ID
+
+      status = LibC.lchown(path, uid, gid)
+      return if status.zero?
+      # A permission failure means this host cannot express the id, which the
+      # reference only warns about.
+      return if Errno.value == Errno::EPERM
+
+      raise File::Error.new("Cannot change owner (errno #{Errno.value})", file: path)
+    end
+
+    # Sets the attributes the sender described on the directories of the
+    # transfer, ported from `post_dir()`. They go last, once nothing is left
+    # to write inside them, or a child would put the mtime back. A name that
+    # is a symlink is the caller's business, not this: under `-K` it is a link
+    # into the sink that the transfer does not own.
+    private def apply_directory_metadata(list : FileList) : Nil
+      return unless @options.dry_run.disabled?
+
+      list.entries.each do |entry|
+        next unless entry.directory?
+        next if entry.name == "."
+
+        path = path_for(entry)
+        next unless File.directory?(path)
+        next if File.symlink?(path)
+
+        File.chmod(path, (entry.mode & 0o7777).to_i) if @options.preserve_perms
+        next unless @options.preserve_times
+        next if @options.omit_dir_times
+
+        stamp = Time.unix(entry.mtime.to_i64)
+        File.utime(stamp, stamp, path)
+      end
     end
 
     # Turns every follower of a hard-link group into a link to its leader.

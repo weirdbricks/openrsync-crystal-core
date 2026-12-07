@@ -99,4 +99,64 @@ class WireTest < Minitest::Test
     reader.peer_messages.each { |frame| assert_equal OpenRsyncCrystalCore::IOTag::Data, frame.tag }
     assert_equal 2, reader.read_int
   end
+
+  # --bwlimit holds the writer to an average, so a burst of bytes is paid for
+  # by a wait rather than a shorter transfer.
+  def test_the_write_limit_paces_a_burst
+    io = IO::Memory.new
+    writer = OpenRsyncCrystalCore::Wire.new(io)
+    writer.bwlimit = 20_000_i64
+
+    started = Time.instant
+    10.times { writer.write_bytes(Bytes.new(100)) }
+    elapsed = (Time.instant - started).total_seconds
+
+    assert elapsed >= 0.03, "wrote 1000 bytes under a 20kB/s cap in #{elapsed}s"
+  end
+
+  def test_without_a_limit_nothing_waits
+    io = IO::Memory.new
+    writer = OpenRsyncCrystalCore::Wire.new(io)
+
+    started = Time.instant
+    writer.write_bytes(Bytes.new(1_000_000))
+    elapsed = (Time.instant - started).total_seconds
+
+    assert elapsed < 0.5, "an unlimited write waited #{elapsed}s"
+  end
+
+  # A peer that talks while we are busy must not stall: the reader fiber takes
+  # every frame off the wire and the typed reads consume them in order.
+  def test_the_reader_fiber_drains_frames_nobody_asked_for
+    reader, writer = IO.pipe
+    wire = OpenRsyncCrystalCore::Wire.new(reader, multiplexed: true)
+    wire.start_reader
+
+    spawn do
+      OpenRsyncCrystalCore::Mplex.write(writer, OpenRsyncCrystalCore::IOTag::Info, "first".to_slice)
+      OpenRsyncCrystalCore::Mplex.write(writer, OpenRsyncCrystalCore::IOTag::Info, "second".to_slice)
+      OpenRsyncCrystalCore::Mplex.write(writer, OpenRsyncCrystalCore::IOTag::Data, "payload".to_slice)
+      writer.close
+    end
+
+    assert_equal "payload", String.new(wire.read_bytes(7))
+    assert_equal ["first", "second"], wire.peer_messages.map { |frame| String.new(frame.payload) }
+  end
+
+  def test_more_frames_than_the_buffer_still_reach_the_data
+    reader, writer = IO.pipe
+    wire = OpenRsyncCrystalCore::Wire.new(reader, multiplexed: true)
+    wire.start_reader
+
+    spawn do
+      50.times do |index|
+        OpenRsyncCrystalCore::Mplex.write(writer, OpenRsyncCrystalCore::IOTag::Info, "m#{index}".to_slice)
+      end
+      OpenRsyncCrystalCore::Mplex.write(writer, OpenRsyncCrystalCore::IOTag::Data, "done".to_slice)
+      writer.close
+    end
+
+    assert_equal "done", String.new(wire.read_bytes(4))
+    assert_equal 50, wire.peer_messages.size
+  end
 end

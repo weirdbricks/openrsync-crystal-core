@@ -21,20 +21,33 @@ module OpenRsyncCrystalCore
     # source directory, or nil to send everything the sources hold.
     getter names : Array(FilesFrom::Name)?
 
+    # What this role moved, for a caller that wants to report on it.
+    getter stats : TransferStats
+
+    # Where `--progress` lines go, or nil for no progress reporting.
+    property progress : Progress?
+
     def initialize(@session : Session, @options : Options, @sources : Array(String),
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil)
+      @stats = TransferStats.new
+      @progress = nil
     end
 
     # Sends the file list and serves requests until the peer is done.
     def run : Nil
+      # The peer throttles what it sends itself (the flag is on its command
+      # line); this keeps our own writes under the same cap.
+      @session.wire.bwlimit = @options.bwlimit
       send_rules
       nodes = local_nodes
       fill_identities(nodes)
       fill_digests(nodes)
       nodes.sort! { |a, b| FileList.compare_names(a.entry.name, b.entry.name) }
 
+      @stats.count_list(nodes.map(&.entry))
       send_file_list(nodes)
       serve_requests(nodes)
+      @stats.count_wire(@session.wire)
     end
 
     # What this side has to offer: an explicit name list is resolved against
@@ -44,7 +57,8 @@ module OpenRsyncCrystalCore
       follow = @options.link_following
       unless names
         return LocalTree.scan(@sources, @options.recursive, @rules, follow,
-          @options.one_file_system > 0)
+          @options.one_file_system > 0, relative: @options.relative,
+          no_implied_dirs: @options.noimpdirs)
       end
 
       unless @sources.size == 1
@@ -96,12 +110,20 @@ module OpenRsyncCrystalCore
       nodes.each do |node|
         next unless node.entry.regular?
 
-        node.entry.digest = Checksum.file(File.read(node.path).to_slice, nil)
+        digest = Checksum.file_stream(nil)
+        Chunks.each(node.path) { |piece| digest.update(piece) }
+        node.entry.digest = digest.final
       end
     end
 
     private def send_file_list(nodes : Array(LocalTree::Node)) : Nil
-      FileList.new(nodes.map(&.entry)).write(@session.wire, @options.flist_options)
+      list = FileList.new(nodes.map(&.entry))
+      list.resolve_idents(@options.flist_options)
+
+      before = @session.wire.total_write
+      list.write(@session.wire, @options.flist_options)
+      @stats.file_list_size = @session.wire.total_write - before
+
       # A count of I/O errors the receiver should know about; zero for now.
       @session.wire.write_int(0)
     end
@@ -131,20 +153,27 @@ module OpenRsyncCrystalCore
         raise ProtocolError.new("peer asked for #{node.entry.name}, which is not a regular file")
       end
 
+      @stats.files_transferred += 1
+      @stats.transferred_size += node.entry.size
+
       # The request is a block prologue followed by one checksum per block;
       # the echo must be byte-identical, so it is rebuilt from what was read.
       blocks = BlkSetReader.new(@session.wire, node.path).read
-      data = File.read(node.path).to_slice
+      data = Chunks.read(node.path)
 
       @session.wire.write_int(index)
       @session.wire.write_bytes(blocks.ack_bytes)
       send_tokens(blocks, data, node.path)
       @session.wire.write_bytes(Checksum.file(data, @session.seed))
+
+      left = @stats.total_files - @stats.files_transferred
+      @progress.try(&.update(node.entry.size, node.entry.size, true, left))
     end
 
     private def send_tokens(blocks : BlkSet, data : Bytes, path : String) : Nil
       if blocks.blksz.zero?
         # Nothing to match against: the whole file goes as one literal run.
+        @stats.unmatched += data.size
         write_literals(data)
         @session.wire.write_int(0)
         return
@@ -157,6 +186,9 @@ module OpenRsyncCrystalCore
         @session.wire.write_int(step.token)
         break if step.terminator?
       end
+
+      @stats.matched += matcher.matched
+      @stats.unmatched += matcher.dirty
     end
 
     private def write_literals(data : Bytes) : Nil
@@ -166,6 +198,7 @@ module OpenRsyncCrystalCore
         @session.wire.write_int(count)
         @session.wire.write_bytes(data[offset, count])
         offset += count
+        Fiber.yield
       end
     end
   end

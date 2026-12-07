@@ -140,7 +140,11 @@ module OpenRsyncCrystalCore
     # `--max-delete` caps the run: zero means no cap, a positive number is the
     # cap, and a negative one deletes nothing, as in `flist_del()`. A dry run
     # removes nothing at all.
-    def apply(candidates : Array(Candidate), options : Options) : Nil
+    #
+    # `report` is where `-i` marks a name it removed with a star, ported from
+    # `flist_gen_dels()`; nil reports nothing.
+    def apply(candidates : Array(Candidate), options : Options,
+              report : IO? = nil) : Nil
       limit = options.max_delete
       return if limit < 0
       return unless options.dry_run.disabled?
@@ -148,9 +152,20 @@ module OpenRsyncCrystalCore
       count = 0
       candidates.each do |candidate|
         break if limit > 0 && count.to_i64 >= limit
+        next unless remove(candidate)
 
-        count += 1 if remove(candidate)
+        count += 1
+        report_deletion(report, candidate)
       end
+    end
+
+    # The `-i` line for a removed name, with the trailing slash a directory
+    # carries.
+    private def report_deletion(report : IO?, candidate : Candidate) : Nil
+      return unless report
+
+      suffix = candidate.directory? ? "/" : ""
+      report.puts "*deleting #{candidate.name}#{suffix}"
     end
 
     # Removes one candidate and reports whether it really went away.
