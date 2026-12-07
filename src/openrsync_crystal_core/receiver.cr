@@ -309,12 +309,53 @@ module OpenRsyncCrystalCore
         # A follower of a hard-link group has no data of its own to move: the
         # name is linked to its leader at the end, which is what `h` says.
         follower = links.try(&.follows?(entry.name)) || false
-        moved = entry.regular? && !follower && verdict(entry, stat).transfer?
+        moved = entry.regular? && !follower &&
+                verdict(entry, stat, digest_readable?(entry)).transfer?
         flags = item_flags(entry, stat, moved, path, follower)
         next unless flags.changed?(entry.mode)
 
         io.puts "#{flags.render(entry.mode)} #{entry.name}#{entry.directory? ? "/" : ""}"
       end
+    end
+
+    # Whether this pass may hash the copy the sink holds for `entry`, which is
+    # the only thing -i reads here: a regular file's digest, and only under
+    # --checksum.
+    #
+    # The rest of the comparison is metadata, and -i is the one place a
+    # received name is looked at before prepare_directories runs, because a
+    # line describes the sink the sender found rather than the one this run
+    # leaves behind. A destination dirlink a list is about to replace is
+    # therefore still in place here, and guard_parents! cannot stand in for
+    # this test: it would reject a legitimate list over the sink's own
+    # pre-existing state. But a digest is content, and hashing a file reached
+    # through a link in the sink would compare against a file outside it - and
+    # the block checksums the request then offers would carry that file's
+    # contents out to the peer. Requiring the file's directory to resolve to
+    # the sink or below it is the same test #inside_sink? makes.
+    #
+    # A copy that fails the test is simply not usable: the entry is reported
+    # as one this run transfers, which is what happens to it, since the write
+    # side refuses to reach through the link. Nothing is raised here, because
+    # a link already in the sink is the destination's own state rather than a
+    # name the peer sent, and -i still has to print the line.
+    private def digest_readable?(entry : FileEntry) : Bool
+      return true unless @options.checksum && entry.regular?
+
+      readable?(entry)
+    end
+
+    # Whether the file reached through `entry`'s name resolves to the sink or
+    # below it: a realpath comparison, the same shape #inside_sink? uses, so a
+    # link in the sink cannot make this pass read through it. A name that does
+    # not resolve - a missing directory, or a sink that is gone - is not
+    # readable either, and the entry simply counts as one to transfer.
+    private def readable?(entry : FileEntry) : Bool
+      directory = File.realpath(File.dirname(path_for(entry)))
+      root = File.realpath(@sink)
+      directory == root || directory.starts_with?("#{root}/")
+    rescue File::Error
+      false
     end
 
     # What changed about one entry, from the sink's current state against what
@@ -507,15 +548,24 @@ module OpenRsyncCrystalCore
 
     # The blocks of the copy already at the destination, or an empty set when
     # there is nothing to build on.
+    #
+    # The set is built straight from the file, one block at a time: the basis
+    # may be far larger than the `Bytes` an image could hold, and the sender
+    # only ever compares against the checksums, so nothing else is needed.
+    # A basis with no blocks at all - an empty file - keeps the zeroed
+    # prologue that means "nothing to offer", which is what an empty image
+    # produced.
     private def basis_blocks(entry : FileEntry, csum : Int32) : BlkSet
       path = path_for(entry)
       return empty_blocks unless File.file?(path)
+      # A link is not a copy to offer either: the token that copied it back
+      # would refuse it (see Basis), and offering its checksums would describe
+      # a file outside the transfer, and carry its contents out as checksums.
+      return empty_blocks if File.symlink?(path)
 
-      data = Chunks.read(path)
-      return empty_blocks if data.empty?
-
-      BlockBuilder.build(data, @session.seed, block_size: @options.block_size.to_i32,
-        csum: csum)
+      blocks = BlkSet.build_file(path, @session.seed,
+        block_size: @options.block_size.to_i32, csum: csum)
+      blocks.blksz.zero? ? empty_blocks : blocks
     end
 
     private def empty_blocks : BlkSet
@@ -543,8 +593,10 @@ module OpenRsyncCrystalCore
 
     # The decision for one regular file, ported from `check_file()`: the
     # missing case first, then the options that rule a file out, then the
-    # quick check.
-    private def verdict(entry : FileEntry, stat : File::Info?) : Verdict
+    # quick check. `readable` says whether the destination copy may be read at
+    # all; only `-i` ever says no, and only its digest comparison notices.
+    private def verdict(entry : FileEntry, stat : File::Info?,
+                        readable : Bool = true) : Verdict
       if stat.nil?
         return @options.ignore_non_existing ? Verdict::Skip : Verdict::Transfer
       end
@@ -552,7 +604,7 @@ module OpenRsyncCrystalCore
       return Verdict::Skip if @options.ignore_existing
       return Verdict::Transfer unless stat.file?
 
-      quick_check(entry, stat) ? Verdict::Same : Verdict::Transfer
+      quick_check(entry, stat, readable) ? Verdict::Same : Verdict::Transfer
     end
 
     # Whether the destination file matches what the sender described: the
@@ -560,10 +612,17 @@ module OpenRsyncCrystalCore
     # put in the list, then the timestamp. A digest or size-only match is
     # final, even under `--ignore-times`, and under `--checksum` a size that
     # differs settles it without hashing anything.
-    private def quick_check(entry : FileEntry, stat : File::Info) : Bool
+    #
+    # `--checksum` decides by content, so a copy this pass may not read is no
+    # copy at all: there is nothing to compare it against, and the entry is a
+    # transfer. The timestamp is not consulted instead, which would let a file
+    # that merely shares a size and a time count as present.
+    private def quick_check(entry : FileEntry, stat : File::Info, readable : Bool) : Bool
       return false if stat.size != entry.size
       return true if @options.size_only
-      return digest_matches?(entry) if @options.checksum
+      if @options.checksum
+        return readable && digest_matches?(entry)
+      end
       return false if @options.ignore_times
 
       mtime_of(stat) == entry.mtime
@@ -606,42 +665,104 @@ module OpenRsyncCrystalCore
       # not repeated, only the geometry the tokens refer to.
       blocks = BlkSet.from_ack(@session.wire.read_bytes(BlkSet::ACK_SIZE))
       path = path_for(entry)
-      basis = basis_bytes(path)
       digest = Checksum.file_stream(@session.seed)
 
-      # A dry run reads the data so the stream stays in step and then drops
-      # it: nothing on disk changes.
-      unless @options.dry_run.disabled?
-        write_tokens(Discard.new, blocks, basis, digest, entry.name)
-        return matches_digest?(digest.final)
-      end
-
-      temp, file = open_temp(path)
-
+      # The copy the tokens copy from is read a block at a time and closed with
+      # the answer, however the answer ends.
+      basis = Basis.new(path, blocks)
       begin
-        writer = SparseWriter.new(file, @options.sparse ? hole_size(file) : 0_i64)
-        write_tokens(writer, blocks, basis, digest, entry.name)
-        writer.finish(entry.size)
-        file.close
-        intact = matches_digest?(digest.final)
+        # A dry run reads the data so the stream stays in step and then drops
+        # it: nothing on disk changes.
+        unless @options.dry_run.disabled?
+          write_tokens(Discard.new, blocks, basis, digest, entry.name)
+          return matches_digest?(digest.final)
+        end
+
+        temp, file = open_temp(path)
+
+        begin
+          writer = SparseWriter.new(file, @options.sparse ? hole_size(file) : 0_i64)
+          write_tokens(writer, blocks, basis, digest, entry.name)
+          writer.finish(entry.size)
+          file.close
+          intact = matches_digest?(digest.final)
+
+          if intact
+            File.delete(path) if File.symlink?(path)
+            File.rename(temp, path)
+          end
+        ensure
+          file.close unless file.closed?
+          File.delete(temp) if File.file?(temp)
+        end
 
         if intact
-          File.delete(path) if File.symlink?(path)
-          File.rename(temp, path)
+          @stats.files_transferred += 1
+          @stats.transferred_size += entry.size
+          apply_metadata(entry, path)
+          left = @stats.total_files - @stats.files_transferred
+          @progress.try(&.update(entry.size, entry.size, true, left))
         end
+        intact
       ensure
-        file.close unless file.closed?
-        File.delete(temp) if File.file?(temp)
+        basis.close
+      end
+    end
+
+    # The copy an answer's block tokens copy from: the destination file as it
+    # stood when the answer arrived, read one block at a time.
+    #
+    # The C reads the basis through an mmap and this port used to read the
+    # whole file into one `Bytes`, which refuses anything at or above 2 GiB.
+    # A token names exactly one block, so one block is all that has to be
+    # held, and the buffer below is reused for every token of the file. Its
+    # size comes from the prologue, which BlkSet checks against
+    # MAX_BLOCK_LEN before anything is allocated from it.
+    private class Basis
+      # Length of the copy, as it was when the answer arrived.
+      getter size : Int64
+
+      @reader : Chunks::Reader?
+      @buffer : Bytes
+
+      def initialize(path : String, blocks : BlkSet)
+        # A symlink is not a copy to build on: the transfer replaces it, and
+        # following it would let a link in the sink steer this read outside.
+        reader =
+          if File.symlink?(path) || !File.file?(path)
+            nil
+          else
+            Chunks::Reader.new(path)
+          end
+
+        @reader = reader
+        @size = reader ? reader.size : 0_i64
+        @buffer = Bytes.new(Math.max(blocks.len, 1))
       end
 
-      if intact
-        @stats.files_transferred += 1
-        @stats.transferred_size += entry.size
-        apply_metadata(entry, path)
-        left = @stats.total_files - @stats.files_transferred
-        @progress.try(&.update(entry.size, entry.size, true, left))
+      # Block `index` of the set, read out of the basis. A block that reaches
+      # past the end of the file - or a file that shrank under the transfer -
+      # is a protocol error, exactly as it was when the basis was one image.
+      def block(blocks : BlkSet, index : Int32, name : String) : Bytes
+        length = index == blocks.blksz - 1 && blocks.rem > 0 ? blocks.rem : blocks.len
+        offset = index.to_i64 * blocks.len
+
+        reader = @reader
+        if reader.nil? || offset + length > @size
+          raise ProtocolError.new("#{name}: block #{index} lies outside the local copy")
+        end
+
+        read = reader.read(offset, @buffer[0, length])
+        if read < length
+          raise ProtocolError.new("#{name}: block #{index} lies outside the local copy")
+        end
+
+        @buffer[0, length]
       end
-      intact
+
+      def close : Nil
+        @reader.try(&.close)
+      end
     end
 
     # The sink a dry run's bytes go to: they are counted and thrown away.
@@ -693,8 +814,9 @@ module OpenRsyncCrystalCore
     # payload arrives, and cannot do it again for every token that follows.
     # The block reference is the mirror case: `Int32::MIN` has no negation, and
     # computing the index from it would raise an overflow where the token
-    # deserves the protocol error.
-    private def write_tokens(writer : SparseWriter | Discard, blocks : BlkSet, basis : Bytes,
+    # deserves the protocol error. A block token is copied out of the basis one
+    # block at a time, so the memory it costs is the block the prologue named.
+    private def write_tokens(writer : SparseWriter | Discard, blocks : BlkSet, basis : Basis,
                              digest : MD4, name : String) : Nil
       loop do
         token = @session.wire.read_int
@@ -713,7 +835,12 @@ module OpenRsyncCrystalCore
               raise ProtocolError.new("#{name}: token #{token} names no block")
             end
 
-            block = block_bytes(blocks, basis, -token - 1, name)
+            index = -token - 1
+            unless index >= 0 && index < blocks.blksz
+              raise ProtocolError.new("#{name}: token refers to a block that was never offered")
+            end
+
+            block = basis.block(blocks, index, name)
             @stats.matched += block.size
             block
           end
@@ -721,29 +848,6 @@ module OpenRsyncCrystalCore
         digest.update(chunk)
         Chunks.each_piece(chunk) { |piece| writer.write(piece) }
       end
-    end
-
-    private def block_bytes(blocks : BlkSet, basis : Bytes, index : Int32,
-                            name : String) : Bytes
-      unless index >= 0 && index < blocks.blksz
-        raise ProtocolError.new("#{name}: token refers to a block that was never offered")
-      end
-
-      length = index == blocks.blksz - 1 && blocks.rem > 0 ? blocks.rem : blocks.len
-      offset = index.to_i64 * blocks.len
-      if offset + length > basis.size
-        raise ProtocolError.new("#{name}: block #{index} lies outside the local copy")
-      end
-
-      basis[offset.to_i, length]
-    end
-
-    # The destination's current contents, which delta tokens copy from.
-    private def basis_bytes(path : String) : Bytes
-      return Bytes.empty unless File.file?(path)
-      return Bytes.empty if File.symlink?(path)
-
-      Chunks.read(path)
     end
 
     private def matches_digest?(actual : Bytes) : Bool

@@ -74,4 +74,36 @@ class ChunksTest < Minitest::Test
     end
     assert error.message.to_s.includes?("whole-file limit"), error.message.to_s
   end
+
+  # A delta still has to read such a file, and it does so by offset: the
+  # sender's window and the receiver's basis ask Chunks::Reader for the one
+  # piece they need, so the file's length only has to fit in an `Int64`. A
+  # sparse file keeps that check cheap.
+  def test_a_file_past_the_whole_file_limit_is_read_by_offset
+    path = File.join(@root, "sparse.bin")
+    far = 3_i64 * 1024 * 1024 * 1024 - 8
+    begin
+      File.open(path, "w") do |file|
+        file.truncate(far)
+        file.seek(far)
+        file.write("far away".to_slice)
+      end
+    rescue ex
+      skip "cannot create a sparse 3 GiB file: #{ex.message}"
+    end
+
+    OpenRsyncCrystalCore::Chunks::Reader.open(path) do |reader|
+      assert_equal far + 8, reader.size
+
+      buffer = Bytes.new(16)
+      assert_equal 8, reader.read(far, buffer)
+      assert_equal "far away", String.new(buffer[0, 8])
+
+      # The hole reads as zeroes, and an offset at the end of the file has
+      # nothing to give.
+      assert_equal 16, reader.read(far - 16, buffer)
+      assert_equal Bytes.new(16), buffer
+      assert_equal 0, reader.read(reader.size, buffer)
+    end
+  end
 end

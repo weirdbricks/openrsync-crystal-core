@@ -56,6 +56,28 @@ module OpenRsyncCrystalCore
     # The digest itself is 16 bytes, so this is also its full length.
     MAX_CSUM = 16
 
+    # Longest block a peer may describe, in bytes.
+    #
+    # `blk_recv()` reads the sender's block length straight off the wire, and
+    # both roles size something from it: the sender the window it walks the
+    # file through, the receiver the buffer a block token is copied out of. An
+    # unbounded value is therefore an allocation the peer chooses. Openrsync
+    # has no bound at all; stock rsync caps its own block length at
+    # `MAX_BLOCK_SIZE`, 1 << 17, so this leaves an order of magnitude above
+    # anything an honest run asks for and still keeps every buffer derived
+    # from a block length under a megabyte.
+    MAX_BLOCK_LEN = 1 << 20
+
+    # Most blocks one file's block list may carry.
+    #
+    # The count bounds a loop and, through it, how long a peer can keep it
+    # going; each block costs its two checksums on the wire, so naming this
+    # many is already a hundred megabytes of list. A real run reaches it only
+    # by asking for a tiny `--block-size` on a file of tens of gigabytes. The
+    # reference has no bound at all and `calloc`s whatever it is told, which
+    # a claim of four billion blocks turns into an instant crash.
+    MAX_BLOCK_COUNT = 1 << 24
+
     # Number of blocks.
     getter blksz : Int32
 
@@ -136,8 +158,69 @@ module OpenRsyncCrystalCore
       if csum > MAX_CSUM
         raise ProtocolError.new("checksum length #{csum} is longer than #{MAX_CSUM} bytes")
       end
+      check_bounds(blksz, len)
 
       new(blksz, len, csum, rem)
+    end
+
+    # Refuses a prologue whose geometry a transfer could not need, before
+    # either value can size a buffer or a loop. Both directions read one off
+    # the wire, so both are hostile until checked: the sender parses the block
+    # list the receiver sends, and the receiver parses the echo of the ack it
+    # sent, which a peer is free to make up. `prefix` is the file name a caller
+    # has and this class does not.
+    def self.check_bounds(blksz : Int32, len : Int32, prefix : String = "") : Nil
+      if len > MAX_BLOCK_LEN
+        raise ProtocolError.new("#{prefix}block length #{len} is longer than the " \
+                                "#{MAX_BLOCK_LEN} bytes a block may hold")
+      end
+      return unless blksz > MAX_BLOCK_COUNT
+
+      raise ProtocolError.new("#{prefix}#{blksz} blocks is more than the " \
+                              "#{MAX_BLOCK_COUNT} one file's list may carry")
+    end
+
+    # Builds one file's block list straight from the file, one block at a
+    # time.
+    #
+    # This is the receiver's half of `init_blkset()` for a basis that may not
+    # fit in memory: BlockBuilder.build() takes the image the C's caller
+    # already has, and this takes the file itself, so the basis never becomes
+    # one. The geometry stays BlockBuilder's - the square root rule is the
+    # reference's, not this method's - and every block is checksummed out of
+    # one reused buffer, so the cost is one block of memory whatever the
+    # file's size.
+    def self.build_file(path : String, seed : Int32, block_size : Int32 = 0,
+                        csum : Int32 = MAX_CSUM) : BlkSet
+      Chunks::Reader.open(path) do |reader|
+        length = BlockBuilder.block_length(reader.size, block_size)
+        count = (reader.size // length).to_i32
+        remainder = (reader.size % length).to_i32
+        count += 1 if remainder > 0
+
+        blocks = Array(Blk).new(count)
+        buffer = Bytes.new(length)
+        offset = 0_i64
+        count.times do |index|
+          size = index == count - 1 && remainder > 0 ? remainder : length
+          read = reader.read(offset, buffer[0, size])
+          if read < size
+            raise Error.new("#{path}: file ended while its blocks were being built")
+          end
+
+          piece = buffer[0, size]
+          blocks << Blk.new(
+            offset,
+            index,
+            size,
+            Checksum.fast(piece),
+            Checksum.block(piece, seed)[0, csum],
+          )
+          offset += size
+        end
+
+        new(count, length, csum, remainder, blocks, reader.size)
+      end
     end
 
     # Decodes one 32-bit size out of a buffer, rejecting negatives exactly as
@@ -165,8 +248,9 @@ module OpenRsyncCrystalCore
   # `Wire` blocks instead, so the steps below always complete and the end of
   # the list is the block count rather than "no data right now". No `iobuf`
   # also means no re-packing and no allocation hint taken from the peer: the
-  # block array grows as blocks arrive, so a peer claiming four billion
-  # blocks costs nothing until it actually sends them.
+  # block array grows as blocks arrive, and the prologue's geometry is bounded
+  # (see BlkSet::MAX_BLOCK_LEN and BlkSet::MAX_BLOCK_COUNT) so a peer can
+  # neither make this side reserve nor walk a list no transfer could need.
   class BlkSetReader
     # Where the reader is in the list: the C's `enum send_dl_state` restricted
     # to the states `blk_recv()` uses.
@@ -280,6 +364,7 @@ module OpenRsyncCrystalCore
         raise ProtocolError.new("#{@path}: checksum length #{@csum} is longer " \
                                 "than #{BlkSet::MAX_CSUM} bytes")
       end
+      BlkSet.check_bounds(@blksz, @len, "#{@path}: ")
     rescue IO::EOFError
       raise ProtocolError.new("#{@path}: hangup awaiting block prologue")
     end
@@ -296,29 +381,144 @@ module OpenRsyncCrystalCore
     end
   end
 
+  # The bytes a #BlkMatcher walks, addressed by offset rather than handed over
+  # whole.
+  #
+  # `blk_match()` reads an mmap, so the C holds the entire file by
+  # construction. This port cannot: a file at or above 2 GiB has no whole-file
+  # `Bytes` to read it into, and the delta path is exactly where such files
+  # turn up. The matcher therefore asks a source for the window it is looking
+  # at, which is what lets a file-backed walk and an in-memory one share the
+  # matcher.
+  abstract class BlkSource
+    # Length of the data the matcher walks.
+    abstract def size : Int64
+
+    # The `count` bytes starting at `offset`. The slice is only valid until the
+    # next call, which is all the matcher needs: it hashes or copies the window
+    # before asking for another.
+    abstract def at(offset : Int64, count : Int32) : Bytes
+
+    # The byte at `offset`, or nil when that is at or past the end of the data.
+    # The matcher uses it for the byte a sliding window pulls in, which is
+    # absent only when the window is flush with the end of the file.
+    abstract def byte(offset : Int64) : UInt8?
+
+    # A source over an image the caller already holds.
+    class Memory < BlkSource
+      getter size : Int64
+
+      def initialize(@data : Bytes)
+        @size = @data.size.to_i64
+      end
+
+      def at(offset : Int64, count : Int32) : Bytes
+        @data[offset.to_i32, count]
+      end
+
+      def byte(offset : Int64) : UInt8?
+        offset < @size ? @data[offset.to_i32] : nil
+      end
+    end
+
+    # A source over a file, read through one window.
+    #
+    # The buffer holds one window - a block plus the byte a slide pulls in -
+    # and one read-ahead piece behind it. The piece is what keeps the walk from
+    # paying a syscall per byte: a window slides a byte at a time, so the bytes
+    # it has not looked at yet are moved to the front of the buffer and one
+    # piece is read behind them, which makes the next piece of sliding free.
+    # The buffer is reused for the whole file and its size does not depend on
+    # the file, so a walk of a file of any size is bounded by one block plus
+    # one piece.
+    class FromFile < BlkSource
+      getter size : Int64
+
+      def initialize(@reader : Chunks::Reader, block : Int32)
+        @size = @reader.size
+        @buffer = Bytes.new(block + 1 + Chunks::SIZE)
+        @base = 0_i64
+        @valid = 0
+      end
+
+      def at(offset : Int64, count : Int32) : Bytes
+        fill(offset, count)
+        @buffer[(offset - @base).to_i32, count]
+      end
+
+      def byte(offset : Int64) : UInt8?
+        return if offset >= @size
+
+        fill(offset, 1)
+        @buffer[(offset - @base).to_i32]
+      end
+
+      # Makes sure the bytes `[offset, offset + count)` are in the buffer.
+      private def fill(offset : Int64, count : Int32) : Nil
+        return if offset >= @base && offset + count <= @base + @valid
+
+        # Keep what the walk still needs and read a piece behind it. Offsets
+        # only ever move forward, so the bytes before `offset` are done with;
+        # an offset past what the buffer holds keeps nothing at all.
+        held = 0
+        if offset >= @base
+          keep = Math.min(@base + @valid - offset, count.to_i64)
+          held = keep.to_i32 if keep > 0
+        end
+        if held > 0
+          @buffer[0, held].move_from(@buffer[(offset - @base).to_i32, held])
+        end
+        @base = offset
+        @valid = held
+
+        while @valid < @buffer.size && @base + @valid < @size
+          read = @reader.read(@base + @valid, @buffer[@valid, @buffer.size - @valid])
+          break if read <= 0
+
+          @valid += read
+        end
+
+        # The file's length was read when the walk began, so a window that
+        # cannot be filled means the file was truncated under it. Matching
+        # against bytes that are no longer there would describe a file nobody
+        # has, so this is an error rather than a short window.
+        if offset + count > @base + @valid
+          raise Error.new("#{@reader.path}: file shrank while it was being matched")
+        end
+      end
+    end
+  end
+
   # The sender's delta matcher: given the file it wants to send and the block
   # list the receiver built from the copy it already has, walk the file and
   # describe what to send. Ported from `blk_match()` and its helper
-  # `blk_find()`; the mmap that the C reads through is an in-memory #Bytes
-  # image here, so a file cannot be truncated underneath us and the C's
-  # `BLK_IOFAIL` path has no counterpart.
+  # `blk_find()`; the mmap the C reads through is a #BlkSource here, so the
+  # sender can walk a file it could never hold, and a file that shrank during
+  # the walk raises instead of describing bytes that are gone.
   #
-  # The output is a sequence of #Step, one per C call: the literal bytes
-  # before the next match, then that match's token. `-(idx + 1)` means "the
-  # receiver already has block `idx`" and a zero token ends the file.
+  # The output is a sequence of #Step, one per C call: the literal run before
+  # the next match, then that match's token. `-(idx + 1)` means "the receiver
+  # already has block `idx`" and a zero token ends the file.
   class BlkMatcher
     # One `blk_match()` result: the literal run to send and the block token
     # that follows it. Either may be empty: the C sends a zero-length data
     # segment when a match sits exactly where the previous one ended, and the
     # final step is a zero-length literal with the end-of-file token.
+    #
+    # The run is a range in the file the matcher walked rather than the bytes
+    # themselves: the only literal run of a file nothing matches is as long as
+    # the file, which is far more than memory.
     struct Step
-      # Bytes of the sender's file to send first. May be empty.
-      getter literal : Bytes
+      # Offset in the file of the first byte of the literal run.
+      getter literal_offset : Int64
+
+      # Length of the run, which may be zero.
+      getter literal_size : Int64
 
       # `-(idx + 1)` for a matched block, `0` at end of file.
       getter token : Int32
 
-      def initialize(@literal : Bytes, @token : Int32)
+      def initialize(@literal_offset : Int64, @literal_size : Int64, @token : Int32)
       end
 
       # Index of the block this step matches, or nil for the end of file.
@@ -332,6 +532,14 @@ module OpenRsyncCrystalCore
         token.zero?
       end
 
+      # The literal run as a slice of an image the caller already holds, which
+      # a spec or any in-memory caller has. A file-backed matcher never builds
+      # one, which is why the step names a range and the sender reads the run
+      # out of the file instead.
+      def literal(image : Bytes) : Bytes
+        image[literal_offset.to_i32, literal_size.to_i32]
+      end
+
       # The token that tells the receiver to copy block `idx` out of its own
       # file.
       def self.token_for(idx : Int32) : Int32
@@ -339,8 +547,8 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # Offset in the sender's file the walk has reached.
-    getter offs : Int32
+    # Offset in the file the walk has reached.
+    getter offs : Int64
 
     # Bytes the walk has sent as literals, the C's `st->dirty`.
     getter dirty : Int64
@@ -351,7 +559,7 @@ module OpenRsyncCrystalCore
     # Bytes covered by matches, the C's `sess->total_matched`.
     getter matched : Int64
 
-    @data : Bytes
+    @source : BlkSource
     @blocks : BlkSet
     @seed : Int32
     @path : String
@@ -373,13 +581,14 @@ module OpenRsyncCrystalCore
     # list can make thousands of blocks share one fast sum, and the C (and the
     # old port) walked every one of them for every offset. The earliest block
     # wins, exactly as the in-index-order scan did.
-    def initialize(@blocks : BlkSet, @data : Bytes, @seed : Int32,
+    def initialize(@blocks : BlkSet, source : BlkSource, @seed : Int32,
                    @path = "")
       if @blocks.blksz > 0 && @blocks.blks.size != @blocks.blksz
         raise ArgumentError.new("#{@path}: block set has #{@blocks.blks.size} " \
                                 "of #{@blocks.blksz} blocks")
       end
-      @offs = 0
+      @source = source
+      @offs = 0_i64
       @dirty = 0_i64
       @total = 0_i64
       @matched = 0_i64
@@ -396,6 +605,12 @@ module OpenRsyncCrystalCore
       @done = false
     end
 
+    # A matcher over an image the caller already holds, which is what a spec
+    # or any small-file caller has.
+    def self.new(blocks : BlkSet, data : Bytes, seed : Int32, path = "")
+      new(blocks, BlkSource::Memory.new(data), seed, path)
+    end
+
     # Whether the walk has reached end of file.
     def done? : Bool
       @done
@@ -406,7 +621,7 @@ module OpenRsyncCrystalCore
     def next_step : Step
       raise Error.new("#{@path}: block matching is finished") if @done
 
-      if @data.size > 0 && @blocks.blksz > 0
+      if @source.size > 0 && @blocks.blksz > 0
         match_step
       else
         whole_file_step
@@ -426,17 +641,17 @@ module OpenRsyncCrystalCore
 
     # An empty file, or a receiver with no blocks: everything is a literal.
     private def whole_file_step : Step
-      @dirty = @data.size.to_i64
-      @total = @data.size.to_i64
+      @dirty = @source.size
+      @total = @source.size
       @done = true
-      Step.new(@data, 0)
+      Step.new(0_i64, @source.size, 0)
     end
 
     private def match_step : Step
       # Stop searching at the length of the file minus the size of the last
       # block: an incremental hash inside the last block is pointless, since
       # if it does not match there, it does not match.
-      stop = @data.size + 1 - @blocks.blks.last.len
+      stop = @source.size + 1 - @blocks.blks.last.len
       last = @offs
       i = 0
 
@@ -455,28 +670,29 @@ module OpenRsyncCrystalCore
         @matched += blk.len
         @offs += blk.len
         @hint = blk.idx + 1
-        return Step.new(@data[last, size], Step.token_for(blk.idx))
+        return Step.new(last, size, Step.token_for(blk.idx))
       end
 
       # Flush what is left and stop.
-      size = @data.size - last
+      size = @source.size - last
       @dirty += size
       @total += size
       @done = true
-      Step.new(@data[last, size], 0)
+      Step.new(last, size, 0)
     end
 
     # Looks for a block matching the window at the current offset, sliding the
     # rolling checksum one byte when nothing matches. Returns the block, or nil
     # after sliding.
     private def find(recompute : Bool) : Blk?
-      remain = @data.size - @offs
-      size = Math.min(remain, @blocks.len)
+      remain = @source.size - @offs
+      size = Math.min(remain, @blocks.len.to_i64).to_i32
+      window = @source.at(@offs, size)
 
       if recompute
         # `hash_fast()`, and the same sums #RollingChecksum needs to carry the
         # window forward.
-        @rolling = RollingChecksum.of(@data[@offs, size])
+        @rolling = RollingChecksum.of(window)
       end
       sum = @rolling.value
 
@@ -486,8 +702,8 @@ module OpenRsyncCrystalCore
 
       # Nothing matched: drop the first byte of the window and, if there is
       # one, pull in the next byte.
-      tail = @offs + size < @data.size
-      @rolling.slide(@data[@offs], tail ? @data[@offs + size] : nil, size)
+      tail = @offs + size < @source.size
+      @rolling.slide(window[0], tail ? @source.byte(@offs + size) : nil, size)
       nil
     end
 
@@ -515,7 +731,7 @@ module OpenRsyncCrystalCore
     # seed buffer per call; the result is identical to `Checksum.block`.
     private def window_digest(size : Int32) : Bytes
       md4 = MD4.new
-      md4.update(@data[@offs, size])
+      md4.update(@source.at(@offs, size))
       md4.update(@seed_bytes)
       md4.final
     end

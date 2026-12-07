@@ -184,6 +184,12 @@ module OpenRsyncCrystalCore
 
     # Appends the CVS ignore list: the built-in names, then `~/.cvsignore`,
     # then `$CVSIGNORE`, ported from `add_cvsignore_rules`.
+    #
+    # The one file this reads is ours, not the peer's: `~/.cvsignore` is a
+    # fixed name under the home directory of the account running the
+    # transfer, so the `C` modifier can only ask for the file the reference
+    # would read as well. There is no part of a rule that reaches this path,
+    # and a home without the file is normal, so a missing one is not an error.
     private def add_cvsignore_rules : Nil
       add(CVSIGNORE, RuleType::Exclude, RuleModifier::MergeWordSplit)
 
@@ -331,11 +337,20 @@ module OpenRsyncCrystalCore
     # cannot make sense of is the peer's fault, so it is a protocol error
     # rather than a local one.
     #
-    # A received list is untrusted input, so a `merge` or `dir-merge` rule that
-    # would make this side open a file of the peer's choosing is refused before
-    # anything is read: an absolute path, one with a `..` component, and "-"
-    # (which `add_file` maps to our own standard input) are all turned away. A
-    # merge directive the sender believes is active but that this side silently
+    # A received list is untrusted input, and one directive in it would make
+    # this side open a file of the peer's choosing. A plain `merge` names a
+    # single rule file on the host that sent it: the peer read that file into
+    # its own list, and there is no counterpart here, so the name would only
+    # resolve against our working directory and read a file the peer picked.
+    # It is refused outright, which costs nothing: stock rsync expands a merge
+    # file on the side that named it and forwards the rules it held, so only
+    # an openrsync peer sends this directive at all, and only to a sender it
+    # expects to read the same file. A `dir-merge` stays, because a
+    # per-directory rule file sits in the tree being walked on both ends, and
+    # `dir_push_rule` confines the name to the directory being walked; an
+    # absolute pattern, one with a `..` component and "-" (which `add_file`
+    # maps to our own standard input) are refused before anything is read. A
+    # directive the sender believes is active but that this side silently
     # dropped would leave the two ends filtering differently, so it is better
     # to fail the transfer than to pretend. The path a local caller supplies
     # (`-f`, `--exclude-from`, a rule file's own directive) is left alone,
@@ -343,7 +358,10 @@ module OpenRsyncCrystalCore
     #
     # The parser's own error carries the offending line, which may be the
     # contents of a rule file; a received rule's failure is reported without
-    # it so file content never reaches a log.
+    # it so file content never reaches a log. With the merge directive turned
+    # away, no line this loop parses comes from a file: every one is a frame
+    # the peer wrote, and a per-directory file is read later, by the walk that
+    # reaches its directory, and never as a protocol error.
     def read(wire : Wire) : Nil
       loop do
         length = wire.read_size
@@ -365,15 +383,26 @@ module OpenRsyncCrystalCore
     end
 
     # Rejects a received directive that would read a local file at the peer's
-    # request. Only the three shapes that escape or hijack the read are turned
-    # away; a plain relative name is what a legitimately forwarded merge rule
-    # looks like, so it is allowed through to the local ruleset.
+    # request. A plain `merge` that names a file is refused whatever the name
+    # says: the file it names is the peer's, and opening it here would be a
+    # local read the peer chose. One with no name is not a directive at all,
+    # since the parser adds nothing for an empty line, and a protocol-27 peer
+    # spells an exclude of a file literally called `merge` as that bare word,
+    # so the empty frame is left to the parser. A `dir-merge` names a file
+    # inside each directory the walk here enters, so only the shapes that
+    # leave that directory or hijack the read are turned away: the three the
+    # C checks, plus a NUL, which no path call here accepts and which would
+    # otherwise end the walk with an exception instead of a refusal.
     private def refuse_peer_read(type : RuleType, pattern : String) : Nil
-      return unless type.merge? || type.dir_merge?
+      if type.merge?
+        return if pattern.empty?
+        raise ProtocolError.new("peer sent a merge rule this side will not read")
+      end
+      return unless type.dir_merge?
 
       escapes = pattern == "-" || pattern.starts_with?('/') ||
-                pattern.split('/').includes?("..")
-      raise ProtocolError.new("peer sent a merge rule this side will not read") if escapes
+                pattern.includes?('\0') || pattern.split('/').includes?("..")
+      raise ProtocolError.new("peer sent a dir-merge rule this side will not read") if escapes
     end
 
     # Splits a received rule into its command, modifiers and pattern, ported
@@ -418,9 +447,11 @@ module OpenRsyncCrystalCore
     #
     # The file has to sit inside the directory being walked. A pattern with a
     # `..` that climbs out would otherwise have the sender open any file the
-    # rule names while it walks, so the expanded path is checked against the
-    # expanded directory with a separator on the prefix (a bare `starts_with?`
-    # would let `/a` match `/ab`).
+    # rule names, so the expanded path is checked against the expanded
+    # directory with a separator on the prefix (a bare `starts_with?` would
+    # let `/a` match `/ab`), and the same test is repeated once symlinks are
+    # resolved, because a name that stays inside as a spelling can leave as a
+    # link. See #confined_rule_file.
     def dir_push_rule(rule : FilterRule, index : Int32, path : String,
                       strip_dir : Int32, delimiter : Char) : Nil
       file = confined_rule_file(path, rule.pattern)
@@ -436,16 +467,58 @@ module OpenRsyncCrystalCore
     end
 
     # Resolves a dir-merge pattern against the directory being walked and
-    # refuses one that lands outside it. The expanded paths are compared with a
-    # trailing separator so a sibling whose name shares a prefix cannot pass
-    # for a child.
+    # refuses one that lands outside it.
+    #
+    # Two tests, because either alone can be fooled. The spellings are
+    # compared first, with a trailing separator on the directory so a sibling
+    # whose name shares a prefix cannot pass for a child; that catches a
+    # pattern that climbs out with `..`, but it cannot see a symlink.
+    # `link/.rules` stays inside as text while `link` points anywhere, and a
+    # name with no separator at all can be a link out just as well. So the
+    # paths are resolved and the file has to be inside the directory as the
+    # filesystem sees it, which is the same test `Receiver#guard_parents!`
+    # makes for a received name. A link that stays inside the directory still
+    # loads, so a shared rule file beside the tree is only refused when it is
+    # reached from outside the directory being walked.
+    #
+    # A name that does not resolve is handed back unchanged: nothing can be
+    # opened through it, and the caller's existence check decides. The window
+    # between this test and the open stays open because both name paths;
+    # closing it needs openat2() with RESOLVE_BENEATH, which this port does
+    # not have.
     private def confined_rule_file(path : String, pattern : String) : String
       expanded = File.expand_path(File.join(path, pattern))
       base = File.expand_path(path)
-      prefix = base.ends_with?(File::SEPARATOR) ? base : "#{base}#{File::SEPARATOR}"
-      return expanded if expanded.starts_with?(prefix)
+      unless inside?(expanded, base)
+        raise FilterError.new("dir-merge rule escapes the directory being walked")
+      end
+
+      # Nothing can be opened through a name that does not resolve, so it is
+      # handed back for the caller's existence check.
+      return expanded unless File.exists?(expanded)
+
+      resolved = resolved_path?(expanded)
+      real_base = resolved_path?(base)
+      return expanded if resolved.nil? || real_base.nil?
+      return resolved if inside?(resolved, real_base)
 
       raise FilterError.new("dir-merge rule escapes the directory being walked")
+    end
+
+    # The path with every link resolved, or nil when it cannot be resolved at
+    # all.
+    private def resolved_path?(path : String) : String?
+      File.realpath(path)
+    rescue File::Error
+      nil
+    end
+
+    # Whether `path` is `base` itself or below it, compared with a separator
+    # on the prefix so a sibling sharing a name prefix cannot pass for a
+    # child. The root is its own prefix and holds everything.
+    private def inside?(path : String, base : String) : Bool
+      prefix = base.ends_with?(File::SEPARATOR) ? base : "#{base}#{File::SEPARATOR}"
+      path.starts_with?(prefix)
     end
 
     # Drops the newest list a directive pulled in for `path`. Directories are

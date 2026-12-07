@@ -118,16 +118,18 @@ protocol core rather than an optional hardening pass:
   basis-read direction.
 - **Every wire-supplied length has a ceiling.** Pathnames and link targets stop
   at `MAX_PATH`, a received literal at the sender's chunk size, a rule at
-  `MAX_RULE`, and an id name at the 255 bytes its one-byte length can carry.
-  The bound is checked before the length is used, so a claimed size never
-  becomes an allocation.
+  `MAX_RULE`, an id name at the 255 bytes its one-byte length can carry, and a
+  block prologue at a megabyte per block and sixteen million blocks. The bound
+  is checked before the length is used, so a claimed size never becomes an
+  allocation.
 - **A name that would change the remote command line is refused.** The argv
   builder rejects control bytes everywhere, an option-shaped path or option
   value, and a host that starts with `-`, and it shell-quotes the words ssh
   space-joins for the remote login shell so a name with a space stays one name.
-- **A rule the peer sends cannot read a local file of its choosing.** A received
-  merge directive naming an absolute path, a `..` component or `-` is refused,
-  a dir-merge file must sit inside the directory being walked, and a parse error
+- **A rule the peer sends cannot read a local file of its choosing.** A plain
+  `merge` directive from the wire is refused outright, since the peer's rule
+  file is not ours; a `dir-merge` is still honoured, but only for a relative
+  pattern whose file resolves inside the directory being walked. A parse error
   in a received rule is reported without the line that caused it.
 - **The delete scan deletes only what it can see.** Names are compared in one
   canonical form on both sides, `-x` stops at a mount boundary even for a
@@ -138,9 +140,11 @@ protocol core rather than an optional hardening pass:
   peer messages, and a failure in the reader fiber surfaces as its own error
   rather than as a clean end of stream.
 
-`Chunks.read` and the delta path still build a whole file as one `Bytes`, so a
-file at or above 2 GiB is refused with a clear error instead of failing inside
-the buffer. Streaming those paths is the next step.
+Both sides of a delta read the file by offset through one bounded window, so a
+source or a basis at or above 2 GiB transfers like any other; a peer's block
+geometry is bounded before it can size a buffer. `Chunks.read` still builds a
+whole-file image and keeps its 2 GiB refusal, but nothing on a transfer path
+calls it any more.
 
 Not ported yet: the alternate basis directories (`--compare-dest`,
 `--copy-dest`, `--link-dest`), `--temp-dir` on the receiving side (the rename

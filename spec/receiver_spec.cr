@@ -179,6 +179,88 @@ class ReceiverTest < Minitest::Test
     end
   end
 
+  # A sender whose one answer copies its bytes out of the receiver's basis at
+  # an offset past the whole-file limit, which is what a delta on a very large
+  # file looks like. The basis is grown into its sparse size only after the
+  # request has been read: the receiver's own block building would otherwise
+  # have to hash three gigabytes of hole before the tokens this spec pins ever
+  # arrive, and it is the token that is under test.
+  class FarBlockSender
+    def initialize(@wire : OpenRsyncCrystalCore::Wire,
+                   @entry : OpenRsyncCrystalCore::FileEntry,
+                   @options : OpenRsyncCrystalCore::FileList::Options,
+                   @seed : Int32, @basis : String, @size : Int64,
+                   @block_len : Int32, @index : Int32, @content : Bytes)
+    end
+
+    def run : Nil
+      raise "expected an empty rule list" unless @wire.read_int.zero?
+
+      OpenRsyncCrystalCore::FileList.new([@entry]).write(@wire, @options)
+      @wire.write_int(0)
+
+      # The request, answered with the empty basis the sink had when it went
+      # out: the copy is a zero-length file at this point.
+      raise "the file was not asked for" unless @wire.read_int == 0
+      ack = OpenRsyncCrystalCore::BlkSet.from_ack(
+        @wire.read_bytes(OpenRsyncCrystalCore::BlkSet::ACK_SIZE))
+      raise "the receiver offered a basis it does not have" unless ack.blksz.zero?
+
+      # Give the sink its copy, with the block at the far offset the token
+      # below names, and nothing but a hole around it.
+      File.open(@basis, "r+") do |file|
+        file.truncate(@size)
+        file.seek(@index.to_i64 * @block_len)
+        file.write(@content)
+      end
+
+      @wire.write_int(0)
+      @wire.write_bytes(OpenRsyncCrystalCore::BlkSet.new(@index + 1, @block_len,
+        OpenRsyncCrystalCore::Receiver::PHASE_CSUM_SIZE, 0).ack_bytes)
+      @wire.write_int(OpenRsyncCrystalCore::BlkMatcher::Step.token_for(@index))
+      @wire.write_int(0)
+      @wire.write_bytes(OpenRsyncCrystalCore::Checksum.file(@content, @seed))
+
+      @wire.write_int(-1)
+      @wire.write_int(-1)
+      3.times { @wire.write_long(0_i64) }
+    end
+  end
+
+  # A sender that answers with a block token for a block the sink's own copy is
+  # too short to hold. The prologue it echoes is its own claim, so an index can
+  # reach past the end of the basis even though the copy exists.
+  class ShortBasisSender
+    def initialize(@wire : OpenRsyncCrystalCore::Wire,
+                   @entry : OpenRsyncCrystalCore::FileEntry,
+                   @options : OpenRsyncCrystalCore::FileList::Options,
+                   @block_len : Int32, @index : Int32)
+    end
+
+    def run : Nil
+      raise "expected an empty rule list" unless @wire.read_int.zero?
+
+      OpenRsyncCrystalCore::FileList.new([@entry]).write(@wire, @options)
+      @wire.write_int(0)
+
+      raise "the file was not asked for" unless @wire.read_int == 0
+      # The basis the receiver offered is left unread: nothing else comes back
+      # on this stream, so there is nothing to keep in step with.
+      @wire.read_bytes(OpenRsyncCrystalCore::BlkSet::ACK_SIZE)
+
+      @wire.write_int(0)
+      @wire.write_bytes(OpenRsyncCrystalCore::BlkSet.new(@index + 1, @block_len,
+        OpenRsyncCrystalCore::Receiver::PHASE_CSUM_SIZE, 0).ack_bytes)
+      @wire.write_int(OpenRsyncCrystalCore::BlkMatcher::Step.token_for(@index))
+      @wire.write_int(0)
+      @wire.write_bytes(Bytes.new(OpenRsyncCrystalCore::FileEntry::DIGEST_SIZE))
+
+      @wire.write_int(-1)
+      @wire.write_int(-1)
+      3.times { @wire.write_long(0_i64) }
+    end
+  end
+
   def test_a_file_the_peer_sends_intact_lands
     with_dest do |dest|
       owner, peer = pair(Behaviour::Honest, dest)
@@ -332,6 +414,85 @@ class ReceiverTest < Minitest::Test
     end
   end
 
+  # The basis of a delta is addressed by offset and read one block at a time,
+  # so a copy at or above 2 GiB - which the whole-file image used to refuse
+  # outright - is served like any other. The block is a hole away from the
+  # start, so nothing large is written or hashed.
+  def test_a_token_past_the_whole_file_limit_is_copied_from_the_basis
+    with_dest do |dest|
+      basis = File.join(dest, "data.bin")
+      File.write(basis, "")
+
+      block_len = 64 * 1024
+      index = (2_i64 * 1024 * 1024 * 1024 // block_len).to_i32 + 1
+      offset = index.to_i64 * block_len
+      content = Bytes.new(block_len) { |i| ((i * 7 + 3) & 0xff).to_u8 }
+
+      entry = file_entry("data.bin", size: block_len.to_i64)
+      owner, peer = far_block_pair(dest, entry, basis, offset + block_len,
+        block_len, index, content)
+      run_far(owner, peer)
+
+      received = Bytes.new(block_len)
+      File.open(File.join(dest, "data.bin"), "r") { |file| file.read_fully(received) }
+      assert_equal content, received
+    end
+  end
+
+  # A block the basis cannot fill is a protocol error, not a short copy: the
+  # index and the geometry come from the peer, so the read can reach past the
+  # end of the file the sink holds. The sink's own file is left alone.
+  def test_a_token_for_a_block_past_the_basis_is_refused
+    with_dest do |dest|
+      target = File.join(dest, "data.bin")
+      File.write(target, "short")
+
+      entry = file_entry("data.bin", size: 8_i64)
+      owner, peer = short_basis_pair(dest, entry, 8, 1)
+      spawn_watching { peer.run }
+
+      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+      assert_match(/block 1 lies outside the local copy/, error.message)
+      assert_equal "short", File.read(target)
+    end
+  end
+
+  # -i runs before prepare_directories, so a destination link a list is about
+  # to replace is still in place, and its only read - the --checksum digest -
+  # must not follow that link out of the sink. The copy outside matches the
+  # sender's size and digest, so without the check it would be reported as
+  # already present and never asked for; instead it is a transfer, the write
+  # side refuses to reach through the link, and the outside file is untouched.
+  def test_a_checksum_does_not_follow_a_sink_link_out_of_the_sink
+    with_outside do |outside|
+      with_dest do |dest|
+        secret = File.join(outside, "passwd")
+        File.write(secret, "hello")
+        File.chmod(secret, 0o644)
+        info = File.info(secret)
+        File.symlink(outside, File.join(dest, "link"))
+
+        entry = OpenRsyncCrystalCore::FileEntry.new("link/passwd", size: 5_i64,
+          mtime: (info.modification_time.to_unix & 0xffff_ffff_i64).to_u32,
+          mode: 0o100644_u32,
+          digest: OpenRsyncCrystalCore::Checksum.file("hello".to_slice, nil))
+
+        owner, peer = scripted_pair(receiver_options(checksum: true), dest, [entry])
+        lines = IO::Memory.new
+        owner.itemize_io = lines
+        spawn_scripted(peer)
+
+        error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+        assert_match(%r{link/passwd: link is not a directory inside the sink},
+          error.message)
+        # The line is still printed, and it says the data moves.
+        assert_match(/^>f/, lines.to_s)
+        assert_equal "hello", File.read(secret)
+        assert_equal info.modification_time, File.info(secret).modification_time
+      end
+    end
+  end
+
   # A directory has no data to send, and the file that follows an answer is
   # built by renaming over the name.
   def test_an_answer_for_a_directory_is_refused
@@ -475,6 +636,36 @@ class ReceiverTest < Minitest::Test
     end
   end
 
+  private def far_block_pair(dest : String, entry : OpenRsyncCrystalCore::FileEntry,
+                             basis : String, size : Int64, block_len : Int32,
+                             index : Int32, content : Bytes)
+    seed = 0x1234_5678
+    options = receiver_options
+    receiver, peer_wire, _ = ends_of(options, dest, seed)
+    peer = FarBlockSender.new(peer_wire, entry, options.flist_options, seed,
+      basis, size, block_len, index, content)
+    {receiver, peer}
+  end
+
+  private def short_basis_pair(dest : String, entry : OpenRsyncCrystalCore::FileEntry,
+                               block_len : Int32, index : Int32)
+    seed = 0x1234_5678
+    options = receiver_options
+    receiver, peer_wire, _ = ends_of(options, dest, seed)
+    peer = ShortBasisSender.new(peer_wire, entry, options.flist_options,
+      block_len, index)
+    {receiver, peer}
+  end
+
+  private def run_far(owner : OpenRsyncCrystalCore::Receiver,
+                      peer : FarBlockSender) : Nil
+    done = spawn_watching { peer.run }
+    owner.run
+    if error = done.receive
+      raise error
+    end
+  end
+
   private def run_pair(owner : OpenRsyncCrystalCore::Receiver,
                        peer : FakeSender) : Nil
     done = spawn_peer(peer)
@@ -563,11 +754,13 @@ class ReceiverTest < Minitest::Test
   private def receiver_options(preserve_gids : Bool = false, preserve_links : Bool = false,
                                ignore_existing : Bool = false,
                                ignore_non_existing : Bool = false,
-                               hard_links : Bool = false) : OpenRsyncCrystalCore::Options
+                               hard_links : Bool = false,
+                               checksum : Bool = false) : OpenRsyncCrystalCore::Options
     OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
       preserve_perms: true, preserve_uids: false, preserve_gids: preserve_gids,
       preserve_links: preserve_links, ignore_existing: ignore_existing,
-      ignore_non_existing: ignore_non_existing, hard_links: hard_links)
+      ignore_non_existing: ignore_non_existing, hard_links: hard_links,
+      checksum: checksum)
   end
 
   # Three regular files, the shortest list that makes a negative or a skipped

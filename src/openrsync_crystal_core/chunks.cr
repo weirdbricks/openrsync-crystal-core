@@ -9,12 +9,13 @@ module OpenRsyncCrystalCore
   # plan's file I/O decision; do not reach for `-Dpreview_mt` or a second
   # execution context instead.
   #
-  # Known limitation: #read builds the whole file as one `Bytes`/`IO::Memory`
-  # image, whose length is an `Int32`, so a file at or above 2 GiB cannot be
-  # read this way. #each streams any size. A streaming redesign of the
-  # callers (the delta sender, the `--checksum` walk) is out of scope for this
-  # pass; #read refuses such a file up front with a clear error instead of
-  # failing inside the buffer's growth.
+  # Two shapes cover every transfer path. #each walks a file front to back,
+  # which is what a whole-file digest needs. #Reader addresses a file by
+  # offset, which is what the sender's matcher and the receiver's basis need:
+  # a delta never has to hold more than one window of the file, and one window
+  # is what makes a file at or above 2 GiB workable, since a whole-file image
+  # is an `Int32`-sized `Bytes`. #read builds exactly that image and is kept
+  # only for small files; see its note.
   module Chunks
     extend self
 
@@ -47,10 +48,12 @@ module OpenRsyncCrystalCore
     # The whole file, read in bounded pieces. The result is the same image
     # `File.read` gives, only the blocking is sliced.
     #
-    # The image cannot describe 2 GiB or more; see the module note. Checking
-    # the size before the first read turns that into a clear `Error` naming
-    # the limit rather than an opaque failure from `IO::Memory` partway
-    # through a transfer.
+    # This is a small-file convenience now: no transfer path builds a
+    # whole-file image any more, because one cannot describe 2 GiB (see the
+    # module note). #each is the streaming reader and #Reader the positional
+    # one; #read keeps its size guard so a caller that still asks for an image
+    # gets a clear `Error` naming the limit rather than an opaque failure
+    # partway through the buffer's growth.
     def read(path : String, size : Int32 = SIZE) : Bytes
       length = File.info(path).size
       if length > MAX_READ
@@ -84,6 +87,70 @@ module OpenRsyncCrystalCore
     # Writes a chunk of stream data in bounded pieces, yielding between them.
     def write(io : IO, data : Bytes, size : Int32 = SIZE) : Nil
       each_piece(data, size) { |piece| io.write(piece) }
+    end
+
+    # A file opened for positional reads, addressed by `Int64` offset.
+    #
+    # This is what a delta reads through on both sides: the sender's matcher
+    # asks for the window it is looking at, the receiver for the one block a
+    # token names, and the digest walker for the next piece. None of them can
+    # use an image, because an image of a file at or above 2 GiB does not fit
+    # in the `Int32` length `Bytes` carries, so all of them work from an offset
+    # instead. The buffer belongs to the caller, which keeps the memory bound
+    # to one window rather than to the file.
+    #
+    # The read is `IO::FileDescriptor#system_pread`. Crystal 1.22 has no
+    # `File#pread`, and its documented `File#read_at` comes only as a block
+    # form that builds a `PReader` - a small object with an 8 KiB buffered
+    # `IO` inside it - for every call, which a basis of a million blocks would
+    # pay a million times. `system_pread` is the scheduler-aware pread
+    # `read_at` calls underneath (it retries a descriptor that would block),
+    # without the per-call wrapper.
+    class Reader
+      # The file's name, for error messages.
+      getter path : String
+
+      # The file's length when it was opened. Callers bound their offsets by
+      # it, so a read is never asked for more than the file had; a file that
+      # shrank since then shows up as a short read.
+      getter size : Int64
+
+      @file : File
+
+      def initialize(@path : String)
+        @file = File.open(@path, "r")
+        @size = @file.info.size
+      end
+
+      # Opens the file, yields the reader and closes it however the block
+      # ends.
+      def self.open(path : String, &)
+        reader = new(path)
+        begin
+          yield reader
+        ensure
+          reader.close
+        end
+      end
+
+      # Reads at most `into.size` bytes starting at `offset`, and returns how
+      # many arrived. Zero means the offset is at or past the end of the file.
+      #
+      # The fiber yields after the read for the reason the module note gives:
+      # a caller that reads in a loop gets the file I/O strategy for free,
+      # whatever it does with the bytes next.
+      def read(offset : Int64, into : Bytes) : Int32
+        return 0 if into.empty? || offset >= @size
+
+        count = Math.min(into.size.to_i64, @size - offset).to_i32
+        read = @file.system_pread(into[0, count], offset)
+        Fiber.yield
+        read
+      end
+
+      def close : Nil
+        @file.close
+      end
     end
   end
 end

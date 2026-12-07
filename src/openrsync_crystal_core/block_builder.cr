@@ -11,13 +11,20 @@ module OpenRsyncCrystalCore
     # The block length rsync settles on: the configured size, else the square
     # root of the file rounded up to a multiple of eight, never below
     # #BLOCK_SIZE_MIN.
+    #
+    # Both branches stay under `BlkSet::MAX_BLOCK_LEN`, the longest block a
+    # peer may describe. The list this builds is the one this side sends, so a
+    # length above that bound would come back as a protocol refusal from any
+    # peer running this library, and a local `--block-size` that big is not a
+    # size stock rsync would accept either.
     def block_length(size : Int64, block_size : Int32 = 0) : Int32
-      return block_size if block_size > 0
+      return Math.min(block_size, BlkSet::MAX_BLOCK_LEN) if block_size > 0
       return BLOCK_SIZE_MIN if size < BLOCK_SIZE_MIN.to_i64 * BLOCK_SIZE_MIN
 
       length = Math.sqrt(size.to_f64).ceil.to_i32
       remainder = length % 8
-      remainder.zero? ? length : length + 8 - remainder
+      length += 8 - remainder unless remainder.zero?
+      Math.min(length, BlkSet::MAX_BLOCK_LEN)
     end
 
     # Cuts `data` into blocks and checksums every one, as the reference does

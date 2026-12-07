@@ -204,10 +204,40 @@ class RulesTest < Minitest::Test
     ["merge,- /nonexistent/rules-from-peer",
      "merge,- ../../etc/passwd",
      "merge,- -",
-     "dir-merge ../../etc/hostname"].each do |line|
+     "dir-merge ../../etc/hostname",
+     "dir-merge evil\0name"].each do |line|
       error = assert_raises(ProtocolError) { read_rule(line) }
       assert_match "will not read", error.message.to_s, "line #{line.inspect}"
     end
+  end
+
+  # A plain merge names one rule file on the host that sent it, which the peer
+  # already read into its own list; there is no counterpart here, so a
+  # received one is refused rather than resolved against our working
+  # directory. The file below is real and parseable, so the refusal is the
+  # only reason the read is not performed.
+  def test_a_received_plain_merge_rule_is_refused
+    File.write(File.join(@root, "peer.rules"), "- *.tmp\n")
+
+    Dir.cd(@root) do
+      ["merge peer.rules", "merge,- peer.rules", ".,- peer.rules"].each do |line|
+        error = assert_raises(ProtocolError) { read_rule(line) }
+        assert_match "will not read", error.message.to_s, "line #{line.inspect}"
+      end
+    end
+  end
+
+  # A merge file the local caller names is the user's own, so it still loads,
+  # and a bad line in it still comes back with the line's text so the file can
+  # be fixed. Only a received rule drops that text.
+  def test_a_local_merge_file_still_loads_and_keeps_its_detailed_error
+    rules = Rules.new
+    rules.add("merge,- #{@root}/rules-merge-excl.txt")
+    assert_equal(-1, rules.match("a.o", false, Side::Sender))
+
+    File.write(File.join(@root, "broken.rules"), "! NOT-A-CLEAR-RULE\n")
+    error = assert_raises(FilterError) { Rules.new.add("merge #{@root}/broken.rules") }
+    assert_includes error.message.to_s, "NOT-A-CLEAR-RULE"
   end
 
   # The parser's own error quotes the offending line, which for a received
@@ -229,6 +259,58 @@ class RulesTest < Minitest::Test
 
     error = assert_raises(FilterError) { rules.dir_push("#{walked}/", 0) }
     assert_match "escapes", error.message.to_s
+  end
+
+  # A name can stay inside the walked directory as a spelling and leave it as
+  # a link: `link/.rules` resolves through a linked directory, and a plain
+  # `.rules` can be a link itself. Both are refused, and a link that stays
+  # inside the tree still loads, so a shared rule file is not ruled out.
+  def test_a_dir_merge_file_cannot_escape_through_a_symlink
+    outside = File.join(@root, "outside")
+    Dir.mkdir_p(outside)
+    File.write(File.join(outside, ".excl"), "*.o\n")
+    File.symlink(outside, File.join(@root, "rules-tree", "elsewhere"))
+    File.symlink(File.join(outside, ".excl"), File.join(@root, "rules-tree", "peer.excl"))
+
+    ["dir-merge elsewhere/.excl", "dir-merge peer.excl"].each do |line|
+      rules = Rules.new
+      rules.add(line)
+      error = assert_raises(FilterError) { rules.dir_push("#{@root}/rules-tree/") }
+      assert_match "escapes", error.message.to_s, "line #{line.inspect}"
+    end
+
+    File.symlink("sub/.excl", File.join(@root, "rules-tree", "inside.excl"))
+    rules = Rules.new
+    rules.add("dir-merge,- inside.excl")
+    rules.dir_push("#{@root}/rules-tree/")
+    assert_equal(-1, rules.match("b.tmp", false, Side::Sender))
+  end
+
+  # A dir-merge pattern with a separator is legal: it names a file inside the
+  # directory the walk reaches, and that directory decides what the name
+  # resolves to. The refusal is left to the walk, which is the first point
+  # that knows the directory and can tell a link from a child.
+  def test_a_received_dir_merge_may_name_a_file_in_a_subdirectory
+    rules = read_rule("dir-merge elsewhere/.excl")
+    assert_equal RuleType::DirMerge, rules.rules.first.type
+    assert_equal "elsewhere/.excl", rules.rules.first.pattern
+
+    outside = File.join(@root, "outside")
+    Dir.mkdir_p(outside)
+    File.write(File.join(outside, ".excl"), "*.o\n")
+    File.symlink(outside, File.join(@root, "rules-tree", "elsewhere"))
+
+    error = assert_raises(FilterError) { rules.dir_push("#{@root}/rules-tree/") }
+    assert_match "escapes", error.message.to_s
+  end
+
+  # "-" is a pattern in every rule but a merge, where it is our own standard
+  # input; an exclude of a file literally called "-" is just a rule.
+  def test_a_received_exclude_of_a_dash_is_a_pattern_not_a_read
+    rules = read_rule("- -")
+
+    assert_equal ["-"], rules.rules.map(&.pattern)
+    assert_equal(-1, rules.match("-", false, Side::Sender))
   end
 
   def test_a_rule_frame_longer_than_the_buffer_is_refused
@@ -271,8 +353,9 @@ class RulesTest < Minitest::Test
     received
   end
 
-  # Feeds one rule to a receiving list, the way the peer would frame it.
-  private def read_rule(line : String) : Nil
+  # Feeds one rule to a receiving list, the way the peer would frame it, and
+  # hands the list back.
+  private def read_rule(line : String) : Rules
     io = IO::Memory.new
     wire = Wire.new(io)
     payload = line.to_slice
@@ -281,7 +364,9 @@ class RulesTest < Minitest::Test
     wire.write_int(0)
     io.rewind
 
-    Rules.new.read(Wire.new(io))
+    rules = Rules.new
+    rules.read(Wire.new(io))
+    rules
   end
 
   private def replay(script : String) : String

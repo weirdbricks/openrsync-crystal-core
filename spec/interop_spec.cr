@@ -572,6 +572,30 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # A merge file the local caller names is the user's own list of rules: this
+  # side reads it into the list and forwards the rules it holds, so a stock
+  # rsync sender at protocol 27 lists exactly what the file allows. The
+  # directive itself does not travel for a merge that excludes, since its
+  # rules already do; the case is here so the local side of a merge stays
+  # pinned against the real peer.
+  def test_pull_with_a_local_merge_file_filters_at_the_peer
+    with_trees do |source, dest|
+      merge = File.join(File.dirname(source), "merge.rules")
+      File.write(merge, "*.txt\n")
+
+      rules = OpenRsyncCrystalCore::Rules.new
+      rules.add("merge,- #{merge}")
+
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :receiver, sources: ["#{source}/"])) do |session|
+        OpenRsyncCrystalCore::Receiver.new(session, options, dest, rules).run
+      end
+
+      refute File.exists?(File.join(dest, "hello.txt"))
+      refute File.exists?(File.join(dest, "sub", "nested.txt"))
+      assert File.symlink?(File.join(dest, "hello.link"))
+    end
+  end
+
   # The id lists after the file list have to be what the peer expects, and a
   # non-root run cannot give a file away, so only the group is really set.
   def test_push_with_owners_names_the_ids_for_the_peer

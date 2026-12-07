@@ -125,13 +125,25 @@ used for everything else.
   mutable state, and do not spawn a second `Rules` for a single transfer: the
   wires and the directory stack would diverge.
 
-- **A received rule cannot name a local file of the peer's choosing.** A
-  `merge`/`dir-merge` directive that arrives over the wire is refused when its
-  pattern is absolute, carries a `..` component or is `-` (which would read
-  our standard input); a dir-merge file must sit inside the directory being
-  walked; and a parse failure in a received rule is reported without the line,
-  because that line is file content. Locally supplied rule files (`-f`,
-  `--exclude-from`) keep their detailed errors.
+- **A received rule cannot name a local file of the peer's choosing.** A plain
+  `merge` directive arriving over the wire is refused outright: the peer's rule
+  file is not our rule file, and the name would resolve against our working
+  directory. Nothing is lost with stock rsync, which reads a single-instance
+  merge itself and sends only the expanded rules (its `send_filter_list` is the
+  client's, and a per-dir merge cannot travel below protocol 29 at all). A
+  `dir-merge` directive is still accepted, because a per-directory rule file is
+  meaningful on both ends: its pattern is refused when absolute, carrying a
+  `..` or `-`, and the file it names has to resolve inside the directory being
+  walked, by `realpath` as well as textually. A parse failure in a received
+  rule is reported without the line, because that line is file content.
+  Locally supplied rule files (`-f`, `--exclude-from`, a rule file's own
+  directive) keep their detailed errors and their freedom to name a path. Two
+  known limits, both unreachable from the wire in this port's client-only
+  roles: a directive inside a per-directory rule file is followed without the
+  same confinement (that file is local content, and a future server sender
+  would have to treat it as client-controlled), and a protocol-29 peer spells
+  an anchored dir-merge as `: /.rsync-filter`, whose leading slash is that
+  anchoring marker rather than an absolute path.
 
 - **A clear rule does not survive the wire.** A `!` rule has no pattern, and
   the receiving parser ignores an empty line, so both openrsync and this port
@@ -196,6 +208,14 @@ used for everything else.
   It sends real block checksums when a copy exists, and the sender matches
   them.
 
+- **The delta's geometry is bounded at both ends.** A block prologue sizes the
+  sender's window and the receiver's block buffer, so `BlkSet::MAX_BLOCK_LEN`
+  (1 MiB, eight times rsync's own `MAX_BLOCK_SIZE`) and
+  `BlkSet::MAX_BLOCK_COUNT` (16M) are checked by both wire-side parsers before
+  anything is allocated. `BlockBuilder.block_length` stays under the same
+  ceiling, so the list this side sends is one this side would accept; openrsync
+  has neither bound and `calloc`s whatever it is told.
+
 - **Two digests, never interchangeable.** The digest that travels in the file
   list under `--checksum` is the seedless whole-file MD4, and every entry
   carries 16 bytes at protocol 27 (zeros for anything but a regular file).
@@ -242,9 +262,13 @@ used for everything else.
   before a delta basis is read, before the temp file and rename, and before
   the hard-link pass. The window between the check and the write stays open
   because both open by name; closing it needs `openat2()` with
-  `RESOLVE_BENEATH`, which this port does not have. `-i`'s read-only pass is
-  not guarded, so `--checksum -i` can still compare against a file reached
-  through a pre-existing sink link, but never write one.
+  `RESOLVE_BENEATH`, which this port does not have. `-i`'s read-only pass runs
+  before those repairs, so it cannot use `guard_parents!` without rejecting a
+  legitimate list over the sink's own state; instead `digest_readable?` makes
+  the file's directory resolve to the sink or below before `--checksum` hashes
+  anything, and a copy reached through a link in the sink counts as one to
+  transfer, so neither the digest nor the block offer describes a file outside
+  the sink.
 
 - **Device and inode travel for every regular file.** At protocol 27 the
   identity is sent for all regular entries, not only for names with `nlink >
@@ -277,11 +301,26 @@ the bytes a peer sends while this side is writing a file are already off the
 pipe. Keep new file I/O on `Chunks`; a whole-file `File.read` in a transfer
 path is a bug, not a shortcut.
 
+Two readers cover the transfer paths. `Chunks.each` walks a file front to back,
+which is what a whole-file digest needs. `Chunks::Reader` addresses a file by
+`Int64` offset through `IO::FileDescriptor#system_pread` (the scheduler-aware
+`pread` under `File#read_at`, without that method's per-call `PReader`), and it
+yields after every read. That is what the delta uses on both sides: the sender's
+matcher walks a window (`BlkSource::FromFile`, one block plus one read-ahead
+piece, moved to the front as it slides) and the receiver copies one block out
+of the basis per token. Neither holds the file, so a file at or above 2 GiB
+deltas like any other.
+
 `Chunks.read` still builds one `Bytes`/`IO::Memory` image, whose length is an
-`Int32`, so it refuses a file at or above 2 GiB with a clear error rather than
-failing inside the buffer. `Chunks.each` streams any size; turning the delta
-sender and the digest walk into streaming callers is the next step, not a
-licence to raise the ceiling quietly.
+`Int32`, so it refuses a file at or above 2 GiB with a clear error. Nothing on a
+transfer path calls it any more; treat it as the small-file convenience its doc
+comment says it is, not as a licence to reintroduce whole-file images.
+
+The sender's whole-file digest is a second streaming pass over the file, because
+the matcher no longer holds the bytes it hashed. A file modified between the two
+passes can therefore produce a digest describing bytes it did not send; the
+reference hashes the mmap it just walked and pays nothing extra, so this is the
+price of not having a mmap.
 
 ## Smaller notes
 

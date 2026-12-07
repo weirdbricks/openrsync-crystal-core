@@ -163,30 +163,56 @@ module OpenRsyncCrystalCore
       # The request is a block prologue followed by one checksum per block;
       # the echo must be byte-identical, so it is rebuilt from what was read.
       blocks = BlkSetReader.new(@session.wire, node.path).read
-      data = Chunks.read(node.path)
 
       @session.wire.write_int(index)
       @session.wire.write_bytes(blocks.ack_bytes)
-      send_tokens(blocks, data, node.path)
-      @session.wire.write_bytes(Checksum.file(data, @session.seed))
+
+      # The file is walked through a window rather than read into an image,
+      # so a source at or above 2 GiB goes out like any other. The reader is
+      # closed before the digest pass below opens the file again.
+      Chunks::Reader.open(node.path) do |reader|
+        send_tokens(blocks, reader, node.path)
+      end
+
+      @session.wire.write_bytes(file_digest(node.path))
 
       left = @stats.total_files - @stats.files_transferred
       @progress.try(&.update(node.entry.size, node.entry.size, true, left))
     end
 
-    private def send_tokens(blocks : BlkSet, data : Bytes, path : String) : Nil
+    # The whole-file digest that closes an answer, over the file the tokens
+    # came from.
+    #
+    # openrsync hashes the mmap it just matched against, so the digest costs
+    # it nothing beyond the walk. Here the walk reads a window, which leaves
+    # the digest its own pass over the file: computing it inside the walk
+    # would put the hash of a literal run into a scan that has not found the
+    # run yet. The pass streams, so the second read is the same bounded cost
+    # as the first.
+    private def file_digest(path : String) : Bytes
+      digest = Checksum.file_stream(@session.seed)
+      Chunks.each(path) { |piece| digest.update(piece) }
+      digest.final
+    end
+
+    private def send_tokens(blocks : BlkSet, reader : Chunks::Reader, path : String) : Nil
+      # One piece of the file at a time: the only image a sender holds is the
+      # run it is writing right now, whatever the file's size.
+      buffer = Bytes.new(MAX_LITERAL)
+
       if blocks.blksz.zero?
         # Nothing to match against: the whole file goes as one literal run.
-        @stats.unmatched += data.size
-        write_literals(data)
+        @stats.unmatched += reader.size
+        write_literals(reader, 0_i64, reader.size, buffer)
         @session.wire.write_int(0)
         return
       end
 
-      matcher = BlkMatcher.new(blocks, data, @session.seed, path)
+      matcher = BlkMatcher.new(blocks, BlkSource::FromFile.new(reader, blocks.len),
+        @session.seed, path)
       loop do
         step = matcher.next_step
-        write_literals(step.literal)
+        write_literals(reader, step.literal_offset, step.literal_size, buffer)
         @session.wire.write_int(step.token)
         break if step.terminator?
       end
@@ -195,14 +221,24 @@ module OpenRsyncCrystalCore
       @stats.unmatched += matcher.dirty
     end
 
-    private def write_literals(data : Bytes) : Nil
-      offset = 0
-      while offset < data.size
-        count = Math.min(MAX_LITERAL, data.size - offset)
+    # Sends `size` bytes of the file from `offset` as literal runs, none
+    # longer than a sender's chunk size, which is the shape the reference's
+    # token stream has. A run is read out of the file, so a literal may be
+    # longer than memory; the buffer is the caller's and is reused for every
+    # run.
+    private def write_literals(reader : Chunks::Reader, offset : Int64, size : Int64,
+                               buffer : Bytes) : Nil
+      written = 0_i64
+      while written < size
+        count = Math.min(buffer.size.to_i64, size - written).to_i32
+        read = reader.read(offset + written, buffer[0, count])
+        if read < count
+          raise Error.new("#{reader.path}: file ended before its data was sent")
+        end
+
         @session.wire.write_int(count)
-        @session.wire.write_bytes(data[offset, count])
-        offset += count
-        Fiber.yield
+        @session.wire.write_bytes(buffer[0, count])
+        written += count
       end
     end
   end

@@ -1,10 +1,13 @@
 require "./spec_helper"
+require "file_utils"
 require "../src/openrsync_crystal_core/blocks"
 
 alias Blk = OpenRsyncCrystalCore::Blk
 alias BlkSet = OpenRsyncCrystalCore::BlkSet
 alias BlkSetReader = OpenRsyncCrystalCore::BlkSetReader
 alias BlkMatcher = OpenRsyncCrystalCore::BlkMatcher
+alias BlkSource = OpenRsyncCrystalCore::BlkSource
+alias Chunks = OpenRsyncCrystalCore::Chunks
 alias Wire = OpenRsyncCrystalCore::Wire
 
 # Block transfer (`blocks.c`): the ack/prologue codec, the block list reader,
@@ -42,12 +45,14 @@ class BlocksTest < Minitest::Test
   end
 
   # Rebuilds a sender file from the matcher's operations the way the receiver
-  # does: literals verbatim, block tokens from the receiver's own copy.
-  private def rebuild(steps : Array(BlkMatcher::Step), set : BlkSet,
+  # does: literals out of the sender's own image, block tokens out of the
+  # receiver's copy. A step names a range in the file rather than the bytes,
+  # so both images are the caller's.
+  private def rebuild(steps : Array(BlkMatcher::Step), sender : Bytes, set : BlkSet,
                       basis : Bytes) : Bytes
     io = IO::Memory.new
     steps.each do |step|
-      io.write(step.literal)
+      io.write(step.literal(sender))
       idx = step.index
       next if idx.nil?
 
@@ -64,9 +69,15 @@ class BlocksTest < Minitest::Test
     io.to_slice
   end
 
-  # Compact rendering of an operation sequence, "<literal hex>/<token>".
-  private def describe(steps : Array(BlkMatcher::Step)) : Array(String)
-    steps.map { |step| "#{step.literal.hexstring}/#{step.token}" }
+  # Compact rendering of an operation sequence, "<literal hex>/<token>", with
+  # each literal cut out of the sender's image.
+  private def describe(steps : Array(BlkMatcher::Step), sender : Bytes) : Array(String)
+    steps.map { |step| "#{step.literal(sender).hexstring}/#{step.token}" }
+  end
+
+  # The fields of each block that the wire or the matcher ever looks at.
+  private def describe_blocks(blocks : Array(Blk)) : Array({Int64, Int32, Int32, UInt32, String})
+    blocks.map { |blk| {blk.offs, blk.idx, blk.len, blk.chksum_short, blk.chksum_long.hexstring} }
   end
 
   private def match(data : Bytes, set : BlkSet) : BlkMatcher
@@ -136,6 +147,23 @@ class BlocksTest < Minitest::Test
     # checksum is fine, both as in the C.
     BlkSet.from_ack("03000000000000000400000010000000".hexbytes)
     assert_equal 16, BlkSet.from_ack("03000000100000001000000000000000".hexbytes).csum
+  end
+
+  # The receiver sizes the buffer a block token is read into from the echoed
+  # prologue, and the peer echoes what it likes, so the same bounds the block
+  # list reader applies have to hold here.
+  def test_a_hostile_ack_geometry_is_refused
+    # One block of 16 MiB + 1 bytes, then a list of 16 MiB + 1 blocks.
+    assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /block length/) do
+      BlkSet.from_ack("01000000010000011000000000000000".hexbytes)
+    end
+    assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /more than/) do
+      BlkSet.from_ack("01000001080000001000000000000000".hexbytes)
+    end
+
+    # The bound itself is allowed: a block of exactly MAX_BLOCK_LEN bytes.
+    set = BlkSet.from_ack("01000000000010001000000000000000".hexbytes)
+    assert_equal BlkSet::MAX_BLOCK_LEN, set.len
   end
 
   # Block lists as the receiver writes them, fed back through the real
@@ -313,6 +341,14 @@ class BlocksTest < Minitest::Test
     assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /hangup awaiting block information/) do
       read_list("0300000008000000100000000000000003000300".hexbytes)
     end
+    # a block length no run asks for: the sender sizes its window from it
+    assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /block length/) do
+      read_list("01000000010000011000000000000000".hexbytes)
+    end
+    # a block count no run asks for: it would size the loop over the list
+    assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /more than/) do
+      read_list("01000001080000001000000000000000".hexbytes)
+    end
   end
 
   def test_empty_list_needs_only_the_prologue
@@ -331,7 +367,7 @@ class BlocksTest < Minitest::Test
     set = block_set(basis, 4)
     matcher = match(basis, set)
 
-    assert_equal ["/-1", "/-2", "/-3", "/0"], describe(matcher.steps)
+    assert_equal ["/-1", "/-2", "/-3", "/0"], describe(matcher.steps, basis)
     assert_equal 0_i64, matcher.dirty
     assert_equal 12_i64, matcher.total
     assert_equal 12_i64, matcher.matched
@@ -348,11 +384,11 @@ class BlocksTest < Minitest::Test
     # Block 0 still matches, block 1 does not, and the run of changed bytes is
     # sent as a literal ahead of the match for block 2. The changed byte is
     # inside the literal, not the matched block.
-    assert_equal ["/-1", "1f26ee34/-3", "/0"], describe(steps)
+    assert_equal ["/-1", "1f26ee34/-3", "/0"], describe(steps, changed)
     assert_equal 4_i64, matcher.dirty
     assert_equal 12_i64, matcher.total
     assert_equal 8_i64, matcher.matched
-    assert_equal changed, rebuild(steps, set, basis)
+    assert_equal changed, rebuild(steps, changed, set, basis)
   end
 
   def test_shifted_by_one_byte
@@ -364,11 +400,11 @@ class BlocksTest < Minitest::Test
 
     # The leading byte is the only literal: the rolling checksum slides one
     # byte and every block is found again.
-    assert_equal ["58/-1", "/-2", "/-3", "/0"], describe(steps)
+    assert_equal ["58/-1", "/-2", "/-3", "/0"], describe(steps, shifted)
     assert_equal 1_i64, matcher.dirty
     assert_equal 13_i64, matcher.total
     assert_equal 12_i64, matcher.matched
-    assert_equal shifted, rebuild(steps, set, basis)
+    assert_equal shifted, rebuild(steps, shifted, set, basis)
   end
 
   def test_empty_sender_file
@@ -377,11 +413,11 @@ class BlocksTest < Minitest::Test
     matcher = match(Bytes.empty, set)
     steps = matcher.steps
 
-    assert_equal ["/0"], describe(steps)
+    assert_equal ["/0"], describe(steps, Bytes.empty)
     assert_equal 0_i64, matcher.dirty
     assert_equal 0_i64, matcher.total
     assert_equal 0_i64, matcher.matched
-    assert_equal Bytes.empty, rebuild(steps, set, basis)
+    assert_equal Bytes.empty, rebuild(steps, Bytes.empty, set, basis)
   end
 
   def test_sender_shorter_than_one_block
@@ -391,11 +427,11 @@ class BlocksTest < Minitest::Test
     steps = matcher.steps
 
     # Nothing can match inside the last block, so the whole file is a literal.
-    assert_equal ["030a11/0"], describe(steps)
+    assert_equal ["030a11/0"], describe(steps, basis[0, 3])
     assert_equal 3_i64, matcher.dirty
     assert_equal 3_i64, matcher.total
     assert_equal 0_i64, matcher.matched
-    assert_equal basis[0, 3], rebuild(steps, set, basis)
+    assert_equal basis[0, 3], rebuild(steps, basis[0, 3], set, basis)
   end
 
   def test_last_partial_block
@@ -409,9 +445,9 @@ class BlocksTest < Minitest::Test
     matcher = match(basis, set)
     steps = matcher.steps
 
-    assert_equal ["/-1", "/-2", "/-3", "/0"], describe(steps)
+    assert_equal ["/-1", "/-2", "/-3", "/0"], describe(steps, basis)
     assert_equal 10_i64, matcher.matched
-    assert_equal basis, rebuild(steps, set, basis)
+    assert_equal basis, rebuild(steps, basis, set, basis)
   end
 
   def test_receiver_without_blocks_sends_the_whole_file
@@ -419,11 +455,11 @@ class BlocksTest < Minitest::Test
     matcher = match(pattern(6), set)
     steps = matcher.steps
 
-    assert_equal ["030a11181f26/0"], describe(steps)
+    assert_equal ["030a11181f26/0"], describe(steps, pattern(6))
     assert_equal 6_i64, matcher.dirty
     assert_equal 6_i64, matcher.total
     assert_equal 0_i64, matcher.matched
-    assert_equal pattern(6), rebuild(steps, set, Bytes.empty)
+    assert_equal pattern(6), rebuild(steps, pattern(6), set, Bytes.empty)
   end
 
   def test_nothing_matches
@@ -433,9 +469,9 @@ class BlocksTest < Minitest::Test
     matcher = match(other, set)
     steps = matcher.steps
 
-    assert_equal ["a0a1a2a3a4a5a6a7a8a9aaab/0"], describe(steps)
+    assert_equal ["a0a1a2a3a4a5a6a7a8a9aaab/0"], describe(steps, other)
     assert_equal 12_i64, matcher.dirty
-    assert_equal other, rebuild(steps, set, basis)
+    assert_equal other, rebuild(steps, other, set, basis)
   end
 
   def test_gap_of_two_bytes_between_matches
@@ -445,11 +481,11 @@ class BlocksTest < Minitest::Test
     matcher = match(sender, set)
     steps = matcher.steps
 
-    assert_equal ["/-1", "9988/-2", "/-3", "/0"], describe(steps)
+    assert_equal ["/-1", "9988/-2", "/-3", "/0"], describe(steps, sender)
     assert_equal 2_i64, matcher.dirty
     assert_equal 14_i64, matcher.total
     assert_equal 12_i64, matcher.matched
-    assert_equal sender, rebuild(steps, set, basis)
+    assert_equal sender, rebuild(steps, sender, set, basis)
   end
 
   # A four-byte strong checksum is what short digests buy: matches still have
@@ -459,7 +495,7 @@ class BlocksTest < Minitest::Test
     set = block_set(basis, 8, csum: 4)
     matcher = match(basis, set)
 
-    assert_equal ["/-1", "/-2", "/0"], describe(matcher.steps)
+    assert_equal ["/-1", "/-2", "/0"], describe(matcher.steps, basis)
     assert_equal 16_i64, matcher.matched
   end
 
@@ -537,6 +573,73 @@ class BlocksTest < Minitest::Test
     assert_equal 5, set.rem
     assert_equal 5, set.blks.first.len
     assert_equal 16, set.csum
+  end
+
+  # The file-backed builder is the receiver's route to the same block list the
+  # in-memory one makes: the same geometry rule, the same checksums, built one
+  # block at a time so the basis never becomes an image.
+  def test_the_file_backed_builder_matches_the_image_builder
+    path = File.join(Dir.tempdir, "openrsync-blocks-#{Random::Secure.hex(6)}.bin")
+    empty = "#{path}.empty"
+    data = Bytes.new(1000) { |i| ((i * 7 + 3) & 0xff).to_u8 }
+    File.open(path, "w", &.write(data))
+    File.write(empty, "")
+
+    begin
+      from_image = OpenRsyncCrystalCore::BlockBuilder.build(data, SEED,
+        block_size: 4, csum: 2)
+      from_file = BlkSet.build_file(path, SEED, block_size: 4, csum: 2)
+
+      assert_equal from_image.blksz, from_file.blksz
+      assert_equal from_image.len, from_file.len
+      assert_equal from_image.csum, from_file.csum
+      assert_equal from_image.rem, from_file.rem
+      assert_equal from_image.size, from_file.size
+      assert_equal describe_blocks(from_image.blks), describe_blocks(from_file.blks)
+
+      # Nothing to describe, which the receiver turns into the empty prologue.
+      assert_equal 0, BlkSet.build_file(empty, SEED).blksz
+    ensure
+      File.delete?(path)
+      File.delete?(empty)
+    end
+  end
+
+  # The matcher walks a file through a window, so a source at or above 2 GiB
+  # works: the window is one block plus one byte, addressed by `Int64` offset,
+  # and never an image of the file, which cannot describe that much. A sparse
+  # file keeps the check cheap.
+  def test_the_window_reads_a_file_past_the_whole_file_limit
+    root = File.join(Dir.tempdir, "openrsync-blocks-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    path = File.join(root, "sparse.bin")
+    far = 3_i64 * 1024 * 1024 * 1024 - 32
+    begin
+      File.open(path, "w") do |file|
+        file.truncate(far + 32)
+        file.seek(far)
+        file.write(pattern(32))
+      end
+    rescue ex
+      FileUtils.rm_rf(root)
+      skip "cannot create a sparse 3 GiB file: #{ex.message}"
+    end
+
+    begin
+      Chunks::Reader.open(path) do |reader|
+        window = BlkSource::FromFile.new(reader, 8)
+
+        assert_equal far + 32, window.size
+        assert_equal pattern(32), window.at(far, 32)
+        # The window slides within what it already holds, and the byte after
+        # it is either there or, at the end of the file, nil.
+        assert_equal pattern(32)[8, 8], window.at(far + 8, 8)
+        assert_equal pattern(32)[8], window.byte(far + 8)
+        assert_nil window.byte(window.size)
+      end
+    ensure
+      FileUtils.rm_rf(root)
+    end
   end
 
   # A hostile block list can make thousands of blocks share one fast checksum,
