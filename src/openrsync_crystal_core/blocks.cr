@@ -355,15 +355,24 @@ module OpenRsyncCrystalCore
     @blocks : BlkSet
     @seed : Int32
     @path : String
-    @table : Hash(UInt32, Array(Blk))
+    @lengths : Set({UInt32, Int32})
+    @digests : Hash({UInt32, Int32, UInt128}, Blk)
+    @seed_bytes : Bytes
     @rolling : RollingChecksum
     @hint : Int32
     @done : Bool
 
-    # Prepares the lookup the C keeps in `struct blktab`: blocks keyed by their
-    # fast checksum, appended in index order. The C buckets by
-    # `chksum_short % 65536` and then filters on the whole checksum, so keying
-    # on the checksum itself walks the same candidates in the same order.
+    # Prepares the two lookups the C keeps in `struct blktab`: the set of
+    # (fast checksum, length) pairs that have any candidate, and a map from a
+    # candidate's strong checksum to the earliest block carrying it.
+    #
+    # Keying on the length as well as the fast checksum means a window whose
+    # length matches no block costs nothing, and hashing only happens when
+    # some block of that length shares the fast sum. The digest map then makes
+    # the strong comparison a single lookup instead of a scan: a hostile block
+    # list can make thousands of blocks share one fast sum, and the C (and the
+    # old port) walked every one of them for every offset. The earliest block
+    # wins, exactly as the in-index-order scan did.
     def initialize(@blocks : BlkSet, @data : Bytes, @seed : Int32,
                    @path = "")
       if @blocks.blksz > 0 && @blocks.blks.size != @blocks.blksz
@@ -374,9 +383,13 @@ module OpenRsyncCrystalCore
       @dirty = 0_i64
       @total = 0_i64
       @matched = 0_i64
-      @table = Hash(UInt32, Array(Blk)).new
+      @lengths = Set({UInt32, Int32}).new
+      @digests = Hash({UInt32, Int32, UInt128}, Blk).new
+      @seed_bytes = Checksum.seed_bytes(@seed)
       @blocks.blks.each do |blk|
-        (@table[blk.chksum_short] ||= [] of Blk) << blk
+        @lengths.add({blk.chksum_short, blk.len})
+        key = {blk.chksum_short, blk.len, digest_key(blk.chksum_long, @blocks.csum)}
+        @digests[key] = blk unless @digests.has_key?(key)
       end
       @rolling = RollingChecksum.new
       @hint = 0
@@ -467,42 +480,55 @@ module OpenRsyncCrystalCore
       end
       sum = @rolling.value
 
-      if blk = hinted(size, sum) || tabulated(size, sum)
+      if blk = matched_block(size, sum)
         return blk
       end
 
       # Nothing matched: drop the first byte of the window and, if there is
       # one, pull in the next byte.
       tail = @offs + size < @data.size
-      window = @data[@offs, size + (tail ? 1 : 0)]
-      @rolling.slide(window[0], tail ? window[size] : nil, size)
+      @rolling.slide(@data[@offs], tail ? @data[@offs + size] : nil, size)
       nil
     end
 
-    # The hint, being the block after the one that matched last, which is the
-    # likeliest candidate in a file that has not shifted.
-    private def hinted(size : Int32, sum : UInt32) : Blk?
-      return unless @hint < @blocks.blksz
+    # Checks one window against the hint and then the table, hashing it at
+    # most once. Only a window whose fast sum and length reach some block is
+    # hashed at all; the digest then either matches the hint (which keeps the
+    # C's precedence) or names an existing candidate, and either way the walk
+    # stays linear in the file even when the block list is hostile.
+    private def matched_block(size : Int32, sum : UInt32) : Blk?
+      hint = @hint < @blocks.blksz ? @blocks.blks[@hint] : nil
+      hint_possible = false
+      if hint
+        hint_possible = hint.chksum_short == sum && hint.len == size
+      end
+      return unless hint_possible || @lengths.includes?({sum, size})
 
-      blk = @blocks.blks[@hint]
-      return unless sum == blk.chksum_short && size == blk.len
+      digest = window_digest(size)
+      return hint if hint && hint_possible && strong_match?(digest, hint)
 
-      strong_match?(Checksum.block(@data[@offs, size], @seed), blk) ? blk : nil
+      @digests[{sum, size, digest_key(digest, @blocks.csum)}]?
     end
 
-    # Every block sharing the fast checksum and length, in index order, with
-    # the window hashed once even when several candidates tie. (The C reuses
-    # the digest its hint attempt already computed; recomputing it here is the
-    # only cost of keeping the two attempts apart.)
-    private def tabulated(size : Int32, sum : UInt32) : Blk?
-      candidates = @table[sum]?
-      return unless candidates
-      return unless candidates.any? { |candidate| candidate.len == size }
+    # The seed-suffixed strong digest of the window at #offs. Built directly
+    # from the cached seed bytes so the hot path does not allocate a fresh
+    # seed buffer per call; the result is identical to `Checksum.block`.
+    private def window_digest(size : Int32) : Bytes
+      md4 = MD4.new
+      md4.update(@data[@offs, size])
+      md4.update(@seed_bytes)
+      md4.final
+    end
 
-      digest = Checksum.block(@data[@offs, size], @seed)
-      candidates.find do |candidate|
-        candidate.len == size && strong_match?(digest, candidate)
+    # Packs the first `csum` bytes of a strong checksum into one map key.
+    # Only those bytes are compared, so a short checksum must not let its
+    # untouched tail split two otherwise equal keys.
+    private def digest_key(digest : Bytes, csum : Int32) : UInt128
+      key = 0_u128
+      csum.times do |i|
+        key |= digest[i].to_u128 << (8 * i)
       end
+      key
     end
 
     # Whether the strong checksum of the window is the one the block carries,

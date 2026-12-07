@@ -23,6 +23,17 @@ module OpenRsyncCrystalCore
   # the sender described: a trailing hole is a seek followed by a truncate,
   # because a seek on its own never lengthens a file.
   class SparseWriter
+    # A zero buffer of a modest, fixed size. A run of zeros is written out of
+    # this in pieces instead of being materialised whole, so a 300 MB run (the
+    # default path when `--sparse` is off) costs no more memory than a short
+    # one, and a run past `Int32::MAX` no longer overflows the slice length.
+    # Matches `Chunks::SIZE`, the repo's file-I/O piece size.
+    ZERO_PIECE = 64 * 1024
+
+    # The shared zero buffer. It is never modified, so one copy serves every
+    # run and every writer in the process.
+    ZERO_PIECE_BYTES = Bytes.new(ZERO_PIECE)
+
     # The file being written.
     @file : File
 
@@ -67,7 +78,9 @@ module OpenRsyncCrystalCore
     end
 
     # Flushes the held-back run: a hole when it is long enough to be one,
-    # otherwise the zeros themselves.
+    # otherwise the zeros themselves. The zeros go out in bounded pieces so
+    # the memory a run needs stays constant, and the fiber yields between
+    # pieces so a huge run does not starve the reader fiber.
     private def release_zeros : Nil
       return if @zeros.zero?
 
@@ -76,7 +89,13 @@ module OpenRsyncCrystalCore
       if @hole_size > 0 && count >= @hole_size
         @file.seek(count, IO::Seek::Current)
       else
-        @file.write(Bytes.new(count))
+        zeros = ZERO_PIECE_BYTES
+        while count > 0
+          piece = Math.min(count, zeros.size.to_i64).to_i32
+          @file.write(zeros[0, piece])
+          count -= piece
+          Fiber.yield
+        end
       end
     end
   end

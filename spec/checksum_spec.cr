@@ -79,6 +79,37 @@ class ChecksumTest < Minitest::Test
     assert_equal MD4.digest(data), Checksum.file(data, nil)
   end
 
+  # The C accumulates the fast checksum in `uint32`, wrapping each step. The
+  # unrolled port masks back to 32 bits, so it must agree with the plain
+  # wrapping recurrence on buffers whose bytes exercise the high half.
+  def test_fast_wraps_like_a_uint32_accumulator
+    [0, 1, 2, 3, 4, 5, 8, 63, 64, 65, 1000, 100_000].each do |size|
+      data = Bytes.new(size) { |i| ((i * 131 + 97) & 0xff).to_u8 }
+      assert_equal reference_fast(data), Checksum.fast(data), "#{size} bytes"
+    end
+  end
+
+  # Every byte is 0x7f (127), which drives the weighted sum hardest: the C
+  # wraps its uint32 there, while a checked Int64 would raise somewhere near
+  # 381 MB. A megabyte exercises many wraps without the allocation the real
+  # threshold would need.
+  def test_a_large_high_bit_buffer_does_not_overflow
+    data = Bytes.new(1 << 20, 0x7f_u8)
+    assert_equal reference_fast(data), Checksum.fast(data)
+  end
+
+  # The plain uint32 recurrence the C's fast checksum computes. `&+` is the
+  # wrapping add that models the C's unsigned overflow.
+  private def reference_fast(data : Bytes) : UInt32
+    s1 = 0_u32
+    s2 = 0_u32
+    data.each do |byte|
+      s1 &+= (byte.unsafe_as(Int8).to_i64 & 0xffffffff_i64).to_u32
+      s2 &+= s1
+    end
+    ((s2 & 0xffff) << 16) | (s1 & 0xffff)
+  end
+
   private def pattern(size : Int32) : Bytes
     Bytes.new(size) { |i| ((i * 37 + 11) & 0xff).to_u8 }
   end

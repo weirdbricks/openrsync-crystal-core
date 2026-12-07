@@ -330,6 +330,20 @@ module OpenRsyncCrystalCore
     # Reads the peer's rule list, ported from `recv_rules`. A rule the parser
     # cannot make sense of is the peer's fault, so it is a protocol error
     # rather than a local one.
+    #
+    # A received list is untrusted input, so a `merge` or `dir-merge` rule that
+    # would make this side open a file of the peer's choosing is refused before
+    # anything is read: an absolute path, one with a `..` component, and "-"
+    # (which `add_file` maps to our own standard input) are all turned away. A
+    # merge directive the sender believes is active but that this side silently
+    # dropped would leave the two ends filtering differently, so it is better
+    # to fail the transfer than to pretend. The path a local caller supplies
+    # (`-f`, `--exclude-from`, a rule file's own directive) is left alone,
+    # because naming a local file there is the whole point.
+    #
+    # The parser's own error carries the offending line, which may be the
+    # contents of a rule file; a received rule's failure is reported without
+    # it so file content never reaches a log.
     def read(wire : Wire) : Nil
       loop do
         length = wire.read_size
@@ -338,13 +352,28 @@ module OpenRsyncCrystalCore
 
         received = String.new(wire.read_bytes(length))
         type, modifiers, pattern = split_transfer_line(received)
+        refuse_peer_read(type, pattern)
 
         begin
           add(pattern, type, modifiers, delimiter: '\0')
-        rescue error : FilterError
-          raise ProtocolError.new("bad rule #{received.inspect} from peer: #{error.message}")
+        rescue FilterError
+          raise ProtocolError.new("peer sent a rule this side cannot parse")
+        rescue File::Error
+          raise ProtocolError.new("peer sent a rule this side cannot read")
         end
       end
+    end
+
+    # Rejects a received directive that would read a local file at the peer's
+    # request. Only the three shapes that escape or hijack the read are turned
+    # away; a plain relative name is what a legitimately forwarded merge rule
+    # looks like, so it is allowed through to the local ruleset.
+    private def refuse_peer_read(type : RuleType, pattern : String) : Nil
+      return unless type.merge? || type.dir_merge?
+
+      escapes = pattern == "-" || pattern.starts_with?('/') ||
+                pattern.split('/').includes?("..")
+      raise ProtocolError.new("peer sent a merge rule this side will not read") if escapes
     end
 
     # Splits a received rule into its command, modifiers and pattern, ported
@@ -386,9 +415,15 @@ module OpenRsyncCrystalCore
 
     # Loads one dir-merge file for the directory being walked. A directory
     # without the file is normal, so a missing name is not an error.
+    #
+    # The file has to sit inside the directory being walked. A pattern with a
+    # `..` that climbs out would otherwise have the sender open any file the
+    # rule names while it walks, so the expanded path is checked against the
+    # expanded directory with a separator on the prefix (a bare `starts_with?`
+    # would let `/a` match `/ab`).
     def dir_push_rule(rule : FilterRule, index : Int32, path : String,
                       strip_dir : Int32, delimiter : Char) : Nil
-      file = "#{path}/#{rule.pattern}"
+      file = confined_rule_file(path, rule.pattern)
       return unless File.info?(file)
 
       merged = Rules.new(@state)
@@ -398,6 +433,19 @@ module OpenRsyncCrystalCore
       chains.unshift(chain)
 
       merged.load_file(file, rule.modifiers, delimiter)
+    end
+
+    # Resolves a dir-merge pattern against the directory being walked and
+    # refuses one that lands outside it. The expanded paths are compared with a
+    # trailing separator so a sibling whose name shares a prefix cannot pass
+    # for a child.
+    private def confined_rule_file(path : String, pattern : String) : String
+      expanded = File.expand_path(File.join(path, pattern))
+      base = File.expand_path(path)
+      prefix = base.ends_with?(File::SEPARATOR) ? base : "#{base}#{File::SEPARATOR}"
+      return expanded if expanded.starts_with?(prefix)
+
+      raise FilterError.new("dir-merge rule escapes the directory being walked")
     end
 
     # Drops the newest list a directive pulled in for `path`. Directories are

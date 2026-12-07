@@ -55,4 +55,23 @@ class ChunksTest < Minitest::Test
 
     assert_equal [4, 4, 2], pieces
   end
+
+  # The whole-file image is an `Int32`-sized `Bytes`, so a file at or above
+  # 2 GiB cannot be returned. The guard has to fail up front with a clear
+  # error rather than inside the buffer's growth during a transfer.
+  def test_a_file_at_the_whole_file_limit_is_refused
+    path = File.join(@root, "huge.bin")
+    begin
+      # A sparse file costs no disk; the filesystem only has to allow the
+      # length.
+      File.open(path, "w", &.truncate(Int32::MAX.to_i64 + 1))
+    rescue ex
+      skip "cannot create a sparse 2 GiB file: #{ex.message}"
+    end
+
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      OpenRsyncCrystalCore::Chunks.read(path)
+    end
+    assert error.message.to_s.includes?("whole-file limit"), error.message.to_s
+  end
 end

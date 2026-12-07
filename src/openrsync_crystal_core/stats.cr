@@ -126,27 +126,42 @@ module OpenRsyncCrystalCore
 
     # Reports `so_far` of `total` bytes of the current file. `finished` is the
     # end of that file, and `remaining` how many files are still to come.
+    #
+    # The clock and the byte counter are per file: finishing one starts the
+    # next from zero, so its rate is its own bytes over its own time instead
+    # of a difference against the file before it. A line is still written at
+    # most once per interval within a file.
     def update(so_far : Int64, total : Int64, finished : Bool,
                remaining : Int64) : Nil
       now = @clock.call
-      if started = @started
-        last = @last_time || started
-        return if !finished && now - last < @interval
-
-        elapsed = finished ? now - started : now - last
-        rate = rate_of(finished ? so_far : so_far - @last_bytes, elapsed)
-        owed = finished ? elapsed : remaining_time(rate, total - so_far)
-        @count += 1 if finished
-
-        percent = total > 0 ? (so_far * 100.0 / total).to_i64 : 0_i64
-        @io.puts "#{so_far} #{percent}% #{rate}B/s #{clock_text(owed)} " \
-                 "(xfer##{@count}, to-check=#{remaining})"
-      else
+      started = @started
+      if started.nil?
         @started = now
+        @last_time = nil
+        @last_bytes = 0_i64
+        return
       end
 
-      @last_time = now
-      @last_bytes = so_far
+      last = @last_time || started
+      return if !finished && now - last < @interval
+
+      elapsed = finished ? now - started : now - last
+      rate = rate_of(finished ? so_far : so_far - @last_bytes, elapsed)
+      owed = finished ? elapsed : remaining_time(rate, total - so_far)
+      @count += 1 if finished
+
+      percent = total > 0 ? (so_far * 100.0 / total).to_i64 : 0_i64
+      @io.puts "#{so_far} #{percent}% #{rate}B/s #{clock_text(owed)} " \
+               "(xfer##{@count}, to-check=#{remaining})"
+
+      if finished
+        @started = nil
+        @last_time = nil
+        @last_bytes = 0_i64
+      else
+        @last_time = now
+        @last_bytes = so_far
+      end
     end
 
     # Seconds left at `rate`, or zero when there is no rate to go on.

@@ -14,14 +14,19 @@ module OpenRsyncCrystalCore
     end
 
     # Sums a whole window from scratch, replacing the per-byte slide loop.
+    #
+    # Both sums wrap modulo 2^32 at every byte, as the C's `uint32`
+    # accumulators do; leaving them in a checked `Int64` would raise on a
+    # window whose weighted sum passes the `Int64` ceiling instead of
+    # wrapping.
     def self.of(window : Bytes) : self
       s1 = 0_i64
       s2 = 0_i64
       window.each do |byte|
-        s1 += byte.unsafe_as(Int8).to_i64
-        s2 += s1
+        s1 = (s1 + byte.unsafe_as(Int8).to_i64) & 0xffffffff_i64
+        s2 = (s2 + s1) & 0xffffffff_i64
       end
-      new((s1 & 0xffffffff_i64).to_u32, (s2 & 0xffffffff_i64).to_u32)
+      new(s1.to_u32, s2.to_u32)
     end
 
     # The 32-bit checksum of the current window, identical to

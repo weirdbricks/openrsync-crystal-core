@@ -30,6 +30,13 @@ module OpenRsyncCrystalCore
     # for Sorting and Synchronization". The low half is the byte sum and the
     # high half is the weighted sum, which is what lets it roll one byte at a
     # time.
+    #
+    # The C carries both sums in a `uint32`, so they wrap modulo 2^32 on
+    # every step. Accumulating in a checked `Int64` instead would raise as
+    # soon as a window's weighted sum passed the `Int64` ceiling, which a few
+    # hundred megabytes of high-bit bytes reaches, where the reference merely
+    # wraps. Masking each step back to 32 bits keeps the low bits identical
+    # without ever approaching that ceiling.
     def fast(data : Bytes) : UInt32
       sum = 0_i64
       partial = 0_i64
@@ -42,14 +49,14 @@ module OpenRsyncCrystalCore
           d1 = signed(data[i + 1])
           d2 = signed(data[i + 2])
           d3 = signed(data[i + 3])
-          partial += 4 * (sum + d0) + 3 * d1 + 2 * d2 + d3
-          sum += d0 + d1 + d2 + d3
+          partial = (partial + (sum + d0) * 4 + d1 * 3 + d2 * 2 + d3) & 0xffffffff_i64
+          sum = (sum + d0 + d1 + d2 + d3) & 0xffffffff_i64
           i += 4
         end
       end
       while i < data.size
-        sum += signed(data[i])
-        partial += sum
+        sum = (sum + signed(data[i])) & 0xffffffff_i64
+        partial = (partial + sum) & 0xffffffff_i64
         i += 1
       end
 

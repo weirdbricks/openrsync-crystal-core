@@ -180,20 +180,23 @@ module OpenRsyncCrystalCore
     end
 
     # Fills the id lists from the entries, so the peer can look the same
-    # names up and use its own numbers. `--numeric-ids` sends no list at all,
-    # and a side that does not preserve uids or gids has no owner to name.
+    # names up and use its own numbers. Only the default mode names ids:
+    # `--numeric-ids` sends no list at all, and its stealth form sends the
+    # numbers without their names, so neither has anything to look up. A side
+    # that does not preserve uids or gids has no owner to name either.
     def resolve_idents(options : Options = Options.new) : Nil
-      return if options.numeric_ids == NidsMode::Full
+      return unless options.numeric_ids.off?
 
       @uids = Idents.collect(@entries) if options.preserve_uids
       @gids = Idents.collect(@entries, is_gid: true) if options.preserve_gids
     end
 
     # Rewrites the owners of the received entries from the id lists, ported
-    # from the tail of `flist_recv()`. `--numeric-ids` means both sides
-    # already agree on the numbers, so nothing is remapped.
+    # from the tail of `flist_recv()`. Only the default mode remaps: with
+    # `--numeric-ids` both sides already agree on the numbers, and its
+    # stealth form never carried the names to remap with.
     def assign_idents(options : Options = Options.new) : Nil
-      return if options.numeric_ids != NidsMode::Off
+      return unless options.numeric_ids.off?
 
       Idents.assign(@entries, @uids) if options.preserve_uids
       Idents.assign(@entries, @gids, is_gid: true) if options.preserve_gids
@@ -319,19 +322,34 @@ module OpenRsyncCrystalCore
     ) : String
       shared = flag?(flag, NAME_SAME) ? wire.read_byte.to_i32 : 0
       length = flag?(flag, NAME_LONG) ? wire.read_size : wire.read_byte.to_i32
-      total = shared + length
 
+      # Bound the suffix on its own, before any arithmetic or allocation. A
+      # hostile peer can claim up to `Int32::MAX` bytes; adding a shared
+      # prefix to that would raise `OverflowError` from a checked `Int32`,
+      # outside the protocol-error contract, and a `Bytes` would be allocated
+      # before a single payload byte had arrived. Checking `length` first also
+      # means the sum below can never overflow.
+      raise ProtocolError.new("pathname too long (#{length} bytes)") if length >= MAX_PATH
+
+      total = shared + length
       raise ProtocolError.new("zero-length pathname") if total.zero?
       raise ProtocolError.new("pathname too long (#{total} bytes)") if total >= MAX_PATH
+      # A shared prefix has to come from the entry that went just before
+      # this one, so it can never be longer than that name. Checked before
+      # the copy, where the C's unchecked `memcpy` would read past `last`.
+      raise ProtocolError.new("name shares more than the last one") if shared > last_name.bytesize
 
       name = Bytes.new(total)
-      if shared > 0
-        raise ProtocolError.new("name shares more than the last one") if shared > last_name.bytesize
-
+      unless shared.zero?
         name.to_unsafe.copy_from(last_name.to_slice.to_unsafe, shared)
       end
       suffix = wire.read_bytes(length)
       (name.to_unsafe + shared).copy_from(suffix.to_unsafe, length) unless length.zero?
+      # A NUL byte is not something a path can carry. `String.new` accepts it
+      # happily, and the failure would surface later from `File.open` as an
+      # ordinary filesystem error instead of a clean protocol refusal.
+      raise ProtocolError.new("pathname contains a NUL byte") if name.index(0_u8)
+
       validate_path!(String.new(name), options)
     end
 
@@ -358,7 +376,13 @@ module OpenRsyncCrystalCore
       raise ProtocolError.new("empty link name") if length.zero?
       raise ProtocolError.new("link name too long (#{length} bytes)") if length >= MAX_PATH
 
-      String.new(wire.read_bytes(length))
+      target = wire.read_bytes(length)
+      # Same reasoning as a pathname: a NUL would only fail much later, when
+      # the link is created, and as a filesystem error rather than a protocol
+      # one.
+      raise ProtocolError.new("link name contains a NUL byte") if target.index(0_u8)
+
+      String.new(target)
     end
 
     def self.sends_device_number?(entry : FileEntry, options : Options) : Bool
@@ -391,8 +415,8 @@ module OpenRsyncCrystalCore
     end
 
     private def write_idents(wire : Wire, options : Options) : Nil
-      write_ident_list(wire, @uids) if sends_idents?(options.preserve_uids, options)
-      write_ident_list(wire, @gids) if sends_idents?(options.preserve_gids, options)
+      write_ident_list(wire, @uids, options) if sends_idents?(options.preserve_uids, options)
+      write_ident_list(wire, @gids, options) if sends_idents?(options.preserve_gids, options)
     end
 
     protected def read_idents(wire : Wire, options : Options) : Nil
@@ -400,18 +424,33 @@ module OpenRsyncCrystalCore
       read_ident_list(wire, @gids) if sends_idents?(options.preserve_gids, options)
     end
 
+    # Whether an id list's *framing* travels: the default mode names its ids,
+    # and the stealth `--numeric-ids` form still writes an empty list so the
+    # peer reads the same shape (openrsync's `sendidsz` is zero in that
+    # mode). Only `NidsMode::Full` drops the lists entirely. This is the
+    # predicate both sides share, so a reader consumes exactly what a writer
+    # framed.
     private def sends_idents?(preserved : Bool, options : Options) : Bool
       preserved && options.numeric_ids != NidsMode::Full
     end
 
-    private def write_ident_list(wire : Wire, idents : Array(Ident)) : Nil
-      idents.each do |ident|
-        raise Error.new("identifier 0 cannot be sent") if ident.id.zero?
-        raise Error.new("#{ident.name}: identifier name too long") if ident.name.bytesize > 255
+    # Whether the names themselves may go on the wire. Only the default mode
+    # sends them: stealth keeps the numbers and stays silent about the names,
+    # even if a caller filled the lists in anyway.
+    private def sends_ident_names?(options : Options) : Bool
+      options.numeric_ids.off?
+    end
 
-        wire.write_uint(ident.id)
-        wire.write_byte(ident.name.bytesize.to_u8)
-        wire.write_bytes(ident.name.to_slice)
+    private def write_ident_list(wire : Wire, idents : Array(Ident), options : Options) : Nil
+      if sends_ident_names?(options)
+        idents.each do |ident|
+          raise Error.new("identifier 0 cannot be sent") if ident.id.zero?
+          raise Error.new("#{ident.name}: identifier name too long") if ident.name.bytesize > 255
+
+          wire.write_uint(ident.id)
+          wire.write_byte(ident.name.bytesize.to_u8)
+          wire.write_bytes(ident.name.to_slice)
+        end
       end
       wire.write_int(0)
     end
@@ -421,10 +460,20 @@ module OpenRsyncCrystalCore
         id = wire.read_uint
         break if id.zero?
 
+        # A nonzero id is followed by a one-byte name length. A zero-length
+        # name is malformed (openrsync only warns, but nothing can be remapped
+        # from it), and a stream that ends mid-entry is a protocol failure
+        # rather than a bare end of file.
         length = wire.read_byte.to_i32
-        name = length.zero? ? "" : String.new(wire.read_bytes(length))
-        idents << Ident.new(id, name)
+        raise ProtocolError.new("identifier #{id} has an empty name") if length.zero?
+
+        name = wire.read_bytes(length)
+        raise ProtocolError.new("identifier #{id} name contains a NUL byte") if name.index(0_u8)
+
+        idents << Ident.new(id, String.new(name))
       end
+    rescue IO::EOFError
+      raise ProtocolError.new("hangup awaiting identifier list")
     end
   end
 end

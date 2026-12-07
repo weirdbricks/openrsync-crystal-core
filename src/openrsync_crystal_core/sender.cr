@@ -138,10 +138,14 @@ module OpenRsyncCrystalCore
           next
         end
 
-        node = nodes[index]?
-        raise ProtocolError.new("peer requested unknown file index #{index}") unless node
+        # An index is a position in the list that was announced, and Crystal
+        # would read a negative one from the end of the array: a peer could
+        # ask for `-2` and be answered with a file it never named.
+        unless index >= 0 && index < nodes.size
+          raise ProtocolError.new("peer requested unknown file index #{index}")
+        end
 
-        answer(index, node)
+        answer(index, nodes[index])
       end
 
       tail = @session.wire.read_int

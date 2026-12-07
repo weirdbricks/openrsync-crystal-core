@@ -22,9 +22,16 @@ for phases, gates, and scope. Read it before starting work.
   upstream holder.
 - **Hostile peer in both roles.** Path validation, name-in-args checks, and
   checksum length bounds are part of core, not a later hardening pass. See the
-  CVE list in the plan.
-- **No transport code here.** `ssh`, SSM, and process spawning live in the
-  sibling shards.
+  CVE list in the plan. In practice that means: a wire-supplied length is
+  bounded before it can allocate, a received name is checked component by
+  component below the sink before it is created, used as a delta basis or
+  renamed into place, and the argv builder refuses whatever the remote command
+  line would read as one of its own options. Add the guard with the feature.
+- **No transport policy here.** `ssh`, SSM, and the decision of how a peer is
+  reached live in the sibling shards. `Transport::Child` is the one exception
+  by design: it spawns exactly the argv it is handed, over pipes, with no shell
+  and no knowledge of ssh, so the specs drive a stock `rsync --server` through
+  the same seam a shard uses. Do not grow it into a command builder.
 - **Framing is one-way per side at protocol 27.** Only the server multiplexes
   its writes; the client reads frames but writes raw. `Wire` keeps the two
   directions apart (`multiplex_reads?` / `multiplex_writes?`) for that reason.
@@ -65,15 +72,23 @@ used for everything else.
   instead, so the wire reader (src/openrsync_crystal_core/wire.cr) hands back
   whole messages and parsers consume them in order. Do not port
   `iobuf_fill`'s poll loop or repack thresholds; a parse that needs to pause
-  mid-message gets a message boundary, not a re-entrant parser.
+  mid-message gets a message boundary, not a re-entrant parser. Three
+  consequences worth keeping: a received literal token is capped at the
+  sender's chunk size (`Receiver::MAX_LITERAL`, `Sender::MAX_LITERAL`) instead
+  of allocating whatever four bytes asked for; `Wire#timeout` is the caller's
+  policy applied to a stream that understands `read_timeout=` (the reference
+  has no deadline); and `Wire` flushes pending writes before it waits for an
+  answer, so handing it an `IO::Buffered` cannot deadlock. `peer_messages` is
+  bounded too, since nothing reads it.
 
 - **Ids are named and remapped, never invented.** `Idents` resolves each
   uid/gid a list carries to the name it has here and sends that name; the
   receiving side looks the name up locally and uses its own number (port of
   `ids.c`). Root, an id with no name and a name the receiving host does not
   know all keep the number that was sent. `--numeric-ids` sends no list at
-  all, and its stealth form sends the numbers without saying so. Do not
-  fabricate a name for an id the system did not return.
+  all, and its stealth form keeps the reference's empty-list framing while
+  naming nothing, so neither side has names to remap. Do not fabricate a name
+  for an id the system did not return.
 
 - **`-i` is the receiving side's report, and it computes its flags.** Only
   the generator can compare the sink as it was against what the sender
@@ -86,19 +101,37 @@ used for everything else.
 - **Stats and progress are pulled, not pushed.** `TransferStats` and
   `Progress` hold and print the numbers openrsync keeps in `struct sess`, but
   nothing prints unless a caller hands them an `IO` (`Sender#progress`,
-  `Receiver#itemize_io`). This shard has no terminal.
+  `Receiver#itemize_io`). This shard has no terminal. `Progress` restarts its
+  clock and byte counter at every file, so a line describes the file it names
+  instead of the run behind it.
 
 - **No per-file success ack.** openrsync's receiver sends an `IT_SUCCESS`
   message after each file, but at protocol 27 the client does not multiplex
   its writes, so the reference aborts on its own assert. Do not port that ack
   below protocol 29; our receiver closes each phase with the plain `-1`
   markers only.
+
+- **An answer is only good for a file that was asked for.** `Receiver` keeps
+  the indexes it requested and accepts exactly those, once each, in range, on
+  a regular entry. Crystal reads a negative index from the end of an array, so
+  a bare `entries[index]?` would let a peer answer a skipped index and rewrite
+  a file `--ignore-existing` or `--update` promised to leave alone. The sender
+  side checks its own bounds for the same reason.
+
 - **Filter rules are per-transfer state.** openrsync keeps one global
   `ruleset` plus a global `rule_dir_depth`; here `Rules` is an object the
   caller owns and passes to `Sender`/`Receiver`, and a dir-merge tree shares
   its depth through one internal state object. Do not go back to module-level
   mutable state, and do not spawn a second `Rules` for a single transfer: the
   wires and the directory stack would diverge.
+
+- **A received rule cannot name a local file of the peer's choosing.** A
+  `merge`/`dir-merge` directive that arrives over the wire is refused when its
+  pattern is absolute, carries a `..` component or is `-` (which would read
+  our standard input); a dir-merge file must sit inside the directory being
+  walked; and a parse failure in a received rule is reported without the line,
+  because that line is file content. Locally supplied rule files (`-f`,
+  `--exclude-from`) keep their detailed errors.
 
 - **A clear rule does not survive the wire.** A `!` rule has no pattern, and
   the receiving parser ignores an empty line, so both openrsync and this port
@@ -123,9 +156,24 @@ used for everything else.
 - **`--delete-during` deletes after the transfer.** openrsync interleaves the
   scan with the uploader's per-directory state machine. This port has no
   uploader, so the scan runs up front and the deletions land at the end; the
-  entries reached are the same. `--delete-before`, `--delete-after`,
-  `--delete-delay` and an unqualified `--delete` (which `main.c` turns into
-  `DMODE_BEFORE`) keep their timing.
+  entries reached are the same. `--delete-before`, `--delete-after` and
+  `--delete-delay` keep their timing. An unqualified `--delete` goes out as
+  `--delete-before`, because `main.c` turns `DMODE_UNSPECIFIED` into
+  `DMODE_BEFORE` and a bare flag would let the peer pick its own timing, and
+  `--delete-excluded` on its own asks for the scan here as well as there,
+  since stock rsync reads that flag as a delete transfer.
+
+- **`-8` is not `--dirs`.** openrsync `fargs.c` emits `--dirs` for `bit8` as
+  well as `-8`; `-8` is `--8-bit-output` and `--dirs` is `-d`, so the duplicate
+  is an upstream bug and this port sends only `-8`, in line with the
+  "what the C meant" policy above.
+
+- **The remote command line has two parses.** Our own argv keeps one element
+  per entry, but ssh space-joins the words from the remote program onwards and
+  the remote login shell splits them again, so those words are validated
+  (no control bytes, no option-shaped path or option value) and shell-quoted
+  there. A `--` guard goes in front of the host only when the command really
+  is ssh, since a custom `-e` command need not understand it.
 
 - **The walks have no `fts`.** `Delete`, `LocalTree` and the sending walk
   walk their trees themselves instead of porting `fts`: the delete scan has no
@@ -133,7 +181,16 @@ used for everything else.
   comparison per directory rather than an `fts` flag. A directory is only
   scheduled for deletion once nothing inside it survived, so a protected entry
   keeps its parents alive; a removal that finds a directory non-empty is not an
-  error.
+  error. The delete scan folds names into one canonical form on both sides
+  (the wire accepts `./`, doubled and trailing slashes that a name met on disk
+  never has), stops at a mount boundary even for a directory the sender named,
+  and treats a symlink as a leaf so a kept dirlink is not walked as a subtree.
+
+- **Wire names never backtrack.** `LocalTree.normalise` folds `..` away the way
+  `FilesFrom.parse` and `sanitize_path` do, rather than keeping it as
+  `flist_path_normalize` does: a name is relative to the transfer root, and a
+  conforming receiver rejects one that rises above it. The local path an entry
+  was read from keeps its own `..`; only the name on the wire is folded.
 
 - **Whole-file and delta both work, but the receiver always offers blocks.**
   It sends real block checksums when a copy exists, and the sender matches
@@ -176,6 +233,19 @@ used for everything else.
   leans on is not defined there, and stock rsync refuses instead, so this port
   replaces the link and documents the choice.
 
+- **No received name is used as a path until its parents are real.** A list
+  may ship `a -> /etc` and then `a/passwd`; both names pass `validate_path!`
+  on their own, and `prepare_links` would have created the link before the
+  data arrived. `Receiver#guard_parents!` lstat-walks every component below
+  the sink and requires a real directory, allowing only a `-K` dirlink that
+  resolves inside the sink. It runs before a directory or link is created,
+  before a delta basis is read, before the temp file and rename, and before
+  the hard-link pass. The window between the check and the write stays open
+  because both open by name; closing it needs `openat2()` with
+  `RESOLVE_BENEATH`, which this port does not have. `-i`'s read-only pass is
+  not guarded, so `--checksum -i` can still compare against a file reached
+  through a pre-existing sink link, but never write one.
+
 - **Device and inode travel for every regular file.** At protocol 27 the
   identity is sent for all regular entries, not only for names with `nlink >
   1`, and stock rsync refuses a zero inode outright. `FileIdentity` reads the
@@ -206,6 +276,12 @@ runs the draining fiber, started by `Handshake.client` once framing begins, so
 the bytes a peer sends while this side is writing a file are already off the
 pipe. Keep new file I/O on `Chunks`; a whole-file `File.read` in a transfer
 path is a bug, not a shortcut.
+
+`Chunks.read` still builds one `Bytes`/`IO::Memory` image, whose length is an
+`Int32`, so it refuses a file at or above 2 GiB with a clear error rather than
+failing inside the buffer. `Chunks.each` streams any size; turning the delta
+sender and the digest walk into streaming callers is the next step, not a
+licence to raise the ceiling quietly.
 
 ## Smaller notes
 

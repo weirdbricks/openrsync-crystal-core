@@ -55,6 +55,16 @@ class FilesFromTest < Minitest::Test
     assert_equal ["a.txt", "b.txt"], FilesFrom.parse_all("a.txt\r\nb.txt\r\n").map(&.path)
   end
 
+  # The trailing slash has to be tested after the CR is stripped: the raw
+  # entry ends in '\r', which would hide the slash and drop the request for
+  # the directory's contents.
+  def test_a_crlf_directory_entry_still_asks_for_the_contents
+    names = FilesFrom.parse_all("sub/dir/\r\n")
+
+    assert_equal ["sub/dir"], names.map(&.path)
+    assert names.first.contents?
+  end
+
   def test_nul_separated_names
     names = FilesFrom.parse_all("a\0with newline\nhere\0", '\0')
 

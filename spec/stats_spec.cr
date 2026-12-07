@@ -103,4 +103,31 @@ class StatsTest < Minitest::Test
 
     assert_equal "2000 100% 1000B/s 00:02 (xfer#1, to-check=1)\n", io.to_s
   end
+
+  # Each file starts from zero: its rate is its own bytes over its own time,
+  # not a difference against the file before it. Two files therefore produce
+  # two independent first lines and two independent last lines.
+  def test_each_file_gets_its_own_clock_and_byte_counter
+    io = IO::Memory.new
+    clock = FakeClock.new
+    progress = OpenRsyncCrystalCore::Progress.new(io, 0.5.seconds, -> { clock.now })
+
+    progress.update(0_i64, 1000_i64, false, 1_i64)
+    clock.advance(1.second)
+    progress.update(500_i64, 1000_i64, false, 1_i64)
+    clock.advance(1.second)
+    progress.update(1000_i64, 1000_i64, true, 1_i64)
+
+    progress.update(0_i64, 2000_i64, false, 0_i64)
+    clock.advance(1.second)
+    progress.update(1000_i64, 2000_i64, false, 0_i64)
+    clock.advance(1.second)
+    progress.update(2000_i64, 2000_i64, true, 0_i64)
+
+    lines = io.to_s.lines
+    assert_equal "500 50% 500B/s 00:01 (xfer#0, to-check=1)", lines[0]
+    assert_equal "1000 100% 500B/s 00:02 (xfer#1, to-check=1)", lines[1]
+    assert_equal "1000 50% 1000B/s 00:01 (xfer#1, to-check=0)", lines[2]
+    assert_equal "2000 100% 1000B/s 00:02 (xfer#2, to-check=0)", lines[3]
+  end
 end

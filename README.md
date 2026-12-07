@@ -19,6 +19,10 @@ The shard deliberately ships **no transport and no CLI**:
 | `openrsync-crystal-ssm` | SSM session plus bridge framing |
 | `openrsync-crystal` | thin `rsync`-style command wiring core and transports |
 
+The one exception is `Transport::Child`: it spawns exactly the argv it is handed
+over plain pipes, with no shell and no knowledge of ssh, so the specs drive a
+stock `rsync --server` through the same seam a transport shard uses.
+
 ## Status
 
 Phase 1 (protocol 27 client) works in both roles: push and pull against stock
@@ -61,9 +65,13 @@ protocol 29 and is refused below it, as openrsync's `check_send_rules` does.
 adds the implied directories it hangs off, and hands a pull's list to the
 remote sender over the wire. `--delete` removes what the sink holds and the
 sender no longer offers, keeping whatever the rules protect unless
-`--delete-excluded` says otherwise; `--max-delete` and dry runs are honoured.
-`--delete-during` deletes after the transfer rather than per directory, since
-this port has no uploader state machine to interleave with.
+`--delete-excluded` says otherwise; that option asks for the scan on its own,
+because stock rsync reads it as a delete transfer and the two ends have to
+reach the same names. An unqualified `--delete` is spelled `--delete-before`
+on the peer's command line, matching what openrsync's `main.c` makes of it.
+`--max-delete` and dry runs are honoured. `--delete-during` deletes after the
+transfer rather than per directory, since this port has no uploader state
+machine to interleave with.
 
 `-H` sends every regular file's device and inode, groups the names that share
 one, asks the peer for the leader only and links the rest to it once the
@@ -96,6 +104,43 @@ only when the link resolves inside the sink.
 File I/O runs in bounded chunks that yield the fiber between them, and the wire
 runs a reader fiber so a peer's log and error frames are drained while a large
 file is being written.
+
+## Hostile peers
+
+Both roles assume the other end is hostile, so the guards are part of the
+protocol core rather than an optional hardening pass:
+
+- **Nothing is written through a path the list did not describe.** Every name a
+  list carries is checked component by component below the sink before it is
+  created, used as a delta basis or renamed into place, and a symlink the same
+  list offered is refused as a parent unless `-K` legitimately keeps it. This
+  closes the `a -> /etc` plus `a/passwd` escape, in both the write and the
+  basis-read direction.
+- **Every wire-supplied length has a ceiling.** Pathnames and link targets stop
+  at `MAX_PATH`, a received literal at the sender's chunk size, a rule at
+  `MAX_RULE`, and an id name at the 255 bytes its one-byte length can carry.
+  The bound is checked before the length is used, so a claimed size never
+  becomes an allocation.
+- **A name that would change the remote command line is refused.** The argv
+  builder rejects control bytes everywhere, an option-shaped path or option
+  value, and a host that starts with `-`, and it shell-quotes the words ssh
+  space-joins for the remote login shell so a name with a space stays one name.
+- **A rule the peer sends cannot read a local file of its choosing.** A received
+  merge directive naming an absolute path, a `..` component or `-` is refused,
+  a dir-merge file must sit inside the directory being walked, and a parse error
+  in a received rule is reported without the line that caused it.
+- **The delete scan deletes only what it can see.** Names are compared in one
+  canonical form on both sides, `-x` stops at a mount boundary even for a
+  directory the sender named, a symlink is a leaf rather than a subtree, and an
+  unreadable directory is kept instead of emptied.
+- **A stalled peer cannot wedge the transfer.** `Wire#timeout` applies a read
+  deadline where the stream supports one, `Wire` keeps at most a fixed number of
+  peer messages, and a failure in the reader fiber surfaces as its own error
+  rather than as a clean end of stream.
+
+`Chunks.read` and the delta path still build a whole file as one `Bytes`, so a
+file at or above 2 GiB is refused with a clear error instead of failing inside
+the buffer. Streaming those paths is the next step.
 
 Not ported yet: the alternate basis directories (`--compare-dest`,
 `--copy-dest`, `--link-dest`), `--temp-dir` on the receiving side (the rename

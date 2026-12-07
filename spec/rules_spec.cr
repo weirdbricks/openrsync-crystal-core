@@ -1,37 +1,51 @@
 require "./spec_helper"
+require "file_utils"
 
 class RulesTest < Minitest::Test
   include OpenRsyncCrystalCore
 
+  @root : String = ""
+
   # The script and the output beside it were produced by driving openrsync's
   # own `rules.c` through the same commands, so the golden pins the matching
   # behaviour rule by rule. Each section starts from an empty rule list.
-  # The files the script reads, with the contents the C saw.
+  #
+  # The fixture spells the files it reads under `/tmp`; the test rewrites that
+  # prefix to a directory of its own so two runs, or two workers, never share
+  # one. The files the script reads, with the contents the C saw.
   MERGE_FILES = {
-    "/tmp/rules-merge-excl.txt"   => "*.o\ntmp/\n",
-    "/tmp/rules-merge-inc.txt"    => "*.c\n",
-    "/tmp/rules-merge-cmds.txt"   => "- a\n+ b\n",
-    "/tmp/rules-tree/.excl"       => "*.log\n",
-    "/tmp/rules-tree/sub/.excl"   => "*.tmp\n",
-    "/tmp/rules-tree3/.excl"      => ": .extra\n- *.log\n",
-    "/tmp/rules-tree3/sub/.extra" => "- *.tmp\n",
+    "rules-merge-excl.txt"   => "*.o\ntmp/\n",
+    "rules-merge-inc.txt"    => "*.c\n",
+    "rules-merge-cmds.txt"   => "- a\n+ b\n",
+    "rules-tree/.excl"       => "*.log\n",
+    "rules-tree/sub/.excl"   => "*.tmp\n",
+    "rules-tree3/.excl"      => ": .extra\n- *.log\n",
+    "rules-tree3/sub/.extra" => "- *.tmp\n",
   }
 
   # Directories the script walks into; the files above live in them.
-  TREES = ["/tmp/rules-tree/sub/deep", "/tmp/rules-tree3/sub"]
+  TREES = ["rules-tree/sub/deep", "rules-tree3/sub"]
 
   def setup
+    root = File.join(Dir.tempdir, "openrsync-rules-#{Random::Secure.hex(6)}")
+    @root = root
     MERGE_FILES.each do |path, contents|
-      Dir.mkdir_p(File.dirname(path))
-      File.write(path, contents)
+      full = File.join(root, path)
+      Dir.mkdir_p(File.dirname(full))
+      File.write(full, contents)
     end
-    TREES.each { |path| Dir.mkdir_p(path) }
+    TREES.each { |path| Dir.mkdir_p(File.join(root, path)) }
+  end
+
+  def teardown
+    FileUtils.rm_rf(@root)
   end
 
   def test_matches_the_c_on_the_generated_script
-    setup
     script = File.read(File.join(__DIR__, "fixtures", "rules_script.txt"))
+    script = script.gsub("/tmp/rules", "#{@root}/rules")
     golden = File.read(File.join(__DIR__, "fixtures", "rules_match_golden.txt"))
+    golden = golden.gsub("/tmp/rules", "#{@root}/rules")
 
     saved = {"HOME" => ENV["HOME"]?, "CVSIGNORE" => ENV["CVSIGNORE"]?}
     cwd = Dir.current
@@ -183,18 +197,38 @@ class RulesTest < Minitest::Test
   end
 
   # A merge directive the receiver cannot read is the peer's problem, not
-  # ours: the C exits on it, we report it as a protocol error.
-  def test_a_rule_the_peer_cannot_mean_is_a_protocol_error
-    io = IO::Memory.new
-    wire = Wire.new(io)
-    payload = "merge,- /nonexistent/rules-from-peer".to_slice
-    wire.write_int(payload.size)
-    wire.write_bytes(payload)
-    wire.write_int(0)
-    io.rewind
+  # ours: the C exits on it, we report it as a protocol error. A path the peer
+  # chose that is absolute, backtracking or "-" would make this side open a
+  # file on its behalf, so it is refused before any read happens.
+  def test_a_received_merge_rule_naming_a_local_file_is_refused
+    ["merge,- /nonexistent/rules-from-peer",
+     "merge,- ../../etc/passwd",
+     "merge,- -",
+     "dir-merge ../../etc/hostname"].each do |line|
+      error = assert_raises(ProtocolError) { read_rule(line) }
+      assert_match "will not read", error.message.to_s, "line #{line.inspect}"
+    end
+  end
 
-    error = assert_raises(ProtocolError) { Rules.new.read(Wire.new(io)) }
-    assert_match "bad rule", error.message.to_s
+  # The parser's own error quotes the offending line, which for a received
+  # rule may be file content. The protocol error it becomes must not repeat
+  # it into a log.
+  def test_a_received_rule_that_does_not_parse_does_not_leak_its_line
+    error = assert_raises(ProtocolError) { read_rule("! SECRETRULECONTENT") }
+
+    assert_match "cannot parse", error.message.to_s
+    refute_includes error.message.to_s, "SECRETRULECONTENT"
+  end
+
+  # A dir-merge file has to stay under the directory being walked; a pattern
+  # that climbs out would have the sender open any file the rule names.
+  def test_a_dir_merge_file_cannot_leave_the_walked_directory
+    walked = File.join(@root, "rules-tree")
+    rules = Rules.new
+    rules.add("dir-merge ../../etc/hostname")
+
+    error = assert_raises(FilterError) { rules.dir_push("#{walked}/", 0) }
+    assert_match "escapes", error.message.to_s
   end
 
   def test_a_rule_frame_longer_than_the_buffer_is_refused
@@ -235,6 +269,19 @@ class RulesTest < Minitest::Test
     received = Rules.new
     received.read(Wire.new(io))
     received
+  end
+
+  # Feeds one rule to a receiving list, the way the peer would frame it.
+  private def read_rule(line : String) : Nil
+    io = IO::Memory.new
+    wire = Wire.new(io)
+    payload = line.to_slice
+    wire.write_int(payload.size)
+    wire.write_bytes(payload)
+    wire.write_int(0)
+    io.rewind
+
+    Rules.new.read(Wire.new(io))
   end
 
   private def replay(script : String) : String

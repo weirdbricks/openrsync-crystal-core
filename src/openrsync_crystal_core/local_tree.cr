@@ -133,7 +133,7 @@ module OpenRsyncCrystalCore
       prefix = ""
       (parts.size - 1).times do |depth|
         prefix = depth.zero? ? parts[depth] : "#{prefix}/#{parts[depth]}"
-        local = local_prefix(source, name, prefix)
+        local = local_prefix(source, prefix)
         stat = File.info?(local)
         unless stat && stat.directory?
           raise Error.new("#{local}: implied directory is not a directory")
@@ -143,20 +143,56 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # The local path of the wire name `prefix`, which is a leading run of the
-    # components of `name`, itself the tail of `source`.
-    private def local_prefix(source : String, name : String, prefix : String) : String
-      source_parts = source.split('/')
-      drop = source_parts.size - name.split('/').size
-      source_parts[0, drop + prefix.split('/').size].join('/')
+    # The local path of the wire name `prefix`, a leading run of the folded
+    # components of `source`. The parent is folded the way #normalise folds
+    # the wire name, but a surplus `..` is kept here: the wire drops it because
+    # a name may not rise above the transfer root, while the stat still has to
+    # reach the real directory it names. The source's trailing slash is not
+    # counted, because otherwise the empty part after it would push every
+    # implied directory one level too deep.
+    private def local_prefix(source : String, prefix : String) : String
+      absolute = source.starts_with?('/')
+      folded = [] of String
+      File.dirname(source).split('/').each do |part|
+        next if part.empty? || part == "."
+
+        if part == ".."
+          if folded.empty? || folded.last == ".."
+            folded << part
+          else
+            folded.pop
+          end
+        else
+          folded << part
+        end
+      end
+
+      surplus = 0
+      while surplus < folded.size && folded[surplus] == ".."
+        surplus += 1
+      end
+      count = prefix.split('/').size
+      joined = (folded[0, surplus] + folded[surplus, count]).join('/')
+      absolute ? "/#{joined}" : joined
     end
 
     # Cleans a path the way `flist_path_normalize()` does: no leading slash or
-    # `./`, no trailing `/.`, and no doubled slashes. Unlike
-    # `FilesFrom.parse()`, `..` components are kept, because they name a real
-    # directory rather than backtracking inside a transfer root.
+    # `./`, no doubled slashes and no trailing `/.`. Unlike that function, a
+    # `..` is folded away rather than kept: a wire name is relative to the
+    # transfer root, and a conforming receiver rejects one that backtracks.
+    # This follows `FilesFrom.parse()` and `sanitize_path()`, where a surplus
+    # `..` with nothing left to fold is dropped, so `../x` travels as `x`.
     def normalise(path : String) : String
-      parts = path.split('/').reject { |part| part.empty? || part == "." }
+      parts = [] of String
+      path.split('/').each do |part|
+        next if part.empty? || part == "."
+
+        if part == ".."
+          parts.pop? unless parts.empty?
+        else
+          parts << part
+        end
+      end
       parts.empty? ? "." : parts.join('/')
     end
 
@@ -227,7 +263,13 @@ module OpenRsyncCrystalCore
     private def walk(nodes : Array(Node), path : String, prefix : String,
                      recursive : Bool, rules : Rules?, follow : Follow,
                      ancestors : Ancestors, device : Int64?) : Nil
-      identity = FileIdentity.of(path, follow: follow.enabled?)
+      identity = begin
+        FileIdentity.of(path, follow: follow.enabled?)
+      rescue File::Error
+        # The directory went away or cannot be examined since it was listed;
+        # its entry stays in the list but it is not walked into.
+        return
+      end
       return if ancestors.includes?(identity)
 
       strip = path.bytesize - (prefix.empty? ? 0 : prefix.bytesize)
@@ -241,14 +283,28 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # Adds the children of `path` beneath `prefix`, depth first.
+    # Adds the children of `path` beneath `prefix`, depth first. A directory
+    # that cannot be read, and a child that cannot be stat'ed, is left out
+    # instead of ending the whole walk: one unreadable subtree should not lose
+    # every transfer after it, which is the reference's "record it and carry
+    # on". The skipped names simply do not appear in the list.
     private def collect(nodes : Array(Node), path : String, prefix : String,
                         recursive : Bool, rules : Rules?, follow : Follow,
                         ancestors : Ancestors, device : Int64?) : Nil
-      Dir.children(path).each do |child|
+      children = begin
+        Dir.children(path)
+      rescue File::Error
+        return
+      end
+
+      children.each do |child|
         child_path = File.join(path, child)
         name = prefix.empty? ? child : "#{prefix}/#{child}"
-        stat = resolved(child_path, name, follow)
+        stat = begin
+          resolved(child_path, name, follow)
+        rescue File::Error
+          next
+        end
         next if hidden?(rules, name, stat)
 
         nodes << node(name, child_path, stat)
@@ -300,16 +356,22 @@ module OpenRsyncCrystalCore
     private def mark_top_dirs(nodes : Array(Node), recursive : Bool,
                               contents : Set(String)) : Nil
       marked = Set(String).new
-      top : String? = nil
 
       dirs = nodes.select(&.entry.directory?).map(&.entry.name)
       dirs.sort! { |a, b| FileList.compare_names(a, b) }
 
       dirs.each do |name|
-        next if top && subdir?(name, top)
+        # Every marked directory is checked, not just the newest. Under the
+        # byte ordering the names are sorted in a directory's descendants are
+        # contiguous, so the newest check would do for anything below the
+        # transfer root; keeping the whole set makes the invariant explicit
+        # and does not depend on that ordering. The root "." is not treated as
+        # an ancestor by #subdir?, and the delete scan collapses a "." top
+        # into a single walk, which is what keeps a tree from being scanned
+        # twice when both it and the root are marked.
+        next if marked.any? { |parent| subdir?(name, parent) }
         next unless recursive || contents.includes?(name)
 
-        top = name
         marked << name
       end
 
@@ -338,7 +400,7 @@ module OpenRsyncCrystalCore
         FileEntry.new(
           name,
           size: size,
-          mtime: stat.modification_time.to_unix.to_u32,
+          mtime: mtime_of(stat),
           mode: type_bits(stat) | stat.permissions.value.to_u32,
           uid: stat.owner_id.to_u32,
           gid: stat.group_id.to_u32,
@@ -350,6 +412,14 @@ module OpenRsyncCrystalCore
 
     private def type_bits(stat : File::Info) : UInt32
       TYPE_BITS[stat.type]? || 0_u32
+    end
+
+    # The wire's mtime: seconds since the epoch in 32 bits. A file stamped
+    # before 1970 or after 2106 does not fit, and `to_u32` would raise on the
+    # first such file and lose the whole transfer, so the value wraps the way
+    # the reference's `time_t` narrowing does.
+    private def mtime_of(stat : File::Info) : UInt32
+      (stat.modification_time.to_unix & 0xffff_ffff_i64).to_u32
     end
   end
 end

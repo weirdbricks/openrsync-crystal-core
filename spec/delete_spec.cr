@@ -163,6 +163,120 @@ class DeleteTest < Minitest::Test
     refute File.exists?(missing)
   end
 
+  # `validate_path!` lets `./`, a doubled slash and a trailing one through, so
+  # a sender can name a file that way. The scan has to fold the list side into
+  # the same form as the names it meets on disk, or it deletes a file the
+  # sender did name (often the one just transferred).
+  def test_a_wire_name_with_path_noise_still_matches_the_sink
+    ["./a//b", "a/b/", "a/./b"].each do |wire|
+      reset_sink
+      Dir.mkdir_p(File.join(@sink, "a"))
+      File.write(File.join(@sink, "a", "b"), "b\n")
+      File.write(File.join(@sink, "a", "stale"), "stale\n")
+
+      candidates = scan(list(wire))
+
+      assert_equal ["a/stale"], candidates.map(&.name), "wire name #{wire.inspect}"
+    end
+  end
+
+  # A top directory named with a trailing slash must not leak the empty part
+  # into the names below it: a doubled slash there would fail every match and
+  # the `-i` line would report a path the sink does not have.
+  def test_a_top_directory_name_is_normalised_for_the_walk
+    Dir.mkdir_p(File.join(@sink, "a"))
+    File.write(File.join(@sink, "a", "b"), "b\n")
+    File.write(File.join(@sink, "a", "stale"), "stale\n")
+
+    entries = [
+      FileEntry.new("a/", mode: FileEntry::FORMAT_DIR, top_level: true),
+      FileEntry.new("a/b"),
+    ]
+    candidates = Delete.scan(@sink, FileList.new(entries), Rules.new, scan_options)
+
+    assert_equal ["a/stale"], candidates.map(&.name)
+  end
+
+  # Under -x a directory the sender *named* is searched, but the search stops
+  # at a mount boundary just as an unnamed one does: what is mounted there is
+  # not the sink's to clean out.
+  def test_one_file_system_keeps_a_named_subdirectory_whole
+    Dir.mkdir_p(File.join(@sink, "mnt"))
+    File.write(File.join(@sink, "mnt", "old.txt"), "old\n")
+    File.write(File.join(@sink, "stale.txt"), "stale\n")
+
+    entries = [
+      FileEntry.new(".", mode: FileEntry::FORMAT_DIR, top_level: true),
+      FileEntry.new("mnt", mode: FileEntry::FORMAT_DIR),
+    ]
+    options = Options.new(recursive: true, del: DeleteMode::Before, one_file_system: 1)
+    candidates = Delete.scan(@sink, FileList.new(entries), Rules.new, options,
+      walk_device: FileIdentity.of(@sink).first + 1)
+
+    assert_equal ["stale.txt"], candidates.map(&.name)
+    assert File.exists?(File.join(@sink, "mnt", "old.txt"))
+  end
+
+  # The sender may name the mount itself as a top directory; entering it
+  # would delete the unnamed contents below the boundary.
+  def test_one_file_system_leaves_a_named_top_directory_whole
+    Dir.mkdir_p(File.join(@sink, "mnt"))
+    File.write(File.join(@sink, "mnt", "old.txt"), "old\n")
+
+    entries = [
+      FileEntry.new("mnt", mode: FileEntry::FORMAT_DIR, top_level: true),
+      FileEntry.new("mnt/keep.txt"),
+    ]
+    options = Options.new(recursive: true, del: DeleteMode::Before, one_file_system: 1)
+    candidates = Delete.scan(@sink, FileList.new(entries), Rules.new, options,
+      walk_device: FileIdentity.of(@sink).first + 1)
+
+    assert_empty candidates
+    assert File.exists?(File.join(@sink, "mnt", "old.txt"))
+  end
+
+  # -K keeps a destination dirlink, and the sender describes it as a
+  # directory. Following that link in the delete scan would treat the target's
+  # contents as unmatched names and delete them; a link is a leaf here.
+  def test_a_named_directory_that_is_a_symlink_is_not_walked
+    target = File.join(@sink, "real")
+    Dir.mkdir_p(target)
+    File.write(File.join(target, "keep.txt"), "keep\n")
+    File.write(File.join(target, "other.txt"), "other\n")
+    File.symlink("real", File.join(@sink, "sub"))
+
+    entries = [
+      FileEntry.new("sub", mode: FileEntry::FORMAT_DIR, top_level: true),
+      FileEntry.new("sub/keep.txt"),
+    ]
+    candidates = Delete.scan(@sink, FileList.new(entries), Rules.new, scan_options)
+
+    assert_empty candidates
+    assert File.exists?(File.join(target, "other.txt"))
+    assert File.symlink?(File.join(@sink, "sub"))
+  end
+
+  # A directory that cannot be read may hide something a rule protects, so it
+  # is left whole instead of being scheduled; the scan continues elsewhere.
+  def test_an_unreadable_directory_is_left_whole
+    skip "root sees through directory permissions" if LibC.getuid == 0
+
+    locked = File.join(@sink, "locked")
+    Dir.mkdir_p(locked)
+    File.write(File.join(locked, "inside.txt"), "inside\n")
+    File.write(File.join(@sink, "stale.txt"), "stale\n")
+    File.chmod(locked, 0o000)
+
+    begin
+      candidates = scan(list("keep.txt"))
+
+      assert_equal ["stale.txt"], candidates.map(&.name)
+      assert File.directory?(locked)
+    ensure
+      File.chmod(locked, 0o755)
+    end
+  end
+
   # -i names what actually went, with the trailing slash a directory carries,
   # and says nothing about a candidate that was already gone.
   def test_the_report_names_what_was_removed
@@ -186,6 +300,19 @@ class DeleteTest < Minitest::Test
     entries = [FileEntry.new(".", mode: FileEntry::FORMAT_DIR, top_level: true)]
     names.each { |name| entries << FileEntry.new(name) }
     FileList.new(entries)
+  end
+
+  private def scan_options : Options
+    Options.new(recursive: true, del: DeleteMode::Before)
+  end
+
+  private def scan(list : FileList) : Array(Delete::Candidate)
+    Delete.scan(@sink, list, Rules.new, scan_options)
+  end
+
+  # Empties the sink between scenarios inside one test.
+  private def reset_sink : Nil
+    Dir.children(@sink).each { |child| FileUtils.rm_rf(File.join(@sink, child)) }
   end
 
   private def apply(list : FileList, recursive : Bool = true, rules : Rules = Rules.new,

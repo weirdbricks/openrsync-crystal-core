@@ -91,6 +91,51 @@ class SparseWriterTest < Minitest::Test
     assert allocated(path) >= BLOCK * 2, "a hole was left without -S"
   end
 
+  # A long run is released in bounded pieces rather than as one `Bytes`, so
+  # the memory it needs stays constant however long it grows. The run here is
+  # large enough that a whole-buffer allocation used to be hundreds of
+  # megabytes; the file still has to come out the exact length.
+  def test_a_large_zero_run_is_written_in_pieces
+    run = 128_i64 * 1024 * 1024
+    path = File.join(@root, "big.bin")
+    zeros = Bytes.new(OpenRsyncCrystalCore::SparseWriter::ZERO_PIECE)
+
+    # The release path holds one fixed piece, never a buffer the size of the
+    # run, so the memory it needs is the same for a short run and a huge one.
+    assert_equal 64 * 1024, OpenRsyncCrystalCore::SparseWriter::ZERO_PIECE_BYTES.size
+
+    File.open(path, "w") do |file|
+      writer = OpenRsyncCrystalCore::SparseWriter.new(file, 0)
+      remaining = run
+      while remaining > 0
+        piece = Math.min(remaining, zeros.size.to_i64).to_i32
+        writer.write(zeros[0, piece])
+        remaining -= piece
+      end
+      writer.finish(run)
+    end
+
+    assert_equal run, File.size(path)
+    assert allocated(path) >= run, "a hole was left without -S"
+  end
+
+  # A trailing hole sets the length from the `Int64` `size` argument, so a
+  # file past `Int32::MAX` is spelled correctly even though it stays sparse
+  # and costs nothing to create.
+  def test_a_trailing_hole_past_int32_keeps_the_int64_size
+    limit = Int32::MAX.to_i64 + 1
+    path = File.join(@root, "tail-huge.bin")
+
+    File.open(path, "w") do |file|
+      writer = OpenRsyncCrystalCore::SparseWriter.new(file, BLOCK)
+      writer.write(Bytes.new(BLOCK))
+      writer.finish(limit)
+    end
+
+    assert_equal limit, File.size(path)
+    assert allocated(path) < BLOCK * 8, "the huge trailing hole was written out"
+  end
+
   # Blocks the file actually occupies, in bytes.
   private def allocated(path : String) : Int64
     stat = LibC::Stat.new

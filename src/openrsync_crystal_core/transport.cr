@@ -11,6 +11,13 @@ module OpenRsyncCrystalCore
     # comes from its stdout, and #stderr is the peer's own diagnostics, which
     # matter because errors are reported there before framing starts.
     class Child < IO
+      include TimedRead
+
+      # How long #close waits for the peer to exit on its closed pipes before
+      # killing it. Bounded so a wedged or hostile peer cannot keep a caller
+      # stuck in teardown.
+      CLOSE_TIMEOUT = 5.seconds
+
       # The argv the peer was started with.
       getter command : Array(String)
 
@@ -18,6 +25,8 @@ module OpenRsyncCrystalCore
       getter stderr : IO
 
       @process : ::Process
+      @closed : Bool
+      @reaped : Bool
 
       def initialize(command : Array(String))
         raise ArgumentError.new("empty command") if command.empty?
@@ -28,6 +37,13 @@ module OpenRsyncCrystalCore
           output: ::Process::Redirect::Pipe,
           error: ::Process::Redirect::Pipe)
         @stderr = @process.error
+        @closed = false
+        @reaped = false
+      end
+
+      # The peer's process id, for callers that need to signal or watch it.
+      def pid : Int64
+        @process.pid
       end
 
       def read(slice : Bytes) : Int32
@@ -38,20 +54,68 @@ module OpenRsyncCrystalCore
         @process.input.write(slice)
       end
 
+      # Forwards a read deadline to the pipe the peer's output comes from, so
+      # `Wire#timeout` reaches a child process as it reaches a bare descriptor.
+      def read_timeout=(value : Time::Span?) : Time::Span?
+        @process.output.read_timeout = value
+      end
+
+      # Flushes the peer's input, the direction this side writes.
+      def flush : Nil
+        @process.input.flush
+      end
+
+      # Whether #close has run.
+      def closed? : Bool
+        @closed
+      end
+
       # Closes the peer's stdin, which is how a client says "no more requests".
       def close_write : Nil
         @process.input.close
       end
 
+      # Closes the three pipes and reaps the peer. Idempotent: a second call
+      # does nothing, and a peer that already exited (through #wait) has
+      # nothing left to collect. A peer that ignores its closed input is
+      # killed after #CLOSE_TIMEOUT, so teardown cannot hang forever.
+      def close : Nil
+        return if @closed
+        @closed = true
+
+        @process.input.close unless @process.input.closed?
+        @process.output.close unless @process.output.closed?
+        @process.error.close unless @process.error.closed?
+
+        reap(CLOSE_TIMEOUT) unless @reaped
+        @reaped = true
+      end
+
       # Waits for the peer to exit and returns its status.
       def wait : Int32
         status = @process.wait
+        @reaped = true
         status.normal_exit? ? status.exit_code : -1
       end
 
-      # Waits with a deadline, then kills the peer and returns -1. Used by
-      # tests so a wedged peer cannot hang the suite.
+      # Waits with a deadline, then kills the peer and returns -1. The peer is
+      # always reaped before this returns, so a wedged process cannot outlive
+      # the call as a zombie.
       def wait(timeout : Time::Span) : Int32
+        code = reap(timeout)
+        @reaped = true
+        code
+      end
+
+      # Terminates the peer without waiting for it.
+      def terminate : Nil
+        @process.terminate
+      end
+
+      # Waits up to `timeout` for the peer, then sends it SIGKILL and waits
+      # for that to be collected. SIGKILL cannot be caught, so the second wait
+      # always completes; there is no path that returns before reaping.
+      private def reap(timeout : Time::Span) : Int32
         channel = Channel(Int32).new(1)
         spawn do
           status = @process.wait
@@ -62,14 +126,9 @@ module OpenRsyncCrystalCore
         when code = channel.receive
           code
         when timeout(timeout)
-          @process.terminate
-          -1
+          @process.terminate(graceful: false)
+          channel.receive
         end
-      end
-
-      # Terminates the peer without waiting for it.
-      def terminate : Nil
-        @process.terminate
       end
     end
   end

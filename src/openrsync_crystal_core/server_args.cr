@@ -20,7 +20,10 @@ module OpenRsyncCrystalCore
     # `DMODE_NONE`: no deletion.
     None
 
-    # `DMODE_UNSPECIFIED`: `--delete` without a timing hint.
+    # `DMODE_UNSPECIFIED`: `--delete` without a timing hint. openrsync
+    # `main.c` turns it into `DMODE_BEFORE`, and the argv builder spells that
+    # out as `--delete-before`; a bare `--delete` would let the peer choose
+    # its own timing instead.
     Unspecified
 
     # `DMODE_BEFORE`: compute and delete up front.
@@ -189,10 +192,16 @@ module OpenRsyncCrystalCore
   # remote-shell connection, ported from openrsync `fargs_cmdline()`
   # (`fargs.c`).
   #
-  # The result is the exact argv stock `rsync` needs to see as
-  # `rsync --server ...` (push) or `rsync --server --sender ...` (pull). It
-  # is not a shell string: every element is one argv entry, so a path with
-  # spaces in it stays a single element.
+  # Two different parses meet in this builder. Every element before the
+  # remote program is our own argv: the ssh command (or a custom `-e`
+  # command), its options, the `--` guard and the host name, each kept as one
+  # element by our own exec. From the remote program onwards the elements are
+  # words of one remote command: ssh joins them with spaces and the remote
+  # login shell splits them again. Those words are therefore validated and
+  # shell quoted here, so a path with a space still arrives as one remote
+  # argument -- it simply travels as `'my path'`. The `--` guard is only put
+  # in front of a host when the command really is ssh; an arbitrary `-e`
+  # command need not understand it.
   #
   # Remote-shell only: the daemon form (`rsync://`, `socket.c`) is out of
   # scope, so the `host` is passed to the ssh command and never turned into
@@ -211,6 +220,11 @@ module OpenRsyncCrystalCore
     # The full stop every rsync server command line carries before the paths
     # ("for reasons unknown" upstream), and the stand-in for an empty path.
     DOT = "."
+
+    # Bytes a remote login shell leaves alone, so a word made only of them
+    # needs no quoting: letters, digits and the punctuation that rsync
+    # options, `--foo=bar` values and ordinary paths use.
+    SAFE_REMOTE_CHARACTERS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/=:+,@%-"
 
     # Builds the argv for the remote server.
     #
@@ -238,7 +252,7 @@ module OpenRsyncCrystalCore
       receiver = receiver?(mode)
       args = [] of String
 
-      append_connection(args, options, host)
+      remote_start = append_connection(args, options, host)
       args << "--server"
       args << "--sender" if receiver
 
@@ -255,6 +269,9 @@ module OpenRsyncCrystalCore
 
       args << DOT
       append_paths(args, receiver, sources, sink)
+      # Only the remote form has a login shell between us and rsync; the
+      # local form is exec'd with its argv intact.
+      quote_remote_command(args, remote_start) if host
       args
     end
 
@@ -271,21 +288,33 @@ module OpenRsyncCrystalCore
     end
 
     # The ssh (or `-e`) command, the host, the remote rsync program and
-    # `--server`.
-    private def append_connection(args : Array(String), options : Options, host : String?) : Nil
+    # `--server`. Returns the index of the remote program, the first word the
+    # remote login shell parses instead of this process.
+    private def append_connection(args : Array(String), options : Options, host : String?) : Int32
       rsync_path = options.rsync_path || RSYNC_PATH
+      raise Error.new("remote rsync program name is empty") if rsync_path.empty?
+
+      validate_word!("remote rsync program", rsync_path)
 
       unless host
         args << rsync_path
-        return
+        return args.size - 1
       end
 
+      validate_host!(host)
       append_ssh(args, options)
+      real_ssh = ssh?(args.first?)
       # If specified, pass IPV4 or IPV6 to ssh -- but only when the command
       # really is ssh, which an `-e` command need not be.
-      args << "-#{options.ipf}" if options.ipf != 0 && ssh?(args.first?)
+      args << "-#{options.ipf}" if options.ipf != 0 && real_ssh
+      # `--` ends ssh's own option parsing so the host can never be taken for
+      # an option. A custom `-e` command is not guaranteed to accept it, so
+      # only real ssh gets the guard; the host validation above still keeps a
+      # leading dash away from the other shells.
+      args << "--" if real_ssh
       args << host
       args << rsync_path
+      args.size - 1
     end
 
     # Splices `-e "foo bar baz"` into separate argv elements. openrsync
@@ -301,7 +330,14 @@ module OpenRsyncCrystalCore
       prog = options.ssh_prog
 
       if prog
-        prog.split(/[ \t]+/).each { |arg| args << arg unless arg.empty? }
+        prog.split(/[ \t]+/).each do |arg|
+          next if arg.empty?
+
+          # These words stay in our own argv, so they need no shell quoting,
+          # but a control byte in one is still not a shell command.
+          reject_control!("remote shell command", arg)
+          args << arg
+        end
       else
         args << "ssh"
       end
@@ -314,20 +350,91 @@ module OpenRsyncCrystalCore
       prog.rpartition('/')[2] == "ssh"
     end
 
+    # Rejects a NUL or control byte before it reaches either parse. The
+    # diagnostic uses `String#inspect`, which spells a control byte as an
+    # escape, so it names the value without printing the raw byte.
+    private def reject_control!(label : String, value : String) : Nil
+      value.to_slice.each_with_index do |byte, index|
+        next unless byte < 0x20 || byte == 0x7f
+
+        code = byte.to_s(16).rjust(2, '0')
+        raise Error.new("#{label} holds a control byte (0x#{code}) at offset #{index}: #{value.inspect}")
+      end
+    end
+
+    # Rejects a word the remote command line would read as one of its own
+    # options: an option-shaped path would change what the remote rsync does,
+    # and an option-shaped host would change what ssh does.
+    private def reject_leading_dash!(label : String, value : String) : Nil
+      return unless value.starts_with?('-')
+
+      raise Error.new("#{label} starts with '-', which the remote command line would read as an option: #{value.inspect}")
+    end
+
+    # Checks a value that lands on the remote command line as an option value
+    # or a path.
+    private def validate_word!(label : String, value : String) : Nil
+      reject_control!(label, value)
+      reject_leading_dash!(label, value)
+    end
+
+    # Appends an option value or path after the same checks.
+    private def append_word(args : Array(String), label : String, value : String) : Nil
+      validate_word!(label, value)
+      args << value
+    end
+
+    # The host is one of our argv elements, not a remote word: ssh receives
+    # it intact. An empty name or one beginning with '-' would be read as an
+    # option (or replace the command) before ssh ever connects.
+    private def validate_host!(host : String) : Nil
+      raise Error.new("remote host is empty") if host.empty?
+
+      validate_word!("remote host", host)
+    end
+
+    # Quotes the words from the remote program onwards for the remote login
+    # shell, after checking each one for control bytes. Options are already
+    # safe words; option values and paths may need wrapping.
+    private def quote_remote_command(args : Array(String), start : Int32) : Nil
+      start.upto(args.size - 1) do |index|
+        word = args[index]
+        reject_control!("remote command word", word)
+        args[index] = quote_remote_word(word)
+      end
+    end
+
+    # A plain word travels unchanged so ordinary command lines keep their
+    # exact spelling. Anything else becomes one single-quoted word, with the
+    # standard `'\''` escape for an embedded single quote.
+    private def quote_remote_word(word : String) : String
+      return "''" if word.empty?
+      return word if word.each_byte.all? { |byte| SAFE_REMOTE_CHARACTERS.includes?(byte.unsafe_chr) }
+
+      "'#{word.gsub("'", "'\\''")}'"
+    end
+
     # The `--delete*` timing flag.
+    #
+    # An unqualified `--delete` carries no timing and stock rsync reads it as
+    # its own default, while openrsync `main.c` turns it into `DMODE_BEFORE`.
+    # The peer only sees the flag on its own command line, so spell the timing
+    # out rather than let both ends pick differently.
     private def append_delete(args : Array(String), options : Options) : Nil
       case options.del
       when DeleteMode::After
         args << "--delete-after"
-      when DeleteMode::Before
+      when DeleteMode::Before, DeleteMode::Unspecified
         args << "--delete-before"
       when DeleteMode::Delay
         args << "--delete-delay"
       when DeleteMode::During
         args << "--delete-during"
-      when DeleteMode::Unspecified
-        args << "--delete"
       when DeleteMode::None
+        # `--delete-excluded` alone makes stock rsync delete, while this side
+        # runs no scan unless the receiver is told to. Name the timing so both
+        # ends agree; the receiver scans when `del_excl` is set.
+        args << "--delete-before" if options.del_excl
       end
     end
 
@@ -381,7 +488,7 @@ module OpenRsyncCrystalCore
     private def append_backup_names(args : Array(String), options : Options) : Nil
       if dir = options.backup_dir
         args << "--backup-dir"
-        args << dir
+        append_word(args, "backup directory", dir)
       end
 
       # The default suffix is implied, so it only goes on the command line
@@ -390,7 +497,7 @@ module OpenRsyncCrystalCore
       if suffix && !suffix.empty? &&
          (options.backup_suffix_given || suffix != DEFAULT_BACKUP_SUFFIX)
         args << "--suffix"
-        args << suffix
+        append_word(args, "backup suffix", suffix)
       end
     end
 
@@ -411,13 +518,12 @@ module OpenRsyncCrystalCore
       args << "--no-specials" if !options.specials && options.devices
     end
 
-    # Size bounds and name handling: relative paths, `--dirs`, implied
-    # directories, unsafe and safe symlinks.
+    # Size bounds and name handling: relative paths, implied directories,
+    # unsafe and safe symlinks.
     private def append_size_flags(args : Array(String), options : Options) : Nil
       args << "--max-size=#{options.max_size}" if options.max_size >= 0
       args << "--min-size=#{options.min_size}" if options.min_size >= 0
       args << "--relative" if options.relative
-      args << "--dirs" if options.bit8
       args << "--no-implied-dirs" if options.noimpdirs
       args << "--copy-unsafe-links" if options.copy_unsafe_links
       args << "--safe-links" if options.safe_links
@@ -435,6 +541,9 @@ module OpenRsyncCrystalCore
         args << "--log-format=X"
       end
 
+      # `-8` is `--8-bit-output`. openrsync `fargs.c` also emits `--dirs` for
+      # this option, mistaking the digit for `-d`; that is an upstream bug,
+      # and this port sends what the C meant, not what it does.
       args << "-8" if options.bit8
       # Whole KiB per second: openrsync divides and truncates.
       args << "--bwlimit=#{options.bwlimit // 1024}" if options.bwlimit >= 1024
@@ -449,7 +558,7 @@ module OpenRsyncCrystalCore
       return unless dir = options.temp_dir
 
       args << "--temp-dir"
-      args << dir
+      append_word(args, "temporary directory", dir)
     end
 
     # Options only the receiving side may send: link times, size-only
@@ -473,7 +582,10 @@ module OpenRsyncCrystalCore
       prefix = base_mode_arg(options.alt_base_mode)
       return unless prefix
 
-      options.basedir.each { |dir| args << "#{prefix}=#{dir}" }
+      options.basedir.each do |dir|
+        validate_word!("alternate base directory", dir)
+        args << "#{prefix}=#{dir}"
+      end
     end
 
     # The argv spelling of the alternate base mode, or nil when unset.
@@ -507,10 +619,16 @@ module OpenRsyncCrystalCore
     # sender's sink. An empty path means the current directory.
     private def append_paths(args : Array(String), receiver : Bool, sources : Array(String), sink : String?) : Nil
       if receiver
-        sources.each { |source| args << (source.empty? ? DOT : source) }
+        sources.each { |source| append_path(args, "source path", source) }
       elsif sink
-        args << (sink.empty? ? DOT : sink)
+        append_path(args, "sink path", sink)
       end
+    end
+
+    # A path is one remote argument too: empty means the current directory,
+    # and anything else must not look like an option to the remote rsync.
+    private def append_path(args : Array(String), label : String, path : String) : Nil
+      append_word(args, label, path.empty? ? DOT : path)
     end
   end
 end

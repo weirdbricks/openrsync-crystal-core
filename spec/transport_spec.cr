@@ -33,4 +33,34 @@ class TransportTest < Minitest::Test
   def test_rejects_an_empty_command
     assert_raises(ArgumentError) { OpenRsyncCrystalCore::Transport::Child.new([] of String) }
   end
+
+  # Closing has to reap the child, not just close the pipes, and a second
+  # close has to be harmless. `cat` exits as soon as its stdin closes, so the
+  # bounded wait in `close` sees it go without waiting out the deadline.
+  def test_close_reaps_the_child_and_is_idempotent
+    child = OpenRsyncCrystalCore::Transport::Child.new(["cat"])
+    pid = child.pid
+
+    started = Time.instant
+    child.close
+    elapsed = Time.instant - started
+
+    assert child.closed?
+    refute ::Process.exists?(pid), "the child was not reaped"
+    assert elapsed < OpenRsyncCrystalCore::Transport::Child::CLOSE_TIMEOUT
+
+    child.close
+    assert child.closed?
+  end
+
+  # A child that already exited through #wait has nothing left to collect, so
+  # a later close must not hang or raise.
+  def test_close_after_wait_is_harmless
+    child = OpenRsyncCrystalCore::Transport::Child.new(["sh", "-c", "exit 3"])
+    child.close_write
+    assert_equal 3, child.wait(5.seconds)
+
+    child.close
+    assert child.closed?
+  end
 end

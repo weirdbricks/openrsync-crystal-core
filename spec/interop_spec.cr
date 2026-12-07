@@ -3,8 +3,11 @@ require "file_utils"
 
 class InteropTest < Minitest::Test
   # Files the fixture tree covers: plain, empty, nested, a file big enough to
-  # span several literal chunks, and a symlink.
-  NESTED_TEXT = "nested line\n" * 2500
+  # span several literal chunks, and a symlink. The nested one is 60,000 bytes,
+  # which a transfer with no local copy sends as two literal runs of 32,768 and
+  # 27,232 bytes, so both ends meet the chunking; at 30,000 it fitted a single
+  # token and that path stayed untested.
+  NESTED_TEXT = "nested line\n" * 5000
   DEEP_TEXT   = "deeper\n" * 400
 
   def test_push_to_stock_rsync_receiver
@@ -230,7 +233,7 @@ class InteropTest < Minitest::Test
 
       assert File.directory?(File.join(dest, "dirlink"))
       refute File.symlink?(File.join(dest, "dirlink"))
-      assert_equal "nested line\n" * 2500, File.read(File.join(dest, "dirlink", "nested.txt"))
+      assert_equal NESTED_TEXT, File.read(File.join(dest, "dirlink", "nested.txt"))
       assert File.file?(File.join(dest, "filelink"))
       refute File.symlink?(File.join(dest, "filelink"))
       assert_equal "hello\n", File.read(File.join(dest, "filelink"))
@@ -311,7 +314,7 @@ class InteropTest < Minitest::Test
 
       refute File.symlink?(File.join(dest, "sub"))
       assert File.directory?(File.join(dest, "sub"))
-      assert_equal "nested line\n" * 2500, File.read(File.join(dest, "sub", "nested.txt"))
+      assert_equal NESTED_TEXT, File.read(File.join(dest, "sub", "nested.txt"))
       assert_empty Dir.children(elsewhere)
     end
   end
@@ -325,7 +328,7 @@ class InteropTest < Minitest::Test
       pull_tree(options(keep_dirlinks: true), source, dest)
 
       assert File.symlink?(File.join(dest, "sub"))
-      assert_equal "nested line\n" * 2500, File.read(File.join(real, "nested.txt"))
+      assert_equal NESTED_TEXT, File.read(File.join(real, "nested.txt"))
       assert_equal "deeper\n" * 400, File.read(File.join(real, "deep", "more.txt"))
     end
   end
@@ -342,7 +345,7 @@ class InteropTest < Minitest::Test
 
       refute File.symlink?(File.join(dest, "sub"))
       assert File.directory?(File.join(dest, "sub"))
-      assert_equal "nested line\n" * 2500, File.read(File.join(dest, "sub", "nested.txt"))
+      assert_equal NESTED_TEXT, File.read(File.join(dest, "sub", "nested.txt"))
       assert_empty Dir.children(elsewhere)
     end
   end
@@ -410,7 +413,7 @@ class InteropTest < Minitest::Test
       pull_tree(options(ignore_non_existing: true), source, dest)
 
       refute File.exists?(target)
-      assert_equal "nested line\n" * 2500, File.read(File.join(dest, "sub", "nested.txt"))
+      assert_equal NESTED_TEXT, File.read(File.join(dest, "sub", "nested.txt"))
     end
   end
 
@@ -897,6 +900,101 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # A one-byte file is the edge of the literal and digest paths: the whole file
+  # is one short token, and the checksum that follows covers one byte.
+  def test_a_single_byte_file_survives_both_directions
+    with_trees do |source, dest|
+      File.write(File.join(source, "one.txt"), "x")
+
+      push_tree(options, source, dest)
+      assert_equal "x", File.read(File.join(dest, "one.txt"))
+
+      FileUtils.rm_rf(dest)
+      Dir.mkdir_p(dest)
+
+      pull_tree(options, source, dest)
+      assert_equal "x", File.read(File.join(dest, "one.txt"))
+    end
+  end
+
+  # A destination stamped outside the 32 bits the file list carries is a
+  # perfectly valid file, and the conversion that reads its time used to raise
+  # for it, ending the transfer. The reference truncates to the field's width
+  # and carries on, so both the verdict and the report compare the same 32
+  # bits. The first run takes the verdict path, the second the itemised one.
+  def test_pull_with_a_timestamp_outside_the_wire_range
+    with_trees do |source, dest|
+      target = File.join(dest, "hello.txt")
+      origin = File.info(File.join(source, "hello.txt")).modification_time.to_unix
+      File.write(target, "hello\n")
+
+      [Time.unix(-100_000), Time.unix(5_000_000_000)].each_with_index do |stamp, run|
+        File.utime(stamp, stamp, target)
+        reported = IO::Memory.new
+
+        run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
+          sources: ["#{source}/"])) do |session|
+          receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest)
+          receiver.itemize_io = reported if run == 1
+          receiver.run
+        end
+
+        assert_equal "hello\n", File.read(target)
+        assert_equal origin, File.info(target).modification_time.to_unix
+        if run == 1
+          assert_includes reported.to_s.lines, ">f..t...... hello.txt"
+        end
+      end
+    end
+  end
+
+  # Without -t a time that moved cannot be put right, and -i says so with a
+  # capital T. The comparison happens either way; only the letter depends on
+  # whether the transfer sets times, which is what makes T a report and not a
+  # missing feature.
+  def test_a_pull_without_times_itemizes_a_time_it_cannot_set
+    with_trees do |source, dest|
+      pull_tree(options, source, dest)
+      target = File.join(dest, "hello.txt")
+      old = Time.unix(1_600_000_000)
+      File.utime(old, old, target)
+
+      keeps_nothing = OpenRsyncCrystalCore::Options.new(recursive: true,
+        preserve_perms: true, preserve_links: true)
+      reported = IO::Memory.new
+
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(keeps_nothing, :receiver,
+        sources: ["#{source}/"])) do |session|
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, keeps_nothing, dest)
+        receiver.itemize_io = reported
+        receiver.run
+      end
+
+      assert_includes reported.to_s.lines, ">f..T...... hello.txt"
+    end
+  end
+
+  # --delete-excluded deletes what the rules hide even when no --delete timing
+  # was named: the peer reads the pair as a delete transfer, so this side has
+  # to reach the same names or the two ends disagree about the sink.
+  def test_pull_with_delete_excluded_alone_removes_the_excluded_names
+    with_trees do |source, dest|
+      pull_tree(options, source, dest)
+      File.write(File.join(dest, "skip.tmp"), "old\n")
+
+      rules = OpenRsyncCrystalCore::Rules.new
+      rules.add("- *.tmp")
+
+      excl = options(del_excl: true)
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(excl, :receiver,
+        sources: ["#{source}/"])) do |session|
+        OpenRsyncCrystalCore::Receiver.new(session, excl, dest, rules).run
+      end
+
+      refute File.exists?(File.join(dest, "skip.tmp"))
+    end
+  end
+
   def test_a_cleared_rule_list_does_not_filter_anything
     with_trees do |source, dest|
       rules = OpenRsyncCrystalCore::Rules.new
@@ -931,6 +1029,7 @@ class InteropTest < Minitest::Test
                       ignore_existing : Bool = false,
                       ignore_non_existing : Bool = false,
                       del : OpenRsyncCrystalCore::DeleteMode = OpenRsyncCrystalCore::DeleteMode::None,
+                      del_excl : Bool = false,
                       max_delete : Int64 = 0_i64,
                       dry_run : OpenRsyncCrystalCore::DryRun = OpenRsyncCrystalCore::DryRun::Disabled)
     OpenRsyncCrystalCore::Options.new(
@@ -958,6 +1057,7 @@ class InteropTest < Minitest::Test
       ignore_existing: ignore_existing,
       ignore_non_existing: ignore_non_existing,
       del: del,
+      del_excl: del_excl,
       max_delete: max_delete,
       dry_run: dry_run,
     )

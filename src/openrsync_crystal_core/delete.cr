@@ -49,12 +49,21 @@ module OpenRsyncCrystalCore
       candidates = [] of Candidate
       return candidates unless options.recursive
 
+      # The sender's names and the sink names are compared in the same form.
+      # A wire name may carry `./`, a doubled slash or a trailing one, all of
+      # which `validate_path!` lets through, while a name met on disk is
+      # already canonical; folding the list side keeps a file the sender did
+      # name from being scheduled for deletion.
       wanted = Set(String).new
       list.entries.each { |entry| wanted << normalise(entry.name) }
 
       tops = list.entries.select { |entry| entry.directory? && entry.top_level? }
-        .map(&.name)
+        .map { |entry| normalise(entry.name) }
       return candidates if tops.empty?
+
+      # Different spellings of one top fold to the same path; walking it once
+      # is enough.
+      tops.uniq!
 
       # A "." top directory already covers everything below it, and walking
       # the others as well would scan those trees twice; openrsync skips them
@@ -67,14 +76,42 @@ module OpenRsyncCrystalCore
       device = FileIdentity.of(root).first if device.nil? && options.one_file_system > 0
 
       tops.each do |top|
-        path = top == "." ? root : File.join(root, top)
-        next unless File.directory?(path)
+        path = walk_root(root, top, device)
+        next unless path
 
         scan_directory(candidates, path, top == "." ? "" : top,
           wanted, rules, options, perishing: false, device: device)
       end
 
       candidates
+    end
+
+    # The path a top directory is walked from, or nil when it is not one this
+    # scan may enter. A sender-named directory that is really a symlink (a
+    # kept dirlink under -K) is a leaf: following it would scan a subtree the
+    # sender never described and delete names out of whatever it points at,
+    # so lstat keeps the scan on the entry the list named. Under -x a top on
+    # another filesystem is left whole; the walk's own root is exempt because
+    # there is no parent to keep alive and the device was read from it.
+    private def walk_root(root : String, top : String, device : Int64?) : String?
+      path = top == "." ? root : File.join(root, top)
+      info = File.info?(path, follow_symlinks: false)
+      return unless info && info.directory?
+      return if top != "." && !same_device?(device, path)
+
+      path
+    end
+
+    # Whether `path` is on the filesystem the walk stays on. With `-x` off
+    # every path is; an identity that cannot be read is treated as elsewhere,
+    # so an entry that vanished or cannot be examined is kept rather than
+    # deleted.
+    private def same_device?(device : Int64?, path : String) : Bool
+      return true if device.nil?
+
+      FileIdentity.of(path).first == device
+    rescue File::Error
+      false
     end
 
     # Walks one directory of the sink, appending what should go, and reports
@@ -86,17 +123,32 @@ module OpenRsyncCrystalCore
                                device : Int64?) : Bool
       survivors = false
 
-      Dir.children(path).each do |child|
+      children = readable_children(path)
+      # A directory this side cannot read may hold something a rule protects,
+      # so it is left whole instead of being scheduled, and the scan carries
+      # on with the directories it can see.
+      return true unless children
+
+      children.each do |child|
         name = prefix.empty? ? child : "#{prefix}/#{child}"
         child_path = File.join(path, child)
-        info = File.info(child_path, follow_symlinks: false)
+        info = child_info(child_path)
+        unless info
+          # What cannot be stat'ed is kept rather than guessed at, and its
+          # parent stays alive because something is still there.
+          survivors = true
+          next
+        end
         directory = info.directory?
 
         if wanted.includes?(name)
           survivors = true
           # A directory the sender offered still has to be searched: what it
-          # holds may be gone from the sender.
-          if directory
+          # holds may be gone from the sender. Under -x that search stops at
+          # a mount boundary just as the delete branch does, since the
+          # sender's name says nothing about the filesystem below it; the
+          # parent is already a survivor, so the mount stays put.
+          if directory && same_device?(device, child_path)
             scan_directory(candidates, child_path, name, wanted, rules, options,
               perishing, device)
           end
@@ -118,7 +170,7 @@ module OpenRsyncCrystalCore
 
         # A directory on another filesystem is left alone under `-x`: what it
         # holds belongs to a tree this transfer does not own.
-        if device && FileIdentity.of(child_path).first != device
+        unless same_device?(device, child_path)
           survivors = true
           next
         end
@@ -132,6 +184,21 @@ module OpenRsyncCrystalCore
       end
 
       survivors
+    end
+
+    # The children of `path`, or nil when the directory cannot be read.
+    private def readable_children(path : String) : Array(String)?
+      Dir.children(path)
+    rescue File::Error
+      nil
+    end
+
+    # The lstat of one child, or nil when it cannot be examined; a link is
+    # never followed, so a kept dirlink is a leaf of the scan.
+    private def child_info(path : String) : File::Info?
+      File.info(path, follow_symlinks: false)
+    rescue File::Error
+      nil
     end
 
     # Deletes the candidates. They are collected children first, so a
@@ -184,14 +251,15 @@ module OpenRsyncCrystalCore
       false
     end
 
-    # The name a scan compares against, without the leading "./" a list may
-    # carry.
+    # The canonical form a scan compares against: no leading or doubled
+    # slash, no `.` component anywhere, and no trailing slash. `validate_path!`
+    # accepts all of those on the wire, so a list name and the same name met
+    # on disk only line up once both are folded this way. `..` cannot reach
+    # here, because the receiving side refuses a backtracking name before it
+    # enters the list.
     private def normalise(name : String) : String
-      stripped = name
-      while stripped.starts_with?("./")
-        stripped = stripped.byte_slice(2)
-      end
-      stripped
+      parts = name.split('/').reject { |part| part.empty? || part == "." }
+      parts.empty? ? "." : parts.join('/')
     end
   end
 end

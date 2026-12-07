@@ -8,12 +8,23 @@ module OpenRsyncCrystalCore
   # frame that arrives mid-file is picked up before the pipe fills. This is the
   # plan's file I/O decision; do not reach for `-Dpreview_mt` or a second
   # execution context instead.
+  #
+  # Known limitation: #read builds the whole file as one `Bytes`/`IO::Memory`
+  # image, whose length is an `Int32`, so a file at or above 2 GiB cannot be
+  # read this way. #each streams any size. A streaming redesign of the
+  # callers (the delta sender, the `--checksum` walk) is out of scope for this
+  # pass; #read refuses such a file up front with a clear error instead of
+  # failing inside the buffer's growth.
   module Chunks
     extend self
 
     # Bytes per piece. Small enough that a yield comes quickly, large enough
     # that the syscall overhead stays marginal.
     SIZE = 64 * 1024
+
+    # Largest file #read can return: one `Int32`-sized image, so anything at
+    # or above 2 GiB is refused.
+    MAX_READ = Int32::MAX.to_i64
 
     # Hands the file at `path` to the block one bounded piece at a time,
     # yielding between pieces. The slice is reused for the next piece, so a
@@ -35,7 +46,18 @@ module OpenRsyncCrystalCore
 
     # The whole file, read in bounded pieces. The result is the same image
     # `File.read` gives, only the blocking is sliced.
+    #
+    # The image cannot describe 2 GiB or more; see the module note. Checking
+    # the size before the first read turns that into a clear `Error` naming
+    # the limit rather than an opaque failure from `IO::Memory` partway
+    # through a transfer.
     def read(path : String, size : Int32 = SIZE) : Bytes
+      length = File.info(path).size
+      if length > MAX_READ
+        raise Error.new("#{path}: #{length} bytes is at or above the " \
+                        "#{MAX_READ + 1}-byte whole-file limit")
+      end
+
       io = IO::Memory.new
       each(path, size) { |piece| io.write(piece) }
       io.to_slice

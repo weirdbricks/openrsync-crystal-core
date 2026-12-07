@@ -41,6 +41,15 @@ class RollingChecksumTest < Minitest::Test
     assert_equal Checksum.fast(data[1, 100]), rolling.value
   end
 
+  # A whole window of high-bit bytes wraps both sums modulo 2^32 at every
+  # byte. Accumulating in a checked Int64 instead would raise once the
+  # weighted sum approached the Int64 ceiling; a large window proves the
+  # masking keeps the two forms identical.
+  def test_a_large_high_bit_window_matches_the_fast_checksum
+    data = Bytes.new(1 << 20, 0x7f_u8)
+    assert_equal Checksum.fast(data), RollingChecksum.of(data).value
+  end
+
   private def pattern(size : Int32) : Bytes
     Bytes.new(size) { |i| ((i * 37 + 11) & 0xff).to_u8 }
   end

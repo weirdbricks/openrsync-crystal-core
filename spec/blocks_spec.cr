@@ -538,4 +538,36 @@ class BlocksTest < Minitest::Test
     assert_equal 5, set.blks.first.len
     assert_equal 16, set.csum
   end
+
+  # A hostile block list can make thousands of blocks share one fast checksum,
+  # so every window reaches the candidate set. The old scan recomputed a full
+  # MD4 per offset and compared it against every candidate; this file used to
+  # take seconds. Keying the candidates by fast sum and length and looking the
+  # digest up instead keeps the walk linear. The bound is generous enough for
+  # a slow CI box but far below the old quadratic cost.
+  def test_a_hostile_block_list_stays_linear
+    data = Bytes.new(40 * 1024) # every 8-byte window has fast checksum 0
+    window = data[0, 8]
+    # A digest that is definitely not the one the window will hash to, so no
+    # window ever matches and every offset must rule the candidates out.
+    digest = OpenRsyncCrystalCore::Checksum.block(window, SEED)
+    digest[0] = (digest[0] ^ 0xff_u8)
+
+    blocks = Array(Blk).new(4096)
+    4096.times do |index|
+      blocks << Blk.new(index.to_i64 * 8, index, 8, 0_u32, digest)
+    end
+    set = BlkSet.new(blocks.size, 8, 16, 0, blocks, blocks.size.to_i64 * 8)
+
+    started = Time.instant
+    matcher = BlkMatcher.new(set, data, SEED)
+    steps = matcher.steps
+    elapsed = Time.instant - started
+
+    assert_equal 0_i64, matcher.matched
+    assert_equal data.size.to_i64, matcher.total
+    assert_equal 1, steps.size
+    assert steps.last.terminator?
+    assert elapsed < 2.seconds, "hostile block matching took #{elapsed}"
+  end
 end

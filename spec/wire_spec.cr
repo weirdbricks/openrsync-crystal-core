@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "socket"
 
 class WireTest < Minitest::Test
   # Captured from openrsync's `io.c` writing the same values with multiplexing
@@ -179,5 +180,123 @@ class WireTest < Minitest::Test
     assert_raises(OpenRsyncCrystalCore::ProtocolError) do
       OpenRsyncCrystalCore::Wire.new(io).read_long
     end
+  end
+
+  # Stock rsync emits MSG_REDO and MSG_IO_ERROR in normal operation. They are
+  # not data, so they belong in #peer_messages instead of killing the read.
+  def test_redo_and_io_error_frames_reach_peer_messages
+    io = IO::Memory.new
+    writer = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
+    writer.write_bytes("redo".to_slice, OpenRsyncCrystalCore::IOTag::Redo)
+    writer.write_bytes("disk".to_slice, OpenRsyncCrystalCore::IOTag::IOError)
+    writer.write_int(7)
+
+    io.rewind
+    reader = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
+    assert_equal 7, reader.read_int
+    assert_equal [OpenRsyncCrystalCore::IOTag::Redo, OpenRsyncCrystalCore::IOTag::IOError],
+      reader.peer_messages.map(&.tag)
+  end
+
+  # Nothing reads #peer_messages, so a peer that chatters while we write must
+  # not be able to grow it without bound.
+  def test_peer_messages_are_bounded_to_the_most_recent
+    reader, writer = IO.pipe
+    wire = OpenRsyncCrystalCore::Wire.new(reader, multiplexed: true)
+    wire.start_reader
+
+    total = OpenRsyncCrystalCore::Wire::PEER_MESSAGES + 20
+    spawn do
+      total.times do |index|
+        OpenRsyncCrystalCore::Mplex.write(writer, OpenRsyncCrystalCore::IOTag::Info, "m#{index}".to_slice)
+      end
+      OpenRsyncCrystalCore::Mplex.write(writer, OpenRsyncCrystalCore::IOTag::Data, "done".to_slice)
+      writer.close
+    end
+
+    assert_equal "done", String.new(wire.read_bytes(4))
+    assert_equal OpenRsyncCrystalCore::Wire::PEER_MESSAGES, wire.peer_messages.size
+    assert_equal "m#{total - 1}", String.new(wire.peer_messages.last.payload)
+  end
+
+  # An undefined tag is a protocol failure, not the end of the stream. The
+  # reader fiber must not turn it into the EOF sentinel: the caller should see
+  # `ProtocolError` just as it would on the raw path.
+  def test_a_protocol_error_in_the_reader_fiber_surfaces
+    reader, writer = IO.pipe
+    wire = OpenRsyncCrystalCore::Wire.new(reader, multiplexed: true)
+    wire.start_reader
+
+    # Header byte 0x0c is tag 12 - OFFSET = 5, which rsync does not define.
+    writer.write_bytes(0x0c000001_u32, IO::ByteFormat::LittleEndian)
+    writer.write(Bytes[0x00_u8])
+    writer.flush
+
+    assert_raises(OpenRsyncCrystalCore::ProtocolError) { wire.read_bytes(1) }
+  ensure
+    writer.try(&.close)
+    reader.try(&.close)
+  end
+
+  # A peer that sends one header byte and then stalls must not wedge the
+  # transfer. The deadline is the caller's policy, and it surfaces as a clear
+  # error rather than a silent end of stream.
+  def test_a_stalled_framed_read_times_out
+    reader, writer = IO.pipe
+    wire = OpenRsyncCrystalCore::Wire.new(reader, multiplexed: true)
+    wire.timeout = 200.milliseconds
+    wire.start_reader
+
+    writer.write(Bytes[0x07_u8]) # one byte of a four-byte header
+    writer.flush
+
+    started = Time.instant
+    error = assert_raises(OpenRsyncCrystalCore::Error) { wire.read_bytes(1) }
+    assert error.message.to_s.includes?("timed out"), error.message.to_s
+    assert (Time.instant - started) < 5.seconds
+  ensure
+    writer.try(&.close)
+    reader.try(&.close)
+  end
+
+  # The raw (unframed) path has the same deadline and the same clear failure.
+  def test_a_stalled_raw_read_times_out
+    reader, writer = IO.pipe
+    wire = OpenRsyncCrystalCore::Wire.new(reader)
+    wire.timeout = 150.milliseconds
+
+    writer.write(Bytes[0x01_u8])
+    writer.flush
+
+    error = assert_raises(OpenRsyncCrystalCore::Error) { wire.read_bytes(4) }
+    assert error.message.to_s.includes?("timed out"), error.message.to_s
+  ensure
+    writer.try(&.close)
+    reader.try(&.close)
+  end
+
+  # A buffered stream holds a request until something flushes it. `Wire` must
+  # flush before waiting for the answer, or a caller that hands it a buffered
+  # `IO::Buffered` (a socket, say) deadlocks with a peer that never saw the
+  # request.
+  def test_a_buffered_stream_is_flushed_before_the_first_read
+    us, peer = UNIXSocket.pair
+    us.read_timeout = 3.seconds
+
+    wire = OpenRsyncCrystalCore::Wire.new(us)
+    wire.write_int(42)
+
+    spawn do
+      request = peer.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+      peer.write_bytes(request, IO::ByteFormat::LittleEndian)
+      peer.flush
+    end
+
+    # The peer echoes the request; if it never arrives this waits until the
+    # read deadline and fails instead of hanging the suite.
+    assert_equal 42, wire.read_int
+  ensure
+    us.try(&.close)
+    peer.try(&.close)
   end
 end

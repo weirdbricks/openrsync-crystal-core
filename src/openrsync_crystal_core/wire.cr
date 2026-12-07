@@ -14,6 +14,14 @@
 # OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 module OpenRsyncCrystalCore
+  # An IO whose reads can be given a deadline, so `Wire` can apply its
+  # #timeout without knowing the concrete stream class. `IO::FileDescriptor`
+  # already answers `read_timeout=`, so it needs no help; `Transport::Child`
+  # includes this to forward the deadline to the pipe it reads from.
+  module TimedRead
+    abstract def read_timeout=(value : Time::Span?) : Time::Span?
+  end
+
   # The typed stream rsync exchanges over a transport, ported from the number
   # and buffer helpers in openrsync's `io.c`.
   #
@@ -45,6 +53,10 @@ module OpenRsyncCrystalCore
 
     # Messages received that carried no data (log output from the peer,
     # errors, and so on).
+    #
+    # The array is capped at #PEER_MESSAGES: nothing in the transfer reads it,
+    # so a peer that talks endlessly while we are writing a file must not be
+    # able to grow it without bound. The most recent frames are kept.
     getter peer_messages : Array(Mplex::Frame)
 
     # Bytes per second this side keeps its writes below, or 0 for no limit.
@@ -58,11 +70,27 @@ module OpenRsyncCrystalCore
     # chatters while we write from stalling on an unbuffered channel.
     READER_BUFFER = 16
 
+    # Number of non-data frames kept in #peer_messages. Far more than a normal
+    # transfer produces, small enough that a hostile peer cannot exhaust
+    # memory by filling the log channel.
+    PEER_MESSAGES = 64
+
+    # Deadline applied to one read from the underlying stream. This is the
+    # caller's policy, not a protocol rule: rsync itself does not time a peer
+    # out, but an unresponsive one would otherwise wedge the transfer forever
+    # on a single header byte. A `nil` deadline waits as long as the C does.
+    #
+    # The deadline only reaches an underlying `IO::FileDescriptor` or a
+    # `TimedRead`; a generic in-memory or synthetic IO simply ignores it.
+    getter timeout : Time::Span?
+
     @io : IO
     @pending : Bytes
     @pending_pos : Int32
     @write_started : Time::Instant?
     @reader : Channel(Mplex::Frame?)?
+    @reader_error : Exception?
+    @write_pending : Bool
 
     def initialize(@io : IO, multiplexed = false)
       @multiplex_reads = multiplexed
@@ -75,6 +103,16 @@ module OpenRsyncCrystalCore
       @bwlimit = 0_i64
       @write_started = nil
       @reader = nil
+      @reader_error = nil
+      @write_pending = false
+      @timeout = nil
+    end
+
+    # Applies #timeout to the underlying stream now, if it understands one.
+    def timeout=(span : Time::Span?) : Time::Span?
+      @timeout = span
+      apply_read_timeout
+      span
     end
 
     # Starts the fiber that drains the peer, ported from the `poll()` loop in
@@ -86,6 +124,9 @@ module OpenRsyncCrystalCore
       return unless @multiplex_reads
       return if @reader
 
+      # Only a deadline this wire owns is applied here. A caller that set one
+      # on the stream itself keeps it when #timeout was never asked for.
+      apply_read_timeout unless @timeout.nil?
       channel = Channel(Mplex::Frame?).new(READER_BUFFER)
       @reader = channel
       io = @io
@@ -94,11 +135,28 @@ module OpenRsyncCrystalCore
 
     # Feeds every framed message into the channel until the stream ends, so a
     # caller blocked on a file write never misses what the peer said.
+    #
+    # Only the stream ending is a sentinel. A `ProtocolError` (an undefined
+    # tag, say) or an internal bug is remembered and re-raised by the reader
+    # that receives the sentinel, so it surfaces instead of being mistaken
+    # for a clean end of file. The sentinel still goes first: a reader waiting
+    # on the channel must be woken, or it would hang waiting for a frame that
+    # will never come.
     private def read_frames(io : IO, channel : Channel(Mplex::Frame?)) : Nil
       loop { channel.send(Mplex.read(io)) }
-    rescue
+    rescue IO::EOFError
       # A break in the stream is a sentinel, not a lost frame: a waiting
       # reader fails the way a raw read would instead of hanging.
+      channel.send(nil) rescue nil
+    rescue IO::TimeoutError
+      # A timeout is the caller's deadline, not the peer's goodbye, so make
+      # it a clear failure rather than a silent end of stream.
+      @reader_error = Error.new("timed out reading from the peer")
+      channel.send(nil) rescue nil
+    rescue IO::Error
+      channel.send(nil) rescue nil
+    rescue ex
+      @reader_error = ex
       channel.send(nil) rescue nil
     end
 
@@ -113,7 +171,25 @@ module OpenRsyncCrystalCore
         @io.write(data)
       end
       @total_write += data.size
+      @write_pending = true
       throttle
+    end
+
+    # Pushes anything a buffered stream is holding onto the wire. `Wire` calls
+    # this itself before it waits on the peer, so handing it an `IO::Buffered`
+    # does not deadlock on a request the peer never receives; a caller that
+    # wants the bytes on the wire sooner can ask for it.
+    def flush : Nil
+      @io.flush
+      @write_pending = false
+    end
+
+    # Flushes and closes the underlying stream. Closing through `Wire` keeps
+    # the buffered-write contract: anything written but not yet flushed goes
+    # out before the descriptor is torn down.
+    def close : Nil
+      flush
+      @io.close unless @io.closed?
     end
 
     # Waits long enough that the bytes written so far have not averaged more
@@ -163,6 +239,10 @@ module OpenRsyncCrystalCore
     # Reads `count` bytes of payload, pulling frames from the wire as needed
     # and stashing anything that is not data.
     def read_bytes(count : Int32) : Bytes
+      # A request written through a buffered stream has to reach the peer
+      # before we can wait for its answer, or both sides block.
+      flush if @write_pending
+
       buffer = Bytes.new(count)
       offset = 0
 
@@ -181,16 +261,32 @@ module OpenRsyncCrystalCore
             @pending = frame.payload
             @pending_pos = 0
           else
-            @peer_messages << frame
+            record_peer_message(frame)
           end
         else
-          @io.read_fully(buffer[offset, count - offset])
+          read_fully(buffer[offset, count - offset])
           offset = count
         end
       end
 
       @total_read += count
       buffer
+    end
+
+    # Fills `slice` from the stream, turning a read deadline into the library's
+    # own error so a stalled peer reads as a clear failure and not as the end
+    # of the transfer.
+    private def read_fully(slice : Bytes) : Nil
+      @io.read_fully(slice)
+    rescue IO::TimeoutError
+      raise Error.new("timed out reading #{slice.size} bytes from the peer")
+    end
+
+    # Keeps the most recent non-data frames, dropping the oldest once the
+    # diagnostic buffer is full, so a chatty peer cannot exhaust memory.
+    private def record_peer_message(frame : Mplex::Frame) : Nil
+      @peer_messages << frame
+      @peer_messages.shift if @peer_messages.size > PEER_MESSAGES
     end
 
     # The next framed message, taken from the reader fiber when one is
@@ -201,9 +297,30 @@ module OpenRsyncCrystalCore
       end
 
       frame = reader.receive
-      raise IO::EOFError.new("peer closed the stream") unless frame
+      unless frame
+        # The draining fiber woke us because the stream failed. Re-raise the
+        # failure it saw (a protocol error, a timeout, a bug) if there was
+        # one; otherwise this is the ordinary end of the stream.
+        error = @reader_error
+        raise error if error
+
+        raise IO::EOFError.new("peer closed the stream")
+      end
 
       frame
+    end
+
+    # Applies #timeout to the underlying stream when it understands one. A
+    # plain `IO::Memory` or a test double has no deadlines and is left alone;
+    # the pipes and descriptors a real transfer uses do.
+    private def apply_read_timeout : Nil
+      span = @timeout
+      io = @io
+      if fd = io.as?(IO::FileDescriptor)
+        fd.read_timeout = span
+      elsif timed = io.as?(TimedRead)
+        timed.read_timeout = span
+      end
     end
 
     # Reads a 32-bit integer.

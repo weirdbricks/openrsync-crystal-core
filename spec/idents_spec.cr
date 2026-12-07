@@ -3,12 +3,25 @@ require "system/user"
 require "system/group"
 
 class IdentsTest < Minitest::Test
-  private def me : System::User
-    System::User.find_by(id: LibC.getuid.to_s)
+  # `find_by?` keeps a minimal container, where the running id has no entry in
+  # the user or group database, from turning a lookup into an error; the test
+  # that needs the name then skips instead of failing.
+  private def me : System::User?
+    System::User.find_by?(id: LibC.getuid.to_s)
+  end
+
+  # The group the running user belongs to comes from its passwd entry, since
+  # Crystal binds no `getgid()`. A host that cannot answer yields nil and the
+  # caller skips rather than failing.
+  private def my_gid : UInt32?
+    me.try(&.group_id).try(&.to_u32?)
   end
 
   private def my_group : System::Group?
-    System::Group.find_by?(id: LibC.getuid.to_s)
+    gid = my_gid
+    return unless gid
+
+    System::Group.find_by?(id: gid.to_s)
   end
 
   private def options(preserve_uids : Bool = true,
@@ -22,6 +35,9 @@ class IdentsTest < Minitest::Test
   end
 
   def test_collect_names_every_id_once_and_never_root
+    user = me
+    skip "no user entry for the current id" unless user
+
     entries = [
       entry("a", uid: 0_u32, gid: 0_u32),
       entry("b", uid: LibC.getuid, gid: 0_u32),
@@ -30,7 +46,7 @@ class IdentsTest < Minitest::Test
 
     uids = OpenRsyncCrystalCore::Idents.collect(entries)
     assert_equal [LibC.getuid], uids.map(&.id)
-    assert_equal [me.username], uids.map(&.name)
+    assert_equal [user.username], uids.map(&.name)
   end
 
   def test_collect_leaves_out_an_id_with_no_name
@@ -42,15 +58,19 @@ class IdentsTest < Minitest::Test
 
   def test_collect_names_groups_from_the_group_database
     group = my_group
-    skip "no group for the current id" unless group
+    gid = my_gid
+    skip "no group for the current id" unless group && gid
 
-    gids = OpenRsyncCrystalCore::Idents.collect([entry("a", gid: LibC.getuid)], is_gid: true)
+    gids = OpenRsyncCrystalCore::Idents.collect([entry("a", gid: gid)], is_gid: true)
     assert_equal [group.name], gids.map(&.name)
   end
 
   def test_assign_maps_a_known_name_to_the_local_id
+    user = me
+    skip "no user entry for the current id" unless user
+
     entries = [entry("a", uid: 12_345_u32), entry("b", uid: 0_u32)]
-    idents = [OpenRsyncCrystalCore::FileList::Ident.new(12_345_u32, me.username)]
+    idents = [OpenRsyncCrystalCore::FileList::Ident.new(12_345_u32, user.username)]
 
     OpenRsyncCrystalCore::Idents.assign(entries, idents)
 
@@ -77,6 +97,8 @@ class IdentsTest < Minitest::Test
   end
 
   def test_the_id_lists_survive_the_wire_and_remap_the_entries
+    skip "no user entry for the current id" unless me
+
     list = OpenRsyncCrystalCore::FileList.new([
       entry("a", uid: LibC.getuid, gid: LibC.getuid),
       entry("b", uid: LibC.getuid, gid: LibC.getuid),

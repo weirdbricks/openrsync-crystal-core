@@ -49,6 +49,15 @@ class ItemizedTest < Minitest::Test
     assert_equal ".f..T......", flags.render(FILE)
   end
 
+  # The same slot is a plain t when the transfer does keep times: the letter
+  # is the whole difference between "this is put right" and "this is left".
+  def test_a_time_the_transfer_keeps_is_lowercase
+    flags = OpenRsyncCrystalCore::Itemized.new(time: true)
+
+    assert_equal ".f..t......", flags.render(FILE)
+    assert flags.changed?(FILE)
+  end
+
   # A symlink's own timestamp cannot be set either, so it is always T.
   def test_a_link_reports_its_time_as_unsupported
     flags = OpenRsyncCrystalCore::Itemized.new(time: true)
@@ -60,5 +69,24 @@ class ItemizedTest < Minitest::Test
     flags = OpenRsyncCrystalCore::Itemized.new(hard_link: true, transfer: true)
 
     assert_equal "hf         ", flags.render(FILE)
+  end
+
+  # rsync prints D for both kinds of device and S for both kinds of special
+  # file, so the four type bits collapse to two letters. A device is made
+  # here rather than received, which is the local-change action.
+  def test_devices_and_specials_have_the_letters_rsync_prints
+    flags = OpenRsyncCrystalCore::Itemized.new(new_file: true, local_change: true)
+
+    assert_equal "cD+++++++++", flags.render(0o020644_u32)
+    assert_equal "cD+++++++++", flags.render(0o060644_u32)
+    assert_equal "cS+++++++++", flags.render(0o010644_u32)
+    assert_equal "cS+++++++++", flags.render(0o140755_u32)
+  end
+
+  # A device is not a link, so its time slot stays the ordinary lowercase t.
+  def test_a_device_reports_a_time_it_can_set
+    flags = OpenRsyncCrystalCore::Itemized.new(time: true)
+
+    assert_equal ".D..t......", flags.render(0o020644_u32)
   end
 end

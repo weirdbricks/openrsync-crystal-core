@@ -113,6 +113,18 @@ class SenderTest < Minitest::Test
     end
   end
 
+  # Crystal reads a negative index from the end of an array, so a request for
+  # -2 used to be answered with a file the peer never named.
+  def test_a_request_for_a_negative_index_is_refused
+    with_tree do |root|
+      File.write(File.join(root, "a.txt"), "a\n")
+      owner, _ = primed(OpenRsyncCrystalCore::Options.new(recursive: true), root, -2)
+
+      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+      assert_match(/unknown file index -2/, error.message)
+    end
+  end
+
   def test_a_request_for_a_directory_is_refused
     with_tree do |root|
       # Index zero is the transfer root, the "." entry.

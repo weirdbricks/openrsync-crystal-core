@@ -169,6 +169,187 @@ class FileListTest < Minitest::Test
     end
   end
 
+  # A hostile peer can claim a name of up to `Int32::MAX` bytes. The suffix
+  # length is bounded before the `shared + length` sum and before a `Bytes` is
+  # allocated, so the refusal is a protocol error rather than an overflow or a
+  # multi-gigabyte allocation. A one-byte shared prefix makes the sum itself
+  # overflow a checked `Int32`, which is the shape the old code took.
+  def test_an_oversized_name_length_is_refused
+    io = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    write_plain(wire, "a")
+
+    flag = OpenRsyncCrystalCore::FileList::NAME_SAME |
+           OpenRsyncCrystalCore::FileList::NAME_LONG
+    wire.write_byte(flag.to_u8)
+    wire.write_byte(1_u8)      # a valid one-byte shared prefix
+    wire.write_int(Int32::MAX) # shared + length would overflow an Int32 sum
+    io.rewind
+
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io), options_numeric)
+    end
+    assert error.message.to_s.includes?("too long"), error.message.to_s
+  end
+
+  # A shared prefix has to fit the name that went before it. This is the
+  # CVE-shaped branch: the C's unchecked `memcpy` would read past the previous
+  # name, so the check sits before the copy.
+  def test_a_name_cannot_share_more_than_the_previous_name
+    io = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    write_plain(wire, "ab")
+
+    flag = OpenRsyncCrystalCore::FileList::NAME_SAME |
+           OpenRsyncCrystalCore::FileList::NAME_LONG
+    wire.write_byte(flag.to_u8)
+    wire.write_byte(3_u8) # a 3-byte prefix, longer than "ab"
+    wire.write_int(1)
+    wire.write_bytes("c".to_slice)
+    io.rewind
+
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io), options_numeric)
+    end
+    assert error.message.to_s.includes?("shares more"), error.message.to_s
+  end
+
+  # A valid prefix and a valid suffix can still add up past the path limit.
+  # The combined bound is checked without overflowing either operand.
+  def test_a_shared_prefix_cannot_push_the_name_over_the_limit
+    io = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    write_plain(wire, "a" * 200)
+
+    flag = OpenRsyncCrystalCore::FileList::NAME_SAME |
+           OpenRsyncCrystalCore::FileList::NAME_LONG
+    wire.write_byte(flag.to_u8)
+    wire.write_byte(200_u8) # the whole previous name
+    wire.write_int(OpenRsyncCrystalCore::FileList::MAX_PATH - 200)
+    io.rewind
+
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io), options_numeric)
+    end
+    assert error.message.to_s.includes?("too long"), error.message.to_s
+  end
+
+  # A NUL is not a path byte. `String.new` would keep it, and the failure
+  # would only appear later inside `File.open`, as a filesystem error instead
+  # of a protocol refusal.
+  def test_a_name_with_a_nul_byte_is_refused
+    io = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    wire.write_byte(OpenRsyncCrystalCore::FileList::NAME_LONG.to_u8)
+    wire.write_int(4)
+    wire.write_bytes(Bytes[0x61_u8, 0x00_u8, 0x62_u8, 0x63_u8])
+    io.rewind
+
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io), options_numeric)
+    end
+    assert error.message.to_s.includes?("NUL"), error.message.to_s
+  end
+
+  # The same for a link target, which is created just as readily.
+  def test_a_link_target_with_a_nul_byte_is_refused
+    io = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    write_plain(wire, "lnk", mode: 0o120777_u32)
+    # `write_plain` ends after the two ids; append the link length and bytes.
+    wire.write_int(3)
+    wire.write_bytes(Bytes[0x61_u8, 0x00_u8, 0x62_u8])
+    io.rewind
+
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io), options_numeric)
+    end
+    assert error.message.to_s.includes?("NUL"), error.message.to_s
+  end
+
+  # Stealth `--numeric-ids` keeps the numbers and stays silent about the
+  # names. Populating the id lists must not change a single byte, and reading
+  # the result back leaves the lists empty.
+  def test_stealth_mode_carries_no_identifier_names
+    options = OpenRsyncCrystalCore::FileList::Options.new(
+      preserve_links: false,
+      devices: false,
+      specials: false,
+      numeric_ids: OpenRsyncCrystalCore::NidsMode::Stealth)
+    plain = encode(options, entries)
+
+    named = entries
+    named.uids << OpenRsyncCrystalCore::FileList::Ident.new(7_u32, "someone")
+    named.gids << OpenRsyncCrystalCore::FileList::Ident.new(8_u32, "agroup")
+    assert_equal plain, encode(options, named)
+
+    # Reading the same stream with Stealth has to consume exactly what was
+    # written: the empty-list framing is read, but no name bytes are left
+    # behind (or asked for) either.
+    io = IO::Memory.new(plain)
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    decoded = OpenRsyncCrystalCore::FileList.read(wire, options)
+    assert_empty decoded.uids
+    assert_empty decoded.gids
+    assert_equal plain.size, wire.total_read
+  end
+
+  # The default mode still sends the names, so the stealth rule does not
+  # silently disable the normal remapping path.
+  def test_the_default_mode_still_carries_identifier_names
+    options = OpenRsyncCrystalCore::FileList::Options.new(
+      numeric_ids: OpenRsyncCrystalCore::NidsMode::Off)
+    list = entries
+    list.uids << OpenRsyncCrystalCore::FileList::Ident.new(7_u32, "someone")
+
+    decoded = decode(encode(options, list), options)
+    assert_equal [OpenRsyncCrystalCore::FileList::Ident.new(7_u32, "someone")], decoded.uids
+  end
+
+  def test_a_truncated_identifier_list_is_a_protocol_error
+    options = OpenRsyncCrystalCore::FileList::Options.new(
+      numeric_ids: OpenRsyncCrystalCore::NidsMode::Off)
+    io = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    wire.write_byte(0_u8)  # no entries
+    wire.write_uint(7_u32) # a uid with no name length behind it
+    io.rewind
+
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io), options)
+    end
+    assert error.message.to_s.includes?("identifier list"), error.message.to_s
+  end
+
+  def test_an_identifier_without_a_name_is_a_protocol_error
+    options = OpenRsyncCrystalCore::FileList::Options.new(
+      numeric_ids: OpenRsyncCrystalCore::NidsMode::Off)
+    io = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    wire.write_byte(0_u8)  # no entries
+    wire.write_uint(7_u32) # a uid...
+    wire.write_byte(0_u8)  # ...whose name length is zero
+    io.rewind
+
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io), options)
+    end
+    assert error.message.to_s.includes?("empty name"), error.message.to_s
+  end
+
+  # Writes one complete, boring entry: a long name, no link, no device.
+  private def write_plain(wire : OpenRsyncCrystalCore::Wire, name : String,
+                          mode : UInt32 = 0o100644_u32) : Nil
+    wire.write_byte(OpenRsyncCrystalCore::FileList::NAME_LONG.to_u8)
+    wire.write_int(name.bytesize)
+    wire.write_bytes(name.to_slice)
+    wire.write_long(0_i64)
+    wire.write_uint(0_u32) # mtime
+    wire.write_uint(mode)
+    wire.write_uint(0_u32) # uid
+    wire.write_uint(0_u32) # gid
+  end
+
   private def options_numeric(relative : Bool = false) : OpenRsyncCrystalCore::FileList::Options
     OpenRsyncCrystalCore::FileList::Options.new(relative: relative, numeric_ids: OpenRsyncCrystalCore::NidsMode::Full)
   end

@@ -58,7 +58,10 @@ module OpenRsyncCrystalCore
       path = resolve(line)
       raise Error.new("#{line}: name is too long") if path.bytesize > FileList::MAX_PATH
 
-      Name.new(path, entry.ends_with?('/') || path.empty?)
+      # Test the cleaned line, not the raw entry: a CRLF entry ends in '\r',
+      # and its trailing slash would be invisible there, losing the request
+      # for the directory's contents.
+      Name.new(path, line.ends_with?('/') || path.empty?)
     end
 
     # Drops the leading slash and folds `.` and `..` components away. A `..`

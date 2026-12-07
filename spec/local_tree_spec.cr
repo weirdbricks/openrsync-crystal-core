@@ -186,15 +186,62 @@ class LocalTreeTest < Minitest::Test
   end
 
   # --relative puts the whole named path on the wire, and adds the
-  # directories it hangs off with their own attributes.
+  # directories it hangs off with their own attributes. The implied names are
+  # every prefix of the source path, so the expected list is derived from the
+  # root rather than assuming a one-component TMPDIR.
   def test_relative_keeps_the_whole_named_path
     prefix = @root.lchop('/')
+    components = prefix.split('/')
+    implied = (1..components.size).map { |count| components[0, count].join('/') }
+
     nodes = LocalTree.scan([File.join(@root, "sub/deep/c.txt")], recursive: true,
       relative: true)
+    expected = implied + ["#{prefix}/sub", "#{prefix}/sub/deep",
+                          "#{prefix}/sub/deep/c.txt"]
 
-    assert_equal ["tmp", "#{prefix}", "#{prefix}/sub", "#{prefix}/sub/deep",
-                  "#{prefix}/sub/deep/c.txt"].sort!, names(nodes)
+    assert_equal expected.sort!, names(nodes)
     assert nodes.find! { |node| node.entry.name == "#{prefix}/sub" }.entry.directory?
+  end
+
+  # The local directory an implied name stands for is the matching prefix of
+  # the source, even when the source ends in a slash: the empty part after it
+  # used to push every implied directory (here "tmp") one level too deep.
+  def test_relative_implies_the_right_local_directory_from_a_trailing_slash
+    prefix = @root.lchop('/')
+    components = prefix.split('/')
+
+    nodes = LocalTree.scan(["#{@root}/sub/"], recursive: false, relative: true)
+
+    first = nodes.find! { |node| node.entry.name == components.first }
+    assert_equal "/#{components.first}", first.path
+    whole = nodes.find! { |node| node.entry.name == prefix }
+    assert_equal "/#{prefix}", whole.path
+  end
+
+  # A source that steps up travels as a name relative to the transfer root: a
+  # `..` is folded away, or dropped when there is nothing left to fold, so the
+  # peer never receives a name it would refuse. The local path keeps the step
+  # up, which is where the file really is.
+  def test_a_relative_source_with_a_step_up_travels_without_one
+    Dir.cd(File.join(@root, "sub")) do
+      nodes = LocalTree.scan(["../a.txt"], recursive: false, relative: true)
+
+      assert_equal ["a.txt"], nodes.map(&.entry.name)
+      assert_equal ["../a.txt"], nodes.map(&.path)
+    end
+  end
+
+  # A `..` that folds away a real component disappears without moving the
+  # implied directories off their real paths.
+  def test_a_folded_step_up_keeps_the_implied_directories_real
+    Dir.cd(File.join(@root, "sub")) do
+      nodes = LocalTree.scan(["../other/d.txt"], recursive: false, relative: true)
+
+      assert_equal ["other", "other/d.txt"], names(nodes)
+      assert_equal "../other", nodes.find! { |node| node.entry.name == "other" }.path
+      assert_equal "../other/d.txt",
+        nodes.find! { |node| node.entry.name == "other/d.txt" }.path
+    end
   end
 
   # --no-implied-dirs leaves those directories out, so the peer makes them
@@ -209,9 +256,40 @@ class LocalTreeTest < Minitest::Test
 
   def test_normalise_strips_the_path_noise
     assert_equal "a/b", LocalTree.normalise("./a//b/")
-    assert_equal "a/../b", LocalTree.normalise("a/./../b")
+    assert_equal "b", LocalTree.normalise("a/./../b")
     assert_equal ".", LocalTree.normalise("./")
     assert_equal "tmp/x", LocalTree.normalise("/tmp/x")
+  end
+
+  # Unlike `flist_path_normalize()`, which keeps a `..`, a wire name folds it
+  # away so a conforming receiver does not refuse the list.
+  def test_normalise_folds_a_step_up
+    assert_equal "b", LocalTree.normalise("a/../b")
+    assert_equal "x", LocalTree.normalise("../x")
+    assert_equal "x", LocalTree.normalise("../../x")
+    assert_equal ".", LocalTree.normalise("..")
+  end
+
+  # A directory that cannot be read is left out of the walk instead of
+  # ending it; the entries beside it still travel. Root sees through the
+  # permission, so the case is skipped there.
+  def test_an_unreadable_directory_is_left_out
+    skip "root sees through directory permissions" if LibC.getuid == 0
+
+    locked = File.join(@root, "locked")
+    Dir.mkdir_p(locked)
+    File.write(File.join(locked, "inside.txt"), "inside\n")
+    File.chmod(locked, 0o000)
+
+    begin
+      nodes = LocalTree.scan(["#{@root}/"], recursive: true)
+
+      assert_includes names(nodes), "locked"
+      assert_includes names(nodes), "a.txt"
+      refute_includes names(nodes), "locked/inside.txt"
+    ensure
+      File.chmod(locked, 0o755)
+    end
   end
 
   # A fifo and a socket are described as the things they are, so the peer
@@ -230,6 +308,20 @@ class LocalTreeTest < Minitest::Test
     ensure
       server.close
     end
+  end
+
+  # A file stamped before 1970 does not fit the wire's unsigned seconds. The
+  # walk wraps the value, as the reference's `time_t` narrowing does, instead
+  # of raising and losing the whole transfer on one old file.
+  def test_a_timestamp_before_the_epoch_wraps_on_the_wire
+    path = File.join(@root, "old.txt")
+    File.write(path, "old\n")
+    stamp = Time.unix(-100_000)
+    File.utime(stamp, stamp, path)
+
+    node = from_list("old.txt").find! { |entry| entry.entry.name == "old.txt" }
+
+    assert_equal (-100_000_i64 & 0xffff_ffff_i64), node.entry.mtime.to_i64
   end
 
   private def from_list(*paths : String, recursive : Bool = false, rules : Rules? = nil)

@@ -71,6 +71,13 @@ class MplexTest < Minitest::Test
     assert_equal({OpenRsyncCrystalCore::IOTag::NoSend, 0}, OpenRsyncCrystalCore::Mplex.decode_header(0x6d000000_u32))
   end
 
+  # MSG_REDO (9) and MSG_IO_ERROR (22) are ordinary rsync messages; the wire
+  # byte is the tag plus OFFSET, so 0x10 and 0x1d.
+  def test_decode_understands_redo_and_io_error
+    assert_equal({OpenRsyncCrystalCore::IOTag::Redo, 5}, OpenRsyncCrystalCore::Mplex.decode_header(0x10000005_u32))
+    assert_equal({OpenRsyncCrystalCore::IOTag::IOError, 0}, OpenRsyncCrystalCore::Mplex.decode_header(0x1d000000_u32))
+  end
+
   def test_decode_rejects_undefined_tags
     # 12 - 7 = 5 is not an rsync tag; nor is a tag byte below the offset.
     assert_raises(OpenRsyncCrystalCore::ProtocolError) { OpenRsyncCrystalCore::Mplex.decode_header(0x0c000005_u32) }
