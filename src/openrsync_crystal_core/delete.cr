@@ -206,7 +206,8 @@ module OpenRsyncCrystalCore
     #
     # `--max-delete` caps the run: zero means no cap, a positive number is the
     # cap, and a negative one deletes nothing, as in `flist_del()`. A dry run
-    # removes nothing at all.
+    # removes nothing but still names what a real run would have taken, which
+    # is what every other dry-run report here says.
     #
     # `report` is where `-i` marks a name it removed with a star, ported from
     # `flist_gen_dels()`; nil reports nothing.
@@ -214,11 +215,16 @@ module OpenRsyncCrystalCore
               report : IO? = nil) : Nil
       limit = options.max_delete
       return if limit < 0
-      return unless options.dry_run.disabled?
 
       count = 0
       candidates.each do |candidate|
         break if limit > 0 && count.to_i64 >= limit
+        unless options.dry_run.disabled?
+          count += 1
+          report_deletion(report, candidate)
+          next
+        end
+
         next unless remove(candidate)
 
         count += 1
@@ -235,7 +241,11 @@ module OpenRsyncCrystalCore
       report.puts "*deleting #{candidate.name}#{suffix}"
     end
 
-    # Removes one candidate and reports whether it really went away.
+    # Removes one candidate and reports whether it really went away. Anything
+    # the filesystem refuses is a warning and not the end of the run, which is
+    # what `flist_del()` does: a name already gone, a directory this side may
+    # not write into and a directory that came back are all left behind while
+    # the scan goes on.
     private def remove(candidate : Candidate) : Bool
       if candidate.directory?
         # A protected entry inside kept the directory alive, which is not an
@@ -247,7 +257,7 @@ module OpenRsyncCrystalCore
         File.delete(candidate.path)
       end
       true
-    rescue File::NotFoundError
+    rescue File::Error
       false
     end
 

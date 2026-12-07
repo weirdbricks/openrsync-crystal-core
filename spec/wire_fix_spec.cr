@@ -1,0 +1,212 @@
+require "./spec_helper"
+
+# An IO whose reads always fail with a plain stream error, never an end of
+# file, so the reader fiber's treatment of a broken stream can be told apart
+# from a peer that hung up.
+private class BrokenIO < IO
+  def read(slice : Bytes) : Int32
+    raise IO::Error.new("descriptor went away")
+  end
+
+  def write(slice : Bytes) : Nil
+  end
+end
+
+# An IO whose flush fails, so `Wire#close` can be seen to close the stream
+# anyway instead of leaking the descriptor behind the error.
+private class FlushRaiseIO < IO
+  def read(slice : Bytes) : Int32
+    0
+  end
+
+  def write(slice : Bytes) : Nil
+  end
+
+  def flush : Nil
+    raise IO::Error.new("flush failed")
+  end
+
+  def close : Nil
+    @closed = true
+  end
+
+  def closed? : Bool
+    @closed ||= false
+  end
+end
+
+class WireFixTest < Minitest::Test
+  # Whether a stashed payload carries the truncation marker at its end.
+  private def marked?(payload : Bytes) : Bool
+    marker = OpenRsyncCrystalCore::Wire::TRUNCATED_MARKER.to_slice
+    payload.size >= marker.size &&
+      payload[payload.size - marker.size, marker.size] == marker
+  end
+
+  # Runs one framed read under a deadline, so a regression that blocks a
+  # reader forever fails the test instead of hanging the suite.
+  private def guarded_read(wire : OpenRsyncCrystalCore::Wire, count : Int32) : Bytes
+    done = Channel(Bytes).new(1)
+    failure = Channel(Exception).new(1)
+    spawn do
+      done.send(wire.read_bytes(count))
+    rescue ex
+      failure.send(ex)
+    end
+
+    result = select
+    when ex = failure.receive
+      raise ex
+    when bytes = done.receive
+      bytes
+    when timeout(5.seconds)
+      raise "read_bytes hung instead of raising"
+    end
+    result.as(Bytes)
+  end
+
+  # The reader fiber hands out one sentinel on end of stream. A caller that
+  # reads again after that must fail the same way, not block on a frame that
+  # will never come.
+  def test_a_second_read_after_the_stream_ends_raises_again
+    reader, writer = IO.pipe
+    wire = OpenRsyncCrystalCore::Wire.new(reader, multiplexed: true)
+    wire.start_reader
+    writer.close
+
+    assert_raises(IO::EOFError) { guarded_read(wire, 4) }
+    assert_raises(IO::EOFError) { guarded_read(wire, 4) }
+  ensure
+    writer.try(&.close)
+    reader.try(&.close)
+  end
+
+  # The same holds after a reader failure: the remembered error is raised on
+  # every later read, not only the first.
+  def test_a_second_read_after_a_reader_failure_raises_the_same_error
+    wire = OpenRsyncCrystalCore::Wire.new(BrokenIO.new, multiplexed: true)
+    wire.start_reader
+
+    error = assert_raises(OpenRsyncCrystalCore::Error) { guarded_read(wire, 4) }
+    assert error.message.to_s.includes?("descriptor went away"), error.message.to_s
+
+    again = assert_raises(OpenRsyncCrystalCore::Error) { guarded_read(wire, 4) }
+    assert again.message.to_s.includes?("descriptor went away"), again.message.to_s
+  end
+
+  # A stream error that is neither an end of file nor a deadline must reach
+  # the caller as itself, not dressed up as "peer closed the stream".
+  def test_a_stream_error_is_not_reported_as_the_end_of_the_stream
+    wire = OpenRsyncCrystalCore::Wire.new(BrokenIO.new, multiplexed: true)
+    wire.start_reader
+
+    error = assert_raises(OpenRsyncCrystalCore::Error) { guarded_read(wire, 4) }
+    assert error.message.to_s.includes?("descriptor went away"), error.message.to_s
+    refute error.message.to_s.includes?("peer closed the stream"), error.message.to_s
+  end
+
+  # A hostile peer can send enormous log frames. Whatever it sends, what is
+  # retained is a truncated copy: bounded per frame, in total, and in count,
+  # with a marker showing where the payload was cut.
+  def test_hostile_non_data_frames_are_truncated_and_bounded
+    reader, writer = IO.pipe
+    wire = OpenRsyncCrystalCore::Wire.new(reader, multiplexed: true)
+    wire.start_reader
+
+    payload = Bytes.new(16 * 1024, 0x78_u8)
+    spawn do
+      100.times do
+        OpenRsyncCrystalCore::Mplex.write(writer, OpenRsyncCrystalCore::IOTag::Info, payload)
+      end
+      OpenRsyncCrystalCore::Mplex.write(writer, OpenRsyncCrystalCore::IOTag::Data, "done".to_slice)
+      writer.close
+    end
+
+    assert_equal "done", String.new(guarded_read(wire, 4))
+    assert wire.peer_messages.size > 0
+    assert wire.peer_messages.size <= OpenRsyncCrystalCore::Wire::PEER_MESSAGES
+    assert wire.peer_messages.sum(&.payload.size) <= OpenRsyncCrystalCore::Wire::PEER_MESSAGE_BUDGET
+    wire.peer_messages.each do |frame|
+      expected = OpenRsyncCrystalCore::Wire::PEER_MESSAGE_MAX +
+                 OpenRsyncCrystalCore::Wire::TRUNCATED_MARKER.bytesize
+      assert_equal expected, frame.payload.size
+      assert marked?(frame.payload)
+    end
+  ensure
+    writer.try(&.close)
+    reader.try(&.close)
+  end
+
+  # The truncation and the budget also apply when frames are stashed without
+  # the reader fiber, straight off the stream.
+  def test_a_large_non_data_payload_is_truncated_on_the_raw_path
+    io = IO::Memory.new
+    writer = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
+    oversize = "x" * (OpenRsyncCrystalCore::Wire::PEER_MESSAGE_MAX + 1000)
+    writer.write_bytes(oversize.to_slice, OpenRsyncCrystalCore::IOTag::Info)
+    writer.write_int(42)
+
+    io.rewind
+    reader = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
+    assert_equal 42, reader.read_int
+
+    frame = reader.peer_messages[0]
+    expected = OpenRsyncCrystalCore::Wire::PEER_MESSAGE_MAX +
+               OpenRsyncCrystalCore::Wire::TRUNCATED_MARKER.bytesize
+    assert_equal expected, frame.payload.size
+    assert marked?(frame.payload)
+  end
+
+  # A small non-data payload is stashed whole: the truncation only touches
+  # frames too large for the stash.
+  def test_small_non_data_payloads_are_kept_whole
+    io = IO::Memory.new
+    writer = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
+    writer.write_bytes("warning".to_slice, OpenRsyncCrystalCore::IOTag::Warning)
+    writer.write_int(42)
+
+    io.rewind
+    reader = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
+    assert_equal 42, reader.read_int
+    assert_equal "warning", String.new(reader.peer_messages[0].payload)
+  end
+
+  # A flush that fails must not skip the close underneath it, or the stream's
+  # descriptor leaks on the error path. The failure itself still surfaces.
+  def test_close_closes_the_stream_even_when_flush_fails
+    io = FlushRaiseIO.new
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+
+    error = assert_raises(IO::Error) { wire.close }
+    assert error.message.to_s.includes?("flush failed"), error.message.to_s
+    assert io.closed?
+  end
+
+  # Closing reaps the peer, so a wait afterwards must return the status that
+  # was seen rather than reaping again and failing with "no such process".
+  # Repeat waits, bounded or not, keep returning it.
+  def test_wait_after_close_returns_the_cached_status
+    child = OpenRsyncCrystalCore::Transport::Child.new(["cat"])
+    child.close_write
+    child.close
+
+    assert_equal 0, child.wait(5.seconds)
+    assert_equal 0, child.wait(5.seconds)
+    assert_equal 0, child.wait
+  ensure
+    child.try(&.close)
+  end
+
+  # A wait that reaps the child itself leaves the same cached status behind
+  # for any later wait.
+  def test_repeated_waits_return_the_same_status
+    child = OpenRsyncCrystalCore::Transport::Child.new(["sh", "-c", "exit 3"])
+    child.close_write
+
+    assert_equal 3, child.wait(5.seconds)
+    assert_equal 3, child.wait(5.seconds)
+    assert_equal 3, child.wait
+  ensure
+    child.try(&.close)
+  end
+end

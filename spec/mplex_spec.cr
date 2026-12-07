@@ -89,13 +89,6 @@ class MplexTest < Minitest::Test
     assert_raises(OpenRsyncCrystalCore::Error) { OpenRsyncCrystalCore::Mplex.header(OpenRsyncCrystalCore::IOTag::Data, -1) }
   end
 
-  def test_raw_write_is_untagged
-    io = IO::Memory.new
-    OpenRsyncCrystalCore::Mplex.write_raw(io, "hello")
-    OpenRsyncCrystalCore::Mplex.write_raw(io, " world".to_slice)
-    assert_equal "hello world", io.to_s
-  end
-
   private def pattern(size : Int32) : Bytes
     Bytes.new(size) { |i| (i & 0x7f).to_u8 }
   end

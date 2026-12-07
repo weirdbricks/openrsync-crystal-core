@@ -210,8 +210,8 @@ class ServerArgsTest < Minitest::Test
     CommandCase.new(name: "one_file_system_doubled", options: Options.new(one_file_system: 2),
       expected: %w[ssh -- example.com rsync --server -x -x .]),
 
-    CommandCase.new(name: "compress", options: Options.new(compress: true),
-      expected: %w[ssh -- example.com rsync --server -z .]),
+    # Compression is refused until it is implemented: -z is never advertised,
+    # so nothing here claims to the peer a token stream it will not get.
     CommandCase.new(name: "relative", options: Options.new(relative: true),
       expected: %w[ssh -- example.com rsync --server --relative .]),
 
@@ -332,12 +332,12 @@ class ServerArgsTest < Minitest::Test
     CommandCase.new(name: "kitchen_sink_push",
       options: Options.new(recursive: true, preserve_perms: true, preserve_times: true,
         preserve_gids: true, preserve_uids: true, preserve_links: true, devices: true,
-        specials: true, compress: true, checksum: true, update: true,
+        specials: true, checksum: true, update: true,
         numeric_ids: OpenRsyncCrystalCore::NumericIds::Full,
         del: OpenRsyncCrystalCore::DeleteMode::Unspecified, max_delete: 10),
       sink: "/srv/site",
       expected: %w[ssh -- example.com rsync --server --delete-before -c --numeric-ids -g -l -o -p -D -r -t -u
-        --max-delete=10 -z . /srv/site]),
+        --max-delete=10 . /srv/site]),
   ]
 
   def test_goldens_from_openrsync
@@ -346,6 +346,16 @@ class ServerArgsTest < Minitest::Test
         sources: entry.sources, sink: entry.sink, host: entry.host, verbose: entry.verbose)
       assert_equal entry.expected, actual, "command line for #{entry.name}"
     end
+  end
+
+  # -z is advertised to the peer only when this side actually deflates, which
+  # nothing here does yet, so asking for compression is a refusal.
+  def test_compression_is_refused_until_implemented
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      ServerArgs.build(Options.new(compress: true), :receiver, host: REMOTE)
+    end
+
+    assert_match(/compression is not implemented/, error.message)
   end
 
   # rsync parses this argv itself, so anything it calls an unknown option or

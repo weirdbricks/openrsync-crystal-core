@@ -29,7 +29,11 @@ module OpenRsyncCrystalCore
       followers = {} of String => String
       groups.each_value do |names|
         leader = names.first
-        names[1..].each { |name| followers[name] = leader }
+        # A name is never its own follower. The list a conforming sender
+        # writes has no duplicate names, so this only catches a list put
+        # together here, but a self-link would unlink the leader's own path
+        # before trying to link it to itself.
+        names[1..].each { |name| followers[name] = leader unless name == leader }
       end
 
       new(followers)

@@ -54,9 +54,11 @@ module OpenRsyncCrystalCore
     # Messages received that carried no data (log output from the peer,
     # errors, and so on).
     #
-    # The array is capped at #PEER_MESSAGES: nothing in the transfer reads it,
-    # so a peer that talks endlessly while we are writing a file must not be
-    # able to grow it without bound. The most recent frames are kept.
+    # Retention is bounded twice, at #PEER_MESSAGES frames and at
+    # #PEER_MESSAGE_BUDGET payload bytes, and a stashed frame is truncated to
+    # #PEER_MESSAGE_MAX bytes: nothing in the transfer reads this buffer, so a
+    # peer that talks endlessly while we are writing a file must not be able
+    # to grow it without bound. The most recent frames are kept.
     getter peer_messages : Array(Mplex::Frame)
 
     # Bytes per second this side keeps its writes below, or 0 for no limit.
@@ -71,9 +73,24 @@ module OpenRsyncCrystalCore
     READER_BUFFER = 16
 
     # Number of non-data frames kept in #peer_messages. Far more than a normal
-    # transfer produces, small enough that a hostile peer cannot exhaust
-    # memory by filling the log channel.
+    # transfer produces.
     PEER_MESSAGES = 64
+
+    # Total payload bytes #peer_messages may keep, on top of the frame count
+    # of #PEER_MESSAGES. A peer whose frames are enormous therefore cannot pin
+    # memory in the diagnostic buffer or in the reader channel: non-data
+    # payloads are truncated to #PEER_MESSAGE_MAX bytes before they are
+    # stashed anywhere.
+    PEER_MESSAGE_BUDGET = 1024 * 1024
+
+    # Payload bytes a stashed non-data frame keeps. These frames are log
+    # output, so the tail carries nothing a caller needs; a truncation marker
+    # is appended to what is kept.
+    PEER_MESSAGE_MAX = 4096
+
+    # Appended to a stashed non-data payload that was cut short, so a reader
+    # of #peer_messages can tell a whole message from a truncated one.
+    TRUNCATED_MARKER = "\n[truncated]"
 
     # Deadline applied to one read from the underlying stream. This is the
     # caller's policy, not a protocol rule: rsync itself does not time a peer
@@ -91,6 +108,7 @@ module OpenRsyncCrystalCore
     @reader : Channel(Mplex::Frame?)?
     @reader_error : Exception?
     @write_pending : Bool
+    @peer_bytes : Int32
 
     def initialize(@io : IO, multiplexed = false)
       @multiplex_reads = multiplexed
@@ -105,6 +123,7 @@ module OpenRsyncCrystalCore
       @reader = nil
       @reader_error = nil
       @write_pending = false
+      @peer_bytes = 0
       @timeout = nil
     end
 
@@ -134,30 +153,49 @@ module OpenRsyncCrystalCore
     end
 
     # Feeds every framed message into the channel until the stream ends, so a
-    # caller blocked on a file write never misses what the peer said.
+    # caller blocked on a file write never misses what the peer said. A
+    # non-data frame enters the channel truncated: frames can sit there for as
+    # long as the transfer is busy with data, and a 16 MiB log line is no more
+    # worth keeping there than in #peer_messages.
     #
     # Only the stream ending is a sentinel. A `ProtocolError` (an undefined
-    # tag, say) or an internal bug is remembered and re-raised by the reader
-    # that receives the sentinel, so it surfaces instead of being mistaken
-    # for a clean end of file. The sentinel still goes first: a reader waiting
-    # on the channel must be woken, or it would hang waiting for a frame that
-    # will never come.
+    # tag, say), a stream failure, or an internal bug is remembered and
+    # re-raised by the reader that receives the sentinel, so it surfaces
+    # instead of being mistaken for a clean end of file. The sentinel still
+    # goes first: a reader waiting on the channel must be woken, or it would
+    # hang waiting for a frame that will never come. The channel is closed
+    # behind the sentinel, so every later receive fails the same way instead
+    # of waiting forever on a second frame that will never come either.
     private def read_frames(io : IO, channel : Channel(Mplex::Frame?)) : Nil
-      loop { channel.send(Mplex.read(io)) }
+      loop { channel.send(channel_frame(Mplex.read(io))) }
     rescue IO::EOFError
       # A break in the stream is a sentinel, not a lost frame: a waiting
       # reader fails the way a raw read would instead of hanging.
-      channel.send(nil) rescue nil
+      send_sentinel(channel)
     rescue IO::TimeoutError
       # A timeout is the caller's deadline, not the peer's goodbye, so make
       # it a clear failure rather than a silent end of stream.
       @reader_error = Error.new("timed out reading from the peer")
-      channel.send(nil) rescue nil
-    rescue IO::Error
-      channel.send(nil) rescue nil
+      send_sentinel(channel)
+    rescue ex : IO::Error
+      # Any other stream failure is not a goodbye either: name it, or the
+      # caller would read a broken descriptor as a clean end of stream.
+      @reader_error = Error.new("failed reading from the peer: #{ex.message}")
+      send_sentinel(channel)
     rescue ex
       @reader_error = ex
+      send_sentinel(channel)
+    end
+
+    # The frame a non-data message becomes before it is stashed, here in the
+    # reader channel as anywhere else.
+    private def channel_frame(frame : Mplex::Frame) : Mplex::Frame
+      frame.tag.data? ? frame : truncated(frame)
+    end
+
+    private def send_sentinel(channel : Channel(Mplex::Frame?)) : Nil
       channel.send(nil) rescue nil
+      channel.close
     end
 
     # Writes `data` with `tag`. Only data may be written before multiplexing
@@ -186,9 +224,12 @@ module OpenRsyncCrystalCore
 
     # Flushes and closes the underlying stream. Closing through `Wire` keeps
     # the buffered-write contract: anything written but not yet flushed goes
-    # out before the descriptor is torn down.
+    # out before the descriptor is torn down. A flush that fails still closes
+    # the stream, so the descriptor is never leaked by an error on the way
+    # out; the failure itself is raised to the caller.
     def close : Nil
       flush
+    ensure
       @io.close unless @io.closed?
     end
 
@@ -282,11 +323,32 @@ module OpenRsyncCrystalCore
       raise Error.new("timed out reading #{slice.size} bytes from the peer")
     end
 
-    # Keeps the most recent non-data frames, dropping the oldest once the
-    # diagnostic buffer is full, so a chatty peer cannot exhaust memory.
+    # Keeps the most recent non-data frames, each truncated to
+    # #PEER_MESSAGE_MAX bytes, dropping the oldest until both the frame count
+    # of #PEER_MESSAGES and the byte budget of #PEER_MESSAGE_BUDGET are
+    # respected, so a chatty peer cannot exhaust memory.
     private def record_peer_message(frame : Mplex::Frame) : Nil
+      frame = truncated(frame)
       @peer_messages << frame
-      @peer_messages.shift if @peer_messages.size > PEER_MESSAGES
+      @peer_bytes += frame.payload.size
+      while @peer_messages.size > 1 &&
+            (@peer_messages.size > PEER_MESSAGES || @peer_bytes > PEER_MESSAGE_BUDGET)
+        @peer_bytes -= @peer_messages.shift.payload.size
+      end
+    end
+
+    # Copies the head of a non-data payload and marks the tail as cut. The
+    # copy matters: a slice of the payload would keep the whole buffer the
+    # frame was read into alive for as long as the stash holds it.
+    private def truncated(frame : Mplex::Frame) : Mplex::Frame
+      payload = frame.payload
+      return frame if payload.size <= PEER_MESSAGE_MAX
+
+      marker = TRUNCATED_MARKER.to_slice
+      kept = Bytes.new(PEER_MESSAGE_MAX + marker.size)
+      payload[0, PEER_MESSAGE_MAX].copy_to(kept[0, PEER_MESSAGE_MAX])
+      marker.copy_to(kept[PEER_MESSAGE_MAX, marker.size])
+      Mplex::Frame.new(frame.tag, kept)
     end
 
     # The next framed message, taken from the reader fiber when one is
@@ -296,11 +358,17 @@ module OpenRsyncCrystalCore
         return Mplex.read(@io)
       end
 
-      frame = reader.receive
+      frame = begin
+        reader.receive
+      rescue Channel::ClosedError
+        nil
+      end
+
       unless frame
         # The draining fiber woke us because the stream failed. Re-raise the
         # failure it saw (a protocol error, a timeout, a bug) if there was
-        # one; otherwise this is the ordinary end of the stream.
+        # one; otherwise this is the ordinary end of the stream, which a
+        # second read reports again rather than waiting on forever.
         error = @reader_error
         raise error if error
 

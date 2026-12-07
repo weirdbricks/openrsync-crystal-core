@@ -39,9 +39,11 @@ module OpenRsyncCrystalCore
       @seed = 0
     end
 
-    # The version both sides will speak, once the handshake is done.
+    # The version both sides will speak, once the handshake is done: negotiate
+    # refuses a peer older than us, so this is always the version we
+    # announced, whatever newer one the peer offered.
     def protocol : Int32
-      @remote_version >= @local_version ? @local_version : @remote_version
+      @local_version
     end
 
     # Records what the peer announced. A peer older than us cannot be talked

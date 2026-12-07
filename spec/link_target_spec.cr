@@ -34,13 +34,4 @@ class LinkTargetTest < Minitest::Test
     assert LinkTarget.unsafe?("sub/../hello.txt", "link")
     assert LinkTarget.unsafe?("sub/deep/../../hello.txt", "sub/link")
   end
-
-  def test_a_root_makes_the_source_relative_to_it
-    refute LinkTarget.unsafe?("hello.txt", "src/link", "src")
-    assert LinkTarget.unsafe?("hello.txt", "other/link", "src")
-  end
-
-  def test_a_link_at_the_root_may_not_step_up
-    assert LinkTarget.unsafe?("../hello.txt", "src/../link", "src")
-  end
 end

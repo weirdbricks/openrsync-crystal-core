@@ -36,6 +36,7 @@ module OpenRsyncCrystalCore
       count = data.size // length
       remainder = data.size % length
       count += 1 if remainder > 0
+      BlkSet.check_bounds(count, length)
 
       blocks = [] of Blk
       offset = 0

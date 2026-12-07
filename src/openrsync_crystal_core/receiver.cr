@@ -1,3 +1,9 @@
+# Crystal's own bindings declare `getuid` but not the effective id, which is
+# the one that decides whether a device node may be made here.
+lib LibC
+  fun geteuid : UidT
+end
+
 module OpenRsyncCrystalCore
   # The receiving half of a transfer, ported from openrsync `receiver.c` and
   # the apply steps of `uploader.c`.
@@ -38,11 +44,23 @@ module OpenRsyncCrystalCore
     # Where `-i` lines go, or nil to itemize nothing.
     property itemize_io : IO?
 
+    # How many entries this side could not do anything with: openrsync counts
+    # a failed `pre_xxx()` in `sess->total_errors` and warns about the ones it
+    # skips on purpose, and this is where both land. The transfer carries on
+    # past every one of them.
+    getter errors : Int64
+
     def initialize(@session : Session, @options : Options, @sink : String,
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil)
       @stats = TransferStats.new
       @progress = nil
       @itemize_io = nil
+      @errors = 0_i64
+      # Every path this side builds joins the sink to a received name, and the
+      # prefix tests that keep a write inside it spell that prefix with one
+      # slash, so a sink handed over with a trailing one is folded once here.
+      @sink = sink.rstrip('/')
+      @sink = "/" if @sink.empty? && !sink.empty?
     end
 
     # Reads the file list and writes everything the sender offers.
@@ -80,6 +98,7 @@ module OpenRsyncCrystalCore
       report_items(list, links)
       prepare_directories(list)
       prepare_links(list)
+      prepare_specials(list)
 
       # The scan runs up front whatever the timing: it needs the file list and
       # nothing else, so only the deletions themselves move. openrsync walks
@@ -187,7 +206,7 @@ module OpenRsyncCrystalCore
       @session.wire.write_int(-1)
 
       failed.each do |index|
-        answer = @session.wire.read_int
+        answer = read_answer_index
         unless answer == index
           raise ProtocolError.new("peer answered #{answer} where the redo of #{index} was asked for")
         end
@@ -303,6 +322,8 @@ module OpenRsyncCrystalCore
 
       list.entries.each do |entry|
         next if entry.directory? && entry.name == "."
+        # A special entry this side cannot make is not reported as made.
+        next if skipped_special?(entry)
 
         path = path_for(entry)
         stat = File.info?(path, follow_symlinks: false)
@@ -492,6 +513,119 @@ module OpenRsyncCrystalCore
         File.delete(path) if File.symlink?(path) || File.file?(path)
         File.symlink(target, path)
       end
+    end
+
+    # Makes the fifos, sockets and device nodes the list carries. They have no
+    # data behind them, so openrsync makes each one in `pre_fifo()`,
+    # `pre_sock()` and `pre_dev()` while it walks the list; here they are made
+    # with the rest of the tree, before anything is asked for.
+    private def prepare_specials(list : FileList) : Nil
+      return unless @options.dry_run.disabled?
+
+      list.entries.each do |entry|
+        next unless special?(entry)
+
+        # The reference warns "skipping non-regular file" and goes on when the
+        # transfer does not carry the kind, or when a node needs a privilege
+        # this side does not have. Nothing is made, so the count is where that
+        # shows, and nothing claimed it in the itemized report either.
+        if skipped_special?(entry)
+          @errors += 1
+          next
+        end
+
+        make_special(entry)
+      end
+    end
+
+    # Whether the entry is one of the things with no data behind it.
+    private def special?(entry : FileEntry) : Bool
+      entry.fifo? || entry.socket? || entry.char_device? || entry.block_device?
+    end
+
+    # Whether this side will not make a special entry at all. A fifo only
+    # needs the option that carries specials; a socket and a device node are
+    # `mknod()` calls that only a superuser may make, which is the test
+    # openrsync's `pre_dev()` makes before it tries.
+    private def skipped_special?(entry : FileEntry) : Bool
+      return false unless special?(entry)
+      return !@options.specials if entry.fifo?
+      return !@options.specials || !LibC.geteuid.zero? if entry.socket?
+      return true unless @options.devices
+
+      !LibC.geteuid.zero?
+    end
+
+    # One special entry made where it belongs, with the attributes the sender
+    # described. Whatever is in the way goes first, the way openrsync's
+    # `pre_fifo()` unlinks a name that is not the thing being made. A name
+    # that cannot be made is one error, and the transfer carries on.
+    private def make_special(entry : FileEntry) : Nil
+      guard_parents!(entry.name)
+      path = path_for(entry)
+      info = File.info?(path, follow_symlinks: false)
+
+      if info && !same_special?(entry, info)
+        unless clear_for_special(path, info)
+          @errors += 1
+          return
+        end
+        info = nil
+      end
+
+      unless info || create_special(entry, path)
+        @errors += 1
+        return
+      end
+
+      apply_metadata(entry, path)
+    rescue File::Error
+      @errors += 1
+    end
+
+    # Whether what is already at the path is the thing the list describes. The
+    # device number is not compared: `File::Info` does not carry one, so a
+    # node of the right kind is left as it is.
+    private def same_special?(entry : FileEntry, info : File::Info) : Bool
+      kind = info.type
+      if entry.fifo?
+        kind.pipe?
+      elsif entry.socket?
+        kind.socket?
+      elsif entry.char_device?
+        kind.character_device?
+      else
+        kind.block_device?
+      end
+    end
+
+    # Empties the name a special entry is about to take: a file or a link is
+    # unlinked, a directory only when it is empty, which is the `unlinkat()`
+    # pair `pre_fifo()` makes. A directory still holding something is left
+    # alone, and the entry fails instead of the transfer.
+    private def clear_for_special(path : String, info : File::Info) : Bool
+      if info.directory?
+        return false unless Dir.empty?(path)
+
+        Dir.delete(path)
+      else
+        File.delete(path)
+      end
+      true
+    rescue File::Error
+      false
+    end
+
+    # Makes one fifo or node. The mode is set by `apply_metadata()` once the
+    # entry exists, because `mkfifo()` answers to the umask. A device number
+    # the peer sent as a negative int is taken as the bits it carries rather
+    # than raising where a node is what was asked for.
+    private def create_special(entry : FileEntry, path : String) : Bool
+      return LibC.mkfifo(path, (entry.mode & 0o7777).to_u).zero? if entry.fifo?
+
+      kind = LibC::ModeT.new(entry.mode & FileEntry::FORMAT_MASK)
+      device = LibC::DevT.new(entry.rdev.unsafe_as(UInt32))
+      LibC.mknod(path, kind | (entry.mode & 0o7777).to_u, device).zero?
     end
 
     # Asks for every regular file that is missing or differs, and returns the
@@ -726,6 +860,15 @@ module OpenRsyncCrystalCore
       @buffer : Bytes
 
       def initialize(path : String, blocks : BlkSet)
+        # A set whose blocks claim no length can be parsed off the wire (the
+        # C's ack reader accepts it), but no block of it can be served: the
+        # remainder would read past a buffer sized to zero. Refuse it here,
+        # before anything reads the basis, rather than where the ack is
+        # parsed, which the goldens keep lenient.
+        if blocks.blksz > 0 && blocks.len.zero?
+          raise ProtocolError.new("#{path}: #{blocks.blksz} offered blocks of zero length")
+        end
+
         # A symlink is not a copy to build on: the transfer replaces it, and
         # following it would let a link in the sink steer this read outside.
         reader =
@@ -927,6 +1070,10 @@ module OpenRsyncCrystalCore
       return unless @options.dry_run.disabled?
 
       links.followers.each do |follower, leader|
+        # A name cannot lead a group and follow it at once: linking it would
+        # clear the leader's own path first and then fail on the link.
+        next if follower == leader
+
         guard_parents!(follower)
         guard_parents!(leader)
 

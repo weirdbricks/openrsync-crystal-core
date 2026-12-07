@@ -39,9 +39,11 @@ module OpenRsyncCrystalCore
 
     @hole_size : Int64
     @zeros : Int64
+    @written : Int64
 
     def initialize(@file : File, @hole_size : Int64 = 0_i64)
       @zeros = 0_i64
+      @written = 0_i64
     end
 
     # Writes one chunk of the transfer, holding back a run of zeros until it
@@ -61,20 +63,37 @@ module OpenRsyncCrystalCore
           index += 1
         end
         @file.write(chunk[start, index - start])
+        @written += index - start
       end
     end
 
     # Ends the file at `size` bytes: the bytes still held back are either a
     # trailing hole or a short run of zeros that has to be written.
+    #
+    # The length is checked on both paths now, not only by the truncate below.
+    # Where every byte of the file went to the writer the stream has to add up
+    # to the size it claims, which is what a stream that stopped early or ran
+    # on never did; where the tail is the hole the caller described, the length
+    # comes from `size` and only a stream longer than the file is refused.
     def finish(size : Int64) : Nil
       if @zeros >= @hole_size && @hole_size > 0
+        @written += @zeros
+        @zeros = 0_i64
         @file.seek(size)
         @file.truncate(size)
-        @zeros = 0_i64
+        check_length(size, exact: false)
         return
       end
 
       release_zeros
+      check_length(size, exact: true)
+    end
+
+    # Refuses a stream that does not add up to the file the sender described.
+    private def check_length(size : Int64, exact : Bool) : Nil
+      return if exact ? @written == size : @written <= size
+
+      raise Error.new("#{@written} bytes arrived where the sender described #{size}")
     end
 
     # Flushes the held-back run: a hole when it is long enough to be one,
@@ -86,6 +105,7 @@ module OpenRsyncCrystalCore
 
       count = @zeros
       @zeros = 0_i64
+      @written += count
       if @hole_size > 0 && count >= @hole_size
         @file.seek(count, IO::Seek::Current)
       else

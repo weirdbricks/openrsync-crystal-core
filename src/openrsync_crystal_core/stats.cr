@@ -130,16 +130,17 @@ module OpenRsyncCrystalCore
     # The clock and the byte counter are per file: finishing one starts the
     # next from zero, so its rate is its own bytes over its own time instead
     # of a difference against the file before it. A line is still written at
-    # most once per interval within a file.
+    # most once per interval within a file. Both roles report a file once,
+    # at its end, so an update can be the first and the last of its file;
+    # such a line prints at once instead of arming a clock nobody reads.
     def update(so_far : Int64, total : Int64, finished : Bool,
                remaining : Int64) : Nil
       now = @clock.call
       started = @started
       if started.nil?
         @started = now
-        @last_time = nil
-        @last_bytes = 0_i64
-        return
+        started = now
+        return unless finished
       end
 
       last = @last_time || started

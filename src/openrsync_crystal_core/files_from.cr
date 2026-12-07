@@ -41,16 +41,21 @@ module OpenRsyncCrystalCore
     def parse_all(text : String, delimiter : Char = '\n') : Array(Name)
       names = [] of Name
       text.split(delimiter).each do |entry|
-        name = parse(entry)
+        name = parse(entry, delimiter)
         names << name if name
       end
       names
     end
 
-    # Cleans one entry, or returns nil when it holds no name: an empty entry,
-    # or a comment, which rsync only recognises at the start of an entry.
-    def parse(entry : String) : Name?
-      line = entry.ends_with?('\r') ? entry.byte_slice(0, entry.bytesize - 1) : entry
+    # Cleans one entry, or returns nil when it holds nothing to transfer: an
+    # empty entry, or a comment, which rsync only recognises at the start of
+    # an entry.
+    #
+    # A trailing '\r' belongs to a CRLF line ending, so it is stripped only
+    # in the line-delimited mode; a `--from0` name carries whatever bytes it
+    # has, '\r' included.
+    def parse(entry : String, delimiter : Char = '\n') : Name?
+      line = delimiter == '\n' && entry.ends_with?('\r') ? entry.byte_slice(0, entry.bytesize - 1) : entry
       return if line.empty?
       return if line.starts_with?('#') || line.starts_with?(';')
       raise Error.new("name holds a NUL byte: #{line.inspect}") if line.includes?('\0')

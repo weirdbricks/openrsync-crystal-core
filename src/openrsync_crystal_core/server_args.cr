@@ -249,6 +249,11 @@ module OpenRsyncCrystalCore
               sink : String? = nil,
               host : String? = nil,
               verbose : Int32 = 0) : Array(String)
+      # `-z` asks for a feature this core does not implement yet, and a peer
+      # told `-z` would expect compressed bytes on the wire. Refuse the run
+      # rather than advertise what cannot be honoured.
+      raise Error.new("compression is not implemented") if options.compress
+
       receiver = receiver?(mode)
       args = [] of String
 
@@ -502,8 +507,7 @@ module OpenRsyncCrystalCore
     end
 
     # Skipping rules and mounts: ignore one or other side's existing files,
-    # stay on one file system, compress, and the `--specials`/`--devices`
-    # pairing.
+    # stay on one file system, and the `--specials`/`--devices` pairing.
     private def append_update_flags(args : Array(String), options : Options) : Nil
       args << "--ignore-existing" if options.ignore_existing
       args << "--ignore-non-existing" if options.ignore_non_existing
@@ -512,7 +516,7 @@ module OpenRsyncCrystalCore
       args << "-x" if options.one_file_system > 1
       args << "-x" if options.one_file_system > 0
 
-      args << "-z" if options.compress
+      # `-z` is not sent: #build refuses it, because nothing here compresses.
       args << "--specials" if options.specials && !options.devices
       # --devices is sent as -D --no-specials.
       args << "--no-specials" if !options.specials && options.devices

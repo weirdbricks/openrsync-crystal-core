@@ -149,6 +149,20 @@ module OpenRsyncCrystalCore
     # Longest path the receiver accepts.
     MAX_PATH = 4096
 
+    # Most entries one list may carry. A list has no length on the wire: the
+    # peer sends entries until the terminating zero byte, so nothing but a
+    # ceiling here bounds how long a hostile peer can keep a reader appending.
+    # openrsync has no such bound; this one is far above any real transfer.
+    MAX_ENTRIES = 1 << 20
+
+    # Most bytes of names one list may carry altogether, which is what a peer
+    # sending a few full-length names at a time runs into.
+    MAX_NAME_BYTES = 1 << 26
+
+    # Most identifiers one id list may carry. There is at most one per
+    # distinct uid or gid, and the list ends the same unbounded way.
+    MAX_IDENTS = 1 << 16
+
     # A user or group name sent alongside the numeric ids.
     record Ident, id : UInt32, name : String
 
@@ -206,8 +220,8 @@ module OpenRsyncCrystalCore
     def write(wire : Wire, options : Options = Options.new) : Nil
       @entries.each do |entry|
         # The hardlink bit (0x200) does not fit the flag byte; both sides
-        # derive it from the options and the mode instead.
-        wire.write_byte((entry_flag(entry, options) & 0xff).to_u8)
+        # derive it from the options and the mode instead, so it is not set.
+        wire.write_byte(entry_flag(entry).to_u8)
         wire.write_int(entry.name.bytesize)
         wire.write_bytes(entry.name.to_slice)
         wire.write_long(entry.size)
@@ -241,10 +255,18 @@ module OpenRsyncCrystalCore
     end
 
     # Reads entries until the terminating zero byte, then the id lists.
+    #
+    # The list is bounded as it arrives: a peer that never sends its zero byte
+    # would otherwise be able to fill memory with entries, and a name repeated
+    # exactly is refused rather than passed on, because everything downstream
+    # indexes the list by name and a pair of identical names is one file
+    # described twice.
     def self.read(wire : Wire, options : Options = Options.new) : FileList
       list = new
       last_name = ""
       previous : FileEntry? = nil
+      names = Set(String).new
+      name_bytes = 0
 
       loop do
         flag = wire.read_byte.to_u32
@@ -252,6 +274,10 @@ module OpenRsyncCrystalCore
 
         entry = read_entry(wire, flag, last_name, previous, options)
         last_name = entry.name
+        name_bytes += entry.name.bytesize
+        check_size!(list.entries.size + 1, name_bytes)
+        raise ProtocolError.new("duplicate pathname #{entry.name}") unless names.add?(entry.name)
+
         list.entries << entry
         previous = entry
       end
@@ -399,10 +425,25 @@ module OpenRsyncCrystalCore
       (flag & bit) != 0
     end
 
-    private def entry_flag(entry : FileEntry, options : Options) : UInt32
+    # Refuses a list that has grown past what a transfer could need, in either
+    # of the two ways it can grow: many short names, or a few long ones. Both
+    # counters only ever move forward by one entry, so the check can sit after
+    # the entry was read.
+    private def self.check_size!(entries : Int32, name_bytes : Int32) : Nil
+      if entries > MAX_ENTRIES
+        raise ProtocolError.new("#{entries} entries is more than the #{MAX_ENTRIES} a file list may carry")
+      end
+      return unless name_bytes > MAX_NAME_BYTES
+
+      raise ProtocolError.new("#{name_bytes} bytes of pathnames is more than the #{MAX_NAME_BYTES} a file list may carry")
+    end
+
+    # The flag byte of one entry. The hardlink bit (0x200) is part of the
+    # protocol but not of this byte, and both sides derive the bit from the
+    # options and the mode, so setting it here would only discard it again.
+    private def entry_flag(entry : FileEntry) : UInt32
       flag = NAME_LONG
       flag |= TOP_LEVEL if entry.top_level?
-      flag |= HARDLINKED if options.hard_links && entry.regular?
       flag
     end
 
@@ -469,6 +510,9 @@ module OpenRsyncCrystalCore
 
         name = wire.read_bytes(length)
         raise ProtocolError.new("identifier #{id} name contains a NUL byte") if name.index(0_u8)
+        if idents.size + 1 > MAX_IDENTS
+          raise ProtocolError.new("#{idents.size + 1} identifiers is more than the #{MAX_IDENTS} an id list may carry")
+        end
 
         idents << Ident.new(id, String.new(name))
       end

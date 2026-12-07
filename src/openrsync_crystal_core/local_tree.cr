@@ -57,16 +57,26 @@ module OpenRsyncCrystalCore
     # can recreate them with their attributes; `--no-implied-dirs` leaves
     # those directories out, and the peer then makes them itself with default
     # permissions.
+    #
+    # A source that cannot be examined is skipped, not fatal: the reference
+    # records the failure, carries on with the sources it can read and
+    # reports the errors at the end (its exit 23). When `errors` is given,
+    # every skip is collected there as "source: reason", one per source.
     def scan(sources : Array(String), recursive : Bool, rules : Rules? = nil,
              follow : Follow = Follow.new, one_file_system : Bool = false,
              walk_device : Int64? = nil, relative : Bool = false,
-             no_implied_dirs : Bool = false) : Array(Node)
+             no_implied_dirs : Bool = false,
+             errors : Array(String)? = nil) : Array(Node)
       nodes = [] of Node
       contents = Set(String).new
       settings = Settings.new(recursive, rules, follow, one_file_system,
         walk_device, relative, no_implied_dirs)
 
-      sources.each { |source| add_source(nodes, contents, source, settings) }
+      sources.each do |source|
+        add_source(nodes, contents, source, settings)
+      rescue error : File::Error
+        errors.try(&.<<("#{source}: #{error.message}"))
+      end
 
       mark_top_dirs(nodes, recursive, contents)
       nodes
@@ -97,7 +107,9 @@ module OpenRsyncCrystalCore
         add_implied_dirs(nodes, source, name)
       end
 
-      nodes << node(name, source, stat)
+      if entry = node(name, source, stat)
+        nodes << entry
+      end
       contents << name if root
       return unless stat.directory?
 
@@ -139,7 +151,9 @@ module OpenRsyncCrystalCore
           raise Error.new("#{local}: implied directory is not a directory")
         end
 
-        nodes << node(prefix, local, stat) if seen.add?(prefix)
+        if seen.add?(prefix) && (entry = node(prefix, local, stat))
+          nodes << entry
+        end
       end
     end
 
@@ -203,36 +217,67 @@ module OpenRsyncCrystalCore
     # brings them along.
     def from_list(root : String, names : Array(FilesFrom::Name), recursive : Bool,
                   rules : Rules? = nil, follow : Follow = Follow.new,
-                  one_file_system : Bool = false, walk_device : Int64? = nil) : Array(Node)
+                  one_file_system : Bool = false, walk_device : Int64? = nil,
+                  errors : Array(String)? = nil) : Array(Node)
       nodes = [] of Node
       seen = Set(String).new
       walked = Set(String).new
       contents = Set(String).new
 
       names.each do |name|
-        wire = name.path.empty? ? "." : name.path
-        path = name.path.empty? ? root : File.join(root, name.path)
-        stat = resolved(path, wire, follow)
-
-        contents << wire if name.contents?
-        next if hidden?(rules, wire, stat)
-        next unless add_parents(nodes, seen, root, name.path, rules, follow)
-
-        nodes << node(wire, path, stat) if seen.add?(wire)
-        next unless stat.directory?
-        next unless walked.add?(wire)
-
-        device = walk_device
-        if device.nil? && one_file_system
-          device = FileIdentity.of(root, follow: follow.enabled?).first
-        end
-
-        walk(nodes, path, wire == "." ? "" : wire, recursive, rules, follow,
-          Ancestors.new, device)
+        add_listed_name(nodes, seen, walked, contents, root, name,
+          recursive, rules, follow, one_file_system, walk_device, errors)
+      rescue error : File::Error
+        errors.try(&.<<("#{name.path}: #{error.message}"))
       end
 
       mark_top_dirs(nodes, recursive, contents)
       nodes
+    end
+
+    # One name of a `--files-from` list: the entry it becomes, the
+    # directories it hangs off, and the walk into it when it is a directory.
+    # A name the rules hide is left out with its parents.
+    private def add_listed_name(nodes : Array(Node), seen : Set(String),
+                                walked : Set(String), contents : Set(String),
+                                root : String, name : FilesFrom::Name,
+                                recursive : Bool, rules : Rules?,
+                                follow : Follow, one_file_system : Bool,
+                                walk_device : Int64?,
+                                errors : Array(String)?) : Nil
+      wire = name.path.empty? ? "." : name.path
+      path = name.path.empty? ? root : File.join(root, name.path)
+      stat = resolved(path, wire, follow)
+
+      contents << wire if name.contents?
+      return if hidden?(rules, wire, stat)
+      return unless add_parents(nodes, seen, root, name.path, rules, follow)
+
+      if seen.add?(wire) && (entry = node(wire, path, stat))
+        nodes << entry
+      end
+      return unless stat.directory?
+      return unless walked.add?(wire)
+
+      device = listed_device(root, follow, one_file_system, walk_device, errors)
+
+      walk(nodes, path, wire == "." ? "" : wire, recursive, rules, follow,
+        Ancestors.new, device)
+    end
+
+    # The filesystem the listed names stay on under -x, or nil when -x is
+    # off. A root that cannot be examined leaves the walk unrestricted, the
+    # way a scan without the pair would; the failure is recorded with the
+    # other skips.
+    private def listed_device(root : String, follow : Follow,
+                              one_file_system : Bool, walk_device : Int64?,
+                              errors : Array(String)?) : Int64?
+      return walk_device unless walk_device.nil? && one_file_system
+
+      FileIdentity.of(root, follow: follow.enabled?).first
+    rescue error : File::Error
+      errors.try(&.<<("#{root}: #{error.message}"))
+      nil
     end
 
     # Adds the directories `path` hangs off, outermost first, and reports
@@ -251,7 +296,9 @@ module OpenRsyncCrystalCore
         stat = resolved(local, parent, follow)
         return false if hidden?(rules, parent, stat)
 
-        nodes << node(parent, local, stat) if seen.add?(parent)
+        if seen.add?(parent) && (entry = node(parent, local, stat))
+          nodes << entry
+        end
       end
 
       true
@@ -272,7 +319,11 @@ module OpenRsyncCrystalCore
       end
       return if ancestors.includes?(identity)
 
-      strip = path.bytesize - (prefix.empty? ? 0 : prefix.bytesize)
+      # A --relative source keeps the trailing slash it was named with, which
+      # the wire prefix drops; measuring the strip against the path without
+      # it keeps the offset from landing one separator short.
+      base = prefix.empty? ? path : path.chomp('/')
+      strip = base.bytesize - prefix.bytesize
       rules.try(&.dir_push(path, strip))
       ancestors << identity
       begin
@@ -307,10 +358,19 @@ module OpenRsyncCrystalCore
         end
         next if hidden?(rules, name, stat)
 
-        nodes << node(name, child_path, stat)
+        entry = node(name, child_path, stat)
+        next if entry.nil?
+        nodes << entry
         next unless recursive && stat.directory?
         # -x: the entry is listed, but another filesystem is not walked.
-        next if device && FileIdentity.of(child_path, follow: follow.enabled?).first != device
+        if device
+          child_device = begin
+            FileIdentity.of(child_path, follow: follow.enabled?).first
+          rescue File::Error
+            next
+          end
+          next if child_device != device
+        end
 
         walk(nodes, child_path, name, recursive, rules, follow, ancestors, device)
       end
@@ -392,8 +452,12 @@ module OpenRsyncCrystalCore
       rules.match(name, stat.directory?, Side::Sender) == -1
     end
 
-    private def node(name : String, path : String, stat : File::Info) : Node
-      link = stat.symlink? ? File.readlink(path) : nil
+    # Builds one entry, or nil when the name vanished between being listed
+    # and being described: a link read after the walk saw it is the one race
+    # `node()` can lose, and losing one name is not worth losing the list.
+    private def node(name : String, path : String, stat : File::Info) : Node?
+      link = stat.symlink? ? link_target(path) : nil
+      return if stat.symlink? && link.nil?
       size = link ? link.bytesize.to_i64 : stat.size
 
       Node.new(
@@ -408,6 +472,13 @@ module OpenRsyncCrystalCore
         ),
         path,
       )
+    end
+
+    # The target of the link at `path`, or nil when it cannot be read.
+    private def link_target(path : String) : String?
+      File.readlink(path)
+    rescue File::Error
+      nil
     end
 
     private def type_bits(stat : File::Info) : UInt32

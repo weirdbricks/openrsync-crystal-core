@@ -27,6 +27,7 @@ module OpenRsyncCrystalCore
       @process : ::Process
       @closed : Bool
       @reaped : Bool
+      @exit_code : Int32?
 
       def initialize(command : Array(String))
         raise ArgumentError.new("empty command") if command.empty?
@@ -39,6 +40,7 @@ module OpenRsyncCrystalCore
         @stderr = @process.error
         @closed = false
         @reaped = false
+        @exit_code = nil
       end
 
       # The peer's process id, for callers that need to signal or watch it.
@@ -88,23 +90,29 @@ module OpenRsyncCrystalCore
         @process.error.close unless @process.error.closed?
 
         reap(CLOSE_TIMEOUT) unless @reaped
-        @reaped = true
       end
 
-      # Waits for the peer to exit and returns its status.
+      # Waits for the peer to exit and returns its status. A peer a previous
+      # #wait or #close already collected does not wait again: the code that
+      # was seen comes back, so no wait ever reaps twice.
       def wait : Int32
+        code = @exit_code
+        return code unless code.nil?
+
         status = @process.wait
-        @reaped = true
-        status.normal_exit? ? status.exit_code : -1
+        remember(status.normal_exit? ? status.exit_code : -1)
       end
 
       # Waits with a deadline, then kills the peer and returns -1. The peer is
       # always reaped before this returns, so a wedged process cannot outlive
-      # the call as a zombie.
+      # the call as a zombie. A peer a previous #wait or #close already
+      # collected is not waited on again: #wait would fail with "no such
+      # process", so the code that was seen comes back instead.
       def wait(timeout : Time::Span) : Int32
-        code = reap(timeout)
-        @reaped = true
-        code
+        code = @exit_code
+        return code unless code.nil?
+
+        reap(timeout)
       end
 
       # Terminates the peer without waiting for it.
@@ -114,21 +122,41 @@ module OpenRsyncCrystalCore
 
       # Waits up to `timeout` for the peer, then sends it SIGKILL and waits
       # for that to be collected. SIGKILL cannot be caught, so the second wait
-      # always completes; there is no path that returns before reaping.
+      # always completes; there is no path that returns before reaping. A wait
+      # that fails (a peer reaped under us) closes the channel and reads as
+      # -1, rather than escaping this method as an exception.
       private def reap(timeout : Time::Span) : Int32
         channel = Channel(Int32).new(1)
         spawn do
           status = @process.wait
           channel.send(status.normal_exit? ? status.exit_code : -1)
+        rescue
+          # A peer reaped under us cannot report a status; the caller reads
+          # the closed channel as -1.
+          channel.close
         end
 
         select
-        when code = channel.receive
-          code
+        when code = channel.receive?
+          remember(code || -1)
         when timeout(timeout)
-          @process.terminate(graceful: false)
-          channel.receive
+          kill
+          remember(channel.receive? || -1)
         end
+      end
+
+      # Sends SIGKILL, ignoring a peer that already exited while the deadline
+      # ran out and has nothing left to signal.
+      private def kill : Nil
+        @process.terminate(graceful: false)
+      rescue RuntimeError
+        # Nothing to signal: the peer exited while the deadline ran out.
+      end
+
+      private def remember(code : Int32) : Int32
+        @reaped = true
+        @exit_code = code
+        code
       end
     end
   end

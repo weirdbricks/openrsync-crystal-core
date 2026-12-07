@@ -155,7 +155,7 @@ module OpenRsyncCrystalCore
       # Only a merge directive keeps its path as written: a dir-merge names a
       # file through a pattern like any other rule, so it is analysed too.
       analysis = type.merge? ? Analysis.verbatim(pattern) : analyse(pattern)
-      effective = type.merge? || type.dir_merge? ? modifiers & MERGE_MASK : modifiers
+      effective = (type.merge? || type.dir_merge?) ? modifiers & MERGE_MASK : modifiers
 
       analysis.with(type, effective, original_modifiers)
     end

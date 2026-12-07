@@ -9,24 +9,15 @@ module OpenRsyncCrystalCore
     extend self
 
     # Whether `target` may climb out of its tree, given the path of the link
-    # itself and the transfer root it has to stay under (`nil` when there is
-    # none, which is what `--safe-links` uses).
+    # itself.
     #
     # A blank or absolute target is unsafe outright. So is any `..` that is
     # not among the leading components, because a component before it could
     # be a symlink that turns the step into an escape.
-    def unsafe?(target : String?, source : String, root : String? = nil) : Bool
+    def unsafe?(target : String?, source : String) : Bool
       return true if target.nil? || target.empty? || target.starts_with?('/')
 
-      from = source
-      unless root.nil?
-        return true unless from.starts_with?(root)
-
-        from = from.byte_slice(root.bytesize)
-        from = from.byte_slice(1) if from.starts_with?('/')
-      end
-
-      source_depth = depth(from, 0, strict: false)
+      source_depth = depth(source, 0, strict: false)
       return true if source_depth < 0
 
       depth(target, source_depth, strict: true) < 0

@@ -214,7 +214,10 @@ used for everything else.
   `BlkSet::MAX_BLOCK_COUNT` (16M) are checked by both wire-side parsers before
   anything is allocated. `BlockBuilder.block_length` stays under the same
   ceiling, so the list this side sends is one this side would accept; openrsync
-  has neither bound and `calloc`s whatever it is told.
+  has neither bound and `calloc`s whatever it is told. The C's ack reader
+  (`blk_send_ack()`) skips every check that involves a zero block length, and
+  the goldens captured from it pin that leniency; the shape is refused again
+  where the ack would be served, before any block is read.
 
 - **Two digests, never interchangeable.** The digest that travels in the file
   list under `--checksum` is the seedless whole-file MD4, and every entry
@@ -323,6 +326,23 @@ reference hashes the mmap it just walked and pays nothing extra, so this is the
 price of not having a mmap.
 
 ## Smaller notes
+
+- **The peer's log channel is bounded in bytes.** Retained non-data frames are
+  truncated to `Wire::PEER_MESSAGE_MAX` and the stash keeps under
+  `Wire::PEER_MESSAGE_BUDGET` in total, so a peer streaming big `MSG_INFO`
+  frames cannot pin memory by frame count alone. Data frames are never
+  truncated.
+
+- **Compression is refused, not advertised.** Nothing in this shard deflates,
+  so `compress: true` raises rather than putting `-z` on the peer's command
+  line: an advertised `-z` makes stock rsync send a token stream the parser
+  would misread. Lift this when compression lands.
+
+- **Specials are made on pull, honestly.** Fifos are created with `mkfifo`,
+  and device nodes and sockets with `mknod` when the process is root and the
+  options ask for them; anything this side cannot make is a counted error
+  with no itemize line, never a silent drop (`-i` must not claim a `cD` that
+  never happened).
 
 - **The temporary file is created exclusively.** `Receiver` builds a received
   file at a random name beside its target, with `O_CREAT|O_EXCL` and mode

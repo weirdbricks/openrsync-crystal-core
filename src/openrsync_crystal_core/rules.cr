@@ -214,15 +214,32 @@ module OpenRsyncCrystalCore
       type, modifiers, pattern_start =
         parse_prefix(line, pos, field, default_type)
 
-      modifiers &= ~RuleModifier::MergeCvsCompat
+      # 'C' sets both spellings of the CVS modifier; the kind of rule decides
+      # which one stays, ported from the untangling in `parse_rule_impl`.
+      modifiers = if type.merge? || type.dir_merge?
+                    modifiers & ~RuleModifier::CvsExclude
+                  else
+                    modifiers & ~RuleModifier::MergeCvsCompat
+                  end
+
       restricted = FilterRule.restrict_modifiers(type, modifiers)
       raise FilterError.new("bad modifiers for #{type} in #{line.inspect}") unless restricted
       modifiers = restricted
 
       pattern_end = word_split ? blank_start(line, pattern_start) : line.bytesize
       pattern = line.byte_slice(pattern_start, pattern_end - pattern_start)
+      # A dir-merge,C with no pattern reads the file CVS users expect.
+      pattern = ".cvsignore" if pattern.empty? && type.dir_merge? &&
+                                modifiers.merge_cvs_compat?
       unless FilterRule.pattern_valid?(type, modifiers, pattern)
         raise FilterError.new("bad pattern for #{type} in #{line.inspect}")
+      end
+
+      # The CVS compat modifier turns on 'n', 'w' and '-'.
+      if type.dir_merge? && modifiers.merge_cvs_compat?
+        modifiers |= RuleModifier::MergeNoInherit |
+                     RuleModifier::MergeWordSplit |
+                     RuleModifier::MergeExclude
       end
 
       type, modifiers = FilterRule.promote(type, modifiers | inherited)
@@ -263,7 +280,7 @@ module OpenRsyncCrystalCore
       context = MatchContext.new(path, is_dir, side, perishing)
       result = 0
 
-      walk(path, nil, post_order: false) do |ruleset, rule, index|
+      walk(nil, post_order: false) do |ruleset, rule, index|
         # A clear rule retires the rules before it and stops the list it sits
         # in from being merged any further; it never decides anything itself.
         next Iteration::Skip if ruleset.cleared?(index)
@@ -284,7 +301,7 @@ module OpenRsyncCrystalCore
                  delimiter : Char = '\n') : Nil
       @state.depth += 1
 
-      walk(path, RuleType::DirMerge, post_order: false) do |ruleset, rule, index|
+      walk(RuleType::DirMerge, post_order: false) do |ruleset, rule, index|
         next Iteration::Skip if ruleset.cleared?(index)
 
         ruleset.dir_push_rule(rule, index, path, strip_dir, delimiter)
@@ -298,7 +315,7 @@ module OpenRsyncCrystalCore
     def dir_pop(path : String, strip_dir : Int32 = 0) : Nil
       stripped = path.byte_slice(strip_dir)
 
-      walk(stripped, RuleType::DirMerge, post_order: true) do |ruleset, _, index|
+      walk(RuleType::DirMerge, post_order: true) do |ruleset, _, index|
         ruleset.dir_pop_rule(index, stripped)
         Iteration::Continue
       end
@@ -306,21 +323,33 @@ module OpenRsyncCrystalCore
       @state.depth -= 1
     end
 
-    # Largest rule the peer may send us, matching the C's buffer.
+    # Largest rule the peer may send us, matching the C's buffer: the C
+    # refuses a length at the bound itself, since its line buffer keeps a
+    # byte for the NUL terminator.
     MAX_RULE = 8191
+
+    # Most rules one received list may hold. A list has no count on the wire:
+    # the peer sends rules until the terminating zero length, so nothing but
+    # a ceiling here bounds how long a hostile peer can keep this loop
+    # appending. openrsync has no such bound; this one is far above any real
+    # transfer's list.
+    MAX_RULES = 1 << 16
 
     # Sends the rules the peer can use, ported from `send_rules` and
     # `check_send_rules`: each rule is a length and its spelling, and a zero
     # length ends the list. A dir-merge directive needs protocol 29 because
-    # older peers would not know how to read it.
+    # older peers would not know how to read it, and one that would not be
+    # sent at all still fails the transfer: on this side the sender's copy of
+    # such a directive is quietly dropped from the wire, so the check runs
+    # over the whole list before anything is written.
     def write(wire : Wire, side : Side, protocol : Int32,
               delta_excluded : Bool = false) : Nil
+      if protocol < 29 && @rules.any?(&.type.dir_merge?)
+        raise FilterError.new("dir-merge rules need protocol 29, peer speaks #{protocol}")
+      end
+
       @rules.each do |rule|
         next unless transferable?(rule, side, delta_excluded)
-
-        if rule.type.dir_merge? && protocol < 29
-          raise FilterError.new("dir-merge rules need protocol 29, peer speaks #{protocol}")
-        end
 
         command = rule.wire_command
         postfix = rule.wire_postfix
@@ -363,10 +392,12 @@ module OpenRsyncCrystalCore
     # the peer wrote, and a per-directory file is read later, by the walk that
     # reaches its directory, and never as a protocol error.
     def read(wire : Wire) : Nil
+      count = 0
       loop do
         length = wire.read_size
         return if length == 0
-        raise ProtocolError.new("received rule of #{length} bytes is too long") if length > MAX_RULE
+        raise ProtocolError.new("received rule of #{length} bytes is too long") if length >= MAX_RULE
+        raise ProtocolError.new("peer sent too many rules") if count >= MAX_RULES
 
         received = String.new(wire.read_bytes(length))
         type, modifiers, pattern = split_transfer_line(received)
@@ -379,6 +410,7 @@ module OpenRsyncCrystalCore
         rescue File::Error
           raise ProtocolError.new("peer sent a rule this side cannot read")
         end
+        count += 1
       end
     end
 
@@ -455,7 +487,16 @@ module OpenRsyncCrystalCore
     def dir_push_rule(rule : FilterRule, index : Int32, path : String,
                       strip_dir : Int32, delimiter : Char) : Nil
       file = confined_rule_file(path, rule.pattern)
-      return unless File.info?(file)
+      # A directory without the rule file is normal; anything else stat
+      # reports is the caller's problem, as `rule_dir_push` has it in the C.
+      begin
+        File.info(file)
+      rescue error : File::NotFoundError
+        return if error.os_error == Errno::ENOENT
+        raise FilterError.new("cannot read rules from #{file}: #{error.message}")
+      rescue error : File::Error
+        raise FilterError.new("cannot read rules from #{file}: #{error.message}")
+      end
 
       merged = Rules.new(@state)
       chain = MergeRule.new(merged, path.byte_slice(strip_dir), @state.depth,
@@ -539,14 +580,14 @@ module OpenRsyncCrystalCore
     #
     # Internal to this class: the block returns an Iteration, and the walk
     # crosses into merged lists of the same class.
-    def walk(path : String, filter : RuleType?, post_order : Bool,
+    def walk(filter : RuleType?, post_order : Bool,
              &block : Rules, FilterRule, Int32 -> Iteration) : Iteration
       state = WalkState.new
 
       @rules.each_with_index do |rule, index|
         next unless filter.nil? || rule.type == filter
 
-        action = visit(rule, index, path, filter, post_order, state, &block)
+        action = visit(rule, index, filter, post_order, state, &block)
         return action unless action.continue?
       end
 
@@ -555,7 +596,7 @@ module OpenRsyncCrystalCore
 
     # Visits one rule: the pre-order call, the lists it merges in, then the
     # post-order call. Returns Halt only when the whole walk is over.
-    private def visit(rule : FilterRule, index : Int32, path : String,
+    private def visit(rule : FilterRule, index : Int32,
                       filter : RuleType?, post_order : Bool, state : WalkState,
                       &block : Rules, FilterRule, Int32 -> Iteration) : Iteration
       unless post_order && rule.type.dir_merge?
@@ -567,7 +608,7 @@ module OpenRsyncCrystalCore
       end
 
       if rule.type.dir_merge?
-        chain_action = walk_chains(index, path, filter, post_order, &block)
+        chain_action = walk_chains(index, filter, post_order, &block)
         return chain_action if chain_action.halt?
         # A list that ended its chain only stops this directive's other
         # lists from being walked.
@@ -584,7 +625,7 @@ module OpenRsyncCrystalCore
     # Visits the lists one directive has pulled in, newest first. A list that
     # opts out of inheritance is skipped once the walk is deeper than the
     # directory it was loaded for.
-    private def walk_chains(index : Int32, path : String, filter : RuleType?,
+    private def walk_chains(index : Int32, filter : RuleType?,
                             post_order : Bool,
                             &block : Rules, FilterRule, Int32 -> Iteration) : Iteration
       chains = @chains[index]?
@@ -593,7 +634,7 @@ module OpenRsyncCrystalCore
       chains.each do |chain|
         next if !chain.inherited && @state.depth > chain.depth
 
-        action = chain.ruleset.walk(path, filter, post_order, &block)
+        action = chain.ruleset.walk(filter, post_order, &block)
         # A clear rule inside a merged list ends that list's chain, but the
         # list that merged it in carries on.
         return Iteration::Continue if action.halt_chain?

@@ -21,8 +21,7 @@ module OpenRsyncCrystalCore
   # byte (offset by #OFFSET) and the payload length in the low 24 bits.
   # Anything larger than #MAX_PAYLOAD_SIZE is split into several frames.
   #
-  # Before multiplexing starts (the handshake) bytes go out raw, which is what
-  # #write_raw is for.
+  # Before multiplexing starts (the handshake) bytes go out raw, unframed.
   module Mplex
     extend self
 
@@ -70,16 +69,6 @@ module OpenRsyncCrystalCore
         io.write(data[offset, count])
         offset += count
       end
-    end
-
-    # Writes untagged bytes, for the handshake before multiplexing starts.
-    def write_raw(io : IO, data : Bytes) : Nil
-      io.write(data)
-    end
-
-    # Writes untagged bytes, for the handshake before multiplexing starts.
-    def write_raw(io : IO, data : String) : Nil
-      io << data
     end
 
     # Reads exactly one frame: its header and its payload.

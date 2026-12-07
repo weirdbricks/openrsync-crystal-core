@@ -107,6 +107,13 @@ module OpenRsyncCrystalCore
       unless 0 <= @csum <= MAX_CSUM
         raise ArgumentError.new("checksum length #{@csum} is out of range")
       end
+      # The prologue-only set .from_ack produces is empty by design, so a
+      # declared count with no block length is refused only once it claims to
+      # describe blocks: that is the set whose matcher would read a zero-length
+      # window and index past the end of it.
+      if @blksz > 0 && @len.zero? && !@blks.empty?
+        raise ArgumentError.new("block set declares #{@blksz} blocks of zero length")
+      end
       @blks.each_with_index do |blk, i|
         unless blk.idx == i
           raise ArgumentError.new("block #{i} is labelled #{blk.idx}")
@@ -132,9 +139,9 @@ module OpenRsyncCrystalCore
     end
 
     # Reads the same 16 bytes back off the wire. Ported from `blk_send_ack()`
-    # and keeps its checks: block count and length must be non-negative, a
-    # non-zero block length must exceed the remainder, and the checksum length
-    # must fit in a digest.
+    # and validates the values through #validate_prologue, keeping that C
+    # function's own acceptance of a non-zero block count with a zero block
+    # length, which the goldens captured from it pin.
     def self.read_ack(wire : Wire) : self
       from_ack(wire.read_bytes(ACK_SIZE))
     rescue IO::EOFError
@@ -152,24 +159,51 @@ module OpenRsyncCrystalCore
       csum = unpack_size(bytes, 8)
       rem = unpack_size(bytes, 12)
 
-      if len != 0 && rem >= len
-        raise ProtocolError.new("block remainder #{rem} is not shorter than block size #{len}")
-      end
-      if csum > MAX_CSUM
-        raise ProtocolError.new("checksum length #{csum} is longer than #{MAX_CSUM} bytes")
-      end
-      check_bounds(blksz, len)
+      validate_prologue(blksz, len, csum, rem, zero_len_blocks: true)
 
       new(blksz, len, csum, rem)
     end
 
     # Refuses a prologue whose geometry a transfer could not need, before
-    # either value can size a buffer or a loop. Both directions read one off
-    # the wire, so both are hostile until checked: the sender parses the block
-    # list the receiver sends, and the receiver parses the echo of the ack it
-    # sent, which a peer is free to make up. `prefix` is the file name a caller
-    # has and this class does not.
-    def self.check_bounds(blksz : Int32, len : Int32, prefix : String = "") : Nil
+    # either value can size a buffer or a loop. Both wire directions run it
+    # over the four prologue values, so both are hostile until checked: the
+    # sender parses the block list the receiver sends, and the receiver parses
+    # the echo of the ack it sent, which a peer is free to make up. The two
+    # builders run it over the geometry they compute for themselves, so a
+    # count this side would refuse coming off the wire never leaves it either.
+    # `prefix` is the file name a caller has and this class does not.
+    #
+    # `zero_len_blocks` keeps `blk_send_ack()`'s own acceptance of a zero
+    # block length: the C skips every check that involves the block length
+    # then, so a non-zero count may declare zero-length blocks and a
+    # non-zero remainder may ride on one, and the goldens captured from it
+    # pin both. The block-list reader, whose prologue sizes this side's
+    # buffers, passes false and refuses them.
+    def self.validate_prologue(blksz : Int32, len : Int32, csum : Int32,
+                               rem : Int32, prefix : String = "",
+                               zero_len_blocks : Bool = false) : Nil
+      if !rem.zero? && rem >= len && (len != 0 || !zero_len_blocks)
+        raise ProtocolError.new("#{prefix}block remainder #{rem} is not shorter than block size #{len}")
+      end
+      if !zero_len_blocks && blksz > 0 && len.zero?
+        raise ProtocolError.new("#{prefix}#{blksz} blocks of zero length")
+      end
+      if csum > MAX_CSUM
+        raise ProtocolError.new("#{prefix}checksum length #{csum} is longer than #{MAX_CSUM} bytes")
+      end
+      # A block checksum is never shorter than the two bytes phase one asks
+      # for (`PHASE_CSUM_SIZE`), so a shorter one describes no real list.
+      if blksz > 0 && csum < 2
+        raise ProtocolError.new("#{prefix}checksum length #{csum} is shorter than the 2 bytes a block checksum needs")
+      end
+      check_bounds(blksz, len, prefix)
+    end
+
+    # Refuses a count or length past the wire bounds, whether the values came
+    # off the wire or were computed here. `blksz` is read as an `Int` because
+    # the builders size a file's list before it is narrowed to the Int32 the
+    # set stores, and refusing it there must not overflow on the way in.
+    def self.check_bounds(blksz : Int, len : Int32, prefix : String = "") : Nil
       if len > MAX_BLOCK_LEN
         raise ProtocolError.new("#{prefix}block length #{len} is longer than the " \
                                 "#{MAX_BLOCK_LEN} bytes a block may hold")
@@ -194,9 +228,13 @@ module OpenRsyncCrystalCore
                         csum : Int32 = MAX_CSUM) : BlkSet
       Chunks::Reader.open(path) do |reader|
         length = BlockBuilder.block_length(reader.size, block_size)
-        count = (reader.size // length).to_i32
+        total = reader.size // length
         remainder = (reader.size % length).to_i32
-        count += 1 if remainder > 0
+        total += 1 if remainder > 0
+        # The count is bounded before it becomes the Int32 the set stores, so
+        # a huge file overflows nothing.
+        check_bounds(total, length, "#{path}: ")
+        count = total.to_i32
 
         blocks = Array(Blk).new(count)
         buffer = Bytes.new(length)
@@ -353,18 +391,7 @@ module OpenRsyncCrystalCore
       @csum = @wire.read_size
       @rem = @wire.read_size
 
-      if !@rem.zero? && @rem >= @len
-        raise ProtocolError.new("#{@path}: block remainder #{@rem} is greater " \
-                                "than block size #{@len}")
-      end
-      if @blksz > 0 && @len.zero?
-        raise ProtocolError.new("#{@path}: #{@blksz} blocks of zero length")
-      end
-      if @csum > BlkSet::MAX_CSUM
-        raise ProtocolError.new("#{@path}: checksum length #{@csum} is longer " \
-                                "than #{BlkSet::MAX_CSUM} bytes")
-      end
-      BlkSet.check_bounds(@blksz, @len, "#{@path}: ")
+      BlkSet.validate_prologue(@blksz, @len, @csum, @rem, "#{@path}: ")
     rescue IO::EOFError
       raise ProtocolError.new("#{@path}: hangup awaiting block prologue")
     end
