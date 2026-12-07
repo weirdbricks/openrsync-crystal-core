@@ -42,6 +42,7 @@ Ported so far, each with byte-level goldens captured from openrsync's own C:
 | `sender.c`, `receiver.c`, `uploader.c`, `downloader.c` | `Sender`, `Receiver`, `LocalTree` | whole-file and delta |
 | `flist.c` (deletes) | `Delete` | scan and apply, before or after the transfer |
 | `receiver.c` (`-H`) | `HardLinks`, `FileIdentity` | group by device and inode, link followers afterwards |
+| `copy.c` | `LinkTarget` | the textual test for a target that could leave the tree |
 | none | `FilesFrom` | `--files-from`, modelled on rsync: openrsync has no such option |
 
 Filter rules cover what the reference client does at this protocol:
@@ -68,10 +69,15 @@ timestamp moved; `--size-only` and attribute repair on a skipped file follow.
 completely, attributes included, and `-x` bounds the delete scan to the sink's
 own filesystem.
 
-Not ported yet: `--safe-links`/`-K`/`-L` symlink policies, itemized output,
-stats and progress, `--bwlimit`, sparse files, `-x` on the sending walk, and
-the redo phase for files that fail their checksum. Files are read whole into
-memory for now.
+Symlinks are handled on both sides: `-L`, `-k` and `--copy-unsafe-links`
+decide which links the sending walk describes by their target, `--safe-links`
+drops a received target that could leave the tree, and a destination dirlink
+is replaced rather than written through unless `-K` keeps it, which it does
+only when the link resolves inside the sink.
+
+Not ported yet: `--no-implied-dirs`, itemized output, stats and progress,
+`--bwlimit`, sparse files, `-x` on the sending walk, and the redo phase for
+files that fail their checksum. Files are read whole into memory for now.
 
 The phased plan lives in the workspace at `../OPENRSYNC_PLAN.md`.
 

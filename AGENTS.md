@@ -133,6 +133,24 @@ used for everything else.
   wires them to its own end of the transfer: followers are never asked for,
   and their paths are unlinked and relinked to the leader afterwards.
 
+- **Symlink policy is one decision per direction.** The sending walk
+  (`LocalTree::Follow`) describes a link's target instead of the link when
+  `-L` says every link, when `-k` says only the ones naming a directory, or
+  when `--copy-unsafe-links` says only the ones that could leave the tree;
+  `-L` decides alone because it makes the whole walk logical in the C.
+  `LinkTarget` is the reference's textual depth test, and it is what
+  `--safe-links` uses to drop a received target that could escape. Two
+  deliberate divergences: a link whose target is gone stays a link instead of
+  counting an error, and a link back at a directory already on the way here
+  ends the walk instead of spiralling.
+
+- **A destination dirlink is not followed unless `-K` says so.** Keeping one
+  would write the subtree through a path the sender never described. Under
+  `-K` a link is kept only when it resolves inside the sink; openrsync
+  follows it anywhere on Linux, because the `AT_RESOLVE_BENEATH` guard it
+  leans on is not defined there, and stock rsync refuses instead, so this port
+  replaces the link and documents the choice.
+
 - **Device and inode travel for every regular file.** At protocol 27 the
   identity is sent for all regular entries, not only for names with `nlink >
   1`, and stock rsync refuses a zero inode outright. `FileIdentity` reads the
