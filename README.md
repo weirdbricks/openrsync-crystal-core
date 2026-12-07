@@ -66,8 +66,9 @@ transfer is done. `--checksum` puts each file's seedless whole-file MD4 in the
 list and skips a destination copy whose digest matches, even when its
 timestamp moved; `--size-only` and attribute repair on a skipped file follow.
 `--update`, `--ignore-existing` and `--ignore-non-existing` rule a file out
-completely, attributes included, and `-x` bounds the delete scan to the sink's
-own filesystem.
+completely, attributes included. `-x` keeps both the sending walk and the
+delete scan on the filesystem they started from: a mount point is listed but
+never entered.
 
 Symlinks are handled on both sides: `-L`, `-k` and `--copy-unsafe-links`
 decide which links the sending walk describes by their target, `--safe-links`
@@ -75,9 +76,10 @@ drops a received target that could leave the tree, and a destination dirlink
 is replaced rather than written through unless `-K` keeps it, which it does
 only when the link resolves inside the sink.
 
-Not ported yet: `--no-implied-dirs`, itemized output, stats and progress,
-`--bwlimit`, sparse files, `-x` on the sending walk, and the redo phase for
-files that fail their checksum. Files are read whole into memory for now.
+Not ported yet: `--no-implied-dirs` (and the `--relative` names it modifies),
+itemized output, stats and progress, `--bwlimit`, sparse files, and the redo
+phase for files that fail their checksum. Files are read whole into memory for
+now.
 
 The phased plan lives in the workspace at `../OPENRSYNC_PLAN.md`.
 

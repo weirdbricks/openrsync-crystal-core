@@ -104,11 +104,13 @@ used for everything else.
   `--delete-delay` and an unqualified `--delete` (which `main.c` turns into
   `DMODE_BEFORE`) keep their timing.
 
-- **The delete scan has no `fts`.** `Delete` walks the sink itself instead of
-  porting `flist_gen_dels()`'s `fts` loop: no `--dirs` gate (a transfer has to
-  be recursive), and no `-x` device check. A directory is only scheduled once
-  nothing inside it survived, so a protected entry keeps its parents alive;
-  a removal that finds a directory non-empty is not an error.
+- **The walks have no `fts`.** `Delete`, `LocalTree` and the sending walk
+  walk their trees themselves instead of porting `fts`: the delete scan has no
+  `--dirs` gate (a transfer has to be recursive), and `-x` is one device
+  comparison per directory rather than an `fts` flag. A directory is only
+  scheduled for deletion once nothing inside it survived, so a protected entry
+  keeps its parents alive; a removal that finds a directory non-empty is not an
+  error.
 
 - **Whole-file and delta both work, but the receiver always offers blocks.**
   It sends real block checksums when a copy exists, and the sender matches
