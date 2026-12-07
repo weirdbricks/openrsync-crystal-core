@@ -94,6 +94,70 @@ class LocalTreeTest < Minitest::Test
     assert_equal ["other"], top_names(dirs)
   end
 
+  def test_following_every_link_describes_its_target
+    File.symlink("sub", File.join(@root, "dirlink"))
+    File.symlink("a.txt", File.join(@root, "filelink"))
+
+    nodes = LocalTree.scan(["#{@root}/"], recursive: true,
+      follow: LocalTree::Follow.new(links: true))
+
+    assert_includes names(nodes), "dirlink/deep/c.txt"
+    assert nodes.find! { |node| node.entry.name == "dirlink" }.entry.directory?
+    assert nodes.find! { |node| node.entry.name == "filelink" }.entry.regular?
+    refute nodes.any?(&.entry.symlink?)
+  end
+
+  # -k follows only the links that name a directory.
+  def test_following_dir_links_leaves_the_others_alone
+    File.symlink("sub", File.join(@root, "dirlink"))
+    File.symlink("a.txt", File.join(@root, "filelink"))
+
+    nodes = LocalTree.scan(["#{@root}/"], recursive: true,
+      follow: LocalTree::Follow.new(dir_links: true))
+
+    assert_includes names(nodes), "dirlink/b.txt"
+    assert nodes.find! { |node| node.entry.name == "filelink" }.entry.symlink?
+  end
+
+  # --copy-unsafe-links follows only what could leave the tree.
+  def test_following_unsafe_links_leaves_a_safe_one_a_link
+    outside = File.join(Dir.tempdir, "openrsync-outside-#{Random::Secure.hex(4)}.txt")
+    File.write(outside, "out\n")
+    File.symlink("../#{File.basename(outside)}", File.join(@root, "escape.link"))
+    File.symlink("a.txt", File.join(@root, "safe.link"))
+
+    begin
+      nodes = LocalTree.scan(["#{@root}/"], recursive: true,
+        follow: LocalTree::Follow.new(unsafe_links: true))
+
+      assert nodes.find! { |node| node.entry.name == "escape.link" }.entry.regular?
+      assert nodes.find! { |node| node.entry.name == "safe.link" }.entry.symlink?
+    ensure
+      File.delete(outside)
+    end
+  end
+
+  def test_a_link_whose_target_is_gone_stays_a_link
+    File.symlink("nowhere", File.join(@root, "dangling"))
+
+    nodes = LocalTree.scan(["#{@root}/"], recursive: true,
+      follow: LocalTree::Follow.new(links: true))
+
+    assert nodes.find! { |node| node.entry.name == "dangling" }.entry.symlink?
+  end
+
+  # A link back at a directory already on the way here ends the walk instead
+  # of spiralling into it.
+  def test_a_link_back_at_an_ancestor_stops_the_walk
+    File.symlink("..", File.join(@root, "sub", "back"))
+
+    nodes = LocalTree.scan(["#{@root}/"], recursive: true,
+      follow: LocalTree::Follow.new(links: true))
+
+    assert nodes.find! { |node| node.entry.name == "sub/back" }.entry.directory?
+    refute_includes names(nodes), "sub/back/a.txt"
+  end
+
   def test_a_walked_source_keeps_its_root_top_level
     nodes = LocalTree.scan(["#{@root}/"], recursive: true, rules: nil)
 

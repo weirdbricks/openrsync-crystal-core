@@ -41,14 +41,15 @@ module OpenRsyncCrystalCore
     # the source directory, otherwise the sources are walked.
     private def local_nodes : Array(LocalTree::Node)
       names = @names
-      return LocalTree.scan(@sources, @options.recursive, @rules) unless names
+      follow = @options.link_following
+      return LocalTree.scan(@sources, @options.recursive, @rules, follow) unless names
 
       unless @sources.size == 1
         raise ArgumentError.new(
           "--files-from takes one source directory, got #{@sources.size}")
       end
 
-      LocalTree.from_list(@sources.first, names, @options.recursive, @rules)
+      LocalTree.from_list(@sources.first, names, @options.recursive, @rules, follow)
     end
 
     # Hands the peer our rules so it can delete what they exclude, ported from
@@ -68,10 +69,13 @@ module OpenRsyncCrystalCore
     private def fill_identities(nodes : Array(LocalTree::Node)) : Nil
       return unless @options.hard_links
 
+      follow = @options.link_following.enabled?
       nodes.each do |node|
         next unless node.entry.regular?
 
-        device, inode = FileIdentity.of(node.path)
+        # A followed link is known by its target's identity, which is what the
+        # entry describes.
+        device, inode = FileIdentity.of(node.path, follow: follow)
         node.entry.device = device
         node.entry.inode = inode
       end

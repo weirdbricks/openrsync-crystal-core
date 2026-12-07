@@ -18,6 +18,12 @@ module OpenRsyncCrystalCore
       )
     end
 
+    # How the sending walk treats symlinks, from the switches that shape it.
+    def link_following : LocalTree::Follow
+      LocalTree::Follow.new(links: copy_links, dir_links: copy_dirlinks,
+        unsafe_links: copy_unsafe_links)
+    end
+
     private def nids_mode : NidsMode
       case numeric_ids
       when NumericIds::Full    then NidsMode::Full

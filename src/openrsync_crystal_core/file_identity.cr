@@ -10,11 +10,12 @@ module OpenRsyncCrystalCore
     extend self
 
     # Device and inode of `path`, seen through the link itself rather than
-    # through a symlink it may be.
-    def of(path : String) : {Int64, Int64}
-      unless LibC.lstat(path, out stat).zero?
-        raise File::Error.new("Cannot lstat (errno #{Errno.value})", file: path)
-      end
+    # through a symlink it may be. `follow` asks for the identity of what the
+    # path leads to instead, which is what a walk that follows links reports.
+    def of(path : String, follow : Bool = false) : {Int64, Int64}
+      stat = LibC::Stat.new
+      status = follow ? LibC.stat(path, pointerof(stat)) : LibC.lstat(path, pointerof(stat))
+      raise File::Error.new("Cannot stat (errno #{Errno.value})", file: path) unless status.zero?
 
       {stat.st_dev.to_i64, stat.st_ino.to_i64}
     end

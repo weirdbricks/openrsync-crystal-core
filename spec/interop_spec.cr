@@ -221,6 +221,49 @@ class InteropTest < Minitest::Test
     end
   end
 
+  def test_push_with_copy_links_sends_what_the_links_point_at
+    with_trees do |source, dest|
+      File.symlink("sub", File.join(source, "dirlink"))
+      File.symlink("hello.txt", File.join(source, "filelink"))
+
+      push_tree(options(copy_links: true), source, dest)
+
+      assert File.directory?(File.join(dest, "dirlink"))
+      refute File.symlink?(File.join(dest, "dirlink"))
+      assert_equal "nested line\n" * 2500, File.read(File.join(dest, "dirlink", "nested.txt"))
+      assert File.file?(File.join(dest, "filelink"))
+      refute File.symlink?(File.join(dest, "filelink"))
+      assert_equal "hello\n", File.read(File.join(dest, "filelink"))
+    end
+  end
+
+  def test_push_with_copy_dirlinks_follows_only_the_directory_links
+    with_trees do |source, dest|
+      File.symlink("sub", File.join(source, "dirlink"))
+      File.symlink("hello.txt", File.join(source, "filelink"))
+
+      push_tree(options(copy_dirlinks: true), source, dest)
+
+      assert File.directory?(File.join(dest, "dirlink"))
+      refute File.symlink?(File.join(dest, "dirlink"))
+      assert File.symlink?(File.join(dest, "filelink"))
+    end
+  end
+
+  def test_push_with_copy_unsafe_links_converts_only_the_escaping_ones
+    with_trees do |source, dest|
+      outside = File.join(File.dirname(source), "outside.txt")
+      File.write(outside, "out\n")
+      File.symlink("../outside.txt", File.join(source, "escape.link"))
+
+      push_tree(options(copy_unsafe_links: true), source, dest)
+
+      assert_equal "out\n", File.read(File.join(dest, "escape.link"))
+      refute File.symlink?(File.join(dest, "escape.link"))
+      assert File.symlink?(File.join(dest, "hello.link"))
+    end
+  end
+
   def test_pull_with_safe_links_drops_a_link_that_leaves_the_tree
     with_trees do |source, dest|
       File.symlink("/etc/hostname", File.join(source, "abs.link"))
@@ -544,6 +587,9 @@ class InteropTest < Minitest::Test
                       checksum : Bool = false,
                       size_only : Bool = false,
                       hard_links : Bool = false,
+                      copy_links : Bool = false,
+                      copy_dirlinks : Bool = false,
+                      copy_unsafe_links : Bool = false,
                       safe_links : Bool = false,
                       keep_dirlinks : Bool = false,
                       update : Bool = false,
@@ -561,6 +607,9 @@ class InteropTest < Minitest::Test
       checksum: checksum,
       size_only: size_only,
       hard_links: hard_links,
+      copy_links: copy_links,
+      copy_dirlinks: copy_dirlinks,
+      copy_unsafe_links: copy_unsafe_links,
       safe_links: safe_links,
       keep_dirlinks: keep_dirlinks,
       update: update,

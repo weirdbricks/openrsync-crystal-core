@@ -21,6 +21,24 @@ module OpenRsyncCrystalCore
       File::Type::Socket          => FileEntry::FORMAT_SOCKET,
     }
 
+    # How the walk treats a symlink it meets, from the switches that shape it:
+    # `-L` follows every link, `-k` only the ones naming a directory, and
+    # `--copy-unsafe-links` only the ones that could leave the tree. `-L`
+    # decides alone, since it makes the whole walk logical in the reference.
+    record Follow,
+      links : Bool = false,
+      dir_links : Bool = false,
+      unsafe_links : Bool = false do
+      # Whether any switch makes the walk follow a link at all.
+      def enabled? : Bool
+        @links || @dir_links || @unsafe_links
+      end
+    end
+
+    # The identities of the directories above the current one, so a link that
+    # points back at one of them ends the walk instead of spiralling.
+    private alias Ancestors = Set({Int64, Int64})
+
     # Describes `sources` for the wire. A recursive source directory is itself
     # sent as ".", like openrsync's `flist_gen_dirs`, so the peer creates the
     # transfer root rather than a directory named after the local path.
@@ -28,20 +46,22 @@ module OpenRsyncCrystalCore
     # With a rule list, entries the sender's rules hide are left out and never
     # walked into, and each directory's own rule file is loaded as it is
     # entered and dropped when it is left.
-    def scan(sources : Array(String), recursive : Bool,
-             rules : Rules? = nil) : Array(Node)
+    def scan(sources : Array(String), recursive : Bool, rules : Rules? = nil,
+             follow : Follow = Follow.new) : Array(Node)
       nodes = [] of Node
       contents = Set(String).new
 
       sources.each do |source|
-        stat = File.info(source, follow_symlinks: false)
+        name = File.basename(source.rstrip('/'))
+        stat = resolved(source, name, follow)
         root = source.ends_with?('/') && stat.directory?
-        name = root ? "." : File.basename(source.rstrip('/'))
+        name = "." if root
         next if hidden?(rules, name, stat)
 
         nodes << node(name, source, stat)
         contents << name if root
-        walk(nodes, source, name == "." ? "" : name, recursive, rules) if stat.directory?
+        walk(nodes, source, name == "." ? "" : name, recursive, rules, follow,
+          Ancestors.new) if stat.directory?
       end
 
       mark_top_dirs(nodes, recursive, contents)
@@ -54,7 +74,7 @@ module OpenRsyncCrystalCore
     # entries of their own, and a name that asked for a directory's contents
     # brings them along.
     def from_list(root : String, names : Array(FilesFrom::Name), recursive : Bool,
-                  rules : Rules? = nil) : Array(Node)
+                  rules : Rules? = nil, follow : Follow = Follow.new) : Array(Node)
       nodes = [] of Node
       seen = Set(String).new
       walked = Set(String).new
@@ -63,17 +83,18 @@ module OpenRsyncCrystalCore
       names.each do |name|
         wire = name.path.empty? ? "." : name.path
         path = name.path.empty? ? root : File.join(root, name.path)
-        stat = File.info(path, follow_symlinks: false)
+        stat = resolved(path, wire, follow)
 
         contents << wire if name.contents?
         next if hidden?(rules, wire, stat)
-        next unless add_parents(nodes, seen, root, name.path, rules)
+        next unless add_parents(nodes, seen, root, name.path, rules, follow)
 
         nodes << node(wire, path, stat) if seen.add?(wire)
         next unless stat.directory?
         next unless walked.add?(wire)
 
-        walk(nodes, path, wire == "." ? "" : wire, recursive, rules)
+        walk(nodes, path, wire == "." ? "" : wire, recursive, rules, follow,
+          Ancestors.new)
       end
 
       mark_top_dirs(nodes, recursive, contents)
@@ -84,7 +105,7 @@ module OpenRsyncCrystalCore
     # whether they all survived the rules: a name below a hidden directory is
     # not transferable either.
     private def add_parents(nodes : Array(Node), seen : Set(String), root : String,
-                            path : String, rules : Rules?) : Bool
+                            path : String, rules : Rules?, follow : Follow) : Bool
       return true if path.empty?
 
       parent = ""
@@ -93,7 +114,7 @@ module OpenRsyncCrystalCore
 
         parent = parent.empty? ? part : "#{parent}/#{part}"
         local = File.join(root, parent)
-        stat = File.info(local, follow_symlinks: false)
+        stat = resolved(local, parent, follow)
         return false if hidden?(rules, parent, stat)
 
         nodes << node(parent, local, stat) if seen.add?(parent)
@@ -102,32 +123,73 @@ module OpenRsyncCrystalCore
       true
     end
 
-    # Walks a directory, loading its own rule file while inside it.
+    # Walks a directory, loading its own rule file while inside it. A
+    # directory already on the way here is not entered again, which is what
+    # stops a link pointing back at its own ancestor.
     private def walk(nodes : Array(Node), path : String, prefix : String,
-                     recursive : Bool, rules : Rules?) : Nil
+                     recursive : Bool, rules : Rules?, follow : Follow,
+                     ancestors : Ancestors) : Nil
+      identity = FileIdentity.of(path, follow: follow.enabled?)
+      return if ancestors.includes?(identity)
+
       strip = path.bytesize - (prefix.empty? ? 0 : prefix.bytesize)
       rules.try(&.dir_push(path, strip))
+      ancestors << identity
       begin
-        collect(nodes, path, prefix, recursive, rules)
+        collect(nodes, path, prefix, recursive, rules, follow, ancestors)
       ensure
+        ancestors.delete(identity)
         rules.try(&.dir_pop(path, strip))
       end
     end
 
     # Adds the children of `path` beneath `prefix`, depth first.
     private def collect(nodes : Array(Node), path : String, prefix : String,
-                        recursive : Bool, rules : Rules?) : Nil
+                        recursive : Bool, rules : Rules?, follow : Follow,
+                        ancestors : Ancestors) : Nil
       Dir.children(path).each do |child|
         child_path = File.join(path, child)
-        child_stat = File.info(child_path, follow_symlinks: false)
         name = prefix.empty? ? child : "#{prefix}/#{child}"
-        next if hidden?(rules, name, child_stat)
+        stat = resolved(child_path, name, follow)
+        next if hidden?(rules, name, stat)
 
-        nodes << node(name, child_path, child_stat)
-        next unless recursive && child_stat.directory?
+        nodes << node(name, child_path, stat)
+        next unless recursive && stat.directory?
 
-        walk(nodes, child_path, name, recursive, rules)
+        walk(nodes, child_path, name, recursive, rules, follow, ancestors)
       end
+    end
+
+    # The stat an entry should describe: the link's own, or its target's when
+    # the walk follows this one. A link whose target is gone stays a link
+    # rather than failing the walk, which keeps `-L` over a dangling link from
+    # being fatal here.
+    private def resolved(path : String, name : String, follow : Follow) : File::Info
+      stat = File.info(path, follow_symlinks: false)
+      return stat unless stat.symlink? && follows?(path, name, follow)
+
+      File.info?(path) || stat
+    end
+
+    # Whether this link is one the switches follow, ported from the entry
+    # branches of `flist_gen_dirent()`.
+    private def follows?(path : String, name : String, follow : Follow) : Bool
+      return true if follow.links
+
+      target = File.info?(path)
+      return false unless target
+
+      return true if follow.dir_links && target.directory?
+      return true if follow.unsafe_links && unsafe?(path, name)
+
+      false
+    end
+
+    # Whether the link's target could leave the tree.
+    private def unsafe?(path : String, name : String) : Bool
+      LinkTarget.unsafe?(File.readlink(path), name)
+    rescue File::Error
+      false
     end
 
     # Marks the directories a delete scan may walk into, ported from
