@@ -103,7 +103,7 @@ module OpenRsyncCrystalCore
 
       # The peer indexes files by their sorted position, so the order has to
       # match the sender's before any request goes out.
-      list.sort_by_name!
+      list.sort_by_name!(@session.protocol)
       list.assign_idents(@options.flist_options(@session.protocol))
 
       # With -H the list says which names are one file: neither copy of the

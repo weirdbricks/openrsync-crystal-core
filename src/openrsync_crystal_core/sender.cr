@@ -68,7 +68,9 @@ module OpenRsyncCrystalCore
       nodes = local_nodes
       fill_identities(nodes)
       fill_digests(nodes)
-      nodes.sort! { |a, b| FileList.compare_names(a.entry.name, b.entry.name) }
+      # The peer asks for files by position in the list it sorted, so this
+      # side has to sort the same way or an index names the wrong file.
+      nodes.sort! { |a, b| FileList.compare_entries(a.entry, b.entry, @session.protocol) }
 
       @stats.count_list(nodes.map(&.entry))
       send_file_list(nodes)

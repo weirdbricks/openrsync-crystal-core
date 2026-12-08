@@ -280,16 +280,75 @@ module OpenRsyncCrystalCore
       write_idents(wire, options)
     end
 
-    # Orders names the way protocol 27 requires: a plain byte-wise comparison
-    # (openrsync `flist_cmp`). Both sides sort with it, because the indices on
-    # the wire are positions in the sorted list.
+    # Orders names byte-wise (openrsync `flist_cmp`).
     def self.compare_names(a : String, b : String) : Int32
       a.to_slice <=> b.to_slice
     end
 
+    # The kind of one position in a wire name, which is what decides where a
+    # name sits in the list a protocol-29 peer sorts. A path component is a
+    # directory level, an item is a file's own name, and the trailing marker is
+    # the slash a directory carries after its name.
+    private enum PieceKind
+      Trailing
+      Item
+      Path
+    end
+
+    private record Piece, text : String, kind : PieceKind
+
+    # Orders two entries the way the negotiated protocol sorts the list, which
+    # is what turns a position into an index. Below 29 that is a plain byte
+    # comparison of the names.
+    #
+    # From 29 rsync compares the two as paths: a directory's name ends with a
+    # slash and a file's does not, so the trailing marker sorts before any
+    # component (a directory comes before its own children) and an item sorts
+    # before a path (a file comes before a sibling directory of the same
+    # name). `f_name_cmp` is that comparison written as a state machine over
+    # the name's components.
+    def self.compare_entries(a : FileEntry, b : FileEntry, protocol : Int32) : Int32
+      return compare_names(a.name, b.name) if protocol < 29
+
+      compare_pieces(pieces(a), pieces(b))
+    end
+
+    # The components of one entry's name, each tagged with what it is.
+    private def self.pieces(entry : FileEntry) : Array(Piece)
+      # The transfer root is the one directory a 29 peer compares as an item
+      # with no name at all, which is what puts it first.
+      return [Piece.new("", PieceKind::Item)] if entry.name == "."
+
+      parts = entry.name.split('/')
+      unless entry.directory?
+        last = parts.pop
+        return parts.map { |part| Piece.new(part, PieceKind::Path) } + [Piece.new(last, PieceKind::Item)]
+      end
+
+      parts.map { |part| Piece.new(part, PieceKind::Path) } + [Piece.new("", PieceKind::Trailing)]
+    end
+
+    private def self.compare_pieces(a : Array(Piece), b : Array(Piece)) : Int32
+      index = 0
+      while index < a.size && index < b.size
+        left = a[index]
+        right = b[index]
+        if left.kind != right.kind
+          return left.kind.value <=> right.kind.value
+        end
+
+        diff = compare_names(left.text, right.text)
+        return diff unless diff.zero?
+
+        index += 1
+      end
+
+      a.size <=> b.size
+    end
+
     # Sorts the entries into the order their wire indices refer to.
-    def sort_by_name! : Nil
-      @entries.sort! { |a, b| FileList.compare_names(a.name, b.name) }
+    def sort_by_name!(protocol : Int32 = Session::DEFAULT_PROTOCOL) : Nil
+      @entries.sort! { |a, b| FileList.compare_entries(a, b, protocol) }
     end
 
     # Reads entries until the terminating zero byte, then the id lists.

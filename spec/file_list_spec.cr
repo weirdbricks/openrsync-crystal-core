@@ -765,6 +765,43 @@ class FileListTest < Minitest::Test
     OpenRsyncCrystalCore::FileEntry.new(name, mode: 0o020644_u32, rdev: rdev)
   end
 
+  # From protocol 29 the list is sorted as paths: a file sorts before its
+  # sibling directory, a directory before its own children, and the transfer
+  # root first. The order is what turns a position into an index on the wire,
+  # so a side that sorted plainly would ask the peer for the wrong entries.
+  def test_the_protocol_29_order_puts_files_before_their_sibling_directories
+    list = OpenRsyncCrystalCore::FileList.new([
+      OpenRsyncCrystalCore::FileEntry.new("."),
+      OpenRsyncCrystalCore::FileEntry.new("empty.txt"),
+      OpenRsyncCrystalCore::FileEntry.new("hello.link"),
+      OpenRsyncCrystalCore::FileEntry.new("hello.txt"),
+      OpenRsyncCrystalCore::FileEntry.new("sub", mode: OpenRsyncCrystalCore::FileEntry::FORMAT_DIR),
+      OpenRsyncCrystalCore::FileEntry.new("sub/deep", mode: OpenRsyncCrystalCore::FileEntry::FORMAT_DIR),
+      OpenRsyncCrystalCore::FileEntry.new("sub/deep/more.txt"),
+      OpenRsyncCrystalCore::FileEntry.new("sub/nested.txt"),
+    ])
+
+    list.sort_by_name!(29)
+
+    assert_equal [".", "empty.txt", "hello.link", "hello.txt", "sub",
+                  "sub/nested.txt", "sub/deep", "sub/deep/more.txt"],
+      list.entries.map(&.name)
+  end
+
+  # Below 29 nothing is compared as a path, so the same list keeps plain byte
+  # order and the sibling directory stays with its name.
+  def test_the_protocol_27_order_is_plain_byte_order
+    list = OpenRsyncCrystalCore::FileList.new([
+      OpenRsyncCrystalCore::FileEntry.new("sub", mode: OpenRsyncCrystalCore::FileEntry::FORMAT_DIR),
+      OpenRsyncCrystalCore::FileEntry.new("sub/deep", mode: OpenRsyncCrystalCore::FileEntry::FORMAT_DIR),
+      OpenRsyncCrystalCore::FileEntry.new("sub/nested.txt"),
+    ])
+
+    list.sort_by_name!(27)
+
+    assert_equal ["sub", "sub/deep", "sub/nested.txt"], list.entries.map(&.name)
+  end
+
   private def entry_stream(name : String, mode : UInt32 = 0o100644_u32) : Bytes
     io = IO::Memory.new
     wire = OpenRsyncCrystalCore::Wire.new(io)
