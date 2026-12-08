@@ -12,6 +12,13 @@ module OpenRsyncCrystalCore
   class FilterError < Error
   end
 
+  # Raised when a source file cannot be read to the end it was listed with: it
+  # shrank under the walk, or a read failed. The sender treats it as one entry
+  # it could not send rather than as the end of the transfer, so the peer is
+  # told to ask for that file again.
+  class SourceShrank < Error
+  end
+
   # Raised when a streaming digest is used after it has been finalized.
   class FinalizedError < Error
   end

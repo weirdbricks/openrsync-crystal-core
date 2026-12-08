@@ -538,9 +538,10 @@ module OpenRsyncCrystalCore
         # The file's length was read when the walk began, so a window that
         # cannot be filled means the file was truncated under it. Matching
         # against bytes that are no longer there would describe a file nobody
-        # has, so this is an error rather than a short window.
+        # has, so this is an error rather than a short window; the sender
+        # counts it as one entry it cannot send and closes the answer out.
         if offset + count > @base + @valid
-          raise Error.new("#{@reader.path}: file shrank while it was being matched")
+          raise SourceShrank.new("#{@reader.path}: file shrank while it was being matched")
         end
       end
     end

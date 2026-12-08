@@ -95,6 +95,14 @@ second look needs. `-S` leaves a run of zeros at least a filesystem block long
 as a hole, `--bwlimit` paces the write side, and `-i`, `--stats` and
 `--progress` report what moved once a caller hands them somewhere to say it.
 
+A push reports what it could not send the way a pull does: `Sender#errors`
+counts the sources the walk could not read, the ones that changed size before
+the peer asked for them, and the ones that could not be opened or read while
+being sent, and the transfer carries on past each. The file list trailer tells
+the peer when the list is incomplete, and the receiving side counts a request
+the sender gave up on instead of waiting for bytes that are never coming, so a
+partial push can return rsync's exit 23 rather than claiming a clean run.
+
 Symlinks are handled on both sides: `-L`, `-k` and `--copy-unsafe-links`
 decide which links the sending walk describes by their target, `--safe-links`
 drops a received target that could leave the tree, and a destination dirlink

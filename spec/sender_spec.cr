@@ -12,6 +12,9 @@ class SenderTest < Minitest::Test
     # The token of each answer, in order, including the zero that ends a file.
     getter tokens : Array(Int32)
 
+    # The digest that closed the last answer read.
+    getter digest : Bytes
+
     # How many answers were collected.
     getter answered : Int32
 
@@ -21,8 +24,12 @@ class SenderTest < Minitest::Test
 
     def initialize(@wire : OpenRsyncCrystalCore::Wire,
                    @flist : OpenRsyncCrystalCore::FileList::Options,
-                   @requests : Array(Int32), @expect_rules : Bool = false)
+                   @requests : Array(Int32), @expect_rules : Bool = false,
+                   @io_errors : Int32 = 0,
+                   @skipped : Set(Int32) = Set(Int32).new,
+                   @drop : Proc(Nil)? = nil, @shrink : Proc(Nil)? = nil)
       @tokens = [] of Int32
+      @digest = Bytes.new(OpenRsyncCrystalCore::FileEntry::DIGEST_SIZE)
       @answered = 0
       @rules = OpenRsyncCrystalCore::Rules.new
     end
@@ -30,7 +37,11 @@ class SenderTest < Minitest::Test
     def run : Nil
       @rules.read(@wire) if @expect_rules
       OpenRsyncCrystalCore::FileList.read(@wire, @flist)
-      raise "the io error count should be zero" unless @wire.read_int.zero?
+      raise "the io error count should be #{@io_errors}" unless @wire.read_int == @io_errors
+
+      # A peer that gets in the source's way: it cannot do that after its
+      # requests without turning the answer into a different kind of failure.
+      @drop.try(&.call)
 
       @requests.each do |index|
         @wire.write_int(index)
@@ -39,6 +50,9 @@ class SenderTest < Minitest::Test
       end
 
       @requests.each do |index|
+        # A file the sender could not send is not answered at all.
+        next if @skipped.includes?(index)
+
         raise "the sender answered out of order" unless @wire.read_int == index
 
         ack = OpenRsyncCrystalCore::BlkSet.from_ack(
@@ -64,9 +78,15 @@ class SenderTest < Minitest::Test
         break if token.zero?
 
         @wire.read_bytes(token) if token > 0
+        # Shrinking the source once its first run has gone out: the sender is
+        # still in the middle of the file, so its next read is a short one.
+        if shrink = @shrink
+          @shrink = nil
+          shrink.call
+        end
       end
 
-      @wire.read_bytes(OpenRsyncCrystalCore::FileEntry::DIGEST_SIZE)
+      @digest = @wire.read_bytes(OpenRsyncCrystalCore::FileEntry::DIGEST_SIZE)
     end
   end
 
@@ -149,6 +169,87 @@ class SenderTest < Minitest::Test
     end
   end
 
+  # A source that cannot be opened is not answered at all: the reference counts
+  # the failed `openat()` in `send_files()` and moves on, and the peer reads the
+  # next answer in the file's place. The count is what a caller turns into
+  # rsync's exit 23, so a push whose source vanished says so instead of
+  # reporting a complete transfer.
+  def test_a_source_that_vanishes_before_it_is_asked_for_is_counted
+    with_tree do |root|
+      File.write(File.join(root, "a.txt"), "a\n")
+      gone = File.join(root, "b.txt")
+      File.write(gone, "b\n")
+
+      # The list is ".", "a.txt", "b.txt", so the second file is index two. The
+      # peer removes it once the list is on the wire and still asks for it,
+      # which is the request the sender cannot serve.
+      owner, peer = send_pair(OpenRsyncCrystalCore::Options.new(recursive: true),
+        root, [1, 2], plan: PeerPlan.new(skipped: Set{2}, drop: -> { File.delete(gone) }))
+
+      assert_equal 1, peer.answered
+      assert_equal 1, owner.errors
+      assert_equal [2, 0], peer.tokens
+    end
+  end
+
+  # A source that is no longer the size the list described cannot be sent as
+  # it was described: the peer asked on the strength of that size and its own
+  # length check is exact. It is counted with the files that could not be
+  # opened rather than streamed as something the peer would refuse.
+  def test_a_source_that_changed_size_is_counted
+    with_tree do |root|
+      path = File.join(root, "a.txt")
+      File.write(path, "some text\n")
+
+      owner, peer = send_pair(OpenRsyncCrystalCore::Options.new(recursive: true),
+        root, [1],
+        plan: PeerPlan.new(skipped: Set{1},
+          drop: -> { File.open(path, "w") { |file| file << "shorter\n" } }))
+
+      assert_equal 0, peer.answered
+      assert_equal 1, owner.errors
+    end
+  end
+
+  # A source that goes short after its answer has started cannot be skipped:
+  # the peer is already reading a token stream and is waiting for its
+  # terminator. The frame is closed out the way `sender_terminate_file()`
+  # closes it, with the terminator and a digest nothing received can match, so
+  # the peer asks for the file again in the redo phase.
+  def test_a_source_that_shrinks_mid_file_is_closed_out_and_counted
+    with_tree do |root|
+      path = File.join(root, "big.bin")
+      # Far more than the pipes between the two ends can hold, so the sender is
+      # certainly still in the middle of the file when it shrinks under it.
+      File.write(path, Bytes.new(2_000_000))
+
+      owner, peer = send_pair(OpenRsyncCrystalCore::Options.new(recursive: true),
+        root, [1],
+        plan: PeerPlan.new(
+          shrink: -> { File.open(path, "r+", &.truncate(10)) }))
+
+      assert_equal 1, owner.errors
+      assert_equal 1, peer.answered
+      assert_equal 0, peer.tokens.last
+      assert_equal OpenRsyncCrystalCore::Sender::MISMATCH_DIGEST, peer.digest
+    end
+  end
+
+  # The file list trailer is where the peer is told the list may be
+  # incomplete: the reference sets it from `total_errors` right after the
+  # walk, which is where a source it could not read has already been counted.
+  def test_a_source_the_walk_could_not_read_reaches_the_trailer
+    with_tree do |root|
+      File.write(File.join(root, "a.txt"), "a\n")
+
+      owner, _peer = send_pair(OpenRsyncCrystalCore::Options.new(recursive: true),
+        root, [] of Int32, plan: PeerPlan.new(io_errors: 1),
+        sources: ["#{root}/", "#{root}/missing.txt"])
+
+      assert_equal 1, owner.errors
+    end
+  end
+
   private def with_tree(&)
     root = File.join(Dir.tempdir, "openrsync-sender-#{Random::Secure.hex(6)}")
     Dir.mkdir_p(root)
@@ -159,13 +260,34 @@ class SenderTest < Minitest::Test
     end
   end
 
+  # What the fake peer does besides answering: what it reports in the file
+  # list trailer, which requests the sender will not answer, and what it does
+  # to the sources before or during the answers.
+  record PeerPlan,
+    io_errors : Int32 = 0,
+    skipped : Set(Int32) = Set(Int32).new,
+    drop : Proc(Nil)? = nil,
+    shrink : Proc(Nil)? = nil
+
   # A sender on one end of a pair of pipes and the fake peer on the other,
   # both run here: the peer in a fiber, the sender on this one.
   private def run_pair(options : OpenRsyncCrystalCore::Options, root : String,
                        requests : Array(Int32),
                        rules : OpenRsyncCrystalCore::Rules = OpenRsyncCrystalCore::Rules.new,
-                       expect_rules : Bool = false) : FakeReceiver
-    owner, peer = pair(options, root, requests, rules, expect_rules)
+                       expect_rules : Bool = false, plan : PeerPlan = PeerPlan.new,
+                       sources : Array(String)? = nil) : FakeReceiver
+    _, peer = send_pair(options, root, requests, rules, expect_rules, plan, sources)
+    peer
+  end
+
+  # The same pair, with the sender handed back so a spec can read what it
+  # counted.
+  private def send_pair(options : OpenRsyncCrystalCore::Options, root : String,
+                        requests : Array(Int32),
+                        rules : OpenRsyncCrystalCore::Rules = OpenRsyncCrystalCore::Rules.new,
+                        expect_rules : Bool = false, plan : PeerPlan = PeerPlan.new,
+                        sources : Array(String)? = nil) : {OpenRsyncCrystalCore::Sender, FakeReceiver}
+    owner, peer = pair(options, root, requests, rules, expect_rules, plan, sources)
 
     done = Channel(Exception?).new(1)
     spawn do
@@ -183,14 +305,16 @@ class SenderTest < Minitest::Test
       raise error
     end
 
-    peer
+    {owner, peer}
   end
 
   private def pair(options : OpenRsyncCrystalCore::Options, root : String,
                    requests : Array(Int32), rules : OpenRsyncCrystalCore::Rules,
-                   expect_rules : Bool) : {OpenRsyncCrystalCore::Sender, FakeReceiver}
-    owner, remote = wire_pair(options, root, rules)
-    {owner, FakeReceiver.new(remote, options.flist_options, requests, expect_rules)}
+                   expect_rules : Bool, plan : PeerPlan,
+                   sources : Array(String)?) : {OpenRsyncCrystalCore::Sender, FakeReceiver}
+    owner, remote = wire_pair(options, root, rules, sources)
+    {owner, FakeReceiver.new(remote, options.flist_options, requests, expect_rules,
+      plan.io_errors, plan.skipped, plan.drop, plan.shrink)}
   end
 
   # A sender whose next request is already on the wire, so the refusal can be
@@ -203,14 +327,16 @@ class SenderTest < Minitest::Test
   end
 
   private def wire_pair(options : OpenRsyncCrystalCore::Options, root : String,
-                        rules : OpenRsyncCrystalCore::Rules)
+                        rules : OpenRsyncCrystalCore::Rules,
+                        sources : Array(String)? = nil)
     ours_in, peer_out = IO.pipe
     peer_in, ours_out = IO.pipe
     session = OpenRsyncCrystalCore::Session.new(
       OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(ours_in, ours_out)))
     session.negotiate(OpenRsyncCrystalCore::Session::PROTOCOL, 0x1234)
 
-    owner = OpenRsyncCrystalCore::Sender.new(session, options, ["#{root}/"], rules)
+    owner = OpenRsyncCrystalCore::Sender.new(session, options,
+      sources || ["#{root}/"], rules)
     {owner, OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer_in, peer_out))}
   end
 end

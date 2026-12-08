@@ -29,6 +29,13 @@ class ReceiverTest < Minitest::Test
     # The count after the file list says the peer hit an I/O error.
     ReportsErrors
 
+    # The file is not answered at all: the sending side could not open it.
+    SkipsFile
+
+    # The first answer is wrong and the redo is not answered at all: the
+    # sending side could not open the file the second time round either.
+    SkipsRedo
+
     # The first phase closes with something other than the end marker.
     StrayMarker
 
@@ -84,6 +91,12 @@ class ReceiverTest < Minitest::Test
       raise "the receiver offered a basis it does not have" unless ack.blksz.zero?
 
       @attempts += 1
+      # A file the sending side could not open is not answered at all: the
+      # phase ends where its answer would have been, and the receiver has to
+      # count it and carry on.
+      return if @behaviour.skips_file?
+      return if @behaviour.skips_redo? && @attempts == 2
+
       @wire.write_int(echo(index))
       @wire.write_bytes(ack.ack_bytes)
       body
@@ -123,7 +136,8 @@ class ReceiverTest < Minitest::Test
 
     private def wrong? : Bool
       @behaviour.corrupt_always? || (@behaviour.corrupt_once? && @attempts == 1) ||
-        (@behaviour.redo_wrong_index? && @attempts == 1)
+        (@behaviour.redo_wrong_index? && @attempts == 1) ||
+        (@behaviour.skips_redo? && @attempts == 1)
     end
   end
 
@@ -357,6 +371,38 @@ class ReceiverTest < Minitest::Test
       error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
       assert_match(/peer reported 1 I\/O errors/, error.message)
       assert_empty Dir.children(dest)
+    end
+  end
+
+  # A sender that cannot open a source leaves it unanswered and counts an
+  # error, the way openrsync's `send_files()` does, so the phase ends where
+  # that answer would have been. The file is one this side did not get, and
+  # the transfer finishes with it counted rather than waiting for bytes that
+  # are never coming.
+  def test_a_file_the_sender_skips_is_counted
+    with_dest do |dest|
+      owner, peer = pair(Behaviour::SkipsFile, dest)
+
+      run_pair(owner, peer)
+
+      assert_equal 1, owner.errors
+      assert_equal 1, peer.requests.size
+      refute File.exists?(File.join(dest, "hello.txt"))
+    end
+  end
+
+  # The redo phase speaks the same way: a file that failed its checksum and is
+  # then not answered at all is counted, and the transfer does not stop over a
+  # source the sending side cannot read.
+  def test_a_redo_the_sender_skips_is_counted
+    with_dest do |dest|
+      owner, peer = pair(Behaviour::SkipsRedo, dest)
+
+      run_pair(owner, peer)
+
+      assert_equal [0, 0], peer.requests
+      assert_equal 1, owner.errors
+      refute File.exists?(File.join(dest, "hello.txt"))
     end
   end
 

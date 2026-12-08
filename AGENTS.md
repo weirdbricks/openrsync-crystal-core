@@ -118,6 +118,23 @@ used for everything else.
   a file `--ignore-existing` or `--update` promised to leave alone. The sender
   side checks its own bounds for the same reason.
 
+- **A push counts what it could not send.** `Sender#errors` mirrors
+  `Receiver#errors`: a source the walk could not read, one whose size moved
+  since the walk described it, and one that could not be opened or read while
+  the peer was asking each count once, and the transfer carries on. A skipped
+  entry is not answered at all, which is what the reference's failed `openat()`
+  in `send_files()` does, so the receiving side reads the next answer in its
+  place and counts every request still outstanding when the phase's marker
+  arrives. A source that goes short after its answer has started cannot be
+  skipped: its frame ends with the token terminator and a digest nothing can
+  match, forcing the redo that `sender_terminate_file()` asks for, and the
+  redo may then be skipped in turn. The file list trailer carries a flag, not
+  the count, because stock rsync reads that word below protocol 30 as a bitmask
+  of its `IOERR_*` bits: a `2` there means "files vanished" and settles its own
+  exit code at 24 rather than 23. Errors met while answering come after the
+  trailer is on the wire and stay in `#errors` for the caller, which is how a
+  push reaches rsync's exit 23 the way a pull already does.
+
 - **Filter rules are per-transfer state.** openrsync keeps one global
   `ruleset` plus a global `rule_dir_depth`; here `Rules` is an object the
   caller owns and passes to `Sender`/`Receiver`, and a dir-merge tree shares

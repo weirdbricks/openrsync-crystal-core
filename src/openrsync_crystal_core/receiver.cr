@@ -55,12 +55,19 @@ module OpenRsyncCrystalCore
     # resolving the root every time paid a syscall for each one.
     @sink_root : String?
 
+    # Whether a phase's answer loop already read the marker that closes it.
+    # A sender that skipped every file it still had to send ends the phase
+    # where an answer would have been, so the marker arrives inside the loop
+    # and the step that expects it afterwards must not wait for a second one.
+    @marker_seen : Bool
+
     def initialize(@session : Session, @options : Options, @sink : String,
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil)
       @stats = TransferStats.new
       @progress = nil
       @itemize_io = nil
       @errors = 0_i64
+      @marker_seen = false
       # Every path this side builds joins the sink to a received name, and the
       # prefix tests that keep a write inside it spell that prefix with one
       # slash, so a sink handed over with a trailing one is folded once here.
@@ -156,7 +163,7 @@ module OpenRsyncCrystalCore
       @session.wire.read_long # the sender's own total size
     end
 
-    # Reads one answer per request that was sent, and reports the indexes
+    # Reads the answers to the requests that were sent, and reports the indexes
     # whose bytes did not survive their checksum.
     #
     # An answer is only good for a file this side really asked for: the index
@@ -172,6 +179,15 @@ module OpenRsyncCrystalCore
 
       requested.each do
         index = read_answer_index
+        if index == -1
+          # A sender that cannot read a file leaves it unanswered and counts
+          # an error instead of ending the transfer, so the end of the phase
+          # turns up where an answer would have been. Whatever is still
+          # pending at that point is what it gave up on.
+          @errors += pending.size
+          @marker_seen = true
+          break
+        end
         unless index >= 0 && index < list.entries.size
           raise ProtocolError.new("peer answered unknown file index #{index}")
         end
@@ -204,19 +220,38 @@ module OpenRsyncCrystalCore
     # from the redo phase of openrsync's `receiver.c`. The second request
     # carries the full-length strong checksums, since the short ones the first
     # pass traded for speed already let a bad file through.
+    #
+    # A sender that could not open a file the first time round skips it again
+    # here, and one whose source went away mid-file closes it out with a
+    # digest nothing can match, so a redo can fail to arrive or fail its
+    # check. The answers that do come are the requests that were sent, in
+    # order and minus the ones skipped; a file that never arrives is counted
+    # and the transfer carries on without it.
     private def redo_files(list : FileList, failed : Array(Int32)) : Nil
       return if failed.empty?
 
       failed.each { |index| request(index, list.entries[index], FULL_CSUM_SIZE) }
       @session.wire.write_int(-1)
 
-      failed.each do |index|
+      remaining = failed.dup
+      until remaining.empty?
         answer = read_answer_index
-        unless answer == index
-          raise ProtocolError.new("peer answered #{answer} where the redo of #{index} was asked for")
+        if answer == -1
+          @errors += remaining.size
+          @marker_seen = true
+          break
         end
 
-        entry = list.entries[index]
+        position = remaining.index(answer)
+        unless position
+          raise ProtocolError.new(
+            "peer answered #{answer} where the redo of #{remaining.first} was asked for")
+        end
+
+        @errors += position
+        remaining = remaining[(position + 1)..]
+
+        entry = list.entries[answer]
         next if receive_file(entry)
 
         raise ProtocolError.new("#{entry.name}: received data does not match the sender's checksum")
@@ -266,7 +301,15 @@ module OpenRsyncCrystalCore
       io.to_slice
     end
 
+    # Reads the marker that closes a phase, unless the answer loop above it
+    # already met one: a phase with skipped files ends early, and the marker
+    # it ends with is the same word this would otherwise wait for.
     private def expect_marker(what : String) : Nil
+      if @marker_seen
+        @marker_seen = false
+        return
+      end
+
       marker = @session.wire.read_int
       return if marker == -1
 

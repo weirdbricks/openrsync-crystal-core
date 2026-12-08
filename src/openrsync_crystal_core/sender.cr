@@ -13,6 +13,13 @@ module OpenRsyncCrystalCore
     # Number of end-of-phase markers that close the transfer.
     MARKERS = 2
 
+    # The digest that closes an answer whose source could not be read to the
+    # end it was listed with. No received file can match it, so the peer asks
+    # for that file again in the redo phase instead of writing a short copy.
+    # openrsync's `sender_terminate_file()` sends the same zero word with its
+    # first byte bumped to one for the same reason.
+    MISMATCH_DIGEST = Bytes[1_u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
     # The rules that shape the file list. A client sender only has to forward
     # them when the peer will delete, because otherwise it never sees them.
     getter rules : Rules
@@ -24,12 +31,20 @@ module OpenRsyncCrystalCore
     # What this role moved, for a caller that wants to report on it.
     getter stats : TransferStats
 
+    # How many entries this side could not do anything with: a source the walk
+    # could not read, and a file that could not be opened or read while the
+    # peer was asking for it. The transfer carries on past every one of them,
+    # and the count is what a caller turns into rsync's exit 23, the way it
+    # reads `Receiver#errors` after a pull.
+    getter errors : Int64
+
     # Where `--progress` lines go, or nil for no progress reporting.
     property progress : Progress?
 
     def initialize(@session : Session, @options : Options, @sources : Array(String),
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil)
       @stats = TransferStats.new
+      @errors = 0_i64
       @progress = nil
     end
 
@@ -51,23 +66,32 @@ module OpenRsyncCrystalCore
     end
 
     # What this side has to offer: an explicit name list is resolved against
-    # the source directory, otherwise the sources are walked.
+    # the source directory, otherwise the sources are walked. A source that
+    # cannot be examined is left out of the list with an error counted, which
+    # is what the reference records in `flist_gen()` and reports to the peer
+    # as the io-error word below.
     private def local_nodes : Array(LocalTree::Node)
       names = @names
       follow = @options.link_following
-      unless names
-        return LocalTree.scan(@sources, @options.recursive, @rules, follow,
-          @options.one_file_system > 0, relative: @options.relative,
-          no_implied_dirs: @options.noimpdirs)
-      end
+      skipped = [] of String
 
-      unless @sources.size == 1
-        raise ArgumentError.new(
-          "--files-from takes one source directory, got #{@sources.size}")
-      end
+      nodes =
+        if names
+          unless @sources.size == 1
+            raise ArgumentError.new(
+              "--files-from takes one source directory, got #{@sources.size}")
+          end
 
-      LocalTree.from_list(@sources.first, names, @options.recursive, @rules, follow,
-        @options.one_file_system > 0)
+          LocalTree.from_list(@sources.first, names, @options.recursive, @rules,
+            follow, @options.one_file_system > 0, errors: skipped)
+        else
+          LocalTree.scan(@sources, @options.recursive, @rules, follow,
+            @options.one_file_system > 0, relative: @options.relative,
+            no_implied_dirs: @options.noimpdirs, errors: skipped)
+        end
+
+      @errors += skipped.size
+      nodes
     end
 
     # Hands the peer our rules so it can delete what they exclude, ported from
@@ -124,8 +148,15 @@ module OpenRsyncCrystalCore
       list.write(@session.wire, @options.flist_options)
       @stats.file_list_size = @session.wire.total_write - before
 
-      # A count of I/O errors the receiver should know about; zero for now.
-      @session.wire.write_int(0)
+      # Write: [io-error-value]. The list is missing every entry the walk
+      # could not read, and this word is where the peer is told so: the
+      # reference sets it from `total_errors` right here, before the first
+      # request is served. It is a flag rather than the count, because stock
+      # rsync reads the word below protocol 30 as a bitmask of its `IOERR_*`
+      # bits, where 2 means "files vanished" and settles its own exit code.
+      # Errors met while answering come too late to travel and stay in
+      # `#errors` for the caller.
+      @session.wire.write_int(@errors.zero? ? 0 : 1)
     end
 
     private def serve_requests(nodes : Array(LocalTree::Node)) : Nil
@@ -152,32 +183,69 @@ module OpenRsyncCrystalCore
       raise ProtocolError.new("expected the end of the transfer, got #{tail}") unless tail == -1
     end
 
+    # Answers one request, or leaves it unanswered when the source cannot be
+    # opened: the reference counts a failed `openat()` in `send_files()` as one
+    # error and moves on, sending nothing, so the peer reads the next answer in
+    # its place and the list entry simply never arrives.
+    #
+    # Once the answer has started the stream has to stay in step, so a source
+    # that goes away mid-file ends its frame the way `sender_terminate_file()`
+    # does: the token terminator the peer is waiting for, then a digest that
+    # cannot match, which sends the peer back for the file in the redo phase.
     private def answer(index : Int32, node : LocalTree::Node) : Nil
       unless node.entry.regular?
         raise ProtocolError.new("peer asked for #{node.entry.name}, which is not a regular file")
       end
 
-      @stats.files_transferred += 1
-      @stats.transferred_size += node.entry.size
-
       # The request is a block prologue followed by one checksum per block;
       # the echo must be byte-identical, so it is rebuilt from what was read.
       blocks = BlkSetReader.new(@session.wire, node.path).read
 
-      @session.wire.write_int(index)
-      @session.wire.write_bytes(blocks.ack_bytes)
-
-      # The file is walked through a window rather than read into an image,
-      # so a source at or above 2 GiB goes out like any other. The reader is
-      # closed before the digest pass below opens the file again.
-      Chunks::Reader.open(node.path) do |reader|
-        send_tokens(blocks, reader, node.path)
+      # Opened before the answer begins, so a source this side cannot read is
+      # still a skip rather than half an answer on the wire.
+      reader = open_source(node)
+      unless reader
+        @errors += 1
+        return
       end
 
-      @session.wire.write_bytes(file_digest(node.path))
+      begin
+        @stats.files_transferred += 1
+        @stats.transferred_size += node.entry.size
+
+        @session.wire.write_int(index)
+        @session.wire.write_bytes(blocks.ack_bytes)
+
+        # The file is walked through a window rather than read into an image,
+        # so a source at or above 2 GiB goes out like any other. The reader
+        # was opened above and outlives this block, which is why the digest
+        # pass below opens the file a second time.
+        @session.wire.write_bytes(answered_digest(blocks, reader, node.path))
+      ensure
+        reader.close
+      end
 
       left = @stats.total_files - @stats.files_transferred
       @progress.try(&.update(node.entry.size, node.entry.size, true, left))
+    end
+
+    # The source opened for the answer, or nil when it is no longer the file
+    # the list described and so cannot be sent as it was described.
+    #
+    # A source that changed size since the walk is refused rather than sent:
+    # the peer asked on the strength of the listed size, its receiver's length
+    # check is exact, and the window this side reads through is bounded by the
+    # size the file has now. openrsync re-maps whatever it finds and streams
+    # that, which describes an entry the peer was never offered; here the
+    # entry is counted instead.
+    private def open_source(node : LocalTree::Node) : Chunks::Reader?
+      reader = Chunks::Reader.new(node.path)
+      return reader if reader.size == node.entry.size
+
+      reader.close
+      nil
+    rescue File::Error
+      nil
     end
 
     # The whole-file digest that closes an answer, over the file the tokens
@@ -195,7 +263,27 @@ module OpenRsyncCrystalCore
       digest.final
     end
 
-    private def send_tokens(blocks : BlkSet, reader : Chunks::Reader, path : String) : Nil
+    # The digest that closes one answer: the file's own, or the one nothing
+    # received can match when the source went away between the walk and now.
+    # Either way the answer ends where the protocol says it does, and the
+    # entry is counted once.
+    private def answered_digest(blocks : BlkSet, reader : Chunks::Reader,
+                                path : String) : Bytes
+      if send_tokens(blocks, reader, path)
+        begin
+          return file_digest(path)
+        rescue File::Error
+          # The file vanished for the digest pass, after its data had gone.
+        end
+      end
+
+      @errors += 1
+      MISMATCH_DIGEST
+    end
+
+    # Writes the token stream that rebuilds the file, and reports whether the
+    # source was read to the end it was listed with.
+    private def send_tokens(blocks : BlkSet, reader : Chunks::Reader, path : String) : Bool
       # One piece of the file at a time: the only image a sender holds is the
       # run it is writing right now, whatever the file's size.
       buffer = Bytes.new(MAX_LITERAL)
@@ -205,7 +293,7 @@ module OpenRsyncCrystalCore
         @stats.unmatched += reader.size
         write_literals(reader, 0_i64, reader.size, buffer)
         @session.wire.write_int(0)
-        return
+        return true
       end
 
       matcher = BlkMatcher.new(blocks, BlkSource::FromFile.new(reader, blocks.len),
@@ -219,13 +307,21 @@ module OpenRsyncCrystalCore
 
       @stats.matched += matcher.matched
       @stats.unmatched += matcher.dirty
+      true
+    rescue SourceShrank
+      # The peer is waiting for the token that ends this file's stream before
+      # the digest; sending it keeps the answer readable, and the digest that
+      # follows is what tells the peer the file did not arrive.
+      @session.wire.write_int(0)
+      false
     end
 
     # Sends `size` bytes of the file from `offset` as literal runs, none
     # longer than a sender's chunk size, which is the shape the reference's
     # token stream has. A run is read out of the file, so a literal may be
     # longer than memory; the buffer is the caller's and is reused for every
-    # run.
+    # run. A file that ends before the run does stops the stream here, with
+    # nothing half-written: the read comes before the token that describes it.
     private def write_literals(reader : Chunks::Reader, offset : Int64, size : Int64,
                                buffer : Bytes) : Nil
       written = 0_i64
@@ -233,7 +329,7 @@ module OpenRsyncCrystalCore
         count = Math.min(buffer.size.to_i64, size - written).to_i32
         read = reader.read(offset + written, buffer[0, count])
         if read < count
-          raise Error.new("#{reader.path}: file ended before its data was sent")
+          raise SourceShrank.new("#{reader.path}: file ended before its data was sent")
         end
 
         @session.wire.write_int(count)
