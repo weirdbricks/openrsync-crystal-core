@@ -272,10 +272,7 @@ module OpenRsyncCrystalCore
         wire.write_uint(entry.gid) if options.preserve_gids
         write_rdev(wire, entry, flag, options)
         write_link(wire, entry) if entry.symlink? && options.preserve_links
-        if options.hard_links && entry.regular?
-          wire.write_long(entry.device)
-          wire.write_long(entry.inode)
-        end
+        write_identity(wire, entry, flag, options)
         wire.write_bytes(entry.digest) if options.checksum
       end
 
@@ -383,10 +380,36 @@ module OpenRsyncCrystalCore
     ) : Nil
       read_rdev(wire, flag, state, options, entry) if sends_device_number?(entry, options)
       entry.link = read_link(wire) if entry.symlink? && options.preserve_links
-      return unless options.hard_links && entry.regular?
+      read_identity(wire, flag, state, options, entry)
+    end
 
-      entry.device = wire.read_long
+    # The device and inode pair. Protocol 27 sends it for every regular file
+    # and puts the whole device on the wire. From 28 a flagged entry carries
+    # it, the device is left out when the peer already has it, and the value
+    # read is kept as the sending side chose it (1-incremented, never zero).
+    private def self.read_identity(
+      wire : Wire,
+      flag : UInt32,
+      state : ListState,
+      options : Options,
+      entry : FileEntry,
+    ) : Nil
+      if options.protocol < 28
+        return unless options.hard_links && entry.regular?
+
+        entry.device = wire.read_long
+        entry.inode = wire.read_long
+        return
+      end
+
+      # The pair follows the flag whatever the mode says, which is what rsync
+      # reads: gating on the mode here would leave the pair in the stream as
+      # the next entry's flags.
+      return unless options.hard_links && (flag & HARDLINKED) != 0
+
+      entry.device = (flag & DEV_SAME) != 0 ? state.last_dev : (state.last_dev = wire.read_long)
       entry.inode = wire.read_long
+      entry.hard_linked = entry.regular?
     end
 
     # The device number. Protocol 27 sends it as one int, or repeats the
@@ -527,17 +550,48 @@ module OpenRsyncCrystalCore
       raise ProtocolError.new("#{name_bytes} bytes of pathnames is more than the #{MAX_NAME_BYTES} a file list may carry")
     end
 
-    # The flag word of one entry. The hardlink bit (0x200) is part of the
-    # protocol but was never part of the flag byte, and below protocol 28 both
-    # sides derive it from the options and the mode, so setting it here would
-    # only discard it again.
+    # The flag word of one entry. Below protocol 28 the hardlink bit (0x200)
+    # has no room in the flag byte and both sides derive it from the options
+    # and the mode, so setting it here would only discard it again.
     private def entry_flag(entry : FileEntry, state : ListState,
                            options : Options) : UInt32
       flag = NAME_LONG
       flag |= TOP_LEVEL if entry.top_level?
       return flag if options.protocol < 28
 
-      flag | rdev_flag(entry, state, options)
+      flag | rdev_flag(entry, state, options) | identity_flag(entry, state, options)
+    end
+
+    # Only a regular file the sending walk called hard-linked carries its
+    # identity from protocol 28, and the device is left out when the peer
+    # already has it. The inode always travels.
+    private def identity_flag(entry : FileEntry, state : ListState,
+                              options : Options) : UInt32
+      return 0_u32 unless options.hard_links && entry.regular? && entry.hard_linked?
+      return HARDLINKED | DEV_SAME if entry.device == state.last_dev
+
+      state.last_dev = entry.device
+      HARDLINKED
+    end
+
+    # The device and inode pair, which protocol 27 sends for every regular
+    # file because that is the only grouping a peer there can read. From 28
+    # only a flagged entry carries it, and the device goes out 1-incremented
+    # so that a zero never travels.
+    private def write_identity(wire : Wire, entry : FileEntry, flag : UInt32,
+                               options : Options) : Nil
+      if options.protocol < 28
+        return unless options.hard_links && entry.regular?
+
+        wire.write_long(entry.device)
+        wire.write_long(entry.inode)
+        return
+      end
+
+      return if (flag & HARDLINKED).zero?
+
+      wire.write_long(entry.device + 1) unless (flag & DEV_SAME) != 0
+      wire.write_long(entry.inode)
     end
 
     # Where a device's number goes from protocol 28: its major travels once

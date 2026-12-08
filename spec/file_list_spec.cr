@@ -417,6 +417,64 @@ class FileListTest < Minitest::Test
     assert_equal 0x100, decoded.entries[1].rdev
   end
 
+  # From protocol 28 only a flagged regular file carries its identity, and the
+  # device goes out 1-incremented so that a zero never travels. A second name
+  # on the same device shares it.
+  def test_a_hard_link_carries_the_identity_behind_its_flag
+    options = options_hard_links(28)
+    list = OpenRsyncCrystalCore::FileList.new([
+      hard_linked_file("a.txt", 47_i64, 7_i64),
+      hard_linked_file("b.txt", 47_i64, 7_i64),
+    ])
+
+    io = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    wire.write_short(0x0244_u16) # NAME_LONG, EXTENDED_FLAGS, HARDLINKED
+    wire.write_int(5)
+    wire.write_bytes("a.txt".to_slice)
+    wire.write_long(0_i64)
+    wire.write_uint(0_u32)
+    wire.write_uint(0o100644_u32)
+    wire.write_uint(0_u32)
+    wire.write_uint(0_u32)
+    wire.write_long(48_i64) # device 47, 1-incremented
+    wire.write_long(7_i64)
+    wire.write_short(0x0644_u16) # NAME_LONG, EXTENDED_FLAGS, HARDLINKED, DEV_SAME
+    wire.write_int(5)
+    wire.write_bytes("b.txt".to_slice)
+    wire.write_long(0_i64)
+    wire.write_uint(0_u32)
+    wire.write_uint(0o100644_u32)
+    wire.write_uint(0_u32)
+    wire.write_uint(0_u32)
+    wire.write_long(7_i64) # the inode alone: the device is shared
+    wire.write_byte(0_u8)
+
+    assert_equal io.to_slice, encode(options, list)
+    decoded = decode(io.to_slice.dup, options)
+    assert decoded.entries.all?(&.hard_linked?)
+    assert_equal [48_i64, 48_i64], decoded.entries.map(&.device)
+    assert_equal [7_i64, 7_i64], decoded.entries.map(&.inode)
+  end
+
+  # An entry the sending walk did not call hard-linked spends nothing on an
+  # identity at 28, where a peer at 27 needs one for every regular file.
+  def test_an_unflagged_regular_file_carries_no_identity_at_28
+    list = OpenRsyncCrystalCore::FileList.new([
+      OpenRsyncCrystalCore::FileEntry.new("a.txt", mode: 0o100644_u32,
+        device: 47_i64, inode: 7_i64),
+    ])
+
+    older = decode(encode(options_hard_links(27), list), options_hard_links(27))
+    assert_equal 47_i64, older.entries[0].device
+    assert_equal 7_i64, older.entries[0].inode
+
+    newer = decode(encode(options_hard_links(28), list), options_hard_links(28))
+    assert_equal 0_i64, newer.entries[0].device
+    assert_equal 0_i64, newer.entries[0].inode
+    refute newer.entries[0].hard_linked?
+  end
+
   def test_capture_b_is_rsyncs_own_fifo_entry
     list = decode(capture_b, options_numeric(protocol: 29))
     assert_equal %w[pipe], list.entries.map(&.name)
@@ -530,6 +588,19 @@ class FileListTest < Minitest::Test
   # a zero size, the mode, and the single zero minor byte.
   private def capture_b : Bytes
     "9c 09 04 70 69 70 65 00 00 00 00 b4 11 00 00 00 00".delete(' ').hexbytes
+  end
+
+  private def options_hard_links(protocol : Int32) : OpenRsyncCrystalCore::FileList::Options
+    OpenRsyncCrystalCore::FileList::Options.new(
+      hard_links: true,
+      numeric_ids: OpenRsyncCrystalCore::NidsMode::Full,
+      protocol: protocol,
+    )
+  end
+
+  private def hard_linked_file(name : String, device : Int64, inode : Int64) : OpenRsyncCrystalCore::FileEntry
+    OpenRsyncCrystalCore::FileEntry.new(name, mode: 0o100644_u32, device: device,
+      inode: inode, hard_linked: true)
   end
 
   private def char_device(name : String, rdev : Int32) : OpenRsyncCrystalCore::FileEntry
