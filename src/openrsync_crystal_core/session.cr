@@ -92,9 +92,9 @@ module OpenRsyncCrystalCore
     getter compat_flags : UInt32
 
     # The compression method the negotiation settled on. A caller only ever
-    # gets `Zlibx` or `Zstd` when it asked for compression and the peer offered
-    # that method by name, or when it named one explicitly; the legacy `zlib`
-    # stream is one this port cannot write.
+    # gets a method other than `None` when it asked for compression and the
+    # peer offered that method by name, when it named one explicitly, or when a
+    # level that means "off" for the method has not taken it away again.
     getter compression : Compression = Compression::None
 
     # The method the caller named with `--compress-choice`, or nil when the
@@ -102,6 +102,16 @@ module OpenRsyncCrystalCore
     # on its command line and then skips both compression lists, so an explicit
     # choice is never negotiated.
     getter compression_choice : Compression? = nil
+
+    # The level asked for with `--compress-level`, or nil when none was named.
+    # The request is kept as asked because rsync forwards the number itself to
+    # the peer, and because what it means depends on the agreed method.
+    getter compression_level_request : Int32? = nil
+
+    # The level the compressor writes at, settled by
+    # `CompressionLevel.resolve` once the method is known. A compressing
+    # session always has one; a plain one never reads it.
+    getter compression_level : Int32 = Compressed::DEFAULT_LEVEL
 
     # Whether this side asked for compression, which decides whether a
     # compression list travels in the handshake at all.
@@ -115,14 +125,16 @@ module OpenRsyncCrystalCore
 
     def initialize(@wire : Wire, @local_version : Int32 = DEFAULT_PROTOCOL,
                    wants_compression : Bool = false,
-                   @compression_choice : Compression? = nil)
+                   @compression_choice : Compression? = nil,
+                   @compression_level_request : Int32? = nil)
       unless SUPPORTED_MIN <= @local_version <= SUPPORTED_MAX
         raise ArgumentError.new(
           "protocol #{@local_version} is not one this port speaks " \
           "(#{SUPPORTED_MIN}..#{SUPPORTED_MAX})")
       end
 
-      @wants_compression = wants_compression || !@compression_choice.nil?
+      @wants_compression = wants_compression || !@compression_choice.nil? ||
+                           !@compression_level_request.nil?
       if @wants_compression && @local_version < 30
         raise ArgumentError.new(
           "compression needs protocol 30 or higher, asked for #{@local_version}")
@@ -134,9 +146,11 @@ module OpenRsyncCrystalCore
       @compat_flags = 0_u32
     end
 
-    # The zstd compressor, created on first use and owned by the session.
+    # The zstd compressor, created on first use and owned by the session. It
+    # takes the session's resolved level, so `--compress-level` reaches the one
+    # codec whose level is set on the context rather than at each file.
     def zstd_encoder : ZstdEncoder
-      @zstd_encoder ||= ZstdEncoder.new(@wire)
+      @zstd_encoder ||= ZstdEncoder.new(@wire, @compression_level)
     end
 
     # The zstd decompressor, created on first use and owned by the session.
@@ -272,11 +286,27 @@ module OpenRsyncCrystalCore
       !(@compat_flags & CompatFlags::VARINT_FLIST_FLAGS).zero?
     end
 
-    # Records the compression method the negotiation agreed on. Only a method
-    # this port can write is accepted; anything else would put a stream on the
-    # wire the other side could not read.
+    # Records the compression method the negotiation agreed on, and the level
+    # it writes at. The level can turn compression off -- a zlib level of zero
+    # is rsync's way of asking for no compression at all -- so the method is
+    # settled here rather than only stored: the receiving side has to know
+    # whether the tokens that follow are plain or compressed, and it decides
+    # that from the same number the peer was told.
     def compression=(method : Compression) : Compression
-      @compression = method
+      if method.none?
+        @compression = method
+        return method
+      end
+
+      level = CompressionLevel.resolve(method, @compression_level_request)
+      if level.nil?
+        @compression = Compression::None
+      else
+        @compression = method
+        @compression_level = level
+      end
+
+      @compression
     end
 
     # Whether the transfer compresses its token stream.
@@ -371,12 +401,10 @@ module OpenRsyncCrystalCore
     # uses stays what the protocol version already dictates.
     CHECKSUM_MENU = "md5 md4"
 
-    # The compression names this side offers, most preferred first. zstd is
-    # rsync 3.2's better method; zlibx stays for peers that do not build zstd
-    # in. The legacy zlib stream needs the modified zlib whose `Z_INSERT_ONLY`
-    # mode a stock one lacks, so offering it would promise a stream this port
-    # cannot write.
-    COMPRESSION_MENU = "zstd zlibx"
+    # The compression names this side offers, most preferred first, in the
+    # order rsync lists its own. lz4 is only offered when the shared library is
+    # there to write it, which is the same condition rsync's build applies.
+    COMPRESSION_MENU = "zstd lz4 zlibx zlib"
 
     # Compression only works over the negotiated strings, which the `v`
     # capability asks for and the peer answers by announcing the byte-reduced
@@ -406,7 +434,7 @@ module OpenRsyncCrystalCore
       wire = session.wire
       wire.write_vstring(CHECKSUM_MENU)
       negotiated = session.wants_compression? && session.compression_choice.nil?
-      wire.write_vstring(COMPRESSION_MENU) if negotiated
+      wire.write_vstring(offered_menu) if negotiated
 
       checksums = offered(wire, "checksum")
       unless names?(checksums, "md5")
@@ -433,16 +461,29 @@ module OpenRsyncCrystalCore
     end
 
     # rsync's rule: both sides take the first name in the *client's* list that
-    # the peer also offered, which for this port is its own menu order.
+    # the peer also offered, which for this port is its own menu order. A name
+    # this side cannot write is never offered, so it can never be picked.
     private def pick_compression(peer : String) : Compression?
-      COMPRESSION_MENU.split(/\s+/).each do |name|
+      offered_menu.split(/\s+/).each do |name|
         next unless names?(peer, name)
 
-        return Compression::Zstd if name == "zstd"
-        return Compression::Zlibx if name == "zlibx"
+        case name
+        when "zstd"  then return Compression::Zstd
+        when "lz4"   then return Compression::Lz4
+        when "zlibx" then return Compression::Zlibx
+        when "zlib"  then return Compression::Zlib
+        end
       end
 
       nil
+    end
+
+    # The menu as this build can honour it: lz4 is left out when its shared
+    # library is not installed, which is rsync's own `SUPPORT_LZ4` condition.
+    private def offered_menu : String
+      return COMPRESSION_MENU if Lz4.available?
+
+      COMPRESSION_MENU.split(/\s+/).reject { |name| name == "lz4" }.join(' ')
     end
 
     # The peer's list of names, as text. A list longer than the format carries

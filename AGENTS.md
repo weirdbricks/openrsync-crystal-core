@@ -237,23 +237,34 @@ used for everything else.
   prints `>f?????????` for all of them, which is the one thing this port
   deliberately does not copy.
 
-- **Compression is zstd or zlibx, and rides on the name lists.** `-z` offers
-  `zstd zlibx` over the protocol-30 strings that the `v` capability opens, and
-  the pick is the first of those the peer also offered
-  (src/openrsync_crystal_core/compress.cr). A `--compress-choice=zstd|zlibx`
-  is different: it travels on the peer's command line (`--compress-choice=zstd`
-  or `--new-compress`) and both sides then skip the compression lists, which is
-  rsync's own rule. The legacy `zlib` stream is refused even when a peer offers
-  only it: it needs the modified zlib whose `Z_INSERT_ONLY` mode feeds matched
-  data into the dictionary without emitting it, which a stock zlib cannot do,
-  and offering it would promise a stream this port cannot write. Because `v`
-  also turns on `CF_VARINT_FLIST_FLAGS`, asking for compression changes the
-  file list too (`FileList::Options#varint_flags`), and a flag word is then one
-  varint with no marker bit. The codecs are raw bindings: `lib LibZ` for
-  deflate, sync-flushed per literal run with the four marker bytes trimmed from
-  the wire and supplied by the receiving side, and `lib LibZstd` for zstd,
-  where nothing is trimmed and one frame spans the whole transfer (so the
-  session owns the encoder and decoder, not the per-file writer and reader).
+- **Compression is zstd, lz4, zlibx or the legacy zlib, and rides on the name
+  lists.** `-z` offers `zstd lz4 zlibx zlib` over the protocol-30 strings that
+  the `v` capability opens, and the pick is the first of those the peer also
+  offered (src/openrsync_crystal_core/compress.cr). `lz4` is left out of the
+  list when `liblz4.so.1` cannot be loaded, which is rsync's own build-time
+  condition moved to run time. A `--compress-choice` is different: it travels
+  on the peer's command line (`--new-compress`, `--old-compress`,
+  `--compress-choice=lz4|zstd`) and both sides then skip the compression lists,
+  which is rsync's own rule. `--compress-level` follows rsync's
+  `init_compression_level()` to the letter, including a zlib level of zero
+  turning compression off on both ends (which is why the level is resolved when
+  the method is settled on, not when the option is parsed); `--skip-compress`
+  is forwarded to a sending peer. Because `v` also turns on
+  `CF_VARINT_FLIST_FLAGS`, asking for compression changes the file list too
+  (`FileList::Options#varint_flags`), and a flag word is then one varint with no
+  marker bit. The codecs are raw bindings: `lib LibZ` for both deflate methods,
+  sync-flushed per literal run with the four marker bytes trimmed from the wire
+  and supplied by the receiving side; `lib LibZstd` for zstd, where nothing is
+  trimmed and one frame spans the whole transfer (so the session owns the
+  encoder and decoder, not the per-file writer and reader); and a `dlopen` of
+  `liblz4.so.1` for lz4, whose frames are independent blocks. The legacy `zlib`
+  stream is the one method whose matched data also enters the compressor's
+  dictionary: rsync does that with its bundled zlib's `Z_INSERT_ONLY`, and this
+  port does what rsync does against a system zlib, flushing the insert and
+  throwing the output away, with the receiver rebuilding the same history from
+  the blocks it copies out of its basis. That is why a `TokenWriter` in legacy
+  mode needs the bytes the matcher found (they are not at the block's own
+  position in the source) and why `TokenReader#see_token` exists.
 
 - **Stats and progress are pulled, not pushed.** `TransferStats` and
   `Progress` hold and print the numbers openrsync keeps in `struct sess`, but

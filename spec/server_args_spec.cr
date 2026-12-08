@@ -370,6 +370,63 @@ class ServerArgsTest < Minitest::Test
     assert_includes argv, "-e.#{OpenRsyncCrystalCore::CompatFlags::CAPABILITIES}v"
   end
 
+  # A named method skips the name lists, so the command line has to say which
+  # stream the peer should write: rsync's own spellings, one per method.
+  def test_a_named_method_travels_on_the_command_line
+    cases = {
+      OpenRsyncCrystalCore::Compression::Zlibx => "--new-compress",
+      OpenRsyncCrystalCore::Compression::Zlib  => "--old-compress",
+      OpenRsyncCrystalCore::Compression::Lz4   => "--compress-choice=lz4",
+      OpenRsyncCrystalCore::Compression::Zstd  => "--compress-choice=zstd",
+    }
+
+    cases.each do |method, flag|
+      argv = ServerArgs.build(Options.new(compress: true, compress_choice: method),
+        :receiver, host: REMOTE, protocol: 31)
+
+      assert_includes argv, flag, "argv for #{method}"
+      # The legacy method is also spelled with the switch that turns
+      # compression on, the way rsync's server line carries both.
+      if method.zlib?
+        assert_includes argv, "-z", "argv for #{method}"
+      else
+        refute_includes argv, "-z", "argv for #{method}"
+      end
+    end
+  end
+
+  # A level is forwarded, and only once there is compression for it to level:
+  # rsync sends the number after the switch that turns compression on.
+  def test_a_compress_level_travels_with_compression
+    argv = ServerArgs.build(Options.new(compress: true, compress_level: 7),
+      :receiver, host: REMOTE, protocol: 31)
+
+    assert_includes argv, "-z"
+    assert_includes argv, "--compress-level=7"
+  end
+
+  # A level with no `-z` and no named method still asks for compression, which
+  # is rsync's own reading of the option, so the level travels with it.
+  def test_a_compress_level_alone_asks_for_compression
+    argv = ServerArgs.build(Options.new(compress_level: 3), :receiver, host: REMOTE,
+      protocol: 31)
+
+    assert_includes argv, "-z"
+    assert_includes argv, "--compress-level=3"
+  end
+
+  # The suffix list is the receiving client's to forward, because the side it
+  # changes is the sending peer's. A push leaves it off.
+  def test_skip_compress_only_reaches_a_sending_peer
+    pull = ServerArgs.build(Options.new(compress: true, skip_compress: "gz/jpg"),
+      :receiver, host: REMOTE, protocol: 31)
+    push = ServerArgs.build(Options.new(compress: true, skip_compress: "gz/jpg"),
+      :sender, sink: "/var/www", host: REMOTE, protocol: 31)
+
+    assert_includes pull, "--skip-compress=gz/jpg"
+    refute_includes push, "--skip-compress=gz/jpg"
+  end
+
   # `-4` and `-6` are the only address families the remote command line can
   # spell, and the field is an `Int32` a caller fills in directly. Anything
   # else would reach the peer as a nonsense `-N`, so it is refused here.

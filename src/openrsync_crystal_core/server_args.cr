@@ -160,6 +160,14 @@ module OpenRsyncCrystalCore
     # `--compress-choice`, when the caller named a method instead of letting
     # the protocol-30 name lists pick one.
     compress_choice : Compression? = nil,
+
+    # `--compress-level`, or nil when no number was named. rsync's own value
+    # for that absence is `CLVL_NOT_SPECIFIED`, which it never forwards.
+    compress_level : Int32? = nil,
+
+    # `--skip-compress`, the suffix list rsync hands the sending side. Only a
+    # peer that sends can use it, so the builder emits it for a pull.
+    skip_compress : String? = nil,
     copy_dirlinks : Bool = false,
     copy_links : Bool = false,
     copy_unsafe_links : Bool = false,
@@ -190,7 +198,17 @@ module OpenRsyncCrystalCore
     sparse : Bool = false,
     specials : Bool = false,
     update : Bool = false,
-    whole_file : Bool = false
+    whole_file : Bool = false do
+    # Whether compression was asked for in any of the forms rsync accepts: the
+    # flag, a method by name, or only a level, which turns compression on by
+    # itself.
+    def compression? : Bool
+      return true if compress || !compress_level.nil?
+
+      choice = compress_choice
+      !choice.nil? && !choice.none?
+    end
+  end
 
   # The remote command line: the argv this port spawns on the far side of a
   # remote-shell connection, ported from openrsync `fargs_cmdline()`
@@ -264,7 +282,7 @@ module OpenRsyncCrystalCore
       # method only a protocol-30 rsync knows), so a run below 30 would tell the
       # peer to compress and then have no way to agree on a stream both ends
       # can write.
-      if (options.compress || options.compress_choice) && protocol < 30
+      if options.compression? && protocol < 30
         raise Error.new(
           "compression needs protocol 30 or higher, and this run announces #{protocol}")
       end
@@ -286,10 +304,10 @@ module OpenRsyncCrystalCore
       append_attribute_flags(args, options)
       append_verbosity(args, verbose)
       append_limits(args, options)
-      append_update_flags(args, options)
+      append_update_flags(args, options, receiver)
       append_size_flags(args, options)
       append_wire_flags(args, options, receiver, verbose)
-      append_capabilities(args, protocol, options.compress)
+      append_capabilities(args, protocol, options.compression?)
       append_direction_flags(args, options, receiver)
       append_list_flags(args, options, receiver)
 
@@ -538,7 +556,8 @@ module OpenRsyncCrystalCore
 
     # Skipping rules and mounts: ignore one or other side's existing files,
     # stay on one file system, and the `--specials`/`--devices` pairing.
-    private def append_update_flags(args : Array(String), options : Options) : Nil
+    private def append_update_flags(args : Array(String), options : Options,
+                                    receiver : Bool) : Nil
       args << "--ignore-existing" if options.ignore_existing
       args << "--ignore-non-existing" if options.ignore_non_existing
 
@@ -548,9 +567,9 @@ module OpenRsyncCrystalCore
 
       # `-z` alone asks the peer to compress and lets the name lists pick the
       # method, which is exactly what this side does with it. A named method
-      # travels instead, the way rsync spells it: `--new-compress` for zlibx
-      # and `--compress-choice=zstd` for zstd, so neither side has to negotiate.
-      append_compression(args, options)
+      # travels instead, the way rsync spells it: `--new-compress` for zlibx and
+      # `--compress-choice=` for the others, so neither side has to negotiate.
+      append_compression(args, options, receiver)
       args << "--specials" if options.specials && !options.devices
       # --devices is sent as -D --no-specials.
       args << "--no-specials" if !options.specials && options.devices
@@ -606,13 +625,35 @@ module OpenRsyncCrystalCore
 
     # The compression request, in the form that tells the peer which stream to
     # expect. A named method skips the name lists entirely, which is why it
-    # must be named here rather than negotiated.
-    private def append_compression(args : Array(String), options : Options) : Nil
+    # must be named here rather than negotiated. A level travels only once
+    # there is compression to level, which is also rsync's condition: a number
+    # alone turns compression on, and is then forwarded along with it.
+    private def append_compression(args : Array(String), options : Options, receiver : Bool) : Nil
       case options.compress_choice
       when Compression::Zlibx then args << "--new-compress"
-      when Compression::Zstd  then args << "--compress-choice=zstd"
+      when Compression::Zlib
+        # rsync spells the legacy method both ways: `z` in the option cluster,
+        # which is the flag that turns compression on, and the name itself.
+        args << "-z"
+        args << "--old-compress"
+      when Compression::Lz4  then args << "--compress-choice=lz4"
+      when Compression::Zstd then args << "--compress-choice=zstd"
       else
-        args << "-z" if options.compress
+        # `-z` asks for the name lists, and a level on its own asks for them
+        # too: rsync reads a level with no method as compression at the zlib
+        # method's default.
+        args << "-z" if options.compression?
+      end
+
+      if options.compression? && (level = options.compress_level)
+        args << "--compress-level=#{level}"
+      end
+
+      # The suffix list is the receiving client's to send, because the side it
+      # changes is the sender's, which is the peer of a pull.
+      if receiver && (skip = options.skip_compress)
+        reject_control!("--skip-compress list", skip)
+        args << "--skip-compress=#{skip}"
       end
     end
 

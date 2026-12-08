@@ -75,8 +75,8 @@ changes on the wire:
 Incremental recursion and iconv are not carried yet, so their capability
 letters are not advertised and a peer that announces them is refused. The
 negotiated strings are advertised only when `-z` asks for a compression method;
-the list carries `md5 md4` and `zstd zlibx`, and a peer that shares neither
-compression method is refused.
+the list carries `md5 md4` and `zstd lz4 zlibx zlib` (`lz4` left out when its
+library is missing), and a peer that shares none of them is refused.
 
 Phase 4 adds protocols 31 and 33, still opt-in. What changes on the wire:
 
@@ -99,8 +99,12 @@ Protocol 32 changes nothing on the wire, so a 33 client that meets a 32 peer
 speaks 32 and leaves the block statistics out. The daemon's timeout notice
 (`MSG_IO_TIMEOUT`) is not carried: there is no daemon here.
 
-Phase 5 adds compression: `zstd`, the method a modern rsync prefers, and
-`zlibx` for peers without zstd. What it changes on the wire:
+Phase 5 adds compression: `zstd`, the method a modern rsync prefers, `lz4`
+(where the shared library is installed), `zlibx` for peers without either, and
+the legacy `zlib` stream. `--compress-choice` names one of them explicitly,
+`--compress-level` sets the level (and, at zero for the zlib methods, turns
+compression off entirely, as rsync reads it), and `--skip-compress` is passed
+to a sending peer. What it changes on the wire:
 
 - a client that compresses adds `v` to its capability string, and the server
   answers by announcing the byte-reduced file-list flag word;
@@ -124,7 +128,7 @@ What is not ported yet, and what this port does instead:
 | `fts` | `Delete`, `LocalTree` and the sending walk walk their own trees |
 | `iobuf` | a blocking read on a fiber that yields; `Wire` hands back whole messages |
 | xattrs and ACLs | not carried at all |
-| `-z` compression | `zstd` and `zlibx`, negotiated over the protocol-30 strings or named with `--compress-choice`; the legacy `zlib` stream and `lz4` are refused, as are `--compress-level` and `--skip-compress` |
+| `-z` compression | `zstd`, `lz4` (when liblz4 is installed), `zlibx` and the legacy `zlib`, negotiated over the protocol-30 strings or named with `--compress-choice`; `--compress-level` and `--skip-compress` are carried as rsync carries them |
 | `--partial`, `--backup` with `--backup-dir` and `--suffix`, `--max-size`, `--min-size`, `--ignore-errors`, `--force`, `-J` | forwarded to the peer's command line and acted on there only, as `fargs.c` passes them through |
 | `--out-format` | forwarded the same way; the report a caller wants is `Itemized` through `Receiver#itemize_io` |
 | incremental recursion, iconv, protocol 34 and above | gated on the capability string or on negotiation |

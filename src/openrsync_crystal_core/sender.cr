@@ -417,6 +417,11 @@ module OpenRsyncCrystalCore
       # the same blocks.
       buffer = Bytes.new(MAX_LITERAL)
       writer = compressed_writer
+      # Only a codec that keeps matched data in its dictionary asks for the
+      # block bytes, so the read and its buffer exist only for those methods.
+      matched_buffer = if writer.try(&.wants_matched_bytes?)
+                         Bytes.new(Math.max(blocks.len, 1))
+                       end
 
       begin
         if blocks.blksz.zero?
@@ -435,8 +440,23 @@ module OpenRsyncCrystalCore
           break if step.terminator?
 
           # The step's token is `-(index + 1)`, and the terminator, whose token
-          # is zero, has already left the loop.
-          token(-(step.token + 1), writer)
+          # is zero, has already left the loop. A codec that wants the matched
+          # bytes reads them where the matcher found them, which is the end of
+          # the literal run rather than the block's own position in the source:
+          # a delta match is found wherever the data sits.
+          index = -(step.token + 1)
+          matched = if target = matched_buffer
+                      length = block_length(blocks, index)
+                      read = reader.read(step.literal_offset + step.literal_size,
+                        target[0, length])
+                      if read < length
+                        raise SourceShrank.new(
+                          "#{path}: matched block ended before its data was read")
+                      end
+
+                      target[0, length]
+                    end
+          token(index, matched, writer)
         end
 
         @stats.matched += matcher.matched
@@ -455,16 +475,27 @@ module OpenRsyncCrystalCore
     end
 
     # The encoder a compressed transfer writes through, or nil for a plain one.
-    # A compressing session has always settled on a method, so the zlibx branch
-    # is what remains.
+    # Every compressing session has settled on a method, so the zlibx branch is
+    # what remains after the ones with a codec of their own.
     private def compressed_writer : TokenSink?
-      return unless @session.compress?
-
-      if @session.compression.zstd?
+      case @session.compression
+      when .zstd?
         ZstdTokenWriter.new(@session.zstd_encoder)
-      else
-        TokenWriter.new(@session.wire)
+      when .lz4?
+        Lz4TokenWriter.new(@session.wire)
+      when .zlib?
+        TokenWriter.new(@session.wire, @session.compression_level,
+          protocol: @session.protocol, legacy: true)
+      when .zlibx?
+        TokenWriter.new(@session.wire, @session.compression_level,
+          protocol: @session.protocol)
       end
+    end
+
+    # The length of block `index`, which is the last block's remainder when it
+    # has one.
+    private def block_length(blocks : BlkSet, index : Int32) : Int32
+      index == blocks.blksz - 1 && blocks.rem > 0 ? blocks.rem : blocks.len
     end
 
     # Ends a file's token stream: a zero token on the plain wire, the end flag
@@ -478,10 +509,10 @@ module OpenRsyncCrystalCore
     end
 
     # Names one matched block, either as the plain token or through the
-    # encoder.
-    private def token(index : Int32, writer : TokenSink?) : Nil
+    # encoder, which also takes the block's bytes when its codec keeps them.
+    private def token(index : Int32, matched : Bytes?, writer : TokenSink?) : Nil
       if writer
-        writer.token(index)
+        writer.token(index, matched)
       else
         @session.wire.write_int(-(index + 1))
       end

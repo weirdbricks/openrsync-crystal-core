@@ -208,34 +208,45 @@ class SessionTest < Minitest::Test
     # has been written yet.
     bytes = output.to_slice
     assert_equal 31, IO::ByteFormat::LittleEndian.decode(Int32, bytes[0, 4])
+    menu = OpenRsyncCrystalCore::Lz4.available? ? "zstd lz4 zlibx zlib" : "zstd zlibx zlib"
     assert_equal 7, bytes[4]
     assert_equal "md5 md4", String.new(bytes[5, 7])
-    assert_equal 10, bytes[12]
-    assert_equal "zstd zlibx", String.new(bytes[13, 10])
-    assert_equal 23, bytes.size
+    assert_equal menu.bytesize, bytes[12]
+    assert_equal menu, String.new(bytes[13, menu.bytesize])
+    assert_equal 13 + menu.bytesize, bytes.size
     assert session.wire.peer_messages.empty?
     peer.close
   end
 
   # The pick is the first name in this port's list that the peer also offered,
-  # so a peer without zstd gets zlibx.
+  # so a peer without zstd or lz4 gets zlibx.
   def test_a_peer_without_zstd_negotiates_zlibx
-    peer, session, _output = compression_handshake("md5 md4", "lz4 zlibx zlib")
+    peer, session, _output = compression_handshake("md5 md4", "zlibx zlib")
     OpenRsyncCrystalCore::Handshake.client(session)
 
     assert_equal OpenRsyncCrystalCore::Compression::Zlibx, session.compression
     peer.close
   end
 
+  # The legacy deflate stream is one this port now writes, so a peer that only
+  # has it is served rather than refused.
+  def test_a_peer_with_only_the_legacy_zlib_negotiates_it
+    peer, session, _output = compression_handshake("md5 md4", "zlib")
+    OpenRsyncCrystalCore::Handshake.client(session)
+
+    assert_equal OpenRsyncCrystalCore::Compression::Zlib, session.compression
+    peer.close
+  end
+
   # A peer that shares none of the names this port writes is a transfer that
   # cannot be compressed, and the refusal has to name what it offered.
   def test_a_peer_without_a_method_this_port_writes_is_refused
-    _peer, session, _output = compression_handshake("md5 md4", "lz4 zlib")
+    _peer, session, _output = compression_handshake("md5 md4", "none")
     error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
       OpenRsyncCrystalCore::Handshake.client(session)
     end
 
-    assert_includes error.message.to_s, "lz4 zlib"
+    assert_includes error.message.to_s, "none"
   end
 
   # An explicit `--compress-choice` travels to the peer on its command line, so

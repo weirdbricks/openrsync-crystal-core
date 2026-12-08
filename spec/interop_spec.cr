@@ -1458,6 +1458,121 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # The legacy `zlib` stream: the peer is told to write it on its command line
+  # (`--old-compress`), because rsync's name lists only offer it to a peer that
+  # asks for it. Its matched data feeds the dictionary on both sides, which is
+  # the part no other method has.
+  def test_a_legacy_zlib_choice_push_reaches_stock_rsync
+    with_trees do |source, dest|
+      push_tree(options(compress: true, compress_choice: OpenRsyncCrystalCore::Compression::Zlib),
+        source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_a_legacy_zlib_choice_pull_reaches_stock_rsync
+    with_trees do |source, dest|
+      pull_tree(options(compress: true, compress_choice: OpenRsyncCrystalCore::Compression::Zlib),
+        source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  # A delta is where the legacy dictionary matters: the literal runs are
+  # compressed against blocks the peer already has, and only a matching
+  # history decodes them.
+  def test_a_legacy_zlib_delta_push_reuses_the_remote_copy
+    with_trees do |source, dest|
+      target = File.join(dest, "sub", "nested.txt")
+      Dir.mkdir_p(File.dirname(target))
+      File.write(target, NESTED_TEXT.sub("nested line", "changed line"))
+      old = Time.unix(1_600_000_000)
+      File.utime(old, old, target)
+
+      push_tree(options(compress: true, compress_choice: OpenRsyncCrystalCore::Compression::Zlib),
+        source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  # lz4 is only in this build when the shared library is, which is the same
+  # condition the negotiation uses to offer it.
+  def test_an_lz4_choice_push_reaches_stock_rsync
+    skip "liblz4 is not installed" unless OpenRsyncCrystalCore::Lz4.available?
+
+    with_trees do |source, dest|
+      push_tree(options(compress: true, compress_choice: OpenRsyncCrystalCore::Compression::Lz4),
+        source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_an_lz4_choice_pull_reaches_stock_rsync
+    skip "liblz4 is not installed" unless OpenRsyncCrystalCore::Lz4.available?
+
+    with_trees do |source, dest|
+      pull_tree(options(compress: true, compress_choice: OpenRsyncCrystalCore::Compression::Lz4),
+        source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  # `--compress-level` is forwarded to the peer, so both ends write and read
+  # the same stream at the level the caller named.
+  def test_a_zlibx_level_is_honoured_in_both_directions
+    [1, 9].each do |level|
+      with_trees do |source, dest|
+        push_tree(options(compress: true,
+          compress_choice: OpenRsyncCrystalCore::Compression::Zlibx,
+          compress_level: level), source, dest, protocol: 31)
+
+        assert_same_tree source, dest
+      end
+    end
+  end
+
+  def test_a_zstd_level_is_honoured_in_both_directions
+    [1, 12].each do |level|
+      with_trees do |source, dest|
+        pull_tree(options(compress: true,
+          compress_choice: OpenRsyncCrystalCore::Compression::Zstd,
+          compress_level: level), source, dest, protocol: 31)
+
+        assert_same_tree source, dest
+      end
+    end
+  end
+
+  # A zlib level of zero is rsync's way of asking for no compression at all:
+  # both sides settle on a plain token stream even though the flag was given.
+  def test_a_zero_zlib_level_leaves_a_plain_transfer
+    with_trees do |source, dest|
+      push_tree(options(compress: true,
+        compress_choice: OpenRsyncCrystalCore::Compression::Zlibx,
+        compress_level: 0), source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  # The suffix list travels on the receiving client's command line, where the
+  # sending peer reads it. This port's own senders see it the way rsync's do,
+  # which is where it would matter, so the transfer is the proof that the
+  # argument is accepted by both ends.
+  def test_a_skip_compress_list_travels_to_the_sending_peer
+    with_trees do |source, dest|
+      pull_tree(options(compress: true, skip_compress: "gz/jpg"), source, dest,
+        protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
   def test_a_compressed_delta_push_reuses_the_remote_copy
     with_trees do |source, dest|
       target = File.join(dest, "sub", "nested.txt")
@@ -1628,7 +1743,9 @@ class InteropTest < Minitest::Test
                       max_delete : Int64 = 0_i64,
                       dry_run : OpenRsyncCrystalCore::DryRun = OpenRsyncCrystalCore::DryRun::Disabled,
                       compress : Bool = false,
-                      compress_choice : OpenRsyncCrystalCore::Compression? = nil)
+                      compress_choice : OpenRsyncCrystalCore::Compression? = nil,
+                      compress_level : Int32? = nil,
+                      skip_compress : String? = nil)
     OpenRsyncCrystalCore::Options.new(
       recursive: true,
       preserve_times: true,
@@ -1659,6 +1776,8 @@ class InteropTest < Minitest::Test
       dry_run: dry_run,
       compress: compress,
       compress_choice: compress_choice,
+      compress_level: compress_level,
+      skip_compress: skip_compress,
     )
   end
 
@@ -1672,7 +1791,8 @@ class InteropTest < Minitest::Test
     argv = OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: dest,
       protocol: protocol)
     run_client(argv, protocol, compress: options.compress,
-      compress_choice: options.compress_choice) do |session|
+      compress_choice: options.compress_choice,
+      compress_level: options.compress_level) do |session|
       OpenRsyncCrystalCore::Sender.new(session, options, ["#{source}/"]).run
     end
   end
@@ -1683,7 +1803,8 @@ class InteropTest < Minitest::Test
     argv = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
       sources: ["#{source}/"], protocol: protocol)
     run_client(argv, protocol, compress: options.compress,
-      compress_choice: options.compress_choice) do |session|
+      compress_choice: options.compress_choice,
+      compress_level: options.compress_level) do |session|
       OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
     end
   end
@@ -1692,11 +1813,13 @@ class InteropTest < Minitest::Test
                          protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL,
                          compress : Bool = false,
                          compress_choice : OpenRsyncCrystalCore::Compression? = nil,
+                         compress_level : Int32? = nil,
                          &) : Nil
     child = OpenRsyncCrystalCore::Transport::Child.new(argv)
     session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
       local_version: protocol, wants_compression: compress,
-      compression_choice: compress_choice)
+      compression_choice: compress_choice,
+      compression_level_request: compress_level)
     OpenRsyncCrystalCore::Handshake.client(session)
     yield session
     child.close_write

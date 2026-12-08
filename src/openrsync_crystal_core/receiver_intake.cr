@@ -133,6 +133,11 @@ module OpenRsyncCrystalCore
               end
 
               block = basis.block(blocks, index, name)
+              # The legacy `zlib` stream compressed this block into its own
+              # dictionary without sending it, so the history this side
+              # inflates against has to be rebuilt from the copy it is about to
+              # write from. Every other method does nothing here.
+              tokens.see_token(block)
               @stats.matched += block.size
               block
             end
