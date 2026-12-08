@@ -363,6 +363,70 @@ class FileListTest < Minitest::Test
     assert error.message.to_s.includes?("empty name"), error.message.to_s
   end
 
+  # From protocol 28 a device number travels in halves: the major once for the
+  # list, then a one-byte minor when it fits. The expected bytes are spelled
+  # out here so the layout, not just the round trip, is pinned.
+  def test_a_device_sends_its_major_once_per_list
+    options = options_numeric(protocol: 28)
+    list = OpenRsyncCrystalCore::FileList.new([
+      char_device("c0", 0x103),
+      char_device("c1", 0x104),
+      char_device("c2", 0x205),
+    ])
+
+    io = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    # The major 1 travels with the first entry and is shared by the second; the
+    # third has a new one. Every minor fits a byte.
+    {0x103, 0x104, 0x205}.each_with_index do |rdev, index|
+      shared = index > 0 && (rdev >> 8) == 1
+      high = OpenRsyncCrystalCore::FileList::RDEV_MINOR_8
+      high |= OpenRsyncCrystalCore::FileList::RDEV_MAJOR_SAME if shared
+      flag = OpenRsyncCrystalCore::FileList::NAME_LONG |
+             OpenRsyncCrystalCore::FileList::EXTENDED_FLAGS | high
+      wire.write_short(flag.to_u16!)
+      wire.write_int(2)
+      wire.write_bytes("c#{index}".to_slice)
+      wire.write_long(0_i64)
+      wire.write_uint(0_u32)
+      wire.write_uint(0o020644_u32)
+      wire.write_uint(0_u32)
+      wire.write_uint(0_u32)
+      wire.write_int(rdev >> 8) unless shared
+      wire.write_byte((rdev & 0xFF).to_u8)
+    end
+    wire.write_byte(0_u8)
+
+    assert_equal io.to_slice, encode(options, list)
+    assert_equal [0x103, 0x104, 0x205], decode(io.to_slice.dup, options).entries.map(&.rdev)
+  end
+
+  # A special file has no device number the peer can use, so the one its entry
+  # carries never travels: the peer keeps the last major it saw and the minor
+  # it is told is zero. Capture B is stock rsync's own fifo entry.
+  def test_a_special_file_shares_the_last_major_and_a_zero_minor
+    assert_equal [0], decode(capture_b, options_numeric(protocol: 29)).entries.map(&.rdev)
+
+    list = OpenRsyncCrystalCore::FileList.new([
+      char_device("dev", 0x103),
+      OpenRsyncCrystalCore::FileEntry.new("pipe", mode: 0o010644_u32),
+    ])
+    options = options_numeric(protocol: 29)
+    decoded = decode(encode(options, list), options)
+    assert decoded.entries[1].fifo?
+    assert_equal 0x100, decoded.entries[1].rdev
+  end
+
+  def test_capture_b_is_rsyncs_own_fifo_entry
+    list = decode(capture_b, options_numeric(protocol: 29))
+    assert_equal %w[pipe], list.entries.map(&.name)
+    pipe = list.entries[0]
+    assert pipe.fifo?
+    assert_equal 0o010664_u32, pipe.mode
+    assert_equal 0_i64, pipe.size
+    assert_equal 0, pipe.rdev
+  end
+
   # Writes one complete, boring entry: a long name, no link, no device.
   private def write_plain(wire : OpenRsyncCrystalCore::Wire, name : String,
                           mode : UInt32 = 0o100644_u32) : Nil
@@ -459,6 +523,17 @@ class FileListTest < Minitest::Test
 
   private def golden(name : String) : Bytes
     File.read("#{FIXTURES}/#{name}.hex").strip.hexbytes
+  end
+
+  # Stock rsync 3.5's own fifo entry, captured with the multiplex header
+  # stripped: flags 0x099c (the shared major and a one-byte minor), the name,
+  # a zero size, the mode, and the single zero minor byte.
+  private def capture_b : Bytes
+    "9c 09 04 70 69 70 65 00 00 00 00 b4 11 00 00 00 00".delete(' ').hexbytes
+  end
+
+  private def char_device(name : String, rdev : Int32) : OpenRsyncCrystalCore::FileEntry
+    OpenRsyncCrystalCore::FileEntry.new(name, mode: 0o020644_u32, rdev: rdev)
   end
 
   private def entry_stream(name : String, mode : UInt32 = 0o100644_u32) : Bytes
