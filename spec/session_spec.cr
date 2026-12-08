@@ -87,4 +87,35 @@ class SessionTest < Minitest::Test
       OpenRsyncCrystalCore::Handshake.server(session, 1)
     end
   end
+
+  def test_client_rejects_a_version_below_the_rsync_floor
+    peer = IO::Memory.new
+    peer.write_bytes(19_i32, IO::ByteFormat::LittleEndian)
+    peer.write_bytes(0_i32, IO::ByteFormat::LittleEndian)
+    peer.rewind
+
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, IO::Memory.new)))
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::Handshake.client(session)
+    end
+    refute session.wire.multiplex_reads?
+    assert_includes error.message.to_s, "not an rsync protocol"
+  end
+
+  def test_a_non_rsync_banner_is_refused_at_negotiation
+    # An ASCII banner decodes as a huge little-endian int; a negotiation that
+    # only checked the floor would let it through and fail later in framing.
+    peer = IO::Memory.new
+    peer.write("HTTP/1.1 500".to_slice)
+    peer.rewind
+
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, IO::Memory.new)))
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::Handshake.client(session)
+    end
+    refute session.wire.multiplex_reads?
+    assert_includes error.message.to_s, "not an rsync protocol"
+  end
 end

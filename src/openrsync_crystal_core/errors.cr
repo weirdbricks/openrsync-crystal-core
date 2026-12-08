@@ -8,6 +8,12 @@ module OpenRsyncCrystalCore
   class ProtocolError < Error
   end
 
+  # Raised when the read side of the wire fails: a stream deadline fired or
+  # the stream itself broke. The `cause` is the underlying IO failure, so a
+  # caller can tell a deadline it set from a peer that went away.
+  class StreamError < Error
+  end
+
   # Raised when a filter rule cannot be understood.
   class FilterError < Error
   end

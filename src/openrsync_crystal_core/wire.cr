@@ -184,15 +184,16 @@ module OpenRsyncCrystalCore
       # A break in the stream is a sentinel, not a lost frame: a waiting
       # reader fails the way a raw read would instead of hanging.
       send_sentinel(channel)
-    rescue IO::TimeoutError
+    rescue ex : IO::TimeoutError
       # A timeout is the caller's deadline, not the peer's goodbye, so make
-      # it a clear failure rather than a silent end of stream.
-      @reader_error = Error.new("timed out reading from the peer")
+      # it a clear failure rather than a silent end of stream. The cause is
+      # kept so the deadline stays recognizable as the caller's own policy.
+      @reader_error = StreamError.new("timed out reading from the peer", cause: ex)
       send_sentinel(channel)
     rescue ex : IO::Error
       # Any other stream failure is not a goodbye either: name it, or the
       # caller would read a broken descriptor as a clean end of stream.
-      @reader_error = Error.new("failed reading from the peer: #{ex.message}")
+      @reader_error = StreamError.new("failed reading from the peer: #{ex.message}", cause: ex)
       send_sentinel(channel)
     rescue ex
       @reader_error = ex
@@ -331,8 +332,8 @@ module OpenRsyncCrystalCore
     # of the transfer.
     private def read_fully(slice : Bytes) : Nil
       @io.read_fully(slice)
-    rescue IO::TimeoutError
-      raise Error.new("timed out reading #{slice.size} bytes from the peer")
+    rescue ex : IO::TimeoutError
+      raise StreamError.new("timed out reading #{slice.size} bytes from the peer", cause: ex)
     end
 
     # Keeps the most recent non-data frames, each truncated to

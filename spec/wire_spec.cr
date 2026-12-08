@@ -251,8 +251,9 @@ class WireTest < Minitest::Test
     writer.flush
 
     started = Time.instant
-    error = assert_raises(OpenRsyncCrystalCore::Error) { wire.read_bytes(1) }
+    error = assert_raises(OpenRsyncCrystalCore::StreamError) { wire.read_bytes(1) }
     assert error.message.to_s.includes?("timed out"), error.message.to_s
+    assert error.cause.is_a?(IO::TimeoutError), "the stream deadline must stay the cause"
     assert (Time.instant - started) < 5.seconds
   ensure
     writer.try(&.close)
@@ -268,8 +269,9 @@ class WireTest < Minitest::Test
     writer.write(Bytes[0x01_u8])
     writer.flush
 
-    error = assert_raises(OpenRsyncCrystalCore::Error) { wire.read_bytes(4) }
+    error = assert_raises(OpenRsyncCrystalCore::StreamError) { wire.read_bytes(4) }
     assert error.message.to_s.includes?("timed out"), error.message.to_s
+    assert error.cause.is_a?(IO::TimeoutError), "the stream deadline must stay the cause"
   ensure
     writer.try(&.close)
     reader.try(&.close)

@@ -18,9 +18,18 @@ module OpenRsyncCrystalCore
   # what the handshake settled on, ported from the preamble of openrsync
   # `client.c` and `server.c`.
   class Session
-    # Protocol version this port speaks. rsync negotiates down to the older
-    # side, and modern rsync accepts anything from 20 up.
+    # Protocol version this port speaks. The reference rsync negotiates down
+    # to the older side; this port does not: #negotiate refuses a peer older
+    # than itself, so every transfer speaks this version.
     PROTOCOL = 27
+
+    # Bounds a peer's announced version must land in. The floor is the oldest
+    # protocol rsync itself accepts. The ceiling exists because the handshake
+    # reads the peer's version as a raw little-endian int, so a non-rsync
+    # banner, such as an HTTP error page, decodes as a huge number that would
+    # otherwise pass negotiation and only fail much later in framing.
+    MIN_PROTOCOL = 20
+    MAX_PROTOCOL = 64
 
     # The typed stream to the peer.
     getter wire : Wire
@@ -49,6 +58,11 @@ module OpenRsyncCrystalCore
     # Records what the peer announced. A peer older than us cannot be talked
     # to: every frame we send assumes our own version's layout.
     def negotiate(remote_version : Int32, seed : Int32) : Nil
+      if remote_version < MIN_PROTOCOL || remote_version > MAX_PROTOCOL
+        raise ProtocolError.new(
+          "remote protocol #{remote_version} is not an rsync protocol " \
+          "(expected #{MIN_PROTOCOL}..#{MAX_PROTOCOL})")
+      end
       if remote_version < @local_version
         raise ProtocolError.new(
           "remote protocol #{remote_version} is older than our own #{@local_version}")
