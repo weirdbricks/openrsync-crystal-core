@@ -504,7 +504,7 @@ class FileListTest < Minitest::Test
   # A directory, a hard-linked file, a plain file, a symlink and a fifo, each
   # through our own writer and reader at every version this port speaks.
   def test_a_mixed_list_survives_a_round_trip_at_every_protocol
-    [27, 28, 29].each do |protocol|
+    [27, 28, 29, 30].each do |protocol|
       options = options_mixed(protocol)
       decoded = decode(encode(options, mixed_entries), options)
 
@@ -534,6 +534,14 @@ class FileListTest < Minitest::Test
         assert_equal [0_i64, 7_i64, 8_i64, 0_i64, 0_i64], decoded.entries.map(&.inode), "protocol #{protocol}"
         assert_equal [false, false, false, false, false],
           decoded.entries.map(&.hard_linked?), "protocol #{protocol}"
+      elsif protocol >= 30
+        # From 30 a hard-link group is named by index, so no identity travels
+        # at all: the flagged entry is the first of its group.
+        assert_equal [0_i64, 0_i64, 0_i64, 0_i64, 0_i64], decoded.entries.map(&.device), "protocol #{protocol}"
+        assert_equal [0_i64, 0_i64, 0_i64, 0_i64, 0_i64], decoded.entries.map(&.inode), "protocol #{protocol}"
+        assert_equal [false, true, false, false, false],
+          decoded.entries.map(&.hard_linked?), "protocol #{protocol}"
+        assert_nil decoded.entries[1].hard_link_leader, "protocol #{protocol}"
       else
         # Only the flagged entry carries one, the device arrives
         # 1-incremented and is then shared, and nothing else has an identity.

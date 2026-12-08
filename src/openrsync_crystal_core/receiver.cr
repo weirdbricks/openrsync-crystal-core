@@ -100,11 +100,14 @@ module OpenRsyncCrystalCore
       forwarding = forward_names
 
       before = @session.wire.total_read
-      list = FileList.read(@session.wire, @options.flist_options(@session.protocol))
+      list = FileList.read(@session.wire, flist_options)
       @stats.file_list_size = @session.wire.total_read - before
       @stats.count_list(list.entries)
       wait_for(forwarding)
-      errors = @session.wire.read_int
+      # The count arrives in the word that closed the list from protocol 30
+      # (when the safe marker was negotiated) and as a separate word after the
+      # id lists below it.
+      errors = @session.protocol >= 30 ? list.io_error : @session.wire.read_int
       raise ProtocolError.new("peer reported #{errors} I/O errors") unless errors.zero?
 
       # The peer indexes files by their sorted position, so the order has to
@@ -134,14 +137,18 @@ module OpenRsyncCrystalCore
       # to reach the same names or the two ends disagree about what the sink
       # holds, one deleting and the other keeping.
       deletions = deleting? ? Delete.scan(@sink, list, @rules, @options) : nil
-      Delete.apply(deletions, @options, @itemize_io) if deletions && @options.del.deletes_first?
+      if deletions && @options.del.deletes_first?
+        @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io))
+      end
 
       requested = request_files(list, links)
-      @session.wire.write_int(-1)
+      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
 
       failed = collect_files(list, requested)
 
-      Delete.apply(deletions, @options, @itemize_io) if deletions && !@options.del.deletes_first?
+      if deletions && !@options.del.deletes_first?
+        @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io))
+      end
 
       # The sender closes the first phase with its own marker. A file whose
       # bytes did not match its digest is asked for again in the second phase,
@@ -151,19 +158,56 @@ module OpenRsyncCrystalCore
       redo_files(list, failed)
       link_followers(links) if links
       apply_directory_metadata(list)
-      @session.wire.write_int(-1)
+      apply_symlink_times(list)
+      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
       expect_marker("the second phase")
-      if @session.protocol >= 29
-        # rsync's generator runs one more round at 29 for its delay-updates
-        # phase. Nothing is left to do here, but the peer closes that round
-        # with a marker of its own, and a side that stopped talking would
-        # leave it waiting.
-        @session.wire.write_int(-1)
-        expect_marker("the third phase")
-      end
-      read_peer_stats
-      @session.wire.write_int(-1)
+      close_transfer
       @stats.count_wire(@session.wire)
+    end
+
+    # The rounds that follow the redo, each one closed by a marker the sender
+    # answers, and then the goodbye. Protocol 29 adds the delay-updates round
+    # and 31 the deletion round; the marker after the last of them is the
+    # goodbye, which the sender reads and leaves unanswered.
+    private def close_transfer : Nil
+      delay_phase if @session.protocol >= 29
+      read_peer_stats
+      deletion_phase if @session.delete_phase?
+      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
+      report_stats_messages
+    end
+
+    # rsync's generator runs one more round at 29 for its delay-updates phase.
+    # Nothing is left to do here, but the peer closes that round with a marker
+    # of its own, and a side that stopped talking would leave it waiting.
+    private def delay_phase : Nil
+      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
+      expect_marker("the third phase")
+    end
+
+    # The round protocol 31 gives the generator's deletions. The report of what
+    # was removed travels in front of the marker that ends it.
+    private def deletion_phase : Nil
+      @stats.write_delete_stats(@session.wire, @session.protocol) if deleting?
+      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
+      expect_marker("the deletion phase")
+    end
+
+    # Reports what this side read and, from protocol 33, how many 4 KiB blocks
+    # it touched: the two messages stock rsync's receiver child sends its
+    # sender once the bytes are in place (`main.c`). Nothing on the sending
+    # side acts on either, but the peer's own bookkeeping reads them, and a
+    # protocol-33 sender knows to expect the pair.
+    private def report_stats_messages : Nil
+      return unless @session.block_stats?
+
+      read = Bytes.new(4)
+      IO::ByteFormat::LittleEndian.encode(@session.wire.total_read.to_i32, read)
+      @session.wire.write_bytes(read, IOTag::Stats)
+
+      blocks = Bytes.new(8)
+      IO::ByteFormat::LittleEndian.encode(@stats.touched_blocks_4k, blocks)
+      @session.wire.write_bytes(blocks, IOTag::BlockStats)
     end
 
     # Whether this transfer removes anything at all: a delete timing named on
@@ -178,13 +222,13 @@ module OpenRsyncCrystalCore
     # server sends them, which at this protocol means the sender of a pull.
     # Protocol 29 adds the two file-list times to the same message.
     private def read_peer_stats : Nil
-      @stats.peer_sent = @session.wire.read_long
-      @stats.peer_received = @session.wire.read_long
-      @session.wire.read_long # the sender's own total size
+      @stats.peer_sent = @session.wire.read_varlong30(3, @session.protocol)
+      @stats.peer_received = @session.wire.read_varlong30(3, @session.protocol)
+      @session.wire.read_varlong30(3, @session.protocol) # the sender's own total size
       return if @session.protocol < 29
 
-      @session.wire.read_long # how long the peer spent building its list
-      @session.wire.read_long # and how long that list took to cross
+      @session.wire.read_varlong30(3, @session.protocol) # how long the peer spent building its list
+      @session.wire.read_varlong30(3, @session.protocol) # and how long that list took to cross
     end
 
     # Reads the answers to the requests that were sent, and reports the indexes
@@ -204,7 +248,7 @@ module OpenRsyncCrystalCore
 
       until pending.empty?
         index = read_answer_index
-        if index == -1
+        if index == Wire::NDX_DONE
           # A sender that cannot read a file leaves it unanswered and counts
           # an error instead of ending the transfer, so the end of the phase
           # turns up where an answer would have been. Whatever is still
@@ -263,8 +307,18 @@ module OpenRsyncCrystalCore
     # protocol error it is: the transfer cannot finish without the file it
     # asked for, and a bare end of stream would report that as a transport
     # fault rather than a peer that never answered.
+    #
+    # A deletion report is not an index at all: a server sender echoes the
+    # counts this side sent it (`read_ndx_and_attrs()`), so the report has to
+    # be consumed wherever an index is expected or the next one is read out of
+    # its middle.
     private def read_answer_index : Int32
-      @session.wire.read_int
+      loop do
+        index = @session.wire.read_ndx(@session.protocol)
+        return index unless index == Wire::NDX_DEL_STATS
+
+        @stats.read_delete_stats(@session.wire)
+      end
     rescue IO::EOFError
       raise ProtocolError.new("peer stopped answering before every requested file was sent")
     end
@@ -284,13 +338,13 @@ module OpenRsyncCrystalCore
       return if failed.empty?
 
       failed.each { |index| request(index, list.entries[index], FULL_CSUM_SIZE) }
-      @session.wire.write_int(-1)
+      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
 
       remaining = failed.dup
       reports = 0
       until remaining.empty?
         answer = read_answer_index
-        if answer == -1
+        if answer == Wire::NDX_DONE
           @errors += remaining.size
           @marker_seen = true
           break
@@ -322,12 +376,18 @@ module OpenRsyncCrystalCore
 
     # Starts writing the name list to the peer and returns the channel that
     # reports how it went, or nil when there is no list to forward.
+    #
+    # Below protocol 31 the peer turns multiplexing off to read the names as
+    # bare text, so this side turns it off too for the length of the forward
+    # (`start_filesfrom_forwarding()` in rsync's `io.c`). From 31 the list
+    # travels inside a data frame like everything else.
     private def forward_names : Channel(Exception?)?
       names = @names
       return unless names
 
       data = names_bytes(names)
       written = Channel(Exception?).new(1)
+      @session.wire.multiplex_writes = false if forwarded_raw?
       spawn do
         exception = nil
         begin
@@ -340,12 +400,20 @@ module OpenRsyncCrystalCore
       written
     end
 
+    # Whether the forwarded names travel unframed.
+    private def forwarded_raw? : Bool
+      @session.protocol < 31
+    end
+
     private def wait_for(written : Channel(Exception?)?) : Nil
       return unless written
 
       if exception = written.receive
         raise exception
       end
+      # Every name is on the wire, which is what the peer waits for before it
+      # takes frames again.
+      @session.wire.multiplex_writes = true if forwarded_raw? && @session.protocol >= 30
     end
 
     # The list as the remote sender reads it: one name per NUL, a directory's
@@ -372,8 +440,8 @@ module OpenRsyncCrystalCore
         return
       end
 
-      marker = @session.wire.read_int
-      return if marker == -1
+      marker = read_answer_index
+      return if marker == Wire::NDX_DONE
 
       raise ProtocolError.new("expected #{what} to end, got #{marker}")
     end
@@ -675,7 +743,7 @@ module OpenRsyncCrystalCore
     end
 
     private def request(index : Int32, entry : FileEntry, csum : Int32 = PHASE_CSUM_SIZE) : Nil
-      @session.wire.write_int(index)
+      @session.wire.write_ndx(index, @session.protocol)
       # A protocol-29 generator says what it wants in a change-flag word after
       # every index; without it the peer reads the flags as part of the block
       # prologue below and neither side can make sense of the other.
@@ -713,8 +781,10 @@ module OpenRsyncCrystalCore
       # a file outside the transfer, and carry its contents out as checksums.
       return empty_blocks if File.symlink?(path)
 
-      blocks = BlkSet.build_file(path, @session.seed,
-        block_size: @options.block_size.to_i32, csum: csum)
+      blocks = BlkSet.build_file(path, @session.block_seed,
+        block_size: @options.block_size.to_i32, csum: csum,
+        algorithm: checksum_algorithm, protocol: @session.protocol,
+        seed_first: @session.block_seed_first?)
       blocks.blksz.zero? ? empty_blocks : blocks
     end
 
@@ -794,12 +864,24 @@ module OpenRsyncCrystalCore
     end
 
     # Whether the copy at the destination holds the digest the sender listed.
-    # That digest is the seedless whole-file MD4, unlike the seeded digest
-    # that follows every received file.
+    # That digest is seedless, unlike the digest that follows every received
+    # file, and its algorithm follows the session: MD4 below protocol 30, MD5
+    # from it.
     private def digest_matches?(entry : FileEntry) : Bool
-      digest = Checksum.file_stream(nil)
+      digest = Checksum.file_stream(nil, checksum_algorithm)
       Chunks.each(path_for(entry)) { |piece| digest.update(piece) }
       digest.final == entry.digest
+    end
+
+    # The strong checksum this session speaks.
+    private def checksum_algorithm : Checksum::Algorithm
+      @session.checksum_algorithm
+    end
+
+    # What shapes the list this side reads: the negotiated protocol plus the
+    # `f` capability for the closing marker.
+    private def flist_options : FileList::Options
+      @options.flist_options(@session.protocol, @session.safe_flist?)
     end
 
     # Rebuilds one file from the sender's token stream and reports whether it
@@ -815,7 +897,7 @@ module OpenRsyncCrystalCore
       # not repeated, only the geometry the tokens refer to.
       blocks = BlkSet.from_ack(@session.wire.read_bytes(BlkSet::ACK_SIZE))
       path = path_for(entry)
-      digest = Checksum.file_stream(@session.seed)
+      digest = Checksum.file_stream(@session.checksum_seed, checksum_algorithm)
 
       # The copy the tokens copy from is read a block at a time and closed with
       # the answer, however the answer ends.
@@ -825,7 +907,7 @@ module OpenRsyncCrystalCore
         # it: nothing on disk changes.
         unless @options.dry_run.disabled?
           write_tokens(Discard.new, blocks, basis, digest, entry.name)
-          return matches_digest?(digest.final)
+          return matches_digest?(finished_digest(digest))
         end
 
         temp, file = open_temp(path)
@@ -835,7 +917,7 @@ module OpenRsyncCrystalCore
           write_tokens(writer, blocks, basis, digest, entry.name)
           writer.finish(entry.size)
           file.close
-          intact = matches_digest?(digest.final)
+          intact = matches_digest?(finished_digest(digest))
 
           if intact
             File.delete(path) if File.symlink?(path)
@@ -900,6 +982,12 @@ module OpenRsyncCrystalCore
       actual == @session.wire.read_bytes(DIGEST_SIZE)
     end
 
+    # The digest of the bytes that just arrived. The seed context was chosen
+    # when the digest was created (`Session#file_digest_seed`).
+    private def finished_digest(digest : Checksum::Stream) : Bytes
+      digest.final
+    end
+
     private def apply_metadata(entry : FileEntry, path : String) : Nil
       return unless @options.dry_run.disabled?
 
@@ -907,8 +995,15 @@ module OpenRsyncCrystalCore
       File.chmod(path, (entry.mode & 0o7777).to_i) if @options.preserve_perms
       return unless @options.preserve_times
 
-      stamp = Time.unix(entry.mtime.to_i64)
+      stamp = stamp_of(entry)
       File.utime(stamp, stamp, path)
+    end
+
+    # The modification time an entry describes. From protocol 31 the field
+    # carries nanoseconds as well, which `Time.unix` takes directly; below it
+    # the count is zero and the stamp is the whole second the wire had.
+    private def stamp_of(entry : FileEntry) : Time
+      Time.unix_ns(entry.mtime.to_i64 * 1_000_000_000 + entry.mtime_nsec)
     end
 
     # Hands the file to the owner the sender named, ported from the
@@ -945,6 +1040,10 @@ module OpenRsyncCrystalCore
       list.entries.each do |entry|
         next unless entry.directory?
         next if entry.name == "."
+        # From protocol 30 a sender marks the directories it carries no content
+        # for (`--no-implied-dirs`). They exist only so a name can reach
+        # through them, so they keep the sink's own attributes.
+        next if entry.implied_dir?
 
         path = path_for(entry)
         guard_parents!(entry.name)
@@ -955,9 +1054,49 @@ module OpenRsyncCrystalCore
         next unless @options.preserve_times
         next if @options.omit_dir_times
 
-        stamp = Time.unix(entry.mtime.to_i64)
+        stamp = stamp_of(entry)
         File.utime(stamp, stamp, path)
       end
+    end
+
+    # Stamps the symlinks the sender described, which `File.utime` cannot do:
+    # it follows the link and would set the target's time instead. rsync does
+    # this whenever the receiving side can (`receiver_symlink_times`, which a
+    # client receiver always is), and from protocol 31 the stamp carries the
+    # sender's nanoseconds too.
+    #
+    # Only a name whose parents are all real directories below the sink is
+    # stamped: the same walk `guard_parents!` does before a link is created. A
+    # path reached through a link the sender planted could otherwise put a
+    # timestamp outside the sink, which is the write this port refuses
+    # everywhere else.
+    private def apply_symlink_times(list : FileList) : Nil
+      return unless @options.preserve_times
+      return unless @options.dry_run.disabled?
+
+      list.entries.each do |entry|
+        next unless entry.symlink?
+
+        path = path_for(entry)
+        next unless File.symlink?(path)
+        next unless parents_are_real?(entry.name)
+
+        stamp = stamp_of(entry)
+        times = uninitialized LibC::Timespec[2]
+        times[0] = LibC::Timespec.new(tv_sec: stamp.to_unix, tv_nsec: stamp.nanosecond)
+        times[1] = times[0]
+        LibC.utimensat(LibC::AT_FDCWD, path, times, LibC::AT_SYMLINK_NOFOLLOW)
+      end
+    end
+
+    # Whether every parent of a received name is a real directory below the
+    # sink, which `guard_parents!` enforces by raising; here a refusal only
+    # means there is nothing to stamp.
+    private def parents_are_real?(name : String) : Bool
+      guard_parents!(name)
+      true
+    rescue ProtocolError
+      false
     end
 
     # Turns every follower of a hard-link group into a link to its leader.

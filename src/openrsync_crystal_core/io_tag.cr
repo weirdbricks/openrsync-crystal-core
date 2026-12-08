@@ -27,6 +27,24 @@ module OpenRsyncCrystalCore
     # sent in normal operation rather than only on a protocol violation.
     IOError = 22
 
+    # Statistics the receiving side sends its generator, which stock rsync
+    # emits at the end of every transfer. Nothing here acts on the numbers, but
+    # the tag has to be known or a healthy peer's message reads as a protocol
+    # failure.
+    Stats = 10
+
+    # The block-level statistics a protocol-33 receiver sends its sender
+    # (`MSG_BLOCK_STATS`), one 64-bit count of 4 KiB blocks touched.
+    BlockStats = 11
+
+    # A do-nothing message, rsync's `MSG_NOOP`: the keep-alive a protocol-30
+    # peer sends while it has nothing else to say.
+    Noop = 42
+
+    # The error exit a peer announces from protocol 31 on, so both sides agree
+    # on the code (`MSG_ERROR_EXIT`).
+    ErrorExit = 86
+
     # Success message.
     Success = 100
 

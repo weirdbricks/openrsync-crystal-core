@@ -16,17 +16,24 @@ module OpenRsyncCrystalCore
     # leader is the first name of its group.
     def self.build(list : FileList) : HardLinks
       groups = {} of {Int64, Int64} => Array(String)
+      followers = {} of String => String
 
       list.entries.each do |entry|
+        # From protocol 30 the group is not derived: the list names each
+        # follower's first entry, and the reader resolved it to a name.
+        if leader = entry.hard_link_leader
+          followers[entry.name] = leader unless entry.name == leader
+          next
+        end
+
         next unless entry.regular?
-        # At this protocol the identity travels for every regular file, so a
-        # pair of zeros means the peer said nothing about grouping.
+        # Below 30 the identity travels for every regular file, so a pair of
+        # zeros means the peer said nothing about grouping.
         next if entry.device.zero? && entry.inode.zero?
 
         (groups[{entry.device, entry.inode}] ||= [] of String) << entry.name
       end
 
-      followers = {} of String => String
       groups.each_value do |names|
         leader = names.first
         # A name is never its own follower. The list a conforming sender

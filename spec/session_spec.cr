@@ -156,7 +156,7 @@ class SessionTest < Minitest::Test
     assert_raises(ArgumentError) do
       OpenRsyncCrystalCore::Session.new(
         OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(IO::Memory.new, IO::Memory.new)),
-        local_version: 30)
+        local_version: 34)
     end
     assert_raises(ArgumentError) do
       OpenRsyncCrystalCore::Session.new(

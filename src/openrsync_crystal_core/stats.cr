@@ -54,6 +54,19 @@ module OpenRsyncCrystalCore
     property peer_sent : Int64
     property peer_received : Int64
 
+    # How many names the receiving side removed, broken down the way the
+    # deletion report of a protocol-31 peer is (`write_del_stats()`): a total
+    # and then one count per kind, the kinds adding up to it.
+    property deleted_files : Int64
+    property deleted_dirs : Int64
+    property deleted_symlinks : Int64
+    property deleted_devices : Int64
+    property deleted_specials : Int64
+
+    # 4 KiB logical blocks the receiver touched, which protocol 33 reports to
+    # the sender (`MSG_BLOCK_STATS`). Zero until one says so.
+    property touched_blocks_4k : Int64
+
     def initialize
       @total_files = 0_i64
       @files_transferred = 0_i64
@@ -66,6 +79,60 @@ module OpenRsyncCrystalCore
       @received = 0_i64
       @peer_sent = 0_i64
       @peer_received = 0_i64
+      @deleted_files = 0_i64
+      @deleted_dirs = 0_i64
+      @deleted_symlinks = 0_i64
+      @deleted_devices = 0_i64
+      @deleted_specials = 0_i64
+      @touched_blocks_4k = 0_i64
+    end
+
+    # Per-category ceiling for a deletion count a peer reports, rsync's
+    # `MAX_WIRE_DEL_STAT`. The five counts are summed into `deleted_files`, so
+    # an unbounded one could wrap that accumulator instead of failing.
+    MAX_WIRE_DEL_STAT = 1_i64 << 28
+
+    # Records what a deletion round removed.
+    def count_deletions(counts : Delete::Counts) : Nil
+      @deleted_files += counts.total
+      @deleted_dirs += counts.dirs
+      @deleted_symlinks += counts.symlinks
+      @deleted_devices += counts.devices
+      @deleted_specials += counts.specials
+    end
+
+    # Reports the deletion counts to the peer, ported from `write_del_stats()`
+    # in rsync's `main.c`: the index that names the message, then one varint
+    # per kind with the regular files first, because the total is what the
+    # other four add up to once the peer has them.
+    def write_delete_stats(wire : Wire, protocol : Int32) : Nil
+      wire.write_ndx(Wire::NDX_DEL_STATS, protocol)
+      regular = @deleted_files - @deleted_dirs - @deleted_symlinks -
+                @deleted_devices - @deleted_specials
+      [regular, @deleted_dirs, @deleted_symlinks, @deleted_devices, @deleted_specials]
+        .each { |count| wire.write_varint(count.to_i32) }
+    end
+
+    # Reads the same message, ported from `read_del_stats()`. Each count is
+    # bounded before it is added, so a hostile peer cannot wrap the total.
+    def read_delete_stats(wire : Wire) : Nil
+      regular = read_delete_count(wire)
+      @deleted_files = regular
+      @deleted_dirs = read_delete_count(wire)
+      @deleted_symlinks = read_delete_count(wire)
+      @deleted_devices = read_delete_count(wire)
+      @deleted_specials = read_delete_count(wire)
+      @deleted_files += @deleted_dirs + @deleted_symlinks +
+                        @deleted_devices + @deleted_specials
+    end
+
+    private def read_delete_count(wire : Wire) : Int64
+      value = wire.read_varint.to_i64
+      if value < 0 || value > MAX_WIRE_DEL_STAT
+        raise ProtocolError.new("deletion count #{value} is out of range")
+      end
+
+      value
     end
 
     # Counts the entries of a file list, which is where `total_files` and

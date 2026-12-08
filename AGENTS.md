@@ -40,11 +40,10 @@ for phases, gates, and scope. Read it before starting work.
 
 ## Protocol versions
 
-`Session` speaks 27, 28 and 29 and settles on the lower of the two
+`Session` speaks 27 through 33 and settles on the lower of the two
 announcements, as rsync does. The default is still 27, so speaking a newer
 version is a caller's choice rather than a surprise. Everything that differs
-between the three hangs off `Session#protocol`; nothing else may assume a
-version.
+between them hangs off `Session#protocol`; nothing else may assume a version.
 
 What 28 changes: the file-list flag word gains a second byte (so 0x04 turns
 from "same rdev" into "extended flags"), a device sends its major and minor
@@ -80,6 +79,103 @@ not split on the byte boundary: a Linux `dev_t` puts the major in the twelve
 bits above the low half of the minor and the rest of the minor above the fourth
 byte, so `major()`/`minor()`/`makedev()` are the only correct views of it, and
 a minor above 255 travels as a full int rather than the one-byte form.
+
+### Protocol 30
+
+What 30 changes, in the order a transfer meets it:
+
+- **The preamble grows a word.** After the two versions the server sends its
+  compatibility flags as a byte-reduced integer, and only then the checksum
+  seed. `Handshake.client` reads them and `Session#negotiate_flags` refuses any
+  flag `CompatFlags::SUPPORTED` does not list, because each unsupported one
+  names a format this side would misread.
+- **The client frames its writes too.** From 30 the server's receiving side
+  turns multiplexed input on before it reads the filter list, so a raw write
+  there is read as a frame header. `Handshake.client` sets `multiplex_writes`
+  as soon as the negotiated version reaches 30.
+- **The client's `-e` capability string is what asks for the features.**
+  `ServerArgs` appends `-e.fxC` from protocol 30 (rsync packs the same letters
+  onto its option cluster): `f` for the safe end-of-list marker, `x` for the
+  xattr hard-link optimization this side does not want, `C` for the checksum
+  seed order it computes. Leave a letter out and the peer will not announce the
+  matching flag; send one whose feature is not implemented and the peer starts
+  a format this side cannot parse.
+- **Numbers become byte-reduced.** File-list name lengths, sizes, times,
+  owners, device halves, the closing I/O error count and the wire ids in the id
+  lists all use rsync's `varint`/`varlong` forms (`Wire#write_varint`,
+  `#write_varlong`, `#write_varlong30`, `#write_varint30`). A varlong carries a
+  minimum width, which is why a size or a time never collapses to one byte.
+- **Indexes become byte-reduced too.** `Wire#write_ndx`/`#read_ndx` name an
+  index by its distance from the previous one of the same sign, and
+  `NDX_DONE` is a lone zero byte. The bases are per direction: the writer's and
+  the reader's do not share state, and `NDX_DONE` moves neither.
+- **A hard-link group is named once.** From 30 the list carries the wire index
+  of a group's first entry (`HARDLINKED|HARDLINK_FIRST`), and a follower's entry
+  stops at that reference: no size, time, mode, owner, device or link. The
+  reader copies them from the leader (`FileList.read_follower`) and records the
+  leader's name, which is what `HardLinks.build` groups by. No device or inode
+  travels at 30 at all.
+- **A directory with no content is marked**, not left out (`NO_CONTENT_DIR`).
+  That is what makes `--relative --no-implied-dirs` work against stock rsync:
+  the implied parents are in the list, and `Receiver#apply_directory_metadata`
+  leaves their attributes to the sink.
+- **The strong checksum is MD5** (`Checksum::Algorithm.for`), 16 bytes like
+  MD4, so nothing about the field lengths changes. Two seeds, and they are not
+  the same: below 30 a file's transfer digest hashes the seed first, and at 30
+  with `CF_CHKSUM_SEED_FIX` it is seedless (`Session#checksum_seed`), while
+  block checksums always keep the seed and hash it *first* at 30 and last below
+  (`Session#block_seed`/`#block_seed_first?`). rsync 3.5's own generator was
+  captured for both.
+- **The closing word can carry an error count.** With the `f` capability a
+  non-zero `IOERR_*` count rides in an end-of-list marker
+  (`EXTENDED_FLAGS|IO_ERROR_ENDLIST` then a varint) instead of the plain zero
+  below 30, and the separate integer after the id lists disappears
+  (`FileList#write`, whose caller writes that integer only below 30).
+- **Block sizes are bounded by the peer.** rsync refuses a block longer than
+  its own `MAX_BLOCK_SIZE`, which is 128 KiB from 30 and 512 MiB below, so
+  `BlockBuilder.block_length` takes the protocol and caps accordingly.
+
+Not carried at 30, and therefore not advertised: incremental recursion,
+negotiated checksum/compression strings, iconv, and hard links sent by anything
+other than reference. A server that sets `INC_RECURSE`, `VARINT_FLIST_FLAGS`,
+`ID0_NAMES` or `INPLACE_PARTIAL_DIR` is refused.
+
+### Protocol 31 and 33
+
+What 31 changes, in the order a transfer meets it:
+
+- **A time carries its nanoseconds.** `XMIT_MOD_NSEC` (0x2000) is followed by a
+  varint of the sub-second count right after the seconds, and only when that
+  count is not zero. `FileEntry#mtime_nsec` holds it; below 31 it is always
+  zero, since nothing on the wire fills it. The reader refuses a count past
+  `MAX_NSEC` rather than handing it to a clock.
+- **A fifo or a socket carries no device number.** Below 31 rsync still spends
+  the fields on the historical zero, which is why `sends_device_number?` reads
+  the protocol; a real device keeps its two halves.
+- **The safe end-of-list marker becomes a rule.** `CF_SAFE_FLIST` is what asks
+  for it at 30; from 31 `use_safe_inc_flist` is `flag || protocol >= 31`, so
+  both the writer and `Session#safe_flist?` treat it as unconditional.
+- **The receiving side closes with one more round.** The generator's deletion
+  round writes its report (`NDX_DEL_STATS`, then a varint per kind with the
+  regular files first) in front of the marker that ends it, and the sender
+  answers that marker like any other. The marker after it is the goodbye, which
+  the sender reads and leaves unanswered. `Session#delete_phase?` is that rule
+  and `TransferStats#write_delete_stats`/`#read_delete_stats` the message.
+- **A symlink gets its own stamp.** `File.utime` follows a link, so the
+  receiving side uses `utimensat` with `AT_SYMLINK_NOFOLLOW` instead.
+
+Protocol 33 adds one message, `MSG_BLOCK_STATS` (tag 11): the 64-bit count of
+4 KiB blocks the receiver touched, sent beside the byte count (`MSG_STATS`,
+tag 10) once the transfer is done. Nothing here acts on either, but the tags
+have to be known or a healthy peer's message reads as a protocol error, and
+`Session#block_stats?` is the gate. Protocol 32 changes nothing on the wire, so
+a 33 client meeting a 32 peer speaks 32 and leaves the message out.
+
+The two roles close a transfer by a count, not by hope: below 29 the sender
+answers two markers, 29 adds the delay-updates round, and 31 adds the deletion
+round, so `Sender#markers_needed` is the number of markers answered and the
+goodbye is the one read after them. One marker too few leaves stock rsync
+waiting and one too many loses the goodbye in its statistics frame.
 
 ## Commands
 
@@ -224,8 +320,13 @@ used for everything else.
   slashes and surplus `..` components are folded away, and a trailing slash
   keeps asking for the directory's contents. A pull forwards the names to the
   remote sender NUL separated, told by `--files-from=-` and `--from0`, and
-  writes them from a fiber so neither side fills its pipe. Do not model this
-  on the C; there is nothing to model it on.
+  writes them from a fiber so neither side fills its pipe. Below protocol 31
+  the peer turns multiplexing off to read them as bare text, so
+  `Receiver#forward_names` turns this side's framing off for exactly that
+  window and back on once every name is out (`start_filesfrom_forwarding()`
+  in rsync's `io.c`); at 30 a framed name list is read as a frame header and
+  the peer aborts. Do not model the rest on the C; there is nothing to model
+  it on.
 
 - **`--no-implied-dirs` cannot work against stock rsync below protocol 30.**
   A protocol 27 receiver insists that every entry's parent directory is in the

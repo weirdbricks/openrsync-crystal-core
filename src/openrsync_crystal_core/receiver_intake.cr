@@ -106,7 +106,7 @@ module OpenRsyncCrystalCore
     # deserves the protocol error. A block token is copied out of the basis one
     # block at a time, so the memory it costs is the block the prologue named.
     private def write_tokens(writer : SparseWriter | Discard, blocks : BlkSet, basis : Basis,
-                             digest : MD4, name : String) : Nil
+                             digest : Checksum::Stream, name : String) : Nil
       loop do
         token = @session.wire.read_int
         break if token.zero?

@@ -1,7 +1,7 @@
 # openrsync-crystal-core
 
 An independent Crystal port of the [kristapsdz/openrsync][openrsync] protocol
-core. It speaks the real rsync wire protocol (27 through 29 so far), so it
+core. It speaks the real rsync wire protocol (27 through 33 so far), so it
 interoperates with stock `rsync`, and it works on any `IO`.
 
 This is **not** an official openrsync project. It is a from-scratch Crystal
@@ -49,6 +49,54 @@ the handshake settled on:
   more end-of-phase round is exchanged for rsync's delay-updates phase;
 - the closing statistics gain the two file-list times.
 
+Phase 3 adds protocol 30, still opt-in. The preamble grows a
+compatibility-flags word between the versions and the checksum seed, and the
+client's `-e` capability string is what decides which features the peer may
+announce; this port advertises the safe end-of-list marker (`f`), the checksum
+seed order it computes (`C`) and the xattr optimization it does not want (`x`),
+and refuses a flag it cannot honour instead of misreading the format. What
+changes on the wire:
+
+- names, sizes, times, owners and device halves travel in rsync's
+  byte-reduced integer forms, and the id lists use them too;
+- a hard-link group is named once, by the wire index of its first entry, and a
+  follower's entry is nothing but its name and that index;
+- a directory the sender carries no content for is marked instead of left out,
+  which is what makes `--relative --no-implied-dirs` work;
+- file-list indexes are byte-reduced, with `NDX_DONE` as a lone zero byte, and
+  both sides frame their writes, not just the server;
+- the strong checksum is MD5. A file's transfer digest hashes the seed first
+  below 30 and is seedless at 30 with `CF_CHKSUM_SEED_FIX`, while block
+  checksums hash the seed first there and last below, which stock rsync's own
+  generator was seen to send;
+- the word that closes the list can carry an `IOERR_*` count instead of a
+  bare zero.
+
+Incremental recursion, the negotiated checksum and compression strings, and
+iconv are not carried yet, so the matching capability letters are not
+advertised and a peer that announces them is refused.
+
+Phase 4 adds protocols 31 and 33, still opt-in. What changes on the wire:
+
+- a modification time carries its nanoseconds in a varint after the seconds
+  (`XMIT_MOD_NSEC`), so a file stamped inside a second arrives with the stamp
+  it left with;
+- a fifo or a socket stops carrying the historical device number, which only a
+  real device has;
+- the end-of-list marker that can carry an `IOERR_*` count becomes a rule
+  rather than a negotiated capability;
+- the receiving side closes with one more round, the deletion round, and its
+  report of what was removed travels in front of the marker that ends it
+  (`NDX_DEL_STATS`);
+- the receiving side stamps the symlinks the sender described, through the
+  link rather than through its target;
+- protocol 33 adds one message, `MSG_BLOCK_STATS`, the count of 4 KiB blocks
+  the receiver touched.
+
+Protocol 32 changes nothing on the wire, so a 33 client that meets a 32 peer
+speaks 32 and leaves the block statistics out. The daemon's timeout notice
+(`MSG_IO_TIMEOUT`) is not carried: there is no daemon here.
+
 What is not ported yet, and what this port does instead:
 
 | Missing | This port's answer |
@@ -63,7 +111,8 @@ What is not ported yet, and what this port does instead:
 | `-z` compression | refused rather than advertised, since nothing here deflates |
 | `--partial`, `--backup` with `--backup-dir` and `--suffix`, `--max-size`, `--min-size`, `--ignore-errors`, `--force`, `-J` | forwarded to the peer's command line and acted on there only, as `fargs.c` passes them through |
 | `--out-format` | forwarded the same way; the report a caller wants is `Itemized` through `Receiver#itemize_io` |
-| protocol 30 and above, the server role, daemon mode | gated on negotiation or outside this shard's scope |
+| incremental recursion, negotiated checksum/compression strings, iconv, protocol 34 and above | gated on the capability string or on negotiation |
+| the server role, daemon mode | outside this shard's scope |
 
 Covered, in brief:
 
@@ -75,8 +124,10 @@ Covered, in brief:
   matching digest skips a copy, and `--update` or a dry run rules a file out whole.
 - **Paths and owners.** `--relative` keeps the named path, `-o`/`-g` send names
   the receiver remaps, and `-x` lists a mount point without entering it.
-- **`--no-implied-dirs`** is honoured by the sending walk; a stock protocol 27
-  receiver refuses such a list, so the interop suite pins our receiving side only.
+- **`--no-implied-dirs`** is honoured by the sending walk; a stock receiver
+  below protocol 30 refuses such a list, so the interop suite pins our
+  receiving side only. From 30 the peer marks the implied directories instead
+  of leaving them out, and they keep the sink's own attributes.
 - **Reports are pulled.** `-i`, `--stats` and `--progress` print only where a
   caller hands them an `IO`; `-S` holes block-long zero runs and `--bwlimit` paces writes.
 - **Transfers continue past damage.** A bad digest is re-asked in the redo phase,

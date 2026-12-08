@@ -98,6 +98,27 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # A pull with an explicit name list hands it to the remote sender while the
+  # file list comes back. Protocol 30 changes how the list itself is encoded,
+  # not that forwarding, so both versions are checked.
+  def test_pull_takes_only_the_names_an_explicit_list_holds_at_protocol_30
+    with_trees do |source, dest|
+      pull = options(files_from: true)
+      names = OpenRsyncCrystalCore::FilesFrom.parse_all("hello.txt\nsub/\n")
+
+      argv = OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
+        sources: ["#{source}/"], protocol: 30)
+      run_client(argv, 30) do |session|
+        OpenRsyncCrystalCore::Receiver.new(session, pull, dest, names: names).run
+      end
+
+      expected = tree(source).select do |name, _|
+        name == "hello.txt" || name == "sub" || name.starts_with?("sub/")
+      end
+      assert_equal expected, tree(dest)
+    end
+  end
+
   def test_push_deletes_what_the_source_no_longer_holds
     with_trees do |source, dest|
       File.write(File.join(dest, "stale.txt"), "old\n")
@@ -680,22 +701,28 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # Below protocol 30 the peer leaves the implied parents out of the list and
+  # this side makes them; from 30 it lists them marked as directories it
+  # carries no content for, and the attributes stay the sink's own either way.
   def test_pull_with_no_implied_dirs_makes_the_parents_itself
-    with_trees do |source, dest|
-      File.chmod(File.join(source, "sub"), 0o700)
-      pull = options(relative: true, noimpdirs: true)
-      root = File.dirname(source)
+    [27, 30].each do |protocol|
+      with_trees do |source, dest|
+        File.chmod(File.join(source, "sub"), 0o700)
+        pull = options(relative: true, noimpdirs: true)
+        root = File.dirname(source)
 
-      Dir.cd(root) do
-        run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
-          sources: ["source/sub/nested.txt"])) do |session|
-          OpenRsyncCrystalCore::Receiver.new(session, pull, dest).run
+        Dir.cd(root) do
+          run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
+            sources: ["source/sub/nested.txt"], protocol: protocol), protocol) do |session|
+            OpenRsyncCrystalCore::Receiver.new(session, pull, dest).run
+          end
         end
-      end
 
-      assert_equal "755", perms(File.join(dest, "source"))
-      assert_equal "755", perms(File.join(dest, "source", "sub"))
-      assert_equal NESTED_TEXT, File.read(File.join(dest, "source", "sub", "nested.txt"))
+        assert_equal "755", perms(File.join(dest, "source")), "protocol #{protocol}"
+        assert_equal "755", perms(File.join(dest, "source", "sub")), "protocol #{protocol}"
+        assert_equal NESTED_TEXT, File.read(File.join(dest, "source", "sub", "nested.txt")),
+          "protocol #{protocol}"
+      end
     end
   end
 
@@ -707,6 +734,23 @@ class InteropTest < Minitest::Test
       target = File.join(dest, "zeros.bin")
 
       pull_tree(options(sparse: true), source, dest)
+
+      assert_equal hole + 4, File.size(target)
+      assert_equal "tail", File.read(target)[-4..]
+      assert allocated(target) < hole, "the zeros were written out"
+    end
+  end
+
+  # -S leaves a long run of zeros as a hole at protocol 30 too. The hole is
+  # made by this side, so the check is that the 30 file list and channel did
+  # not disturb the sparse path.
+  def test_pull_with_sparse_leaves_the_zeros_unwritten_at_protocol_30
+    with_trees do |source, dest|
+      hole = 4096 * 64
+      File.write(File.join(source, "zeros.bin"), Bytes.new(hole) + "tail".to_slice)
+      target = File.join(dest, "zeros.bin")
+
+      pull_tree(options(sparse: true), source, dest, protocol: 30)
 
       assert_equal hole + 4, File.size(target)
       assert_equal "tail", File.read(target)[-4..]
@@ -1162,6 +1206,306 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # Protocol 30 changes the preamble (a compatibility-flags word before the
+  # seed), the file list's numeric forms, the index encoding, the checksum's
+  # algorithm and seed order, and the closing marker. Both directions run here,
+  # and the transfer cases that 28 and 29 get are repeated.
+  def test_push_to_stock_rsync_receiver_at_protocol_30
+    with_trees do |source, dest|
+      push_tree(options, source, dest, protocol: 30)
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_pull_from_stock_rsync_sender_at_protocol_30
+    with_trees do |source, dest|
+      pull_tree(options, source, dest, protocol: 30)
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_pull_reusing_the_local_copy_at_protocol_30
+    with_trees do |source, dest|
+      target = File.join(dest, "sub", "nested.txt")
+      Dir.mkdir_p(File.dirname(target))
+      File.write(target, NESTED_TEXT.sub("nested line", "changed line"))
+      old = Time.unix(1_600_000_000)
+      File.utime(old, old, target)
+
+      pull_tree(options, source, dest, protocol: 30)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_push_with_checksums_at_protocol_30
+    with_trees do |source, dest|
+      push_tree(options(checksum: true), source, dest, protocol: 30)
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_pull_with_checksums_at_protocol_30
+    with_trees do |source, dest|
+      pull_tree(options(checksum: true), source, dest, protocol: 30)
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_push_keeps_hard_links_at_protocol_30
+    with_trees do |source, dest|
+      File.link(File.join(source, "hello.txt"), File.join(source, "hello.hard"))
+
+      push_tree(options(hard_links: true), source, dest, protocol: 30)
+
+      assert_same_tree source, dest
+      assert_linked dest, "hello.txt", "hello.hard"
+    end
+  end
+
+  def test_pull_keeps_hard_links_at_protocol_30
+    with_trees do |source, dest|
+      File.link(File.join(source, "hello.txt"), File.join(source, "hello.hard"))
+
+      pull_tree(options(hard_links: true), source, dest, protocol: 30)
+
+      assert_same_tree source, dest
+      assert_linked dest, "hello.txt", "hello.hard"
+    end
+  end
+
+  # A push at 30 has to find the blocks the receiver already holds. A wrong
+  # block checksum would still "work": every file would travel whole while the
+  # transfer reported success, so the match count is what this pins.
+  def test_a_push_at_protocol_30_matches_the_receivers_blocks
+    with_trees do |source, dest|
+      target = File.join(dest, "sub", "nested.txt")
+      old = Time.unix(1_600_000_000)
+
+      [27, 30].each do |protocol|
+        Dir.mkdir_p(File.dirname(target))
+        File.write(target, NESTED_TEXT.sub("nested line", "changed line"))
+        File.utime(old, old, target)
+
+        stats = OpenRsyncCrystalCore::TransferStats.new
+        run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: dest,
+          protocol: protocol), protocol) do |session|
+          sender = OpenRsyncCrystalCore::Sender.new(session, options, ["#{source}/"])
+          sender.run
+          stats = sender.stats
+        end
+
+        assert stats.matched > 0, "the receiver's blocks were not matched at #{protocol}"
+        assert_same_tree source, dest
+      end
+    end
+  end
+
+  # The owner lists travel as byte-reduced numbers at 30, and the pull has to
+  # read them before the count that closes the list.
+  def test_owners_travel_at_protocol_30
+    with_trees do |source, dest|
+      owned = options(preserve_uids: true, preserve_gids: true)
+
+      push_tree(owned, source, dest, protocol: 30)
+      assert_same_tree source, dest
+
+      FileUtils.rm_rf(Dir.glob(File.join(dest, "*")))
+      pull_tree(owned, source, dest, protocol: 30)
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_deletes_travel_at_protocol_30
+    with_trees do |source, dest|
+      File.write(File.join(dest, "stale.txt"), "gone\n")
+
+      push_tree(options(del: OpenRsyncCrystalCore::DeleteMode::During), source, dest,
+        protocol: 30)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_push_carries_a_fifo_at_protocol_30
+    with_trees do |source, dest|
+      LibC.mkfifo(File.join(source, "a.fifo"), 0o644)
+      specials = OpenRsyncCrystalCore::Options.new(
+        recursive: true, preserve_times: true, preserve_perms: true,
+        preserve_links: true, specials: true)
+
+      push_tree(specials, source, dest, protocol: 30)
+
+      assert_equal ::File::Type::Pipe, File.info(File.join(dest, "a.fifo")).type
+    end
+  end
+
+  # Protocol 31 closes a transfer with one more round than 30 does, and the
+  # frame that ends it is answered both ways. A side that stops talking one
+  # marker early leaves stock rsync waiting; one that talks one marker too long
+  # desynchronises its goodbye, so both directions are checked.
+  def test_push_to_stock_rsync_receiver_at_protocol_31
+    with_trees do |source, dest|
+      push_tree(options, source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_pull_from_stock_rsync_sender_at_protocol_31
+    with_trees do |source, dest|
+      pull_tree(options, source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_pull_reusing_the_local_copy_at_protocol_31
+    with_trees do |source, dest|
+      target = File.join(dest, "sub", "nested.txt")
+      Dir.mkdir_p(File.dirname(target))
+      File.write(target, NESTED_TEXT.sub("nested line", "changed line"))
+      old = Time.unix(1_600_000_000)
+      File.utime(old, old, target)
+
+      pull_tree(options, source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_push_with_checksums_at_protocol_31
+    with_trees do |source, dest|
+      push_tree(options(checksum: true), source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_pull_with_checksums_at_protocol_31
+    with_trees do |source, dest|
+      pull_tree(options(checksum: true), source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_push_keeps_hard_links_at_protocol_31
+    with_trees do |source, dest|
+      File.link(File.join(source, "hello.txt"), File.join(source, "hello.hard"))
+
+      push_tree(options(hard_links: true), source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+      assert_linked dest, "hello.txt", "hello.hard"
+    end
+  end
+
+  def test_pull_keeps_hard_links_at_protocol_31
+    with_trees do |source, dest|
+      File.link(File.join(source, "hello.txt"), File.join(source, "hello.hard"))
+
+      pull_tree(options(hard_links: true), source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+      assert_linked dest, "hello.txt", "hello.hard"
+    end
+  end
+
+  # The deletion report and the round it closes are both protocol 31 additions,
+  # so this is the one place the two ends could disagree about where the
+  # transfer ends.
+  def test_deletes_travel_at_protocol_31
+    with_trees do |source, dest|
+      File.write(File.join(dest, "stale.txt"), "gone\n")
+      deleting = options(del: OpenRsyncCrystalCore::DeleteMode::During)
+
+      pushed = OpenRsyncCrystalCore::TransferStats.new
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(deleting, :sender,
+        sink: dest, protocol: 31), 31) do |session|
+        sender = OpenRsyncCrystalCore::Sender.new(session, deleting, ["#{source}/"])
+        sender.run
+        pushed = sender.stats
+      end
+      refute File.exists?(File.join(dest, "stale.txt")), "the push left a stale name"
+      # The receiving side reported the removal in the round 31 gives it, and
+      # the report is read as counts rather than as an index.
+      assert_equal 1_i64, pushed.deleted_files, "the deletion report was not read"
+
+      File.write(File.join(dest, "stale.txt"), "gone\n")
+      FileUtils.rm_rf(Dir.glob(File.join(dest, "sub")))
+
+      pulled = OpenRsyncCrystalCore::TransferStats.new
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(deleting, :receiver,
+        sources: ["#{source}/"], protocol: 31), 31) do |session|
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, deleting, dest)
+        receiver.run
+        pulled = receiver.stats
+      end
+
+      assert_same_tree source, dest
+      # A pull removes the stale name here and reports it to the sender, which
+      # echoes the counts back; both sides must survive that exchange.
+      assert_equal 1_i64, pulled.deleted_files, "the pull did not count its deletion"
+    end
+  end
+
+  # A fifo carries no device number from protocol 31 on, which is the field a
+  # 30 list still spends two bytes on.
+  def test_push_carries_a_fifo_at_protocol_31
+    with_trees do |source, dest|
+      LibC.mkfifo(File.join(source, "a.fifo"), 0o644)
+      specials = OpenRsyncCrystalCore::Options.new(
+        recursive: true, preserve_times: true, preserve_perms: true,
+        preserve_links: true, specials: true)
+
+      push_tree(specials, source, dest, protocol: 31)
+
+      assert_equal ::File::Type::Pipe, File.info(File.join(dest, "a.fifo")).type
+    end
+  end
+
+  def test_pull_carries_a_fifo_at_protocol_31
+    with_trees do |source, dest|
+      LibC.mkfifo(File.join(source, "a.fifo"), 0o644)
+      specials = OpenRsyncCrystalCore::Options.new(
+        recursive: true, preserve_times: true, preserve_perms: true,
+        preserve_links: true, specials: true)
+
+      pull_tree(specials, source, dest, protocol: 31)
+
+      assert_equal ::File::Type::Pipe, File.info(File.join(dest, "a.fifo")).type
+    end
+  end
+
+  # Protocol 31 carries the nanoseconds of each modification time, so a file
+  # stamped inside a second arrives with the same sub-second value it left
+  # with. The seconds match at every protocol; the nanoseconds only here.
+  def test_nanosecond_times_travel_at_protocol_31
+    with_trees do |source, dest|
+      stamp = Time.unix_ns(1_700_000_000_123_456_789)
+      path = File.join(source, "hello.txt")
+      File.utime(stamp, stamp, path)
+      link = File.join(source, "hello.link")
+
+      push_tree(options, source, dest, protocol: 31)
+
+      assert_equal 123_456_789, File.info(File.join(dest, "hello.txt")).modification_time.nanosecond,
+        "the push lost the nanoseconds"
+
+      FileUtils.rm_rf(Dir.glob(File.join(dest, "*")))
+      pull_tree(options, source, dest, protocol: 31)
+
+      assert_equal 123_456_789, File.info(File.join(dest, "hello.txt")).modification_time.nanosecond,
+        "the pull lost the nanoseconds"
+      # The link keeps its own stamp, set through the link rather than its
+      # target.
+      source_link = File.info(link, follow_symlinks: false)
+      dest_link = File.info(File.join(dest, "hello.link"), follow_symlinks: false)
+      assert_equal source_link.modification_time.to_unix, dest_link.modification_time.to_unix
+    end
+  end
+
   private def options(files_from : Bool = false,
                       preserve_uids : Bool = false,
                       preserve_gids : Bool = false,
@@ -1223,7 +1567,7 @@ class InteropTest < Minitest::Test
   private def push_tree(options : OpenRsyncCrystalCore::Options, source : String,
                         dest : String,
                         protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL) : Nil
-    run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: dest), protocol) do |session|
+    run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: dest, protocol: protocol), protocol) do |session|
       OpenRsyncCrystalCore::Sender.new(session, options, ["#{source}/"]).run
     end
   end
@@ -1231,7 +1575,7 @@ class InteropTest < Minitest::Test
   private def pull_tree(options : OpenRsyncCrystalCore::Options, source : String,
                         dest : String,
                         protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL) : Nil
-    run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :receiver, sources: ["#{source}/"]), protocol) do |session|
+    run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :receiver, sources: ["#{source}/"], protocol: protocol), protocol) do |session|
       OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
     end
   end

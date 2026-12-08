@@ -242,13 +242,20 @@ module OpenRsyncCrystalCore
     #
     # *verbose* is openrsync's global `verbose`: each level past zero adds
     # another `-v`, and a negative level asks for `-q`.
+    #
+    # *protocol* is the version this side will announce. It is not one of the
+    # transfer options: openrsync's `fargs_cmdline()` knows nothing of it, and
+    # rsync reads its own global for the same purpose. From 30 the command line
+    # has to carry the `-e` capability string, which is the only thing here
+    # that depends on it.
     def build(options : Options,
               mode : Symbol,
               *,
               sources : Array(String) = [] of String,
               sink : String? = nil,
               host : String? = nil,
-              verbose : Int32 = 0) : Array(String)
+              verbose : Int32 = 0,
+              protocol : Int32 = Session::DEFAULT_PROTOCOL) : Array(String)
       # `-z` asks for a feature this core does not implement yet, and a peer
       # told `-z` would expect compressed bytes on the wire. Refuse the run
       # rather than advertise what cannot be honoured.
@@ -274,6 +281,7 @@ module OpenRsyncCrystalCore
       append_update_flags(args, options)
       append_size_flags(args, options)
       append_wire_flags(args, options, receiver, verbose)
+      append_capabilities(args, protocol)
       append_direction_flags(args, options, receiver)
       append_list_flags(args, options, receiver)
 
@@ -569,6 +577,18 @@ module OpenRsyncCrystalCore
       args << "-B#{options.block_size}" if options.block_size > 0
       args << "--force" if options.force_delete
       args << "--ignore-errors" if options.ignore_errors
+    end
+
+    # The `-e` capability string, from protocol 30 on. rsync packs it onto the
+    # end of its short-option cluster; this builder keeps one element per
+    # option, so it travels as an element of its own. The letters are what the
+    # server reads to decide which protocol-30 features it may announce, so
+    # leaving it off would silently downgrade every transfer to the plain
+    # byte-oriented forms.
+    private def append_capabilities(args : Array(String), protocol : Int32) : Nil
+      return unless capabilities = Session.capability_string(protocol)
+
+      args << "-#{capabilities}"
     end
 
     # `-T`, which only the sender sends.

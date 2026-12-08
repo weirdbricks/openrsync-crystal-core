@@ -5,8 +5,11 @@ module OpenRsyncCrystalCore
     # own options, so a flag that changes the list has to be on both command
     # lines or the entries desynchronise. `protocol` comes from the session
     # rather than the options: it is what the handshake settled on, and every
-    # layout difference between 27, 28 and 29 hangs off it.
-    def flist_options(protocol : Int32 = Session::DEFAULT_PROTOCOL) : FileList::Options
+    # layout difference between 27 and 30 hangs off it. `safe_flist` is the
+    # negotiated capability for the closing word that can carry an I/O error
+    # count.
+    def flist_options(protocol : Int32 = Session::DEFAULT_PROTOCOL,
+                      safe_flist : Bool = false) : FileList::Options
       FileList::Options.new(
         preserve_uids: preserve_uids,
         preserve_gids: preserve_gids,
@@ -18,6 +21,7 @@ module OpenRsyncCrystalCore
         relative: relative,
         numeric_ids: nids_mode,
         protocol: protocol,
+        safe_flist: safe_flist,
       )
     end
 

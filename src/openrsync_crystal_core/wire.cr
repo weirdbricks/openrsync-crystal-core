@@ -111,6 +111,34 @@ module OpenRsyncCrystalCore
     # `TimedRead`; a generic in-memory or synthetic IO simply ignores it.
     getter timeout : Time::Span?
 
+    # How many payload bytes follow a varint's first byte, selected by that
+    # byte's top six bits. Ported from `int_byte_extra[]` in rsync's `io.c`: the
+    # leading-one count of the first byte names the width, so 0x00..0x7f is a
+    # lone byte and 0xf0 opens the widest form. The table stops at six because
+    # neither a 32-bit varint nor a 64-bit varlong needs more.
+    INT_BYTE_EXTRA = [
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+      2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 6,
+    ]
+
+    # The index that ends a phase, `NDX_DONE` in rsync. From protocol 30 it
+    # travels as a lone zero byte instead of a 32-bit -1.
+    NDX_DONE = -1_i32
+
+    # The index that announces a deletion report, `NDX_DEL_STATS` in rsync.
+    # Protocol 31's generator sends it before the marker that closes the round
+    # its deletions belong to, and the sender reads it wherever it names an
+    # index.
+    NDX_DEL_STATS = -3_i32
+
+    # The running bases of the byte-reduced index form. Each side writes its
+    # own indexes and reads the other's, so the two directions keep separate
+    # state; this is the `prev_positive`/`prev_negative` pair that rsync keeps
+    # static in `write_ndx()` and `read_ndx()`.
+    record NdxState, positive : Int32 = -1, negative : Int32 = 1
+
     @io : IO
     @pending : Bytes
     @pending_pos : Int32
@@ -120,6 +148,8 @@ module OpenRsyncCrystalCore
     @reader_error : Exception?
     @write_pending : Bool
     @peer_bytes : Int32
+    @ndx_read : NdxState
+    @ndx_write : NdxState
 
     def initialize(@io : IO, multiplexed = false)
       @multiplex_reads = multiplexed
@@ -137,6 +167,8 @@ module OpenRsyncCrystalCore
       @write_pending = false
       @peer_bytes = 0
       @timeout = nil
+      @ndx_read = NdxState.new
+      @ndx_write = NdxState.new
     end
 
     # Applies #timeout to the underlying stream now, if it understands one.
@@ -296,6 +328,59 @@ module OpenRsyncCrystalCore
       write_bytes(Bytes[value], tag)
     end
 
+    # Writes a 32-bit integer in the byte-reduced form protocol 30 uses for
+    # file-list flags, ids and lengths, ported from `write_varint()`. The first
+    # byte carries its own size: a value below 0x80 is that one byte, and a
+    # wider one sets its top bits to say how many bytes follow.
+    def write_varint(value : Int32, tag : IOTag = IOTag::Data) : Nil
+      write_bytes(varint_bytes(value), tag)
+    end
+
+    # A protocol-30 value that was an `int` before: `write_varint30()`.
+    def write_varint30(value : Int32, protocol : Int32, tag : IOTag = IOTag::Data) : Nil
+      if protocol >= 30
+        write_varint(value, tag)
+      else
+        write_int(value, tag)
+      end
+    end
+
+    # Writes a 64-bit integer in the byte-reduced form, ported from
+    # `write_varlong()`. At least `min_bytes` bytes are written, which is how
+    # the reference keeps a file's size and time from collapsing to one byte
+    # and confusing a reader that expects a minimum.
+    #
+    # A value that needs the nine-byte form is refused rather than written: the
+    # reference emits that form with the lead byte's low bits outside the value
+    # its reader assembles, so a magnitude above 2^56 or so would travel
+    # corrupt. No size, time or count a transfer carries comes near it.
+    def write_varlong(value : Int64, min_bytes : Int32, tag : IOTag = IOTag::Data) : Nil
+      write_bytes(varlong_bytes(value, min_bytes), tag)
+    end
+
+    # A protocol-30 value that was a `longint` before: `write_varlong30()`.
+    def write_varlong30(value : Int64, min_bytes : Int32, protocol : Int32,
+                        tag : IOTag = IOTag::Data) : Nil
+      if protocol >= 30
+        write_varlong(value, min_bytes, tag)
+      else
+        write_long(value, tag)
+      end
+    end
+
+    # Writes a file-list index. Below protocol 30 it is a plain integer; from
+    # 30 it is the byte-reduced form `write_ndx()` sends, which names an index
+    # by its distance from the previous one so a walk over a sorted list mostly
+    # costs one byte per request.
+    def write_ndx(index : Int32, protocol : Int32, tag : IOTag = IOTag::Data) : Nil
+      unless protocol >= 30
+        write_int(index, tag)
+        return
+      end
+
+      write_bytes(ndx_bytes(index), tag)
+    end
+
     # Reads `count` bytes of payload, pulling frames from the wire as needed
     # and stashing anything that is not data.
     def read_bytes(count : Int32) : Bytes
@@ -432,6 +517,119 @@ module OpenRsyncCrystalCore
       read_uint.unsafe_as(Int32)
     end
 
+    # Reads the byte-reduced form `read_varint()` reads. The first byte names
+    # the width, and the bits it keeps are the value's high byte, so a peer
+    # cannot make this side read past the five bytes the form allows.
+    #
+    # The widest form carries four payload bytes and leaves its lead byte's low
+    # bits out of the result, exactly as the reference does: nothing a
+    # conforming sender writes needs them, and refusing them instead would
+    # reject the reference's own all-ones encoding of a negative value.
+    def read_varint : Int32
+      first = read_byte
+      extra = INT_BYTE_EXTRA[first >> 2]
+      return first.to_i32 if extra.zero?
+
+      if extra >= 5
+        raise ProtocolError.new("varint needs #{extra} more bytes than the form allows")
+      end
+
+      buffer = Bytes.new(5)
+      read_bytes(extra).copy_to(buffer[0, extra])
+      buffer[extra] = first & ((1_u8 << (8 - extra)) - 1)
+      IO::ByteFormat::LittleEndian.decode(Int32, buffer[0, 4])
+    end
+
+    # A protocol-30 value that was an `int` before: `read_varint30()`.
+    def read_varint30(protocol : Int32) : Int32
+      protocol >= 30 ? read_varint : read_int
+    end
+
+    # Reads the byte-reduced 64-bit form `read_varlong()` reads, taking at
+    # least `min_bytes` bytes. A width the form cannot hold is a protocol
+    # error rather than an overflow of the accumulator.
+    def read_varlong(min_bytes : Int32) : Int64
+      unless 1 <= min_bytes <= 8
+        raise ArgumentError.new("varlong needs 1..8 minimum bytes, got #{min_bytes}")
+      end
+
+      first = read_bytes(min_bytes)
+      buffer = Bytes.new(9)
+      (min_bytes - 1).times { |index| buffer[index] = first[index + 1] }
+
+      extra = INT_BYTE_EXTRA[first[0] >> 2]
+      if extra.zero?
+        buffer[min_bytes - 1] = first[0]
+      else
+        if min_bytes + extra > buffer.size
+          raise ProtocolError.new("varlong needs #{min_bytes + extra} bytes, more than the form holds")
+        end
+
+        read_bytes(extra).copy_to(buffer[min_bytes - 1, extra])
+        buffer[min_bytes + extra - 1] = first[0] & ((1_u8 << (8 - extra)) - 1)
+      end
+
+      IO::ByteFormat::LittleEndian.decode(Int64, buffer[0, 8])
+    end
+
+    # A protocol-30 value that was a `longint` before: `read_varlong30()`.
+    def read_varlong30(min_bytes : Int32, protocol : Int32) : Int64
+      protocol >= 30 ? read_varlong(min_bytes) : read_long
+    end
+
+    # Reads a file-list index, the counterpart of #write_ndx. Below protocol 30
+    # it is a plain integer; from 30 it is `read_ndx()`'s byte-reduced form,
+    # where a lone zero byte is #NDX_DONE.
+    def read_ndx(protocol : Int32) : Int32
+      return read_int unless protocol >= 30
+
+      first = read_byte
+      if first == 0
+        return NDX_DONE
+      elsif first == 0xFF
+        negative = true
+        first = read_byte
+      else
+        negative = false
+      end
+
+      state = @ndx_read
+      base = negative ? state.negative : state.positive
+
+      if first == 0xFE
+        # Two forms share the marker: a two-byte distance, or the whole value
+        # with its top byte's high bit set to tell the two apart.
+        high_or_second = read_byte
+        other = read_byte
+        if (high_or_second & 0x80) != 0
+          tail = read_bytes(2)
+          value = (other.to_u32 |
+                   (tail[0].to_u32 << 8) |
+                   (tail[1].to_u32 << 16) |
+                   ((high_or_second.to_u32 & 0x7F) << 24))
+        else
+          value = ((high_or_second.to_u32 << 8) &+ other.to_u32 &+ base.unsafe_as(UInt32))
+        end
+      else
+        value = (first.to_u32 &+ base.unsafe_as(UInt32))
+      end
+
+      # A peer-supplied index that does not fit a signed 32-bit int would be
+      # read as an array position, so it is refused before anything uses it.
+      if value > Int32::MAX.to_u32
+        raise ProtocolError.new("file index #{value} does not fit a signed 32-bit integer")
+      end
+
+      magnitude = value.to_i32
+      if negative
+        @ndx_read = NdxState.new(positive: state.positive, negative: magnitude)
+        -magnitude
+      else
+        @ndx_read = NdxState.new(positive: magnitude, negative: state.negative)
+        magnitude
+      end
+    end
+
     # Reads a 32-bit unsigned integer.
     def read_uint : UInt32
       IO::ByteFormat::LittleEndian.decode(UInt32, read_bytes(4))
@@ -476,6 +674,103 @@ module OpenRsyncCrystalCore
 
     private def long_bytes(value : UInt64) : Bytes
       Bytes.new(8) { |i| ((value >> (8 * i)) & 0xff).to_u8 }
+    end
+
+    # The bytes #write_varint sends: the value's significant bytes, low byte
+    # first after a lead byte whose own size is written into its top bits.
+    private def varint_bytes(value : Int32) : Bytes
+      buffer = Bytes.new(5)
+      4.times { |index| buffer[index + 1] = ((value.unsafe_as(UInt32) >> (8 * index)) & 0xff).to_u8 }
+
+      count = 4
+      while count > 1 && buffer[count].zero?
+        count -= 1
+      end
+
+      bit = (1_u8 << (8 - count)).to_u8
+      if buffer[count] >= bit
+        count += 1
+        buffer[0] = (~(bit.to_i32 - 1) & 0xff).to_u8
+      elsif count > 1
+        buffer[0] = (buffer[count].to_i32 | ~(bit.to_i32 * 2 - 1) & 0xff).to_u8
+      else
+        buffer[0] = buffer[1]
+      end
+
+      buffer[0, count]
+    end
+
+    # The bytes #write_varlong sends, the same shape with a minimum width.
+    private def varlong_bytes(value : Int64, min_bytes : Int32) : Bytes
+      unless 1 <= min_bytes <= 8
+        raise ArgumentError.new("varlong needs 1..8 minimum bytes, got #{min_bytes}")
+      end
+
+      buffer = Bytes.new(10)
+      8.times { |index| buffer[index + 1] = ((value.unsafe_as(UInt64) >> (8 * index)) & 0xff).to_u8 }
+
+      count = 8
+      while count > min_bytes && buffer[count].zero?
+        count -= 1
+      end
+
+      bit = (1_u8 << (7 - count + min_bytes)).to_u8
+      if buffer[count] >= bit
+        count += 1
+        if count > 8
+          raise Error.new("varlong cannot carry #{value}: the widest form drops its top bits")
+        end
+
+        buffer[0] = (~(bit.to_i32 - 1) & 0xff).to_u8
+      elsif count > min_bytes
+        buffer[0] = (buffer[count].to_i32 | ~(bit.to_i32 * 2 - 1) & 0xff).to_u8
+      else
+        buffer[0] = buffer[count]
+      end
+
+      buffer[0, count]
+    end
+
+    # The bytes #write_ndx sends: a lone zero for #NDX_DONE, a leading 0xff for
+    # a negative index, then the distance from the last index of the same sign.
+    private def ndx_bytes(index : Int32) : Bytes
+      buffer = Bytes.new(6)
+      count = 0
+
+      if index == NDX_DONE
+        return Bytes[0_u8]
+      elsif index >= 0
+        base = @ndx_write.positive
+        @ndx_write = NdxState.new(positive: index, negative: @ndx_write.negative)
+        distance = index - base
+        magnitude = index
+      else
+        buffer[0] = 0xFF
+        count = 1
+        magnitude = -index
+        base = @ndx_write.negative
+        @ndx_write = NdxState.new(positive: @ndx_write.positive, negative: magnitude)
+        distance = magnitude - base
+      end
+
+      if distance < 0xFE && distance > 0
+        buffer[count] = distance.to_u8
+        count += 1
+      elsif distance < 0 || distance > 0x7FFF
+        buffer[count] = 0xFE
+        buffer[count + 1] = ((magnitude.to_u32 >> 24) | 0x80).to_u8
+        buffer[count + 2] = (magnitude & 0xff).to_u8
+        buffer[count + 3] = ((magnitude >> 8) & 0xff).to_u8
+        buffer[count + 4] = ((magnitude >> 16) & 0xff).to_u8
+        count += 5
+      else
+        buffer[count] = 0xFE
+        buffer[count + 1] = (distance >> 8).to_u8
+        buffer[count + 2] = (distance & 0xff).to_u8
+        count += 3
+      end
+
+      buffer[0, count]
     end
   end
 end

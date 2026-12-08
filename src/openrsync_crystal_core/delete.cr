@@ -41,6 +41,27 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # How many names a deletion round removed, one count per kind, which is the
+    # breakdown a protocol-31 peer's closing statistics report
+    # (`write_del_stats()` in rsync's `main.c`).
+    record Counts, regular : Int32 = 0, dirs : Int32 = 0, symlinks : Int32 = 0,
+      devices : Int32 = 0, specials : Int32 = 0 do
+      def total : Int32
+        @regular + @dirs + @symlinks + @devices + @specials
+      end
+    end
+
+    # What one candidate is, for those same counters. `Gone` is a name that
+    # left the sink between the scan and the removal, which no report holds.
+    private enum Kind
+      Regular
+      Directory
+      Symlink
+      Device
+      Special
+      Gone
+    end
+
     # Collects what the sink holds and the sender did not offer.
     #
     # Only a recursive transfer scans: openrsync asks for `--recursive` or
@@ -235,15 +256,20 @@ module OpenRsyncCrystalCore
     # `report` is where `-i` marks a name it removed with a star, ported from
     # `flist_gen_dels()`; nil reports nothing.
     def apply(candidates : Array(Candidate), options : Options,
-              report : IO? = nil) : Nil
+              report : IO? = nil) : Counts
       limit = options.max_delete
-      return if limit < 0
+      return Counts.new if limit < 0
 
+      counts = Counts.new
       count = 0
       candidates.each do |candidate|
         break if limit > 0 && count.to_i64 >= limit
+        # The kind is read before anything is removed: a name that has left the
+        # sink by the time the removal comes back has nothing left to read.
+        kind = kind_of(candidate)
         unless options.dry_run.disabled?
           count += 1
+          counts = tally(counts, kind)
           report_deletion(report, candidate)
           next
         end
@@ -251,7 +277,46 @@ module OpenRsyncCrystalCore
         next unless remove(candidate)
 
         count += 1
+        counts = tally(counts, kind)
         report_deletion(report, candidate)
+      end
+      counts
+    end
+
+    # Adds one removed name to the counts. The kind is read from the sink, so
+    # it is the kind that was really there rather than what the scan expected:
+    # a name that vanished since the scan counts as nothing.
+    private def tally(counts : Counts, kind : Kind) : Counts
+      regular = counts.regular
+      dirs = counts.dirs
+      symlinks = counts.symlinks
+      devices = counts.devices
+      specials = counts.specials
+
+      case kind
+      when Kind::Regular   then regular += 1
+      when Kind::Directory then dirs += 1
+      when Kind::Symlink   then symlinks += 1
+      when Kind::Device    then devices += 1
+      when Kind::Special   then specials += 1
+      end
+
+      Counts.new(regular, dirs, symlinks, devices, specials)
+    end
+
+    private def kind_of(candidate : Candidate) : Kind
+      return Kind::Directory if candidate.directory?
+
+      info = File.info?(candidate.path, follow_symlinks: false)
+      return Kind::Gone unless info
+
+      case info.type
+      when File::Type::File    then Kind::Regular
+      when File::Type::Symlink then Kind::Symlink
+      when File::Type::CharacterDevice,
+           File::Type::BlockDevice then Kind::Device
+      when File::Type::Pipe, File::Type::Socket then Kind::Special
+      else                                           Kind::Directory
       end
     end
 

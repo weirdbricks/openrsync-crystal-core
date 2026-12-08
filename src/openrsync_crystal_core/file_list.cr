@@ -51,6 +51,11 @@ module OpenRsyncCrystalCore
     # Modification time, seconds since the epoch.
     property mtime : UInt32
 
+    # Nanoseconds of the modification time. Protocol 31 carries them as a
+    # varint when they are not zero (`XMIT_MOD_NSEC`); below that the field is
+    # always zero and nothing on the wire fills it.
+    property mtime_nsec : UInt32
+
     # Permission and file type bits.
     property mode : UInt32
 
@@ -89,10 +94,23 @@ module OpenRsyncCrystalCore
     # and both sides derive the grouping from the options and the mode.
     property? hard_linked : Bool = false
 
+    # Name of the entry a protocol-30 list sent this one by reference to, or
+    # nil. From 30 a hard-link group is named by the wire index of its first
+    # entry instead of by a device and inode pair, so the reader resolves the
+    # index to the leader's name and copies the rest of the entry from it.
+    property hard_link_leader : String? = nil
+
+    # Whether the peer marked this directory as one it carries no content for,
+    # which is how a protocol-30 sender says "this parent exists only because
+    # a name reaches through it" (`--no-implied-dirs`). Such a directory is
+    # created but keeps the sink's own attributes.
+    property? implied_dir : Bool = false
+
     def initialize(
       @name : String,
       @size : Int64 = 0_i64,
       @mtime : UInt32 = 0_u32,
+      @mtime_nsec : UInt32 = 0_u32,
       @mode : UInt32 = 0_u32,
       @uid : UInt32 = 0_u32,
       @gid : UInt32 = 0_u32,
@@ -104,6 +122,8 @@ module OpenRsyncCrystalCore
       @digest : Bytes = Bytes.new(DIGEST_SIZE),
       @hard_linked : Bool = false,
       @nlink : Int32 = 1,
+      @hard_link_leader : String? = nil,
+      @implied_dir : Bool = false,
     )
     end
 
@@ -166,9 +186,23 @@ module OpenRsyncCrystalCore
     HARDLINKED      = 0x0200_u32
     DEV_SAME        = 0x0400_u32
     RDEV_MINOR_8    = 0x0800_u32
+    # Protocol 30 reuses bits 8, 10 and 11. A directory with no content is
+    # marked instead of left out, a hard-link group is named by the index of
+    # its first entry (`HARDLINKED` alone marks a follower), and the same bit
+    # as `HARDLINK_FIRST` turns the list's closing word into an I/O error
+    # report.
+    NO_CONTENT_DIR   = 0x0100_u32
+    HARDLINK_FIRST   = 0x1000_u32
+    IO_ERROR_ENDLIST = 0x1000_u32
+    # Protocol 31 puts the nanoseconds of a modification time in a varint right
+    # after its seconds, and spends this bit to say so.
+    MOD_NSEC = 0x2000_u32
 
     # Longest path the receiver accepts.
     MAX_PATH = 4096
+
+    # Largest nanosecond count a stamp can carry, rsync's `MAX_WIRE_NSEC`.
+    MAX_NSEC = 999_999_999
 
     # Most entries one list may carry. A list has no length on the wire: the
     # peer sends entries until the terminating zero byte, so nothing but a
@@ -202,7 +236,11 @@ module OpenRsyncCrystalCore
       checksum : Bool = false,
       relative : Bool = false,
       numeric_ids : NidsMode = NidsMode::Off,
-      protocol : Int32 = Session::DEFAULT_PROTOCOL
+      protocol : Int32 = Session::DEFAULT_PROTOCOL,
+      # Whether the list may close with the end-of-list marker that carries an
+      # I/O error count (`CF_SAFE_FLIST`). It is a capability, not a version:
+      # both sides must agree or the reader sees a closing word it cannot parse.
+      safe_flist : Bool = false
 
     # What one direction of a list repeats from the entry before it: the
     # previous name, the previous entry, and the device numbers this side or
@@ -221,6 +259,11 @@ module OpenRsyncCrystalCore
 
     # Entries in the order they are sent.
     getter entries : Array(FileEntry)
+
+    # The `IOERR_*` bitmask a protocol-30 peer put in the word that closed the
+    # list, or zero. Below 30 the same number arrives after the id lists; both
+    # are recorded here so a caller reads one field whichever way it came.
+    property io_error : Int32 = 0
 
     # User ids received with the list.
     getter uids : Array(Ident)
@@ -256,28 +299,64 @@ module OpenRsyncCrystalCore
       Idents.assign(@entries, @gids, is_gid: true) if options.preserve_gids
     end
 
-    # Writes every entry, the terminating zero byte, and the id lists.
-    def write(wire : Wire, options : Options = Options.new) : Nil
+    # Writes every entry, the word that closes the list and the id lists.
+    #
+    # `io_error` is the reference's `IOERR_*` bitmask for entries the sending
+    # walk could not read. From protocol 30 with the safe end-of-list marker
+    # (the `f` capability, and a rule from 31 on) it rides in the closing word.
+    # Below 30 stock rsync reads it from a plain integer after the id lists,
+    # which the caller writes because it belongs to the transfer's framing
+    # rather than the list.
+    def write(wire : Wire, options : Options = Options.new, io_error : Int32 = 0) : Nil
       state = ListState.new
+      # From protocol 30 a hard-link group is named once, by the wire index of
+      # its first entry, so the writer has to remember where each group began.
+      groups = Hash({Int64, Int64}, Int32).new
 
-      @entries.each do |entry|
-        flag = entry_flag(entry, state, options)
-        write_flag(wire, flag, entry, options)
-        wire.write_int(entry.name.bytesize)
+      @entries.each_with_index do |entry, index|
+        flagged = entry_flag(entry, state, options, groups, index)
+        write_flag(wire, flagged.flag, entry, options)
+        wire.write_varint30(entry.name.bytesize, options.protocol)
         wire.write_bytes(entry.name.to_slice)
-        wire.write_long(entry.size)
-        wire.write_uint(entry.mtime)
+
+        # A follower's entry stops at the reference: everything else about it
+        # is the first entry's, which the reader copies.
+        if leader = flagged.leader
+          wire.write_varint(leader)
+          next
+        end
+
+        wire.write_varlong30(entry.size, 3, options.protocol)
+        if options.protocol >= 30
+          wire.write_varlong(entry.mtime.to_i64, 4)
+        else
+          wire.write_uint(entry.mtime)
+        end
+        wire.write_varint(entry.mtime_nsec.to_i32) if (flagged.flag & MOD_NSEC) != 0
         wire.write_uint(entry.mode)
-        wire.write_uint(entry.uid) if options.preserve_uids
-        wire.write_uint(entry.gid) if options.preserve_gids
-        write_rdev(wire, entry, flag, options)
-        write_link(wire, entry) if entry.symlink? && options.preserve_links
-        write_identity(wire, entry, flag, options)
+        FileList.write_owner(wire, entry.uid, options) if options.preserve_uids
+        FileList.write_owner(wire, entry.gid, options) if options.preserve_gids
+        write_rdev(wire, entry, flagged.flag, options)
+        write_link(wire, entry, options) if entry.symlink? && options.preserve_links
+        write_identity(wire, entry, flagged.flag, options)
         wire.write_bytes(entry.digest) if FileList.sends_digest?(entry, options)
       end
 
-      wire.write_byte(0_u8)
+      FileList.write_close(wire, options, io_error)
       write_idents(wire, options)
+    end
+
+    # The word that ends the list: a bare zero, or the marker that carries the
+    # sending walk's I/O error count. The marker needs the `f` capability below
+    # protocol 31 and is a rule from it.
+    protected def self.write_close(wire : Wire, options : Options, io_error : Int32) : Nil
+      if !io_error.zero? && options.protocol >= 30 &&
+         (options.safe_flist || options.protocol >= 31)
+        wire.write_short((EXTENDED_FLAGS | IO_ERROR_ENDLIST).to_u16!)
+        wire.write_varint(io_error)
+      else
+        wire.write_byte(0_u8)
+      end
     end
 
     # Orders names byte-wise (openrsync `flist_cmp`).
@@ -371,9 +450,15 @@ module OpenRsyncCrystalCore
 
       loop do
         flag = read_flag(wire, options)
+        # From protocol 30 the closing word can name an I/O error count
+        # instead of being a lone zero, and the list ends either way.
+        if options.protocol >= 30 && flag == (EXTENDED_FLAGS | IO_ERROR_ENDLIST)
+          list.io_error = wire.read_varint
+          break
+        end
         break if flag.zero?
 
-        entry = read_entry(wire, flag, state, options)
+        entry = read_entry(wire, flag, state, options, list)
         state.last_name = entry.name
         name_bytes += entry.name.bytesize
         check_size!(list.entries.size + 1, name_bytes)
@@ -383,13 +468,14 @@ module OpenRsyncCrystalCore
         state.previous = entry
       end
 
-      list.read_idents(wire, options)
+      read_idents(wire, list.uids, list.gids, options)
       list
     end
 
-    # The flag word of one entry, or the zero byte that ends the list. From
-    # protocol 28 a low byte with the marker set is followed by the entry's
-    # real high byte, which arrives after the terminator has been ruled out.
+    # The flag word of one entry, or the byte that ends the list. From protocol
+    # 28 a low byte with the marker set is followed by the entry's real high
+    # byte, which arrives after the terminator has been ruled out. Protocol 30
+    # keeps that shape; only the meaning of the high bits changed.
     private def self.read_flag(wire : Wire, options : Options) : UInt32
       flag = wire.read_byte.to_u32
       return flag if flag.zero? || options.protocol < 28 || (flag & EXTENDED_FLAGS).zero?
@@ -402,18 +488,89 @@ module OpenRsyncCrystalCore
       flag : UInt32,
       state : ListState,
       options : Options,
+      list : FileList,
     ) : FileEntry
       previous = state.previous
       entry = FileEntry.new(read_name(wire, flag, state.last_name, options))
-      entry.size = wire.read_long
-      entry.mtime = flag?(flag, TIME_SAME) ? previous.try(&.mtime) || 0_u32 : wire.read_uint
+      return read_follower(wire, flag, options, list, entry) if follower?(flag, options)
+
+      entry.size = wire.read_varlong30(3, options.protocol)
+      entry.mtime = read_mtime(wire, flag, previous, options)
+      entry.mtime_nsec = read_nsec(wire) if options.protocol >= 31 && flag?(flag, MOD_NSEC)
       entry.mode = flag?(flag, MODE_SAME) ? previous.try(&.mode) || 0_u32 : wire.read_uint
       check_name_shape!(entry)
       entry.top_level = entry.directory? && flag?(flag, TOP_LEVEL)
+      entry.implied_dir = options.protocol >= 30 && (flag & NO_CONTENT_DIR) != 0
       read_ownership(wire, flag, previous, options, entry)
       read_linkage(wire, flag, state, options, entry)
       entry.digest = wire.read_bytes(FileEntry::DIGEST_SIZE) if sends_digest?(entry, options)
+      entry.hard_linked = true if options.protocol >= 30 && (flag & HARDLINKED) != 0 && entry.regular?
       entry
+    end
+
+    # Whether this entry is a protocol-30 hard-link follower, which the list
+    # sends as nothing but its name and the index of its group's first entry.
+    private def self.follower?(flag : UInt32, options : Options) : Bool
+      options.protocol >= 30 && options.hard_links &&
+        (flag & HARDLINKED) != 0 && (flag & HARDLINK_FIRST).zero?
+    end
+
+    # Fills in a follower from its group's first entry. The wire says only
+    # which entry that is; size, time, mode, owner, device and link are all
+    # the leader's, which is already read because a reference only points
+    # backwards.
+    private def self.read_follower(wire : Wire, flag : UInt32, options : Options,
+                                   list : FileList, entry : FileEntry) : FileEntry
+      index = wire.read_varint
+      if index < 0 || index >= list.entries.size
+        raise ProtocolError.new(
+          "hard-link reference #{index} does not name an entry of this list")
+      end
+
+      leader = list.entries[index]
+      entry.size = leader.size
+      entry.mtime = leader.mtime
+      entry.mtime_nsec = leader.mtime_nsec
+      entry.mode = leader.mode
+      entry.uid = leader.uid
+      entry.gid = leader.gid
+      entry.rdev = leader.rdev
+      entry.link = leader.link
+      entry.hard_linked = true
+      entry.hard_link_leader = leader.name
+      check_name_shape!(entry)
+      entry
+    end
+
+    # The modification time: a 32-bit integer below protocol 30, and the
+    # byte-reduced form from it. A peer's value that does not fit the 32-bit
+    # field the entry keeps is refused rather than truncated to a time in the
+    # wrong century.
+    private def self.read_mtime(wire : Wire, flag : UInt32, previous : FileEntry?,
+                                options : Options) : UInt32
+      return previous.try(&.mtime) || 0_u32 if flag?(flag, TIME_SAME)
+
+      unless options.protocol >= 30
+        return wire.read_uint
+      end
+
+      value = wire.read_varlong(4)
+      if value < 0 || value > UInt32::MAX.to_i64
+        raise ProtocolError.new("modification time #{value} is out of range")
+      end
+      value.to_u32
+    end
+
+    # The nanoseconds of a modification time, which protocol 31 sends as a
+    # varint right after the seconds. A count outside the range a clock holds
+    # is refused instead of being handed to one.
+    private def self.read_nsec(wire : Wire) : UInt32
+      value = wire.read_varint
+      unless value >= 0 && value <= MAX_NSEC
+        raise ProtocolError.new("modification time nanoseconds #{value} are out of range")
+      end
+
+      value.to_u32
     end
 
     # Reads the uid and gid, which stock rsync repeats for runs of files that
@@ -426,10 +583,10 @@ module OpenRsyncCrystalCore
       entry : FileEntry,
     ) : Nil
       if options.preserve_uids
-        entry.uid = flag?(flag, UID_SAME) ? previous.try(&.uid) || 0_u32 : wire.read_uint
+        entry.uid = flag?(flag, UID_SAME) ? previous.try(&.uid) || 0_u32 : read_owner(wire, options)
       end
       if options.preserve_gids
-        entry.gid = flag?(flag, GID_SAME) ? previous.try(&.gid) || 0_u32 : wire.read_uint
+        entry.gid = flag?(flag, GID_SAME) ? previous.try(&.gid) || 0_u32 : read_owner(wire, options)
       end
     end
 
@@ -443,7 +600,7 @@ module OpenRsyncCrystalCore
       entry : FileEntry,
     ) : Nil
       read_rdev(wire, flag, state, options, entry) if sends_device_number?(entry, options)
-      entry.link = read_link(wire) if entry.symlink? && options.preserve_links
+      entry.link = read_link(wire, options) if entry.symlink? && options.preserve_links
       read_identity(wire, flag, state, options, entry)
     end
 
@@ -465,6 +622,10 @@ module OpenRsyncCrystalCore
         entry.inode = wire.read_long
         return
       end
+
+      # From protocol 30 the identity is a reference the entry carried before
+      # its fields, so nothing travels here.
+      return if options.protocol >= 30
 
       # The pair follows the flag whatever the mode says, which is what rsync
       # reads: gating on the mode here would leave the pair in the stream as
@@ -493,8 +654,13 @@ module OpenRsyncCrystalCore
         return
       end
 
-      major = flag?(flag, RDEV_MAJOR_SAME) ? state.last_major : (state.last_major = wire.read_int)
-      minor = flag?(flag, RDEV_MINOR_8) ? wire.read_byte.to_i32 : wire.read_int
+      if options.protocol >= 30
+        major = flag?(flag, RDEV_MAJOR_SAME) ? state.last_major : (state.last_major = wire.read_varint)
+        minor = wire.read_varint
+      else
+        major = flag?(flag, RDEV_MAJOR_SAME) ? state.last_major : (state.last_major = wire.read_int)
+        minor = flag?(flag, RDEV_MINOR_8) ? wire.read_byte.to_i32 : wire.read_int
+      end
       # The halves have to land in the range a device number can hold before
       # they reach a shift, or a peer could make this side overflow instead of
       # failing as a protocol error.
@@ -511,7 +677,7 @@ module OpenRsyncCrystalCore
       options : Options,
     ) : String
       shared = flag?(flag, NAME_SAME) ? wire.read_byte.to_i32 : 0
-      length = flag?(flag, NAME_LONG) ? wire.read_size : wire.read_byte.to_i32
+      length = read_name_length(wire, flag, options)
 
       # Bound the suffix on its own, before any arithmetic or allocation. A
       # hostile peer can claim up to `Int32::MAX` bytes; adding a shared
@@ -579,8 +745,8 @@ module OpenRsyncCrystalCore
       raise ProtocolError.new("pathname #{entry.name} ends with a slash but is not a directory")
     end
 
-    private def self.read_link(wire : Wire) : String
-      length = wire.read_size
+    private def self.read_link(wire : Wire, options : Options = Options.new) : String
+      length = options.protocol >= 30 ? wire.read_varint : wire.read_size
       raise ProtocolError.new("empty link name") if length.zero?
       raise ProtocolError.new("link name too long (#{length} bytes)") if length >= MAX_PATH
 
@@ -600,11 +766,15 @@ module OpenRsyncCrystalCore
       options.checksum && (entry.regular? || options.protocol < 28)
     end
 
+    # Whether the entry carries a device number. A real device always does when
+    # `--devices` is on, but a fifo or a socket has no number the peer could
+    # use: below protocol 31 rsync still sends the historical zero for one, and
+    # from 31 it leaves the field out altogether.
     def self.sends_device_number?(entry : FileEntry, options : Options) : Bool
       if entry.block_device? || entry.char_device?
         options.devices
       elsif entry.fifo? || entry.socket?
-        options.specials
+        options.specials && options.protocol < 31
       else
         false
       end
@@ -612,6 +782,26 @@ module OpenRsyncCrystalCore
 
     private def self.flag?(flag : UInt32, bit : UInt32) : Bool
       (flag & bit) != 0
+    end
+
+    # The length of a name's suffix: a plain integer or one byte before
+    # protocol 30, and the byte-reduced form from it.
+    private def self.read_name_length(wire : Wire, flag : UInt32, options : Options) : Int32
+      return wire.read_byte.to_i32 unless flag?(flag, NAME_LONG)
+
+      options.protocol >= 30 ? wire.read_varint : wire.read_size
+    end
+
+    # A uid or gid: a plain integer below protocol 30, and the byte-reduced
+    # form from it. The bits are kept as they came: `(uid_t)-1` means "leave
+    # this owner alone", which is not a value a name can be looked up for but
+    # is a legitimate one to receive.
+    protected def self.read_owner(wire : Wire, options : Options) : UInt32
+      if options.protocol >= 30
+        wire.read_varint.unsafe_as(UInt32)
+      else
+        wire.read_uint
+      end
     end
 
     # Refuses a list that has grown past what a transfer could need, in either
@@ -627,16 +817,26 @@ module OpenRsyncCrystalCore
       raise ProtocolError.new("#{name_bytes} bytes of pathnames is more than the #{MAX_NAME_BYTES} a file list may carry")
     end
 
-    # The flag word of one entry. Below protocol 28 the hardlink bit (0x200)
-    # has no room in the flag byte and both sides derive it from the options
-    # and the mode, so setting it here would only discard it again.
+    # The flag word of one entry, and the first-entry index when the entry is a
+    # hard-link follower the closing part of the entry leaves out. Below
+    # protocol 28 the hardlink bit (0x200) has no room in the flag byte and
+    # both sides derive it from the options and the mode, so setting it here
+    # would only discard it again.
+    private record EntryFlag, flag : UInt32, leader : Int32?
+
     private def entry_flag(entry : FileEntry, state : ListState,
-                           options : Options) : UInt32
+                           options : Options, groups : Hash({Int64, Int64}, Int32),
+                           index : Int32) : EntryFlag
       flag = NAME_LONG
       flag |= TOP_LEVEL if entry.top_level?
-      return flag if options.protocol < 28
+      flag |= MOD_NSEC if options.protocol >= 31 && !entry.mtime_nsec.zero?
+      # From protocol 30 a directory the sender carries no content for is
+      # marked rather than left out of the list.
+      flag |= NO_CONTENT_DIR if options.protocol >= 30 && entry.implied_dir?
+      return EntryFlag.new(flag, nil) if options.protocol < 28
 
-      flag | rdev_flag(entry, state, options) | identity_flag(entry, state, options)
+      identity = identity_flag(entry, state, options, groups, index)
+      EntryFlag.new(flag | rdev_flag(entry, state, options) | identity.flag, identity.leader)
     end
 
     # Writes that word. From protocol 28 it grows a second byte, and the low
@@ -659,20 +859,37 @@ module OpenRsyncCrystalCore
 
     # Only a regular file the sending walk called hard-linked carries its
     # identity from protocol 28, and the device is left out when the peer
-    # already has it. The inode always travels.
+    # already has it. The inode always travels. From protocol 30 an identity is
+    # not a device and inode at all: the entry names the wire index of its
+    # group's first entry, which the writer resolves here, and a follower's
+    # entry carries nothing but that index.
     private def identity_flag(entry : FileEntry, state : ListState,
-                              options : Options) : UInt32
-      return 0_u32 unless options.hard_links && entry.regular? && entry.hard_linked?
-      return HARDLINKED | DEV_SAME if entry.device == state.last_dev
+                              options : Options, groups : Hash({Int64, Int64}, Int32),
+                              index : Int32) : EntryFlag
+      return EntryFlag.new(0_u32, nil) unless options.hard_links && entry.regular? && entry.hard_linked?
+
+      if options.protocol >= 30
+        key = {entry.device, entry.inode}
+        if leader = groups[key]?
+          return EntryFlag.new(HARDLINKED, leader)
+        end
+
+        groups[key] = index
+        return EntryFlag.new(HARDLINKED | HARDLINK_FIRST, nil)
+      end
+
+      return EntryFlag.new(HARDLINKED | DEV_SAME, nil) if entry.device == state.last_dev
 
       state.last_dev = entry.device
-      HARDLINKED
+      EntryFlag.new(HARDLINKED, nil)
     end
 
     # The device and inode pair, which protocol 27 sends for every regular
     # file because that is the only grouping a peer there can read. From 28
     # only a flagged entry carries it, and the device goes out 1-incremented
-    # so that a zero never travels.
+    # so that a zero never travels. From 30 the pair is gone: the group's
+    # first entry was already named by the writer, and a follower's entry ended
+    # at that reference.
     private def write_identity(wire : Wire, entry : FileEntry, flag : UInt32,
                                options : Options) : Nil
       if options.protocol < 28
@@ -680,6 +897,9 @@ module OpenRsyncCrystalCore
 
         wire.write_long(entry.device)
         wire.write_long(entry.inode)
+        return
+      end
+      if options.protocol >= 30
         return
       end
 
@@ -697,8 +917,13 @@ module OpenRsyncCrystalCore
       return 0_u32 unless FileList.sends_device_number?(entry, options)
       # A fifo or a socket has no number the peer could use, so rsync shares
       # the last major and reports a zero minor rather than a number that
-      # means nothing.
-      return RDEV_MAJOR_SAME | RDEV_MINOR_8 if entry.fifo? || entry.socket?
+      # means nothing. From protocol 30 the one-byte minor form is gone, so
+      # only the shared major is flagged and the zero minor travels in full.
+      if entry.fifo? || entry.socket?
+        return RDEV_MAJOR_SAME | RDEV_MINOR_8 if options.protocol < 30
+
+        return RDEV_MAJOR_SAME
+      end
 
       flag = 0_u32
       major = rdev_major(entry.rdev)
@@ -707,7 +932,7 @@ module OpenRsyncCrystalCore
       else
         state.last_major = major
       end
-      flag |= RDEV_MINOR_8 if rdev_minor(entry) <= 0xFF
+      flag |= RDEV_MINOR_8 if options.protocol < 30 && rdev_minor(entry) <= 0xFF
       flag
     end
 
@@ -719,6 +944,12 @@ module OpenRsyncCrystalCore
       return unless FileList.sends_device_number?(entry, options)
       if options.protocol < 28
         wire.write_int(entry.rdev)
+        return
+      end
+
+      if options.protocol >= 30
+        wire.write_varint(rdev_major(entry.rdev)) if (flag & RDEV_MAJOR_SAME).zero?
+        wire.write_varint(rdev_minor(entry))
         return
       end
 
@@ -755,22 +986,33 @@ module OpenRsyncCrystalCore
       ((major & MAX_RDEV_MAJOR) << 8) | (minor & 0xFF) | ((minor & ~0xFF) << 12)
     end
 
-    private def write_link(wire : Wire, entry : FileEntry) : Nil
+    private def write_link(wire : Wire, entry : FileEntry, options : Options) : Nil
       target = entry.link || ""
       raise Error.new("#{entry.name}: symlink entry without a target") if target.empty?
 
-      wire.write_int(target.bytesize)
+      wire.write_varint30(target.bytesize, options.protocol)
       wire.write_bytes(target.to_slice)
     end
 
-    private def write_idents(wire : Wire, options : Options) : Nil
-      write_ident_list(wire, @uids, options) if sends_idents?(options.preserve_uids, options)
-      write_ident_list(wire, @gids, options) if sends_idents?(options.preserve_gids, options)
+    # A uid or gid: a plain integer below protocol 30, and the byte-reduced
+    # form from it, where rsync switched to varints for the whole list.
+    protected def self.write_owner(wire : Wire, id : UInt32, options : Options) : Nil
+      if options.protocol >= 30
+        wire.write_varint(id.unsafe_as(Int32))
+      else
+        wire.write_uint(id)
+      end
     end
 
-    protected def read_idents(wire : Wire, options : Options) : Nil
-      read_ident_list(wire, @uids) if sends_idents?(options.preserve_uids, options)
-      read_ident_list(wire, @gids) if sends_idents?(options.preserve_gids, options)
+    private def write_idents(wire : Wire, options : Options) : Nil
+      FileList.write_ident_list(wire, @uids, options) if FileList.sends_idents?(options.preserve_uids, options)
+      FileList.write_ident_list(wire, @gids, options) if FileList.sends_idents?(options.preserve_gids, options)
+    end
+
+    private def self.read_idents(wire : Wire, uids : Array(Ident), gids : Array(Ident),
+                                 options : Options) : Nil
+      read_ident_list(wire, uids, options) if sends_idents?(options.preserve_uids, options)
+      read_ident_list(wire, gids, options) if sends_idents?(options.preserve_gids, options)
     end
 
     # Whether an id list's *framing* travels: the default mode names its ids,
@@ -779,34 +1021,34 @@ module OpenRsyncCrystalCore
     # mode). Only `NidsMode::Full` drops the lists entirely. This is the
     # predicate both sides share, so a reader consumes exactly what a writer
     # framed.
-    private def sends_idents?(preserved : Bool, options : Options) : Bool
+    protected def self.sends_idents?(preserved : Bool, options : Options) : Bool
       preserved && options.numeric_ids != NidsMode::Full
     end
 
     # Whether the names themselves may go on the wire. Only the default mode
     # sends them: stealth keeps the numbers and stays silent about the names,
     # even if a caller filled the lists in anyway.
-    private def sends_ident_names?(options : Options) : Bool
+    protected def self.sends_ident_names?(options : Options) : Bool
       options.numeric_ids.off?
     end
 
-    private def write_ident_list(wire : Wire, idents : Array(Ident), options : Options) : Nil
-      if sends_ident_names?(options)
+    protected def self.write_ident_list(wire : Wire, idents : Array(Ident), options : Options) : Nil
+      if FileList.sends_ident_names?(options)
         idents.each do |ident|
           raise Error.new("identifier 0 cannot be sent") if ident.id.zero?
           raise Error.new("#{ident.name}: identifier name too long") if ident.name.bytesize > 255
 
-          wire.write_uint(ident.id)
+          write_owner(wire, ident.id, options)
           wire.write_byte(ident.name.bytesize.to_u8)
           wire.write_bytes(ident.name.to_slice)
         end
       end
-      wire.write_int(0)
+      write_owner(wire, 0_u32, options)
     end
 
-    private def read_ident_list(wire : Wire, idents : Array(Ident)) : Nil
+    protected def self.read_ident_list(wire : Wire, idents : Array(Ident), options : Options) : Nil
       loop do
-        id = wire.read_uint
+        id = read_owner(wire, options)
         break if id.zero?
 
         # A nonzero id is followed by a one-byte name length. A zero-length

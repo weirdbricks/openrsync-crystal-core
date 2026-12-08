@@ -155,39 +155,48 @@ module OpenRsyncCrystalCore
       nodes.each do |node|
         next unless node.entry.regular?
 
-        digest = Checksum.file_stream(nil)
+        digest = Checksum.file_stream(nil, checksum_algorithm)
         Chunks.each(node.path) { |piece| digest.update(piece) }
         node.entry.digest = digest.final
       end
     end
 
+    # Sends the list, the word that closes it and the id lists, then the error
+    # report. The list is missing every entry the walk could not read, and the
+    # report is where the peer is told so: the reference sets it from
+    # `total_errors` right here, before the first request is served. It is a
+    # flag rather than the count, `IOERR_GENERAL`, because stock rsync reads
+    # the word as a bitmask of its own `IOERR_*` bits, where 2 means "files
+    # vanished" and settles its exit code. Below protocol 30 the word follows
+    # the id lists; from 30 it rides in the closing marker when the peer
+    # announced the `f` capability. Errors met while answering come too late to
+    # travel and stay in `#errors` for the caller.
     private def send_file_list(nodes : Array(LocalTree::Node)) : Nil
       list = FileList.new(nodes.map(&.entry))
-      list.resolve_idents(@options.flist_options(@session.protocol))
+      list.resolve_idents(flist_options)
 
       before = @session.wire.total_write
-      list.write(@session.wire, @options.flist_options(@session.protocol))
+      error_flag = @errors.zero? ? 0 : 1
+      list.write(@session.wire, flist_options, error_flag)
+      # Below protocol 30 the count is a word of its own after the id lists.
+      @session.wire.write_int(error_flag) if @session.protocol < 30
       @stats.file_list_size = @session.wire.total_write - before
+    end
 
-      # Write: [io-error-value]. The list is missing every entry the walk
-      # could not read, and this word is where the peer is told so: the
-      # reference sets it from `total_errors` right here, before the first
-      # request is served. It is a flag rather than the count, because stock
-      # rsync reads the word below protocol 30 as a bitmask of its `IOERR_*`
-      # bits, where 2 means "files vanished" and settles its own exit code.
-      # Errors met while answering come too late to travel and stay in
-      # `#errors` for the caller.
-      @session.wire.write_int(@errors.zero? ? 0 : 1)
+    # What shapes the list: the negotiated protocol plus the `f` capability
+    # for the closing marker.
+    private def flist_options : FileList::Options
+      @options.flist_options(@session.protocol, @session.safe_flist?)
     end
 
     private def serve_requests(nodes : Array(LocalTree::Node)) : Nil
       markers = 0
-      needed = @session.protocol >= 29 ? MARKERS + 1 : MARKERS
+      needed = markers_needed
       while markers < needed
-        index = @session.wire.read_int
-        if index == -1
+        index = read_request_index
+        if index == Wire::NDX_DONE
           markers += 1
-          @session.wire.write_int(-1)
+          @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
           next
         end
 
@@ -220,8 +229,53 @@ module OpenRsyncCrystalCore
         answer(index, nodes[index], flags)
       end
 
-      tail = @session.wire.read_int
-      raise ProtocolError.new("expected the end of the transfer, got #{tail}") unless tail == -1
+      # The receiver's goodbye: the marker that follows the last round is read
+      # and left unanswered, and from protocol 31 it is a second one (the round
+      # added above was the first of the pair).
+      tail = read_request_index
+      unless tail == Wire::NDX_DONE
+        raise ProtocolError.new("expected the end of the transfer, got #{tail}")
+      end
+      read_block_stats
+    end
+
+    # How many end-of-phase markers close the transfer: the two a protocol-27
+    # peer sends, the one the delay-updates round of 29 adds, and the one the
+    # deletion round of 31 adds. Each of those gets an answer, which is why the
+    # count is what the answer loop runs for; the goodbye that follows the last
+    # one does not.
+    private def markers_needed : Int32
+      return MARKERS unless @session.protocol >= 29
+
+      @session.delete_phase? ? MARKERS + 2 : MARKERS + 1
+    end
+
+    # One index from the peer, reading past a deletion report, which names
+    # itself instead of an index (`NDX_DEL_STATS`) and carries the counts the
+    # generator removed before the marker that closes its round.
+    private def read_request_index : Int32
+      loop do
+        index = @session.wire.read_ndx(@session.protocol)
+        return index unless index == Wire::NDX_DEL_STATS
+
+        @stats.read_delete_stats(@session.wire)
+      end
+    end
+
+    # The block count a protocol-33 receiver reports, taken from the message
+    # channel: nothing in the transfer reads it as data, so it is picked up
+    # from what the wire set aside (`MSG_BLOCK_STATS`). A count that never
+    # arrives leaves the field at zero.
+    private def read_block_stats : Nil
+      return unless @session.block_stats?
+
+      @session.wire.peer_messages.reverse_each do |frame|
+        next unless frame.tag.block_stats?
+        next unless frame.payload.size == 8
+
+        @stats.touched_blocks_4k = IO::ByteFormat::LittleEndian.decode(Int64, frame.payload)
+        return
+      end
     end
 
     # The change flags that follow an index at protocol 29, plus whatever they
@@ -241,7 +295,7 @@ module OpenRsyncCrystalCore
     # can promise are cleared, because this side sends whole files: a basis it
     # never used must not be named.
     private def write_answer_attrs(index : Int32, flags : UInt16) : Nil
-      @session.wire.write_int(index)
+      @session.wire.write_ndx(index, @session.protocol)
       @session.wire.write_short(flags & ~(ITEM_BASIS_TYPE_FOLLOWS | ITEM_XNAME_FOLLOWS))
     end
 
@@ -278,7 +332,7 @@ module OpenRsyncCrystalCore
         if @session.protocol >= 29
           write_answer_attrs(index, flags)
         else
-          @session.wire.write_int(index)
+          @session.wire.write_ndx(index, @session.protocol)
         end
         @session.wire.write_bytes(blocks.ack_bytes)
 
@@ -324,9 +378,15 @@ module OpenRsyncCrystalCore
     # run yet. The pass streams, so the second read is the same bounded cost
     # as the first.
     private def file_digest(path : String) : Bytes
-      digest = Checksum.file_stream(@session.seed)
+      digest = Checksum.file_stream(@session.checksum_seed, checksum_algorithm)
       Chunks.each(path) { |piece| digest.update(piece) }
       digest.final
+    end
+
+    # The strong checksum this session speaks: MD4 below protocol 30, MD5
+    # from it.
+    private def checksum_algorithm : Checksum::Algorithm
+      @session.checksum_algorithm
     end
 
     # The digest that closes one answer: the file's own, or the one nothing
@@ -363,7 +423,7 @@ module OpenRsyncCrystalCore
       end
 
       matcher = BlkMatcher.new(blocks, BlkSource::FromFile.new(reader, blocks.len),
-        @session.seed, path)
+        @session.block_seed, path, checksum_algorithm, @session.block_seed_first?)
       loop do
         step = matcher.next_step
         write_literals(reader, step.literal_offset, step.literal_size, buffer)

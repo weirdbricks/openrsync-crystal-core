@@ -494,6 +494,7 @@ module OpenRsyncCrystalCore
           name,
           size: size,
           mtime: mtime_of(stat),
+          mtime_nsec: nsec_of(stat),
           mode: type_bits(stat) | stat.permissions.value.to_u32,
           uid: stat.owner_id.to_u32,
           gid: stat.group_id.to_u32,
@@ -520,6 +521,13 @@ module OpenRsyncCrystalCore
     # the reference's `time_t` narrowing does.
     private def mtime_of(stat : File::Info) : UInt32
       (stat.modification_time.to_unix & 0xffff_ffff_i64).to_u32
+    end
+
+    # The nanoseconds of the same stamp, which only protocol 31 sends. A whole
+    # second reads as zero, which is also the value that keeps the field off
+    # the wire below 31.
+    private def nsec_of(stat : File::Info) : UInt32
+      stat.modification_time.nanosecond.to_u32
     end
   end
 end

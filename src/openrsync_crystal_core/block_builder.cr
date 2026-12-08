@@ -8,32 +8,41 @@ module OpenRsyncCrystalCore
     # Smallest block length, `BLOCK_SIZE_MIN`.
     BLOCK_SIZE_MIN = 700
 
+    # Longest block a protocol-30 peer accepts, rsync's `MAX_BLOCK_SIZE`.
+    MAX_BLOCK_LEN_30 = 1 << 17
+
     # The block length rsync settles on: the configured size, else the square
     # root of the file rounded up to a multiple of eight, never below
     # #BLOCK_SIZE_MIN.
     #
-    # Both branches stay under `BlkSet::MAX_BLOCK_LEN`, the longest block a
-    # peer may describe. The list this builds is the one this side sends, so a
-    # length above that bound would come back as a protocol refusal from any
-    # peer running this library, and a local `--block-size` that big is not a
-    # size stock rsync would accept either.
-    def block_length(size : Int64, block_size : Int32 = 0) : Int32
-      return Math.min(block_size, BlkSet::MAX_BLOCK_LEN) if block_size > 0
+    # The bound also depends on the protocol: rsync refuses a block longer than
+    # its own `MAX_BLOCK_SIZE`, which is 128 KiB from protocol 30 and a much
+    # larger 512 MiB below it. So the ceiling is the peer's, not this side's,
+    # and a file large enough to push the square root past 128 KiB must not ask
+    # a protocol-30 peer for the block it cannot take.
+    def block_length(size : Int64, block_size : Int32 = 0,
+                     protocol : Int32 = Session::DEFAULT_PROTOCOL) : Int32
+      ceiling = Math.min(BlkSet::MAX_BLOCK_LEN,
+        protocol >= 30 ? MAX_BLOCK_LEN_30 : BlkSet::MAX_BLOCK_LEN)
+      return Math.min(block_size, ceiling) if block_size > 0
       return BLOCK_SIZE_MIN if size < BLOCK_SIZE_MIN.to_i64 * BLOCK_SIZE_MIN
 
       length = Math.sqrt(size.to_f64).ceil.to_i32
       remainder = length % 8
       length += 8 - remainder unless remainder.zero?
-      Math.min(length, BlkSet::MAX_BLOCK_LEN)
+      Math.min(length, ceiling)
     end
 
     # Cuts `data` into blocks and checksums every one, as the reference does
     # before it asks the sender for what it is missing. `csum` is how many
     # strong-checksum bytes travel per block: two in the first phase.
-    def build(data : Bytes, seed : Int32, block_size : Int32 = 0,
-              csum : Int32 = BlkSet::MAX_CSUM) : BlkSet
+    def build(data : Bytes, seed : Int32?, block_size : Int32 = 0,
+              csum : Int32 = BlkSet::MAX_CSUM,
+              algorithm : Checksum::Algorithm = Checksum::Algorithm::MD4,
+              protocol : Int32 = Session::DEFAULT_PROTOCOL,
+              seed_first : Bool = false) : BlkSet
       size = data.size.to_i64
-      length = block_length(size, block_size)
+      length = block_length(size, block_size, protocol)
       count = BlockCutter.block_count(size, length)
       BlkSet.check_bounds(count, length)
 
@@ -45,7 +54,7 @@ module OpenRsyncCrystalCore
           index,
           room,
           Checksum.fast(chunk),
-          Checksum.block(chunk, seed)[0, csum],
+          Checksum.block(chunk, seed, algorithm, seed_first)[0, csum],
         )
       end
 

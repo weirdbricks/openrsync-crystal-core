@@ -480,6 +480,21 @@ class ServerArgsTest < Minitest::Test
     assert_includes error.message.to_s, "starts with '-'"
   end
 
+  # From protocol 30 the remote command line carries the `-e` capability string,
+  # which is the only thing the server reads to learn which of the newer
+  # features it may announce. Below 30 rsync sends none, and neither does this.
+  def test_the_capability_string_rides_from_protocol_30
+    argv = ServerArgs.build(Options.new, :sender, host: REMOTE, sink: "dest",
+      protocol: 30)
+    assert_includes argv, "-e.fxC"
+
+    older = ServerArgs.build(Options.new, :sender, host: REMOTE, sink: "dest",
+      protocol: 29)
+    refute_includes older, "-e.fxC"
+    assert_equal ServerArgs.build(Options.new, :sender, host: REMOTE, sink: "dest"),
+      older
+  end
+
   def test_an_empty_host_is_rejected
     error = assert_raises(OpenRsyncCrystalCore::Error) do
       ServerArgs.build(Options.new, :sender, host: "")

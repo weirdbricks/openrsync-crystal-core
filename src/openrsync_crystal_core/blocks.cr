@@ -263,10 +263,13 @@ module OpenRsyncCrystalCore
     # reference's, not this method's - and every block is checksummed out of
     # one reused buffer, so the cost is one block of memory whatever the
     # file's size.
-    def self.build_file(path : String, seed : Int32, block_size : Int32 = 0,
-                        csum : Int32 = MAX_CSUM) : BlkSet
+    def self.build_file(path : String, seed : Int32?, block_size : Int32 = 0,
+                        csum : Int32 = MAX_CSUM,
+                        algorithm : Checksum::Algorithm = Checksum::Algorithm::MD4,
+                        protocol : Int32 = Session::DEFAULT_PROTOCOL,
+                        seed_first : Bool = false) : BlkSet
       Chunks::Reader.open(path) do |reader|
-        length = BlockBuilder.block_length(reader.size, block_size)
+        length = BlockBuilder.block_length(reader.size, block_size, protocol)
         total = BlockCutter.block_count(reader.size, length)
         # The count is bounded before it becomes the Int32 the set stores, so
         # a huge file overflows nothing.
@@ -287,7 +290,7 @@ module OpenRsyncCrystalCore
             index,
             size,
             Checksum.fast(piece),
-            Checksum.block(piece, seed)[0, csum],
+            Checksum.block(piece, seed, algorithm, seed_first)[0, csum],
           )
         end
 
@@ -619,7 +622,9 @@ module OpenRsyncCrystalCore
 
     @source : BlkSource
     @blocks : BlkSet
-    @seed : Int32
+    @seed : Int32?
+    @algorithm : Checksum::Algorithm
+    @seed_first : Bool
     @path : String
     @lengths : Set({UInt32, Int32})
     @digests : Hash({UInt32, Int32, UInt128}, Blk)
@@ -639,8 +644,10 @@ module OpenRsyncCrystalCore
     # list can make thousands of blocks share one fast sum, and the C (and the
     # old port) walked every one of them for every offset. The earliest block
     # wins, exactly as the in-index-order scan did.
-    def initialize(@blocks : BlkSet, source : BlkSource, @seed : Int32,
-                   @path = "")
+    def initialize(@blocks : BlkSet, source : BlkSource, @seed : Int32?,
+                   @path = "",
+                   @algorithm : Checksum::Algorithm = Checksum::Algorithm::MD4,
+                   @seed_first : Bool = false)
       if @blocks.blksz > 0 && @blocks.blks.size != @blocks.blksz
         raise ArgumentError.new("#{@path}: block set has #{@blocks.blks.size} " \
                                 "of #{@blocks.blksz} blocks")
@@ -652,7 +659,7 @@ module OpenRsyncCrystalCore
       @matched = 0_i64
       @lengths = Set({UInt32, Int32}).new
       @digests = Hash({UInt32, Int32, UInt128}, Blk).new
-      @seed_bytes = Checksum.seed_bytes(@seed)
+      @seed_bytes = (seed = @seed) ? Checksum.seed_bytes(seed) : Bytes.empty
       @blocks.blks.each do |blk|
         @lengths.add({blk.chksum_short, blk.len})
         key = {blk.chksum_short, blk.len, digest_key(blk.chksum_long, @blocks.csum)}
@@ -665,8 +672,10 @@ module OpenRsyncCrystalCore
 
     # A matcher over an image the caller already holds, which is what a spec
     # or any small-file caller has.
-    def self.new(blocks : BlkSet, data : Bytes, seed : Int32, path = "")
-      new(blocks, BlkSource::Memory.new(data), seed, path)
+    def self.new(blocks : BlkSet, data : Bytes, seed : Int32?, path = "",
+                 algorithm : Checksum::Algorithm = Checksum::Algorithm::MD4,
+                 seed_first : Bool = false)
+      new(blocks, BlkSource::Memory.new(data), seed, path, algorithm, seed_first)
     end
 
     # Whether the walk has reached end of file.
@@ -788,10 +797,11 @@ module OpenRsyncCrystalCore
     # from the cached seed bytes so the hot path does not allocate a fresh
     # seed buffer per call; the result is identical to `Checksum.block`.
     private def window_digest(size : Int32) : Bytes
-      md4 = MD4.new
-      md4.update(@source.at(@offs, size))
-      md4.update(@seed_bytes)
-      md4.final
+      digest = Checksum.stream(@algorithm)
+      digest.update(@seed_bytes) if @seed_first
+      digest.update(@source.at(@offs, size))
+      digest.update(@seed_bytes) unless @seed_first
+      digest.final
     end
 
     # Packs the first `csum` bytes of a strong checksum into one map key.
