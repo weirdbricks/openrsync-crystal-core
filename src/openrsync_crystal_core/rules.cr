@@ -347,9 +347,23 @@ module OpenRsyncCrystalCore
       if protocol < 29 && @rules.any?(&.type.dir_merge?)
         raise FilterError.new("dir-merge rules need protocol 29, peer speaks #{protocol}")
       end
+      if protocol < 29
+        @rules.each do |rule|
+          next unless transferable?(rule, side, delta_excluded)
+          next unless too_modern?(rule)
+
+          raise FilterError.new(
+            "filter rules are too modern for protocol #{protocol}")
+        end
+      end
 
       @rules.each do |rule|
         next unless transferable?(rule, side, delta_excluded)
+        # A clear rule has no spelling an older peer can read: it takes the
+        # whole line to say "forget what came before", and the only prefixes
+        # below 29 are the two old ones. Stock rsync never sends one either,
+        # since its parser clears the list it holds instead of storing a rule.
+        next if protocol < 29 && rule.type.clear?
 
         command = rule.wire_command
         postfix = rule.wire_postfix
@@ -365,6 +379,11 @@ module OpenRsyncCrystalCore
     # Reads the peer's rule list, ported from `recv_rules`. A rule the parser
     # cannot make sense of is the peer's fault, so it is a protocol error
     # rather than a local one.
+    #
+    # `protocol` picks the grammar, as `recv_filter_list` does with its
+    # `XFLG_OLD_PREFIXES`: a protocol-29 peer spells a rule with a modern
+    # prefix letter and modifiers after it, and everything older knows only
+    # `- `, `+ ` and a bare `!`.
     #
     # A received list is untrusted input, and one directive in it would make
     # this side open a file of the peer's choosing. A plain `merge` names a
@@ -391,7 +410,7 @@ module OpenRsyncCrystalCore
     # away, no line this loop parses comes from a file: every one is a frame
     # the peer wrote, and a per-directory file is read later, by the walk that
     # reaches its directory, and never as a protocol error.
-    def read(wire : Wire) : Nil
+    def read(wire : Wire, protocol : Int32 = Session::DEFAULT_PROTOCOL) : Nil
       count = 0
       loop do
         length = wire.read_size
@@ -400,7 +419,7 @@ module OpenRsyncCrystalCore
         raise ProtocolError.new("peer sent too many rules") if count >= MAX_RULES
 
         received = String.new(wire.read_bytes(length))
-        type, modifiers, pattern = split_transfer_line(received)
+        type, modifiers, pattern = protocol >= 29 ? split_transfer_line(received) : split_legacy_line(received)
         refuse_peer_read(type, pattern)
 
         begin
@@ -450,12 +469,51 @@ module OpenRsyncCrystalCore
       {type, modifiers, pattern}
     end
 
+    # Splits a rule a peer below protocol 29 sent, where the only prefixes are
+    # the two old ones and a bare `!` (rsync's `XFLG_OLD_PREFIXES`). Anything
+    # else is an exclude whose pattern is the whole line, including a line
+    # that starts with `!` and then more text: the C drops the clear-list flag
+    # for that shape and keeps the text as the pattern.
+    private def split_legacy_line(line : String) : Tuple(RuleType, RuleModifier, String)
+      if line.starts_with?("- ")
+        {RuleType::Exclude, RuleModifier::None, line.byte_slice(2)}
+      elsif line.starts_with?("+ ")
+        {RuleType::Include, RuleModifier::None, line.byte_slice(2)}
+      elsif line == "!"
+        {RuleType::Clear, RuleModifier::None, ""}
+      else
+        {RuleType::Exclude, RuleModifier::None, line}
+      end
+    end
+
+    # The shapes whose spelling needs a protocol-29 peer: a merge directive,
+    # the four sided types (a modern peer spells those as an include or
+    # exclude plus a side modifier) and any modifier at all, since the
+    # one-character prefix an older peer accepts has no room for one. Stock
+    # rsync fails the transfer here too rather than sending a spelling the
+    # peer would read as a pattern.
+    private def too_modern?(rule : FilterRule) : Bool
+      return true if rule.type.merge?
+      return true if rule.original_modifiers != RuleModifier::None
+
+      case rule.type
+      when RuleType::Show, RuleType::Hide, RuleType::Protect, RuleType::Risk
+        true
+      else
+        false
+      end
+    end
+
     # Whether the peer can use this rule, from `rule_should_xfer`. A sender
     # only forwards rules the receiver acts on, and with --delete-excluded it
-    # sends none of them at all.
+    # sends none of them at all except the per-directory directives, which the
+    # peer still needs to tell the names it must delete from the ones it must
+    # keep.
     private def transferable?(rule : FilterRule, side : Side,
                               delta_excluded : Bool) : Bool
-      return false if side.sender? && delta_excluded && !rule.type.merge?
+      if side.sender? && delta_excluded && !rule.type.merge? && !rule.type.dir_merge?
+        return false
+      end
 
       if side.sender?
         return {RuleType::Include, RuleType::Exclude, RuleType::Protect,

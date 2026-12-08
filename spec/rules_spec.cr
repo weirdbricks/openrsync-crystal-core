@@ -144,7 +144,9 @@ class RulesTest < Minitest::Test
     sent = Rules.new
     lines.each { |line| sent.add(line) }
 
-    received = round_trip(sent, Side::Receiver, 27)
+    # A rule with a modifier only has a spelling a 29 peer reads back the
+    # same way, so the whole round trip runs at the version that carries it.
+    received = round_trip(sent, Side::Receiver, 29)
 
     assert_equal sent.rules.map(&.type), received.rules.map(&.type)
     assert_equal sent.rules.map(&.pattern), received.rules.map(&.pattern)
@@ -188,10 +190,45 @@ class RulesTest < Minitest::Test
     ["- excluded", "+ included", "-s hidden", "-r protected", "+r risky",
      "-sr both"].each { |line| sent.add(line) }
 
-    received = round_trip(sent, Side::Sender, 27)
+    # The sided rules only have a spelling a protocol-29 peer understands;
+    # below that stock rsync fails the transfer rather than send one.
+    received = round_trip(sent, Side::Sender, 29)
 
     assert_equal %w[excluded included protected risky both],
       received.rules.map(&.pattern)
+  end
+
+  # A rule that carries a modifier, or one of the four sided types, needs the
+  # modern grammar: a peer below 29 would read the whole spelling as a pattern
+  # and filter something else. Stock rsync refuses the transfer here too
+  # ("filter rules are too modern for remote rsync").
+  def test_a_rule_a_protocol_27_peer_cannot_spell_is_refused
+    ["-s hidden", "+r risky", "protect secret", "hide private"].each do |line|
+      rules = Rules.new
+      rules.add(line)
+
+      error = assert_raises(FilterError) { round_trip(rules, Side::Receiver, 27) }
+      assert_match "too modern", error.message.to_s, "line #{line.inspect}"
+    end
+  end
+
+  # Below 29 the only prefixes are the old ones. A rule whose text opens like
+  # a modern directive is a plain exclude there, because that is exactly how
+  # the C's `XFLG_OLD_PREFIXES` branch parses it.
+  def test_a_protocol_27_peer_reads_a_directive_as_a_pattern
+    {"dir-merge .excl" => "dir-merge .excl",
+     ": .excl"         => ": .excl",
+     "- foo"           => "foo",
+     "+ bar"           => "bar",
+     "! trailing"      => "! trailing"}.each do |line, pattern|
+      received = read_rule(line, 27)
+      assert_equal 1, received.rules.size, "line #{line.inspect}"
+      assert_equal pattern, received.rules.first.pattern, "line #{line.inspect}"
+      assert_equal RuleType::Exclude, received.rules.first.type, "line #{line.inspect}"
+    end
+
+    clear = read_rule("!", 27)
+    assert_equal RuleType::Clear, clear.rules.first.type
   end
 
   def test_delete_excluded_silences_a_sender
@@ -225,7 +262,7 @@ class RulesTest < Minitest::Test
      "merge,- -",
      "dir-merge ../../etc/hostname",
      "dir-merge evil\0name"].each do |line|
-      error = assert_raises(ProtocolError) { read_rule(line) }
+      error = assert_raises(ProtocolError) { read_rule(line, 29) }
       assert_match "will not read", error.message.to_s, "line #{line.inspect}"
     end
   end
@@ -240,7 +277,7 @@ class RulesTest < Minitest::Test
 
     Dir.cd(@root) do
       ["merge peer.rules", "merge,- peer.rules", ".,- peer.rules"].each do |line|
-        error = assert_raises(ProtocolError) { read_rule(line) }
+        error = assert_raises(ProtocolError) { read_rule(line, 29) }
         assert_match "will not read", error.message.to_s, "line #{line.inspect}"
       end
     end
@@ -263,7 +300,7 @@ class RulesTest < Minitest::Test
   # rule may be file content. The protocol error it becomes must not repeat
   # it into a log.
   def test_a_received_rule_that_does_not_parse_does_not_leak_its_line
-    error = assert_raises(ProtocolError) { read_rule("! SECRETRULECONTENT") }
+    error = assert_raises(ProtocolError) { read_rule("! SECRETRULECONTENT", 29) }
 
     assert_match "cannot parse", error.message.to_s
     refute_includes error.message.to_s, "SECRETRULECONTENT"
@@ -368,13 +405,13 @@ class RulesTest < Minitest::Test
     io.rewind
 
     received = Rules.new
-    received.read(Wire.new(io))
+    received.read(Wire.new(io), protocol)
     received
   end
 
   # Feeds one rule to a receiving list, the way the peer would frame it, and
   # hands the list back.
-  private def read_rule(line : String) : Rules
+  private def read_rule(line : String, protocol : Int32 = Session::DEFAULT_PROTOCOL) : Rules
     io = IO::Memory.new
     wire = Wire.new(io)
     payload = line.to_slice
@@ -384,7 +421,7 @@ class RulesTest < Minitest::Test
     io.rewind
 
     rules = Rules.new
-    rules.read(Wire.new(io))
+    rules.read(Wire.new(io), protocol)
     rules
   end
 
