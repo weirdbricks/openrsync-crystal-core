@@ -401,6 +401,22 @@ class FileListTest < Minitest::Test
     assert_equal [0x103, 0x104, 0x205], decode(io.to_slice.dup, options).entries.map(&.rdev)
   end
 
+  # A minor above 255 does not fit the one-byte form, so it travels as a full
+  # int and the two halves are rebuilt with the extended encoding a Linux
+  # `dev_t` uses. Keeping the low byte alone would name a different device, and
+  # so would recombine the halves as `major << 8 | minor`.
+  def test_a_device_minor_above_a_byte_survives_the_wire
+    # Major 8, minor 300, in `makedev`'s encoding.
+    rdev = 0x10082C
+    list = OpenRsyncCrystalCore::FileList.new([char_device("c0", rdev)])
+
+    from_29 = options_numeric(protocol: 29)
+    assert_equal [rdev], decode(encode(from_29, list), from_29).entries.map(&.rdev)
+
+    from_27 = options_numeric(protocol: 27)
+    assert_equal [rdev], decode(encode(from_27, list), from_27).entries.map(&.rdev)
+  end
+
   # A special file has no device number the peer can use, so the one its entry
   # carries never travels: the peer keeps the last major it saw and the minor
   # it is told is zero. Capture B is stock rsync's own fifo entry.

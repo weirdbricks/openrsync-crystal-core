@@ -497,7 +497,13 @@ module OpenRsyncCrystalCore
 
       major = flag?(flag, RDEV_MAJOR_SAME) ? state.last_major : (state.last_major = wire.read_int)
       minor = flag?(flag, RDEV_MINOR_8) ? wire.read_byte.to_i32 : wire.read_int
-      entry.rdev = (major << 8) | minor
+      # The halves have to land in the range a device number can hold before
+      # they reach a shift, or a peer could make this side overflow instead of
+      # failing as a protocol error.
+      unless major >= 0 && major <= MAX_RDEV_MAJOR && minor >= 0 && minor <= MAX_RDEV_MINOR
+        raise ProtocolError.new("device number #{major}:#{minor} is out of range")
+      end
+      entry.rdev = makedev(major, minor)
     end
 
     private def self.read_name(
@@ -726,10 +732,16 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # The two halves of a device number, in the layout protocol 27's single
-    # int uses for a number that fits.
+    # Bits a Linux `dev_t` gives each half, which is the layout a protocol-28
+    # peer speaks: the major in the twelve bits above the low half of the
+    # minor, the rest of the minor above the fourth byte. Splitting on the
+    # byte boundary alone would drop any minor above 255.
+    MAX_RDEV_MAJOR =   0xFFF
+    MAX_RDEV_MINOR = 0xFFFFF
+
+    # The major half of a device number, as `major()` reads it.
     private def rdev_major(rdev : Int32) : Int32
-      rdev >> 8
+      (rdev >> 8) & MAX_RDEV_MAJOR
     end
 
     # A special file has no device number the peer can use, so rsync reports a
@@ -737,7 +749,12 @@ module OpenRsyncCrystalCore
     private def rdev_minor(entry : FileEntry) : Int32
       return 0 if entry.fifo? || entry.socket?
 
-      entry.rdev & 0xFF
+      (entry.rdev & 0xFF) | ((entry.rdev >> 12) & ~0xFF)
+    end
+
+    # The number the two halves name, as `makedev()` builds it.
+    private def self.makedev(major : Int32, minor : Int32) : Int32
+      ((major & MAX_RDEV_MAJOR) << 8) | (minor & 0xFF) | ((minor & ~0xFF) << 12)
     end
 
     private def write_link(wire : Wire, entry : FileEntry) : Nil
