@@ -97,10 +97,13 @@ module OpenRsyncCrystalCore
     # Hands the peer our rules so it can delete what they exclude, ported from
     # the preamble of openrsync `sender.c`: without --delete the list is only
     # needed locally, and --delete-excluded removes even the excluded files,
-    # so the list is not sent either.
+    # so the list is not sent either. A protocol-29 peer is the exception:
+    # rsync's `receiver_wants_list` counts a delete transfer there whether or
+    # not anything is excluded, so both ends still exchange the empty list and
+    # agree on where the file list starts.
     private def send_rules : Nil
       return if @options.del == DeleteMode::None
-      return if @options.del_excl
+      return if @options.del_excl && @session.protocol < 29
 
       @rules.write(@session.wire, Side::Sender, @session.protocol, @options.del_excl)
     end
