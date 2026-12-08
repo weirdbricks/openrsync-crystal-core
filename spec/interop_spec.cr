@@ -1033,6 +1033,109 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # Protocols 28 and 29 change the file list rather than the transfer: a
+  # two-byte flag word, split device numbers, an identity only for a linked
+  # entry and a digest only for a regular one. Each version runs in both
+  # directions, because a mismatch shows up as a refused list (or a skipped
+  # file) rather than as anything visible in the report.
+  def test_push_to_stock_rsync_receiver_at_protocol_28
+    with_trees do |source, dest|
+      push_tree(options, source, dest, protocol: 28)
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_pull_from_stock_rsync_sender_at_protocol_28
+    with_trees do |source, dest|
+      pull_tree(options, source, dest, protocol: 28)
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_push_to_stock_rsync_receiver_at_protocol_29
+    with_trees do |source, dest|
+      push_tree(options, source, dest, protocol: 29)
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_pull_from_stock_rsync_sender_at_protocol_29
+    with_trees do |source, dest|
+      pull_tree(options, source, dest, protocol: 29)
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_pull_reusing_the_local_copy_at_protocol_29
+    with_trees do |source, dest|
+      target = File.join(dest, "sub", "nested.txt")
+      Dir.mkdir_p(File.dirname(target))
+      File.write(target, NESTED_TEXT.sub("nested line", "changed line"))
+      old = Time.unix(1_600_000_000)
+      File.utime(old, old, target)
+
+      pull_tree(options, source, dest, protocol: 29)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  # At 28 a non-regular entry carries no list digest, so a peer that expected
+  # sixteen zero bytes would read the next entry's flag out of this one.
+  def test_push_with_checksums_at_protocol_28
+    with_trees do |source, dest|
+      push_tree(options(checksum: true), source, dest, protocol: 28)
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_pull_with_checksums_at_protocol_29
+    with_trees do |source, dest|
+      pull_tree(options(checksum: true), source, dest, protocol: 29)
+      assert_same_tree source, dest
+    end
+  end
+
+  # At 28 the peer sets the hard-link bit only on names that really share an
+  # inode, and the sender's identity pair travels only for those.
+  def test_push_keeps_hard_links_at_protocol_29
+    with_trees do |source, dest|
+      File.link(File.join(source, "hello.txt"), File.join(source, "hello.hard"))
+
+      push_tree(options(hard_links: true), source, dest, protocol: 29)
+
+      assert_same_tree source, dest
+      assert_linked dest, "hello.txt", "hello.hard"
+    end
+  end
+
+  def test_pull_keeps_hard_links_at_protocol_29
+    with_trees do |source, dest|
+      File.link(File.join(source, "hello.txt"), File.join(source, "hello.hard"))
+
+      pull_tree(options(hard_links: true), source, dest, protocol: 29)
+
+      assert_same_tree source, dest
+      assert_linked dest, "hello.txt", "hello.hard"
+    end
+  end
+
+  # A fifo is the one special this port can make as a non-root user, and it is
+  # encoded through the split device number a 28 peer uses (major reused, one
+  # byte of minor), so it exercises that path end to end.
+  def test_push_carries_a_fifo_at_protocol_29
+    with_trees do |source, dest|
+      LibC.mkfifo(File.join(source, "a.fifo"), 0o644)
+      specials = OpenRsyncCrystalCore::Options.new(
+        recursive: true, preserve_times: true, preserve_perms: true,
+        preserve_links: true, specials: true)
+
+      push_tree(specials, source, dest, protocol: 29)
+
+      assert_equal ::File::Type::Pipe, File.info(File.join(dest, "a.fifo")).type
+    end
+  end
+
   private def options(files_from : Bool = false,
                       preserve_uids : Bool = false,
                       preserve_gids : Bool = false,
@@ -1088,24 +1191,31 @@ class InteropTest < Minitest::Test
   end
 
   # Starts stock rsync with `argv`, handshakes, runs the block, and insists on
-  # a clean exit with nothing on stderr.
+  # a clean exit with nothing on stderr. `protocol` is the version this side
+  # announces; the peer answers with its own and the handshake settles on the
+  # lower of the two.
   private def push_tree(options : OpenRsyncCrystalCore::Options, source : String,
-                        dest : String) : Nil
-    run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: dest)) do |session|
+                        dest : String,
+                        protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL) : Nil
+    run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: dest), protocol) do |session|
       OpenRsyncCrystalCore::Sender.new(session, options, ["#{source}/"]).run
     end
   end
 
   private def pull_tree(options : OpenRsyncCrystalCore::Options, source : String,
-                        dest : String) : Nil
-    run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :receiver, sources: ["#{source}/"])) do |session|
+                        dest : String,
+                        protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL) : Nil
+    run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :receiver, sources: ["#{source}/"]), protocol) do |session|
       OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
     end
   end
 
-  private def run_client(argv : Array(String), &) : Nil
+  private def run_client(argv : Array(String),
+                         protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL,
+                         &) : Nil
     child = OpenRsyncCrystalCore::Transport::Child.new(argv)
-    session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child))
+    session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
+      local_version: protocol)
     OpenRsyncCrystalCore::Handshake.client(session)
     yield session
     child.close_write
@@ -1152,6 +1262,19 @@ class InteropTest < Minitest::Test
 
   private def assert_same_tree(expected : String, actual : String) : Nil
     assert_equal tree(expected), tree(actual)
+  end
+
+  # The inode a path names, asked of the kernel directly (`File::Info` does
+  # not publish it) so a hard-link pair can be shown to share one.
+  private def inode(path : String) : UInt64
+    stat = LibC::Stat.new
+    LibC.stat(path, pointerof(stat))
+    stat.st_ino
+  end
+
+  private def assert_linked(dest : String, first : String, second : String) : Nil
+    assert_equal inode(File.join(dest, first)), inode(File.join(dest, second)),
+      "#{first} and #{second} should name one inode"
   end
 
   # Paths, contents, symlink targets and permission bits, plus file mtimes,
