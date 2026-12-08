@@ -1,7 +1,7 @@
 # openrsync-crystal-core
 
 An independent Crystal port of the [kristapsdz/openrsync][openrsync] protocol
-core. It speaks the real rsync wire protocol (protocol 27 to begin with), so it
+core. It speaks the real rsync wire protocol (27 through 29 so far), so it
 interoperates with stock `rsync`, and it works on any `IO`.
 
 This is **not** an official openrsync project. It is a from-scratch Crystal
@@ -33,6 +33,22 @@ rsync 3.5, including a delta pull that reuses the destination's existing copy.
 The suite drives a real `rsync --server` over pipes and compares whole trees,
 exit status and stderr.
 
+Phase 2 adds protocols 28 and 29. A session negotiates down to whichever
+version is older, the default stays 27, and every difference is gated on what
+the handshake settled on:
+
+- the file-list flag word grows a second byte, and with it the hard-link,
+  same-device and split-device-number flags;
+- a device numbers its major and minor halves separately, and a fifo or socket
+  is encoded the same way;
+- only an entry that really shares its inode carries an identity, and only a
+  regular file carries a list digest;
+- filter rules use the modern grammar, so modifiers and the four sided types
+  can travel at last;
+- the request channel carries a change-flag word after every index, and one
+  more end-of-phase round is exchanged for rsync's delay-updates phase;
+- the closing statistics gain the two file-list times.
+
 What is not ported yet, and what this port does instead:
 
 | Missing | This port's answer |
@@ -47,7 +63,7 @@ What is not ported yet, and what this port does instead:
 | `-z` compression | refused rather than advertised, since nothing here deflates |
 | `--partial`, `--backup` with `--backup-dir` and `--suffix`, `--max-size`, `--min-size`, `--ignore-errors`, `--force`, `-J` | forwarded to the peer's command line and acted on there only, as `fargs.c` passes them through |
 | `--out-format` | forwarded the same way; the report a caller wants is `Itemized` through `Receiver#itemize_io` |
-| protocol 28 and above, the server role, daemon mode | gated on negotiation or outside this shard's scope |
+| protocol 30 and above, the server role, daemon mode | gated on negotiation or outside this shard's scope |
 
 Covered, in brief:
 
