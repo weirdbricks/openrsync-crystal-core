@@ -485,6 +485,114 @@ class FileListTest < Minitest::Test
     assert_equal 0, pipe.rdev
   end
 
+  # A directory, a hard-linked file, a plain file, a symlink and a fifo, each
+  # through our own writer and reader at every version this port speaks.
+  def test_a_mixed_list_survives_a_round_trip_at_every_protocol
+    [27, 28, 29].each do |protocol|
+      options = options_mixed(protocol)
+      decoded = decode(encode(options, mixed_entries), options)
+
+      assert_equal %w[. hard.txt plain.txt link pipe], decoded.entries.map(&.name), "protocol #{protocol}"
+      assert_equal [0o040755_u32, 0o100644_u32, 0o100640_u32, 0o120777_u32, 0o010644_u32],
+        decoded.entries.map(&.mode), "protocol #{protocol}"
+      assert_equal [4096_i64, 6_i64, 3_i64, 5_i64, 0_i64], decoded.entries.map(&.size), "protocol #{protocol}"
+      assert_equal [1700000000_u32, 1700000001_u32, 1700000002_u32, 1700000003_u32, 1700000004_u32],
+        decoded.entries.map(&.mtime), "protocol #{protocol}"
+      assert_equal [1000_u32, 1000_u32, 1000_u32, 1000_u32, 1000_u32],
+        decoded.entries.map(&.uid), "protocol #{protocol}"
+      assert_equal [true, false, false, false, false], decoded.entries.map(&.top_level?), "protocol #{protocol}"
+      assert_equal "a.txt", decoded.entries[3].link, "protocol #{protocol}"
+      assert decoded.entries[4].fifo?, "protocol #{protocol}"
+
+      # Below 28 every entry carries the field, zeros for anything but a
+      # regular file, so the digest of a directory round trips too. From 28
+      # only a regular file carries one at all.
+      digests = protocol < 28 ? (1..5).map { |index| digest_of(index) } : [
+        Bytes.new(16), digest_of(2), digest_of(3), Bytes.new(16), Bytes.new(16),
+      ]
+      assert_equal digests, decoded.entries.map(&.digest), "protocol #{protocol}"
+
+      if protocol < 28
+        # The identity travels for every regular file, raw and unshared.
+        assert_equal [0_i64, 47_i64, 99_i64, 0_i64, 0_i64], decoded.entries.map(&.device), "protocol #{protocol}"
+        assert_equal [0_i64, 7_i64, 8_i64, 0_i64, 0_i64], decoded.entries.map(&.inode), "protocol #{protocol}"
+        assert_equal [false, false, false, false, false],
+          decoded.entries.map(&.hard_linked?), "protocol #{protocol}"
+      else
+        # Only the flagged entry carries one, the device arrives
+        # 1-incremented and is then shared, and nothing else has an identity.
+        assert_equal [0_i64, 48_i64, 0_i64, 0_i64, 0_i64], decoded.entries.map(&.device), "protocol #{protocol}"
+        assert_equal [0_i64, 7_i64, 0_i64, 0_i64, 0_i64], decoded.entries.map(&.inode), "protocol #{protocol}"
+        assert_equal [false, true, false, false, false],
+          decoded.entries.map(&.hard_linked?), "protocol #{protocol}"
+      end
+    end
+  end
+
+  # The protocol 27 stream of that same list, byte for byte, so the version
+  # this port was written for cannot drift while the newer ones grow.
+  def test_the_mixed_list_at_protocol_27_is_unchanged
+    expected = <<-HEX.delete(" \n").hexbytes
+      41 01 00 00 00 2e 00 10 00 00 00 f1 53 65 ed 41 00 00 e8 03 00 00
+      e8 03 00 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10
+      40 08 00 00 00 68 61 72 64 2e 74 78 74 06 00 00 00 01 f1 53 65
+      a4 81 00 00 e8 03 00 00 e8 03 00 00 2f 00 00 00 07 00 00 00
+      02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11
+      40 09 00 00 00 70 6c 61 69 6e 2e 74 78 74 03 00 00 00 02 f1 53 65
+      a0 81 00 00 e8 03 00 00 e8 03 00 00 63 00 00 00 08 00 00 00
+      03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12
+      40 04 00 00 00 6c 69 6e 6b 05 00 00 00 03 f1 53 65 ff a1 00 00
+      e8 03 00 00 e8 03 00 00 05 00 00 00 61 2e 74 78 74
+      04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13
+      40 04 00 00 00 70 69 70 65 00 00 00 00 04 f1 53 65 a4 11 00 00
+      e8 03 00 00 e8 03 00 00 00 00 00 00
+      05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14
+      00
+      HEX
+
+    assert_equal expected, encode(options_mixed(27), mixed_entries)
+  end
+
+  # Stock rsync 3.5's own file list, captured with the multiplex header
+  # stripped, for a tree of `hard.txt` (hard-linked to `a.txt`), `link`,
+  # `a.txt`, `sub` and `sub/b.txt` under `-carogptH` and `--checksum`.
+  def test_capture_a_decodes_at_protocol_29
+    bytes = capture_a
+    wire = OpenRsyncCrystalCore::Wire.new(IO::Memory.new(bytes))
+    list = OpenRsyncCrystalCore::FileList.read(wire,
+      options_mixed(29, OpenRsyncCrystalCore::NidsMode::Off))
+
+    assert_equal %w[. hard.txt link a.txt sub sub/b.txt], list.entries.map(&.name)
+    assert_equal [0o040775_u32, 0o100644_u32, 0o120777_u32, 0o100644_u32, 0o040775_u32, 0o100644_u32],
+      list.entries.map(&.mode)
+    assert_equal [120_i64, 6_i64, 5_i64, 6_i64, 60_i64, 2_i64], list.entries.map(&.size)
+    assert list.entries[0].top_level?
+    assert_equal "a.txt", list.entries[2].link
+
+    # The two names of the hard-link group: same device (as transmitted, so
+    # 1-incremented) and same inode, flagged on both.
+    [1, 3].each do |index|
+      entry = list.entries[index]
+      assert entry.hard_linked?, entry.name
+      assert_equal 48_i64, entry.device, entry.name
+      assert_equal 2438215_i64, entry.inode, entry.name
+    end
+    [0, 2, 4, 5].each { |index| refute list.entries[index].hard_linked?, list.entries[index].name }
+
+    # Only the regular entries carry a digest, and the two linked names share
+    # one because they are one file.
+    assert_equal Bytes.new(16), list.entries[0].digest
+    assert_equal "63481c78ae04c201fa01ea9d2b1db56d".hexbytes, list.entries[1].digest
+    assert_equal Bytes.new(16), list.entries[2].digest
+    assert_equal "63481c78ae04c201fa01ea9d2b1db56d".hexbytes, list.entries[3].digest
+    assert_equal Bytes.new(16), list.entries[4].digest
+    assert_equal "31eb83de8c830404769b546ebe798288".hexbytes, list.entries[5].digest
+
+    assert_equal [OpenRsyncCrystalCore::FileList::Ident.new(1000_u32, "labros")], list.uids
+    assert_equal [OpenRsyncCrystalCore::FileList::Ident.new(1000_u32, "labros")], list.gids
+    assert_equal bytes.size, wire.total_read
+  end
+
   # Writes one complete, boring entry: a long name, no link, no device.
   private def write_plain(wire : OpenRsyncCrystalCore::Wire, name : String,
                           mode : UInt32 = 0o100644_u32) : Nil
@@ -601,6 +709,56 @@ class FileListTest < Minitest::Test
   private def hard_linked_file(name : String, device : Int64, inode : Int64) : OpenRsyncCrystalCore::FileEntry
     OpenRsyncCrystalCore::FileEntry.new(name, mode: 0o100644_u32, device: device,
       inode: inode, hard_linked: true)
+  end
+
+  private def options_mixed(
+    protocol : Int32,
+    numeric_ids : OpenRsyncCrystalCore::NidsMode = OpenRsyncCrystalCore::NidsMode::Full,
+  ) : OpenRsyncCrystalCore::FileList::Options
+    OpenRsyncCrystalCore::FileList::Options.new(
+      hard_links: true,
+      checksum: true,
+      numeric_ids: numeric_ids,
+      protocol: protocol,
+    )
+  end
+
+  private def mixed_entries : OpenRsyncCrystalCore::FileList
+    OpenRsyncCrystalCore::FileList.new([
+      OpenRsyncCrystalCore::FileEntry.new(".", size: 4096_i64, mtime: 1700000000_u32,
+        mode: 0o040755_u32, uid: 1000_u32, gid: 1000_u32, top_level: true,
+        digest: digest_of(1)),
+      OpenRsyncCrystalCore::FileEntry.new("hard.txt", size: 6_i64, mtime: 1700000001_u32,
+        mode: 0o100644_u32, uid: 1000_u32, gid: 1000_u32, device: 47_i64,
+        inode: 7_i64, hard_linked: true, nlink: 2, digest: digest_of(2)),
+      OpenRsyncCrystalCore::FileEntry.new("plain.txt", size: 3_i64, mtime: 1700000002_u32,
+        mode: 0o100640_u32, uid: 1000_u32, gid: 1000_u32, device: 99_i64,
+        inode: 8_i64, digest: digest_of(3)),
+      OpenRsyncCrystalCore::FileEntry.new("link", size: 5_i64, mtime: 1700000003_u32,
+        mode: 0o120777_u32, uid: 1000_u32, gid: 1000_u32, link: "a.txt",
+        digest: digest_of(4)),
+      OpenRsyncCrystalCore::FileEntry.new("pipe", size: 0_i64, mtime: 1700000004_u32,
+        mode: 0o010644_u32, uid: 1000_u32, gid: 1000_u32, digest: digest_of(5)),
+    ])
+  end
+
+  private def digest_of(n : Int32) : Bytes
+    Bytes.new(16) { |i| (i + n).to_u8 }
+  end
+
+  # Stock rsync 3.5's own bytes for the capture in the report: entries, the
+  # terminating zero byte, and the two identifier lists.
+  private def capture_a : Bytes
+    <<-HEX.delete(" \n").hexbytes
+      01 01 2e 78 00 00 00 23 6e 17 6b fd 41 00 00 e8 03 00 00 e8 03 00 00
+      1c 02 08 68 61 72 64 2e 74 78 74 06 00 00 00 03 6e 17 6b a4 81 00 00 30 00 00 00 47 34 25 00 63 48 1c 78 ae 04 c2 01 fa 01 ea 9d 2b 1d b5 6d
+      98 04 6c 69 6e 6b 05 00 00 00 ff a1 00 00 05 00 00 00 61 2e 74 78 74
+      9c 06 05 61 2e 74 78 74 06 00 00 00 a4 81 00 00 47 34 25 00 63 48 1c 78 ae 04 c2 01 fa 01 ea 9d 2b 1d b5 6d
+      98 03 73 75 62 3c 00 00 00 fd 41 00 00
+      b8 03 06 2f 62 2e 74 78 74 02 00 00 00 a4 81 00 00 31 eb 83 de 8c 83 04 04 76 9b 54 6e be 79 82 88
+      00
+      e8 03 00 00 06 6c 61 62 72 6f 73 00 00 00 00 e8 03 00 00 06 6c 61 62 72 6f 73 00 00 00 00
+      HEX
   end
 
   private def char_device(name : String, rdev : Int32) : OpenRsyncCrystalCore::FileEntry

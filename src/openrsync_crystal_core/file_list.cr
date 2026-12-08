@@ -273,7 +273,7 @@ module OpenRsyncCrystalCore
         write_rdev(wire, entry, flag, options)
         write_link(wire, entry) if entry.symlink? && options.preserve_links
         write_identity(wire, entry, flag, options)
-        wire.write_bytes(entry.digest) if options.checksum
+        wire.write_bytes(entry.digest) if FileList.sends_digest?(entry, options)
       end
 
       wire.write_byte(0_u8)
@@ -348,7 +348,7 @@ module OpenRsyncCrystalCore
       entry.top_level = entry.directory? && flag?(flag, TOP_LEVEL)
       read_ownership(wire, flag, previous, options, entry)
       read_linkage(wire, flag, state, options, entry)
-      entry.digest = wire.read_bytes(FileEntry::DIGEST_SIZE) if options.checksum
+      entry.digest = wire.read_bytes(FileEntry::DIGEST_SIZE) if sends_digest?(entry, options)
       entry
     end
 
@@ -521,6 +521,13 @@ module OpenRsyncCrystalCore
       raise ProtocolError.new("link name contains a NUL byte") if target.index(0_u8)
 
       String.new(target)
+    end
+
+    # Whether this entry's digest travels. Below protocol 28 every entry
+    # carries the field, zeros for anything but a regular file, because that is
+    # the shape a peer there reads; from 28 only a regular file carries one.
+    def self.sends_digest?(entry : FileEntry, options : Options) : Bool
+      options.checksum && (entry.regular? || options.protocol < 28)
     end
 
     def self.sends_device_number?(entry : FileEntry, options : Options) : Bool
