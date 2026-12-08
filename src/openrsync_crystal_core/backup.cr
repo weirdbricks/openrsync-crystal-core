@@ -1,0 +1,245 @@
+module OpenRsyncCrystalCore
+  # The receiving side's copies of what it replaces or removes: `--backup`,
+  # `--backup-dir` and `--suffix`.
+  #
+  # openrsync has no backup support at all — `fargs.c` has no such option and
+  # its parser refuses the three names — so nothing here is ported. Every rule
+  # below was measured from stock rsync 3.5.0, on the command lines the specs
+  # run, and is written down with the observation it came from:
+  #
+  # * a destination name about to be replaced or removed is moved aside first.
+  #   The move is a rename, so the copy keeps its mode, its stamp and, when it
+  #   is a link, its target;
+  # * with no backup directory the copy stays beside the original as
+  #   `name<suffix>`, and the suffix is `~` unless `--suffix` named another;
+  # * with a backup directory the copy goes under it at the same relative path,
+  #   and the suffix is empty unless `--suffix` named one. A directory that is
+  #   not absolute is relative to the destination, and the directories it needs
+  #   are made;
+  # * a directory is never copied: rsync removes an empty one outright and
+  #   leaves a directory that still holds something where it is;
+  # * an in-place scheme never copies a copy. A removed name that already ends
+  #   in the suffix is simply removed, and under `--delete` such a name is
+  #   protected from the scan before that. Both answers apply only to the
+  #   in-place form: with a backup directory rsync moves `x.old` into it as
+  #   `x.old.old`, and a name already there is copied like any other;
+  # * an in-place scheme also drops directory stamps: rsync forces
+  #   `--omit-dir-times` on, because a copy written into a directory puts that
+  #   directory's stamp back. `--backup-dir` writes elsewhere and leaves the
+  #   option as it was;
+  # * the backup directory may sit on another filesystem, where the rename
+  #   cannot reach and rsync's `robust_rename()` copies the bytes instead.
+  #
+  # A backup name is derived from a name the peer sent, so it is built the way
+  # every other received name is: component by component, refusing anything
+  # that could climb out of the directory the copy lands in.
+  class Backup
+    # The suffix an in-place copy carries when `--suffix` named none, which is
+    # also the default `ServerArgs` writes onto a remote command line.
+    DEFAULT_SUFFIX = "~"
+
+    # Longest suffix accepted. rsync checks a suffix for slashes and nothing
+    # else; the ceiling is here because a peer picks the value and every name
+    # this side builds carries it, so an unbounded one is an unbounded name.
+    MAX_SUFFIX = 255
+
+    # Where a copy lands: the sink itself for an in-place scheme.
+    getter sink : String
+
+    # The directory copies are moved under, resolved, or nil for the in-place
+    # form.
+    getter dir : String?
+
+    # The suffix every copy carries, empty when a backup directory was given
+    # and no suffix was.
+    getter suffix : String
+
+    # The scheme `options` describes for a transfer whose destination is
+    # `sink`, or nil when the caller asked for no copies. `--backup-dir` alone
+    # is enough: it implies `--backup`, which is what rsync's own parser
+    # settles on when only the directory is named.
+    def self.for(options : Options, sink : String) : Backup?
+      return unless options.backups?
+
+      new(sink, options.backup_dir, options.backup_suffix_effective)
+    end
+
+    def initialize(@sink : String, backup_dir : String?, @suffix : String)
+      if @suffix.includes?('/')
+        raise Error.new("a backup suffix cannot contain a slash: #{@suffix.inspect}")
+      end
+      if @suffix.bytesize > MAX_SUFFIX
+        raise Error.new("a backup suffix of #{@suffix.bytesize} bytes is too long")
+      end
+
+      @dir = backup_dir.try { |name| resolve(name) }
+      if @dir.nil? && @suffix.empty?
+        raise Error.new("a backup suffix cannot be empty without a backup directory")
+      end
+    end
+
+    # The name a copy of *name* takes, with *name* as the file list spells it.
+    #
+    # The name is only as trustworthy as the peer that sent it, so every
+    # component is folded and checked before it is joined: a name that could
+    # climb out of the directory the copy lands in is refused here rather than
+    # followed. The suffix cannot carry a slash (checked when the scheme was
+    # built), so a copy always lands in the directory the validated name
+    # describes.
+    def path_for(name : String) : String
+      relative = relative(name)
+      dir = @dir
+      return "#{File.join(@sink, relative)}#{@suffix}" unless dir
+
+      "#{File.join(dir, relative)}#{@suffix}"
+    end
+
+    # Whether *name* is a copy this scheme already made, in the two places the
+    # reference asks:
+    #
+    # * a delete scan keeps such a name under `--delete`, which is rsync's
+    #   auto-added `P *<suffix>` rule;
+    # * a removal does not copy a copy, so `x~` goes rather than becoming
+    #   `x~~`.
+    #
+    # A name that is nothing but the suffix is not one of these, which is
+    # rsync's own "longer than the suffix" test, and neither is anything under
+    # a backup directory: that form writes no suffix into the sink at all.
+    def copy_of_backup?(name : String) : Bool
+      suffix = @suffix
+      return false if @dir || suffix.empty?
+
+      base = name.rpartition('/')[2]
+      base.bytesize > suffix.bytesize && base.ends_with?(suffix)
+    end
+
+    # Moves the sink's copy of *name*, which lives at *path*, aside, and
+    # reports whether a copy was made.
+    #
+    # A directory is not copied, and neither is a name that has already left
+    # the sink: `--delete` races with whatever else writes there, and a name
+    # that is not there is nothing to keep. Anything the filesystem refuses
+    # raises, which is what keeps the caller from removing the original it
+    # could not copy.
+    def keep(name : String, path : String) : Bool
+      info = File.info?(path, follow_symlinks: false)
+      return false unless info
+      return false if info.directory?
+
+      target = path_for(name)
+      # The copy needs its directories before the move, and the check that they
+      # are directories belongs before the move too.
+      parent = File.dirname(target)
+      guard_directories(parent)
+      Dir.mkdir_p(parent)
+      move(path, target, info)
+      true
+    end
+
+    # The directory copies are moved under. A name that is not absolute hangs
+    # off the destination, which is what rsync does with the same command line
+    # and what makes `--backup-dir=../bak` name the sink's sibling. An empty
+    # name is refused: rsync reads it as the destination itself, where a copy
+    # would land on the name it copies.
+    private def resolve(name : String) : String
+      raise Error.new("a backup directory name cannot be empty") if name.empty?
+
+      File.expand_path(name, @sink)
+    end
+
+    # The transfer-relative form of a name: no empty or `.` component and no
+    # `..` anywhere. `FileList` has already refused a leading slash and a
+    # backtracking name, but the wire also accepts `./` and a doubled slash, so
+    # the fold is what keeps two spellings of one name from making two copies.
+    #
+    # The third of three near-twins: unlike `Delete.normalise` it refuses a
+    # `..` instead of keeping it, and unlike `FilesFrom.resolve` it refuses a
+    # name that folds away to nothing, because a copy of the transfer root is
+    # not a thing any of these can name.
+    private def relative(name : String) : String
+      parts = [] of String
+      name.split('/').each do |part|
+        next if part.empty? || part == "."
+
+        if part == ".."
+          raise ProtocolError.new("#{name}: a backup name cannot climb out of the sink")
+        end
+        parts << part
+      end
+      raise ProtocolError.new("#{name}: a backup name has no component in it") if parts.empty?
+
+      parts.join('/')
+    end
+
+    # Refuses a backup path whose parents are not made of real directories
+    # inside the backup tree, which is `Receiver#guard_parents!`'s rule moved to
+    # the one tree the peer does not describe.
+    #
+    # The directory a copy lands under is the caller's own choice, so where it
+    # points is its business. What the peer can reach is what happens *below*
+    # it: a link planted there — by an earlier run, or by a sink that is also
+    # the backup directory — would take a name this side validated out of the
+    # tree it was validated against. A component that is not there yet ends the
+    # walk, since nothing below it exists to be escaped through and the
+    # `mkdir_p` that follows makes it a real directory.
+    private def guard_directories(parent : String) : Nil
+      root = (@dir || @sink).rstrip('/')
+      return unless parent == root || parent.starts_with?("#{root}/")
+      return if parent == root
+
+      current = root
+      parent[(root.size + 1)..].split('/').each do |component|
+        next if component.empty?
+
+        current = File.join(current, component)
+        info = File.info?(current, follow_symlinks: false)
+        return unless info
+        next if info.directory?
+
+        raise Error.new("#{current}: a backup directory component is not a directory")
+      end
+    end
+
+    # The move itself. A rename is the whole of it whenever both names are on
+    # one filesystem, which keeps every attribute of the copy without this side
+    # describing any of them.
+    #
+    # A backup directory may be on another filesystem — nothing about the
+    # option says it is not — and there `rename` answers EXDEV, so the bytes
+    # are copied instead. That is the fallback in rsync's `robust_rename()`: a
+    # link is recreated rather than copied, a regular file is read in bounded
+    # pieces (the file I/O decision: the reader fiber keeps draining the peer
+    # while this runs), and anything else is left where it is by letting the
+    # error out.
+    private def move(from : String, to : String, info : File::Info) : Nil
+      File.rename(from, to)
+    rescue error : File::Error
+      raise error unless error.os_error == Errno::EXDEV
+
+      if info.symlink?
+        File.symlink(File.readlink(from), to)
+      elsif info.file?
+        copy_across(from, to, info)
+      else
+        raise error
+      end
+      File.delete(from)
+    end
+
+    # A regular file's bytes and the two things a copy has to keep beyond them,
+    # which `File.rename` would have kept for free: the mode and the stamp. The
+    # owner is not copied, since only a superuser can set one and a copy is
+    # this side's own bookkeeping rather than a transfer.
+    private def copy_across(from : String, to : String, info : File::Info) : Nil
+      File.open(to, "w") do |copy|
+        Chunks.each(from) { |piece| copy.write(piece) }
+      end
+      # The mode goes on with `chmod` rather than with the open, which the
+      # umask would narrow: a rename keeps the bits exactly, so a copy has to
+      # as well or the two forms of one option would differ.
+      File.chmod(to, (info.permissions.value & 0o7777).to_i)
+      stamp = info.modification_time
+      File.utime(stamp, stamp, to)
+    end
+  end
+end

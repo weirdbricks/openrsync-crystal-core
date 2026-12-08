@@ -32,6 +32,11 @@ module OpenRsyncCrystalCore
         next if entry.directory? && entry.name == "."
         # A special entry this side cannot make is not reported as made.
         next if skipped_special?(entry)
+        # A file an alternate basis directory already holds is not one this run
+        # touches, so it earns no line: stock rsync 3.5.0 prints none for one
+        # under `--compare-dest`, `--copy-dest` or `--link-dest` alike, even
+        # though two of the three do leave a copy or a link behind.
+        next if entry.regular? && basis_settles?(entry)
 
         path = path_for(entry)
         stat = File.info?(path, follow_symlinks: false)
@@ -165,7 +170,7 @@ module OpenRsyncCrystalCore
     # sink holds, so a long value that did not change is not reported as one
     # that did.
     private def xattr_moved?(entry : FileEntry, path : String) : Bool
-      return false unless @options.xattrs
+      return false unless @options.carries_attributes?
 
       policy = xattr_policy
       held = Xattrs.collect(path)

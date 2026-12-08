@@ -110,6 +110,30 @@ module OpenRsyncCrystalCore
     # list arrived at once.
     @chunks : FileChunks?
 
+    # The copies this transfer keeps, or nil when the caller asked for none.
+    # Built once the destination has settled (see #build_backup), because a
+    # relative `--backup-dir` hangs off whichever sink that turned out to be.
+    @backup : Backup?
+
+    # The alternate basis directories (`--compare-dest`, `--copy-dest`,
+    # `--link-dest`), or nil when the caller named none. Built with the backup
+    # scheme and for the same reason: a relative directory is resolved against
+    # the destination, which a server receiver only learns once the list is in.
+    @basis : BasisDirs?
+
+    # `--temp-dir`, as it will be used, or nil to build each file beside its
+    # target. Validated once here rather than per file: the value decides where
+    # every received file is built, so a value this side cannot use is a
+    # refusal before the first byte rather than a failure partway through.
+    @temp_dir : String?
+
+    # `--partial-dir`, as it will be used, or nil when a partial copy belongs at
+    # the destination's own name. The same argument applies, and the directory
+    # itself is made when it is first needed rather than here, because an
+    # absolute one belongs to the caller and a relative one to a directory the
+    # transfer may never reach.
+    @partial_dir : String?
+
     def initialize(@session : Session, @options : Options, @sink : String,
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil,
                    *, @server : Bool = false, @dest : String? = nil)
@@ -134,6 +158,22 @@ module OpenRsyncCrystalCore
       # prefix tests that keep a write inside it spell that prefix with one
       # slash, so a sink handed over with a trailing one is folded once here.
       @sink = fold_sink(sink)
+      @temp_dir = Receiver.work_dir("--temp-dir", @options.temp_dir)
+      @partial_dir = Receiver.work_dir("--partial-dir", @options.partial_dir)
+      check_temp_dir!
+    end
+
+    # Refuses a `--temp-dir` this side cannot build a file in. It is not made
+    # here, unlike a partial directory: the caller named a scratch space, and
+    # one that is not there is a wrong arrangement rather than something to
+    # invent. rsync 3.5.0 refuses the same value with its own "the temp-dir
+    # does not exist" and exit 1, so a caller already knows this refusal.
+    private def check_temp_dir! : Nil
+      dir = @temp_dir
+      return unless dir
+      return if File.directory?(dir)
+
+      raise Error.new("--temp-dir: #{dir} is not a directory this side can build a file in")
     end
 
     # Reads the file list and writes everything the sender offers.
@@ -189,17 +229,19 @@ module OpenRsyncCrystalCore
       # This runs before anything is created, so every path below is resolved
       # against the sink it settles on.
       resolve_destination(list)
+      # The backup scheme is settled here too, for the same reason and so that
+      # one this side cannot run is refused before the first name is written
+      # rather than at the first file that would need a copy.
+      @backup = build_backup
+      # The alternate basis directories are resolved here for the same reason,
+      # and one that is not a directory this side can read is refused before the
+      # first name is written rather than at the first file that would need it.
+      @basis = BasisDirs.for(@options, @sink)
 
       # With -H the list says which names are one file: neither copy of the
       # bytes crosses the wire, and the rest of the group is linked to the
       # first name afterwards.
       links = @options.hard_links ? HardLinks.build(list) : nil
-
-      create_implied_dirs(list)
-      report_items(list, links)
-      prepare_directories(list)
-      prepare_links(list)
-      prepare_specials(list)
 
       # The scan runs up front whatever the timing: it needs the file list and
       # nothing else, so only the deletions themselves move. openrsync walks
@@ -211,10 +253,25 @@ module OpenRsyncCrystalCore
       # as a delete transfer and removes what the rules hide, so this side has
       # to reach the same names or the two ends disagree about what the sink
       # holds, one deleting and the other keeping.
-      deletions = deleting? ? Delete.scan(@sink, list, @rules, @options) : nil
+      #
+      # The scan runs before anything this side makes, because a name the
+      # transfer creates is not one the sender stopped offering: a link or a
+      # special the list describes, an implied directory, and — under a backup
+      # scheme — the copy an overwritten name leaves behind. rsync has the same
+      # ordering for its before, during and delay timings, where a directory is
+      # scanned before its entries are written; only its `--delete-after` runs
+      # late enough to see what the transfer just made, and its own auto-added
+      # protect rule covers the ordinary `--delete` case there.
+      deletions = deleting? ? Delete.scan(@sink, list, @rules, @options, backup: backup_protect) : nil
       if deletions && @options.del.deletes_first?
-        @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io))
+        @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io, backup: @backup))
       end
+
+      create_implied_dirs(list)
+      report_items(list, links)
+      prepare_directories(list)
+      prepare_links(list)
+      prepare_specials(list)
 
       requested = request_files(list, links)
       @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
@@ -228,7 +285,7 @@ module OpenRsyncCrystalCore
       apply_reported_xattrs(list)
 
       if deletions && !@options.del.deletes_first?
-        @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io))
+        @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io, backup: @backup))
       end
 
       # The sender closes the first phase with its own marker. A file whose
@@ -285,6 +342,8 @@ module OpenRsyncCrystalCore
       # nothing left to sort here: the wire index is the position in the sorted
       # chunk that `FileChunks` assigned.
       resolve_destination(chunks.list)
+      @backup = build_backup
+      @basis = BasisDirs.for(@options, @sink)
       failed = [] of Int32
       transfer_chunks(chunks, failed)
 
@@ -305,9 +364,9 @@ module OpenRsyncCrystalCore
       # the reason recorded under "Deliberate divergences": its requests go out
       # a window at a time, and knowing a directory is complete is exactly what
       # a window cannot promise.
-      deletions = deleting? && !deletes_per_chunk? ? Delete.scan(@sink, chunks.list, @rules, @options) : nil
+      deletions = deleting? && !deletes_per_chunk? ? Delete.scan(@sink, chunks.list, @rules, @options, backup: backup_protect) : nil
       if deletions && !@options.del.deletes_first?
-        @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io))
+        @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io, backup: @backup))
       end
 
       apply_reported_xattrs(chunks.list)
@@ -469,8 +528,10 @@ module OpenRsyncCrystalCore
       return if directory.implied_dir?
 
       view = FileList.new(entries)
-      deletions = Delete.scan_one(@sink, directory.name, view, @rules, @options)
-      @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io))
+      deletions = Delete.scan_one(@sink, directory.name, view, @rules, @options,
+        backup: backup_protect)
+      @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io,
+        backup: @backup))
     end
 
     # A directory's own attributes go on when the chunk it owns retires, which
@@ -551,6 +612,31 @@ module OpenRsyncCrystalCore
     # as a transfer that deletes.
     private def deleting? : Bool
       @options.del != DeleteMode::None || @options.del_excl
+    end
+
+    # The copies this transfer keeps, or nil when the caller asked for none.
+    # The sink has to be settled first, because a `--backup-dir` that is not
+    # absolute hangs off it.
+    private def build_backup : Backup?
+      Backup.for(@options, @sink)
+    end
+
+    # The scheme a delete scan has to keep copies out of, or nil when this run
+    # protects nothing.
+    #
+    # rsync adds a `P *<suffix>` rule to the end of the filter list for an
+    # in-place scheme, and only for a run that deletes and does not say
+    # `--delete-excluded`; a `--backup-dir` writes no suffix into the sink and
+    # so needs no rule. The rule is not sent to the peer: rsync's own sender
+    # drops a receiver-side rule from the list it forwards, and this port's
+    # client receiver writes its list to the peer, where a rule only a modern
+    # protocol could spell would break a 27 run. Protection is what the scan
+    # below needs, so that is where it lives.
+    private def backup_protect : Backup?
+      return unless deleting?
+      return if @options.del_excl
+
+      @backup
     end
 
     # Whether the sending peer sent a filter list of its own. A client sender
@@ -977,7 +1063,12 @@ module OpenRsyncCrystalCore
           guard_parents!(entry.name)
 
           info = File.info?(path, follow_symlinks: false)
-          File.delete(path) if info && !info.directory?
+          if info && !info.directory?
+            # Whatever the directory replaces is kept when a backup scheme is
+            # on, so a file becoming a directory leaves its old bytes beside it
+            # rather than losing them; rsync does the same.
+            File.delete(path) unless @backup.try(&.keep(entry.name, path))
+          end
           Dir.mkdir_p(path)
         end
 
@@ -1104,15 +1195,87 @@ module OpenRsyncCrystalCore
         next if @options.safe_links && LinkTarget.unsafe?(target, entry.name)
 
         path = path_for(entry)
+        # An alternate basis directory may hold this very link, which settles it
+        # without either side making anything.
+        next if settle_basis_link(entry, path, target)
+
         # A link is made before any data arrives, so a link below a link the
         # peer already made is the first half of an escape on its own.
         guard_parents!(entry.name)
-        File.delete(path) if File.symlink?(path) || File.file?(path)
-        File.symlink(target, path)
+        if File.symlink?(path) || File.file?(path)
+          # The link replaces whatever was there, and a backup scheme keeps a
+          # copy of it first: rsync backs up a regular file a link takes the
+          # place of, and the copy of a link is the link itself.
+          File.delete(path) unless @backup.try(&.keep(entry.name, path))
+        end
+        if @options.fake_super
+          # A link cannot carry the attribute that says what it really was: an
+          # unprivileged process may not set `user.*` on a symlink at all. So a
+          # fake-super sink keeps the target as the *content* of a regular file
+          # and the link's own stat in `rsync.%stat`, which is exactly what
+          # stock rsync 3.5.0 leaves behind, and what its sender reads back
+          # into a link (`Sender#fill_fake_super`).
+          write_placeholder(path, target)
+          apply_metadata(entry, path)
+        else
+          File.symlink(target, path)
+        end
         # Its attribute set goes on later, in `apply_reported_xattrs()`: a value
         # the list could only describe by digest only arrives with the round
         # that follows every link this list makes.
       end
+    end
+
+    # What the alternate basis directories make of one symlink, and whether
+    # they settled it.
+    #
+    # A link has no contents - its target is the whole of what the entry
+    # describes - so the "agrees" test here is the target, read with `readlink`
+    # and never followed. `--compare-dest` then leaves the name absent, and
+    # only when the destination does not already hold one: stock rsync 3.5.0
+    # replaces a stale link beside a matching basis instead of keeping the
+    # sink's own, which is the ordinary path below. `--link-dest` hard-links the
+    # copy, which a symlink can be, and `--copy-dest` needs nothing here: the
+    # link this method would make is the one the caller makes anyway.
+    private def settle_basis_link(entry : FileEntry, path : String, target : String) : Bool
+      dirs = @basis
+      return false unless dirs
+
+      matched = dirs.match(entry.name, BasisDirs::Kind::Symlink) do |candidate|
+        link_target(candidate) == target
+      end
+      return false unless matched
+
+      case dirs.mode
+      when BaseMode::Compare
+        !File.exists?(path) && !File.symlink?(path)
+      when BaseMode::Link
+        link_agrees_link?(entry, matched) && link_from_basis(entry, path, matched)
+      else
+        false
+      end
+    end
+
+    # A symlink's target, or nil when the name is not a link any more.
+    private def link_target(path : String) : String?
+      File.readlink(path)
+    rescue File::Error
+      nil
+    end
+
+    # Whether a symlink in a basis directory may be hard-linked into place.
+    #
+    # The target is what made it a match, and what is left is what a link
+    # cannot be given without writing to the copy: this run would stamp the
+    # destination link's own time (`apply_symlink_times`) and a hard link shares
+    # that stamp with the caller's copy, so an entry whose stamp differs lands
+    # as a new link instead. A link's permissions are not its own, so there is
+    # nothing else to compare.
+    private def link_agrees_link?(entry : FileEntry, candidate : String) : Bool
+      stat = File.info?(candidate, follow_symlinks: false)
+      return false unless stat && stat.symlink?
+
+      same_attributes?(entry, stat, perms: false)
     end
 
     # Makes the fifos, sockets and device nodes the list carries. They have no
@@ -1150,10 +1313,13 @@ module OpenRsyncCrystalCore
     private def skipped_special?(entry : FileEntry) : Bool
       return false unless special?(entry)
       return !@options.specials if entry.fifo?
-      return !@options.specials || !LibC.geteuid.zero? if entry.socket?
+      # A fake-super transfer always has somewhere to put a special it may not
+      # create: the placeholder `create_special` makes, which needs no
+      # privilege at all.
+      return !@options.specials || (!@options.fake_super && !LibC.geteuid.zero?) if entry.socket?
       return true unless @options.devices
 
-      !LibC.geteuid.zero?
+      !@options.fake_super && !LibC.geteuid.zero?
     end
 
     # One special entry made where it belongs, with the attributes the sender
@@ -1166,7 +1332,7 @@ module OpenRsyncCrystalCore
       info = File.info?(path, follow_symlinks: false)
 
       if info && !same_special?(entry, info)
-        unless clear_for_special(path, info)
+        unless clear_for_special(entry, path, info)
           @errors += 1
           return
         end
@@ -1187,6 +1353,8 @@ module OpenRsyncCrystalCore
     # device number is not compared: `File::Info` does not carry one, so a
     # node of the right kind is left as it is.
     private def same_special?(entry : FileEntry, info : File::Info) : Bool
+      return info.file? if @options.fake_super
+
       kind = info.type
       if entry.fifo?
         kind.pipe?
@@ -1203,16 +1371,48 @@ module OpenRsyncCrystalCore
     # unlinked, a directory only when it is empty, which is the `unlinkat()`
     # pair `pre_fifo()` makes. A directory still holding something is left
     # alone, and the entry fails instead of the transfer.
-    private def clear_for_special(path : String, info : File::Info) : Bool
+    #
+    # Under a backup scheme a file or a link is moved aside rather than
+    # unlinked: rsync copies a regular file a fifo takes the place of, so the
+    # bytes are still there afterwards. A directory is never copied, so an
+    # empty one goes the way it always did.
+    private def clear_for_special(entry : FileEntry, path : String,
+                                  info : File::Info) : Bool
       if info.directory?
         return false unless Dir.empty?(path)
 
         Dir.delete(path)
       else
+        return true if @backup.try(&.keep(entry.name, path))
+
         File.delete(path)
       end
       true
     rescue File::Error
+      false
+    end
+
+    # Makes the regular file a fake-super sink stands a name in for: a device,
+    # a fifo, a socket with no content, and a symlink with its target as the
+    # content. The mode, the times and the `rsync.%stat` that says what it
+    # really was all follow in `apply_metadata()`.
+    #
+    # The create is exclusive so a peer cannot have pre-created a link there
+    # and redirected the write, which is the same guard the received file's own
+    # temporary name makes.
+    private def write_placeholder(path : String, content : String) : Bool
+      fd = LibC.open(path, LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL, 0o600)
+      return false if fd.negative?
+
+      io = IO::FileDescriptor.new(fd)
+      begin
+        io.write(content.to_slice)
+        io.flush
+      ensure
+        io.close
+      end
+      true
+    rescue IO::Error
       false
     end
 
@@ -1221,6 +1421,13 @@ module OpenRsyncCrystalCore
     # the peer sent as a negative int is taken as the bits it carries rather
     # than raising where a node is what was asked for.
     private def create_special(entry : FileEntry, path : String) : Bool
+      # A fake-super sink cannot have the fifo, the socket or the node itself —
+      # or at least cannot dress it — so it keeps an empty regular file with
+      # the described stat beside it, and the sender reads the kind back out of
+      # that attribute. Stock rsync 3.5.0 leaves a regular file of the
+      # described access permissions behind for every one of them.
+      return write_placeholder(path, "") if @options.fake_super
+
       return LibC.mkfifo(path, (entry.mode & 0o7777).to_u).zero? if entry.fifo?
 
       kind = LibC::ModeT.new(entry.mode & FileEntry::FORMAT_MASK)
@@ -1268,6 +1475,9 @@ module OpenRsyncCrystalCore
         # list could only describe by digest is asked for on its own, which is
         # a report and not a transfer.
         positions = xattr_requests(entry, path)
+        # A partial copy of a file the sink already holds in full has served
+        # its purpose without being used, and rsync drops it here too.
+        clear_partial(entry, path)
         if positions.empty?
           apply_metadata(entry, path)
           apply_xattrs(entry, path)
@@ -1276,6 +1486,13 @@ module OpenRsyncCrystalCore
           @xattr_deferred << index
         end
       when Verdict::Transfer
+        # An alternate basis directory may already hold the file the sender
+        # describes, which settles it without a byte crossing: the sink is left
+        # without the name, given a copy of it or given a link to it, by the
+        # family the caller named. A copy that does not agree is only the basis
+        # of the delta below, which is what `basis_path` finds.
+        return if settle_from_basis(entry, path)
+
         # A dry run still works out what it would do, but asks for nothing:
         # there is no file to write, and the sender is told -n too.
         return if @options.dry_run.full?
@@ -1321,7 +1538,7 @@ module OpenRsyncCrystalCore
     # the peer believing it may transfer, where a flag this side never applies
     # the answer to would be a value fetched for nothing.
     private def xattr_round? : Bool
-      return false unless @options.xattrs
+      return false unless @options.carries_attributes?
       return false unless @session.protocol >= 29
 
       @options.dry_run.disabled?
@@ -1396,7 +1613,7 @@ module OpenRsyncCrystalCore
     # prologue that means "nothing to offer", which is what an empty image
     # produced.
     private def basis_blocks(entry : FileEntry, csum : Int32) : BlkSet
-      path = path_for(entry)
+      path = basis_path(entry, path_for(entry))
       return empty_blocks unless File.file?(path)
       # A link is not a copy to offer either: the token that copied it back
       # would refuse it (see Basis), and offering its checksums would describe
@@ -1412,6 +1629,347 @@ module OpenRsyncCrystalCore
 
     private def empty_blocks : BlkSet
       BlkSet.new(0, 0, 0, 0)
+    end
+
+    # The file a delta is built from, and the one the matched blocks are read
+    # back out of: the copy the destination holds when it really is a copy,
+    # otherwise the partial one a previous run kept with `--partial-dir`, and
+    # otherwise a copy `--compare-dest`, `--copy-dest` or `--link-dest` named.
+    # The destination's own copy comes first because it is the copy this run is
+    # replacing, and a partial copy is this side's own continuation of the same
+    # file, so it stands between that copy and the caller's hierarchy. rsync
+    # keeps the partial directory in the same list as the others; which of the
+    # two a run prefers when both exist is this side's choice.
+    #
+    # The partial is guarded like the destination is: a symlink is no copy to
+    # describe, and a name that resolves outside the directory it looks like it
+    # is in (a `--partial-dir` living in the sink, which a previous list could
+    # have planted as a link) would offer a file outside the transfer back to
+    # the sender as block checksums. A basis directory's copy is guarded the
+    # same way, once per candidate (see `BasisDirs#candidate`).
+    private def basis_path(entry : FileEntry, path : String) : String
+      return path if usable_copy?(path)
+
+      partial = partial_path(entry, path)
+      if partial && usable_copy?(partial) && resolves_inside?(partial, File.dirname(partial))
+        return partial
+      end
+
+      @basis.try(&.first_copy(entry.name)) || path
+    end
+
+    # Whether a copy in an alternate basis directory is the file the sender
+    # described: the same size, the same modification time unless
+    # `--ignore-times` says a stamp is no evidence, and - under `--checksum` -
+    # the same digest as well.
+    private def basis_agrees?(entry : FileEntry, candidate : String) : Bool
+      stat = File.info?(candidate, follow_symlinks: false)
+      return false unless stat && stat.file?
+      return false unless stat.size == entry.size
+      return true if @options.size_only
+      return false if @options.ignore_times
+      # The stamp is required even under `--checksum`, which is where this test
+      # is not the sink's own quick check: stock rsync 3.5.0 leaves a copy that
+      # agrees in content but not in its stamp to the delta (measured: a
+      # `-c --compare-dest` run copies such a file into the destination), and
+      # transfers the other way round - same stamp, different content - rather
+      # than calling it up to date.
+      return false unless mtime_of(stat) == entry.mtime
+      return true unless @options.checksum
+
+      digest_at?(entry, candidate)
+    end
+
+    # Whether a copy in an alternate basis directory may be hard-linked into
+    # place.
+    #
+    # The link is the same inode, so every attribute the run preserves has to
+    # agree already: this side cannot correct one without changing the copy the
+    # caller's directory holds, and an attribute rsync would "fix" on the
+    # destination would silently rewrite the basis of every later run. That is
+    # rsync's own rule, and the reason a copy that agrees in content but not in
+    # its metadata lands as a copy instead of a link.
+    private def link_agrees?(entry : FileEntry, candidate : String) : Bool
+      stat = File.info?(candidate, follow_symlinks: false)
+      return false unless stat && stat.file?
+
+      same_attributes?(entry, stat)
+    end
+
+    # Whether the copy already carries every attribute this run preserves.
+    #
+    # `perms` is false for a symlink, whose permissions are not its own. The
+    # owner and group are compared as numbers: `File::Info` publishes the names
+    # the system resolved them to, and an entry carries the id the ids list
+    # settled on, which is the same view `LocalTree` and `-i` take.
+    #
+    # A stamp from protocol 31 carries nanoseconds, and a link cannot be given
+    # one the copy does not already have. Below 31 the wire has no sub-second
+    # count to compare against, and nothing writes one to a linked file, so
+    # there is nothing to disagree about.
+    private def same_attributes?(entry : FileEntry, stat : File::Info,
+                                 perms : Bool = true) : Bool
+      if perms && @options.preserve_perms?
+        return false unless (stat.permissions.value & 0o7777).to_u32 == (entry.mode & 0o7777)
+      end
+      if @options.preserve_uids && stat.owner_id.to_u32? != entry.uid
+        return false
+      end
+      if @options.preserve_gids && stat.group_id.to_u32? != entry.gid
+        return false
+      end
+      return true unless @options.preserve_times
+
+      return false unless mtime_of(stat) == entry.mtime
+      return true unless @session.protocol >= 31
+
+      stat.modification_time.nanosecond.to_u32 == entry.mtime_nsec
+    end
+
+    # What a copy that agrees is worth, by the family the caller named.
+    #
+    # `--compare-dest` writes nothing at all: the name stays absent from the
+    # destination, which is what makes a sparse backup sparse. A copy the sink
+    # held that is not the file the sender described is removed, which is what
+    # stock rsync 3.5.0 does with one - the basis is the answer, and a stale
+    # name beside it would make the next run's comparison disagree. `--copy-dest`
+    # copies the copy into place locally, and `--link-dest` links it, falling
+    # back to a copy when an attribute the run preserves does not agree.
+    #
+    # Returns whether the directories settled the file, which is what keeps the
+    # request from going out. Nothing is done for a dry run beyond the decision
+    # itself: a run that changes nothing on disk makes no link and writes no
+    # copy either.
+    private def settle_from_basis(entry : FileEntry, path : String) : Bool
+      dirs = @basis
+      return false unless dirs
+
+      matched = dirs.match(entry.name) { |candidate| basis_agrees?(entry, candidate) }
+      return false unless matched
+
+      dry = !@options.dry_run.disabled?
+      case dirs.mode
+      when BaseMode::Compare
+        remove_stale(entry, path) unless dry
+      when BaseMode::Copy
+        copy_from_basis(entry, path, matched) unless dry
+      when BaseMode::Link
+        unless dry
+          unless link_agrees?(entry, matched) && link_from_basis(entry, path, matched)
+            copy_from_basis(entry, path, matched)
+          end
+        end
+      when BaseMode::Off
+      end
+      true
+    end
+
+    # Whether an alternate basis directory already holds the file the sender
+    # describes, which is what keeps `-i` from claiming it: a file the
+    # directories answered for is not one this run touches, whichever family
+    # the caller named, and stock rsync 3.5.0 prints no line for one under any
+    # of the three. A copy or a link the sink ends up with is not itemized
+    # either, which is rsync's own answer even though the run really makes one.
+    private def basis_settles?(entry : FileEntry) : Bool
+      dirs = @basis
+      return false unless dirs
+
+      !dirs.match(entry.name) { |candidate| basis_agrees?(entry, candidate) }.nil?
+    end
+
+    # Removes the sink's own copy of a file the basis directories answered for.
+    # Only a name that is there and is not already a directory goes: nothing
+    # this side did not write is removed from below the sink otherwise.
+    private def remove_stale(entry : FileEntry, path : String) : Nil
+      return unless File.exists?(path) || File.symlink?(path)
+      return if File.directory?(path) && !File.symlink?(path)
+
+      @backup.try(&.keep(entry.name, path)) || File.delete(path)
+    rescue File::Error
+      @errors += 1
+    end
+
+    # Builds the destination from a copy in a basis directory: a local copy,
+    # byte for byte, dressed exactly as a received file is. Nothing goes to the
+    # peer for it, which is the whole point of `--copy-dest`.
+    #
+    # The copy is built under the same exclusive temporary name a received file
+    # is, and through the same chunked writer, so a `--temp-dir`, a `--partial`
+    # scheme and a sparse destination behave the same way they do for a file
+    # that arrived over the wire.
+    private def copy_from_basis(entry : FileEntry, path : String, from : String) : Nil
+      guard_parents!(entry.name)
+      temp, file = open_temp(entry, path)
+      begin
+        writer = SparseWriter.new(file, @options.sparse ? hole_size(file) : 0_i64)
+        Chunks.each(from) { |piece| writer.write(piece) }
+        writer.finish(entry.size)
+        apply_temp_xattrs(entry, file, from)
+        apply_temp_acls(entry, file)
+        @backup.try(&.keep(entry.name, path))
+        File.delete(path) if File.symlink?(path)
+        rename_into_place(temp, path, entry)
+        file.close
+      rescue error
+        # The copy never landed. What is left of it is kept the way a transfer
+        # that was cut short is - a `--partial` copy at the destination's own
+        # name, a `--partial-dir` one in that directory, and nothing at all
+        # otherwise - and the reason it stopped goes to the caller.
+        file.close unless file.closed?
+        settle_temp(temp, entry, path, landed: false, discard: false)
+        raise error
+      end
+
+      @stats.files_transferred += 1
+      @stats.transferred_size += entry.size
+      apply_metadata(entry, path, acls: false)
+    end
+
+    # Links the destination to a copy in a basis directory, and reports whether
+    # the link was made. Nothing is written to the directory: the name under
+    # the sink becomes a second link to the same inode, which is rsync's own
+    # arrangement and the reason the attributes had to agree first.
+    #
+    # A link that cannot be made - the two names on different filesystems, or a
+    # directory this side may not write to - is not an error: the caller copies
+    # the file instead, which is what stock rsync falls back to.
+    private def link_from_basis(entry : FileEntry, path : String, from : String) : Bool
+      guard_parents!(entry.name)
+      @backup.try(&.keep(entry.name, path))
+      File.delete(path) if File.exists?(path) || File.symlink?(path)
+      File.link(from, path)
+      true
+    rescue File::Error
+      false
+    end
+
+    # Whether the path is a copy this side may read as one: a regular file, and
+    # not a link to one.
+    private def usable_copy?(path : String) : Bool
+      !File.symlink?(path) && File.file?(path)
+    end
+
+    # Whether `path` really lies in `dir` once both are resolved: the realpath
+    # test that keeps a planted link from turning a copy this side describes
+    # into a file somewhere else.
+    private def resolves_inside?(path : String, dir : String) : Bool
+      root = File.realpath(dir)
+      resolved = File.realpath(path)
+      resolved == root || resolved.starts_with?("#{root}/")
+    rescue File::Error
+      false
+    end
+
+    # Where the incomplete copy of one file is kept, or nil when no partial
+    # directory was named. The rule is rsync's: an absolute directory is used
+    # as it stands, and a relative one is resolved against the destination
+    # file's own directory, which is what makes `--partial-dir=.rsync-partial`
+    # give one such directory per directory of the transfer.
+    private def partial_path(entry : FileEntry, path : String) : String?
+      Receiver.partial_name(@partial_dir, path, entry.name)
+    end
+
+    # The last component of a received name, which is the only part of it that
+    # may be spent as a name inside a directory of this side's choosing.
+    # `FileList` has already refused a name carrying a `..`, a leading slash, a
+    # doubled slash or a NUL, so what is left cannot climb out of the directory
+    # it is joined to; the checks here are the last word on that, and they are
+    # what a spec pins without a whole transfer.
+    def self.file_component(name : String, path : String) : String
+      leaf = File.basename(path)
+      if leaf.empty? || leaf == "." || leaf == ".." || leaf.includes?('/')
+        raise ProtocolError.new("#{name}: #{leaf.inspect} is not a name to build a file under")
+      end
+
+      leaf
+    end
+
+    # The name a received file is built under: beside its destination unless
+    # `--temp-dir` named somewhere else, in which case it is the destination's
+    # own last component inside that directory. `suffix` is the caller's,
+    # because the randomness that makes the create exclusive is not this
+    # method's business.
+    def self.temp_name(dir : String?, path : String, name : String, suffix : String) : String
+      return "#{path}.#{suffix}" unless dir
+
+      File.join(dir, "#{file_component(name, path)}.#{suffix}")
+    end
+
+    # Where `--partial-dir` keeps the incomplete copy of one file: see
+    # `#partial_path` for the two spellings of a directory.
+    def self.partial_name(dir : String?, path : String, name : String) : String?
+      return unless dir
+
+      leaf = file_component(name, path)
+      return File.join(dir, leaf) if dir.starts_with?('/')
+
+      File.join(File.dirname(path), dir, leaf)
+    end
+
+    # A directory this side writes temporary or partial files in, as it will be
+    # used, or nil when none was named. Checked once rather than per file: an
+    # empty value names nowhere, a control byte would reach a path call as
+    # something other than a path, and a `..` component would take the name
+    # this side adds out of the directory the caller named. A trailing slash is
+    # folded away so every composed name has one spelling.
+    #
+    # Public because it is the whole of the rule, and a spec pins it without a
+    # transfer.
+    def self.work_dir(label : String, dir : String?) : String?
+      return unless dir
+
+      folded = dir.rstrip('/')
+      if folded.empty?
+        raise Error.new("#{label}: #{dir.inspect} is not a directory to build a file in")
+      end
+
+      folded.to_slice.each_with_index do |byte, index|
+        next unless byte < 0x20 || byte == 0x7f
+
+        code = byte.to_s(16).rjust(2, '0')
+        raise Error.new("#{label} holds a control byte (0x#{code}) at offset #{index}: #{dir.inspect}")
+      end
+
+      folded.split('/').each_with_index do |part, index|
+        next if index.zero? && part.empty?
+        next unless part == ".."
+
+        raise Error.new("#{label}: #{dir.inspect} climbs out of the directory it names")
+      end
+
+      folded
+    end
+
+    # The file a received file is built in and the name it is built under.
+    #
+    # Beside the target unless `--temp-dir` named a directory, so that the
+    # rename into place stays atomic; with one it is that directory and the
+    # rename crosses directories instead, which only works within one
+    # filesystem (`#rename_into_place`). Either way the name is random and the
+    # create is exclusive, so a peer that pre-created a file or a link there
+    # cannot make this write somewhere else; that is what openrsync's
+    # `mkstempat()` guards against.
+    #
+    # The descriptor the create returned is the one the bytes are written
+    # through. Reopening the name instead would leave a window in which the
+    # name could be swapped for something else before the write, undoing the
+    # exclusivity the create just established. A regular file descriptor
+    # always blocks, so wrapping it in an `IO::FileDescriptor` is the whole
+    # adoption.
+    private def open_temp(entry : FileEntry, path : String) : {String, IO::FileDescriptor}
+      loop do
+        name = Receiver.temp_name(@temp_dir, path, entry.name,
+          "openrsync.#{Random::Secure.hex(8)}")
+        fd = LibC.open(name, LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL, 0o600)
+        if fd < 0
+          next if Errno.value == Errno::EEXIST
+
+          raise File::Error.new("Cannot create #{name} (errno #{Errno.value})",
+            file: name)
+        end
+
+        return {name, IO::FileDescriptor.new(fd)}
+      end
     end
 
     # What the receiver decides about one regular file, standing in for the
@@ -1490,9 +2048,18 @@ module OpenRsyncCrystalCore
     # file, and its algorithm follows the session: MD4 below protocol 30, MD5
     # from it.
     private def digest_matches?(entry : FileEntry) : Bool
+      digest_at?(entry, path_for(entry))
+    end
+
+    # The same comparison over any copy of the file: the sink's own, or one a
+    # basis directory holds, which is what `--checksum` makes a basis match mean
+    # there.
+    private def digest_at?(entry : FileEntry, path : String) : Bool
       digest = Checksum.file_stream(nil, checksum_algorithm)
-      Chunks.each(path_for(entry)) { |piece| digest.update(piece) }
+      Chunks.each(path) { |piece| digest.update(piece) }
       digest.final == entry.digest
+    rescue File::Error
+      false
     end
 
     # The strong checksum this session speaks.
@@ -1524,8 +2091,10 @@ module OpenRsyncCrystalCore
       digest = Checksum.file_stream(@session.checksum_seed, checksum_algorithm)
 
       # The copy the tokens copy from is read a block at a time and closed with
-      # the answer, however the answer ends.
-      basis = Basis.new(path, blocks)
+      # the answer, however the answer ends. It is the same file the checksums
+      # went out for: the destination's own copy when there is one, and a
+      # partial copy a previous run kept otherwise.
+      basis = Basis.new(basis_path(entry, path), blocks)
       begin
         # A dry run reads the data so the stream stays in step and then drops
         # it: nothing on disk changes.
@@ -1534,13 +2103,20 @@ module OpenRsyncCrystalCore
           return matches_digest?(finished_digest(digest))
         end
 
-        temp, file = open_temp(path)
+        temp, file = open_temp(entry, path)
+        # What became of the temp file, for the settling below: `landed` says
+        # the rename already put it in place, and `redo` that its bytes were
+        # judged and found wanting, which is a file the redo phase asks for
+        # again rather than a transfer that was cut short.
+        landed = false
+        redo = false
 
         begin
           writer = SparseWriter.new(file, @options.sparse ? hole_size(file) : 0_i64)
           write_tokens(writer, blocks, basis, digest, entry.name)
           writer.finish(entry.size)
           intact = matches_digest?(finished_digest(digest))
+          redo = true unless intact
 
           if intact
             # The attributes go on the descriptor the bytes were written
@@ -1550,13 +2126,19 @@ module OpenRsyncCrystalCore
             # the peer planted there could be followed instead.
             apply_temp_xattrs(entry, file, path)
             apply_temp_acls(entry, file)
+            # A copy of what is being replaced is taken last, once the new
+            # bytes are known to be good: the destination was this file's delta
+            # basis while the tokens were read, and a transfer that failed
+            # must not have moved aside the copy it failed to replace.
+            @backup.try(&.keep(entry.name, path))
             File.delete(path) if File.symlink?(path)
-            File.rename(temp, path)
+            rename_into_place(temp, path, entry)
+            landed = true
           end
           file.close
         ensure
           file.close unless file.closed?
-          File.delete(temp) if File.file?(temp)
+          settle_temp(temp, entry, path, landed: landed, discard: redo)
         end
 
         if intact
@@ -1566,6 +2148,10 @@ module OpenRsyncCrystalCore
           # file's descriptor, so this pass is the owner, the mode and the
           # stamp alone.
           apply_metadata(entry, path, acls: false)
+          # A partial copy that has served its purpose goes now the file is in
+          # place, which is what rsync's `handle_partial_dir(PDIR_DELETE)` does
+          # once a transfer finishes.
+          clear_partial(entry, path)
           left = @stats.total_files - @stats.files_transferred
           @progress.try(&.update(entry.size, entry.size, true, left))
         end
@@ -1575,30 +2161,83 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # Creates the file the received bytes are built in, beside the target so
-    # that the rename into place stays atomic. The name is random and the
-    # create is exclusive, so a peer that pre-created a file or a link there
-    # cannot make this write somewhere else; that is what openrsync's
-    # `mkstempat()` guards against.
+    # Puts a received file in place.
     #
-    # The descriptor the create returned is the one the bytes are written
-    # through. Reopening the name instead would leave a window in which the
-    # name could be swapped for something else before the write, undoing the
-    # exclusivity the create just established. A regular file descriptor
-    # always blocks, so wrapping it in an `IO::FileDescriptor` is the whole
-    # adoption.
-    private def open_temp(path : String) : {String, IO::FileDescriptor}
-      loop do
-        name = "#{path}.openrsync.#{Random::Secure.hex(8)}"
-        fd = LibC.open(name, LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL, 0o600)
-        if fd < 0
-          next if Errno.value == Errno::EEXIST
+    # With `--temp-dir` the two names can be on whichever filesystems the
+    # caller named, and a rename cannot cross between two of them. rsync's
+    # `robust_rename()` copies the file in that case, which builds the
+    # destination a second time outside the scratch space the caller arranged
+    # for; this port refuses instead, so the caller hears about the
+    # arrangement rather than finding a transfer that wrote where it never
+    # promised to.
+    private def rename_into_place(temp : String, path : String, entry : FileEntry) : Nil
+      File.rename(temp, path)
+    rescue error : File::Error
+      raise error unless error.os_error == Errno::EXDEV
 
-          raise File::Error.new("Cannot create #{name} (errno #{Errno.value})",
-            file: name)
+      raise Error.new("#{entry.name}: cannot move the temporary file into place " \
+                      "across filesystems (#{temp} -> #{path}); --temp-dir has to be " \
+                      "on the destination's own filesystem")
+    end
+
+    # What becomes of a temp file whose file did not arrive in place.
+    #
+    # `--partial-dir` moves it into that directory, where the next run looks for
+    # it as a basis; `--partial` leaves it at the destination's own name, so the
+    # copy that is there is the part this run got through; and with neither it
+    # is thrown away, which is rsync's default. A file whose bytes failed their
+    # checksum is not an abort - the redo phase asks for it again from nothing -
+    # so that one is always discarded.
+    #
+    # Nothing here may raise: this runs while an abort of its own may be on the
+    # way out, and a second failure would replace the reason the caller needs to
+    # see. A partial that cannot be kept is therefore dropped where it lies,
+    # which is where rsync leaves one when it cannot do better either.
+    private def settle_temp(temp : String, entry : FileEntry, path : String,
+                            landed : Bool, discard : Bool) : Nil
+      return if landed
+      return unless @options.dry_run.disabled?
+      return unless File.file?(temp)
+
+      begin
+        if discard
+          File.delete?(temp)
+        elsif partial = partial_path(entry, path)
+          Dir.mkdir_p(File.dirname(partial))
+          File.delete?(partial) if File.symlink?(partial)
+          File.rename(temp, partial)
+        elsif @options.keeps_partial?
+          File.delete(path) if File.symlink?(path)
+          File.rename(temp, path)
+        else
+          File.delete?(temp)
         end
+      rescue File::Error | Error
+        # A partial that could not be kept leaves the temp file where it is.
+      end
+    end
 
-        return {name, IO::FileDescriptor.new(fd)}
+    # Removes the partial copy of a file that has arrived, and the directory
+    # that held it when this side made it: rsync removes the directory only for
+    # a relative one, because an absolute one is a directory the caller keeps
+    # for this work.
+    private def clear_partial(entry : FileEntry, path : String) : Nil
+      partial = partial_path(entry, path)
+      return unless partial
+      return if @options.dry_run.disabled? == false
+
+      begin
+        File.delete?(partial)
+        # Only a relative directory is this side's to remove: an absolute one
+        # is the caller's, kept for this work.
+        dir = @partial_dir
+        return unless dir
+        return if dir.starts_with?('/')
+
+        Dir.delete?(File.dirname(partial))
+      rescue File::Error
+        # The directory is not empty or not ours to remove: the file it held is
+        # gone, which is the part that matters.
       end
     end
 
@@ -1632,11 +2271,70 @@ module OpenRsyncCrystalCore
       # ran first would be overwritten by the ACL, and one that runs last is
       # what settles the mode the sender described.
       apply_acls(entry, path) if acls
-      File.chmod(path, (entry.mode & 0o7777).to_i) if @options.preserve_perms?
+      apply_mode(entry, path)
+      apply_fake_stat(entry, path)
       return unless @options.preserve_times
 
       stamp = stamp_of(entry)
       File.utime(stamp, stamp, path)
+    end
+
+    # The permission bits a landed entry carries.
+    #
+    # `--fake-super` narrows the mask to `0777`: the setuid, setgid and sticky
+    # bits are the ones an unprivileged receiver could not be trusted with, so
+    # they travel in the entry's `rsync.%stat` and the file itself is given only
+    # its access bits — measured off stock rsync 3.5.0, which lands a stored
+    # `4755` as `0755` and keeps the `04000` in the attribute.
+    private def apply_mode(entry : FileEntry, path : String) : Nil
+      return unless @options.preserve_perms
+
+      mask = @options.fake_super ? 0o777 : 0o7777
+      File.chmod(path, (entry.mode & mask).to_i)
+    end
+
+    # `--fake-super` keeps what this side could not put on the file.
+    #
+    # An entry's owner, mode and device are written to `rsync.%stat` whenever
+    # the set that landed differs from the one the sender described, and the
+    # attribute is removed again when it does not: a file whose mode and ids
+    # landed as described has nothing to keep, and a value that only repeated
+    # them would be a second truth about it. That is the rule stock rsync 3.5.0
+    # follows, measured over files, directories, symlinks and a placeholder for
+    # a device, and it is what makes a second run of the same transfer leave
+    # the sink exactly as the first one did.
+    #
+    # The comparison covers the *kind* as well, which is what makes a symlink
+    # or a special always keep its stat: those land as a regular placeholder
+    # here (see `prepare_links` and `create_special`), so their described mode
+    # can never match what is on disk.
+    private def apply_fake_stat(entry : FileEntry, path : String) : Nil
+      return unless @options.fake_super
+      return if entry.name == "."
+
+      described = Xattrs::Stat.for_entry(entry)
+      if landed = landed_stat(path)
+        if landed == described
+          Xattrs.clear_stat(path)
+          return
+        end
+      end
+
+      @errors += 1 unless Xattrs.write_stat(path, described)
+    end
+
+    # What a landed entry really holds, in the terms the stored stat speaks: the
+    # kernel's own mode, ids and device number. `File::Info` publishes the mode
+    # and no id or device at all, so this asks the kernel. A name that has gone
+    # missing is nil, and then the attribute is written for whatever the sender
+    # described, since there is nothing to compare it with.
+    private def landed_stat(path : String) : Xattrs::Stat?
+      stat = LibC::Stat.new
+      return unless LibC.lstat(path, pointerof(stat)).zero?
+
+      major, minor = FileList.rdev_halves(stat.st_rdev.to_u32!.to_i32!)
+      Xattrs::Stat.new(stat.st_mode.to_u32, stat.st_uid.to_u32,
+        stat.st_gid.to_u32, major, minor)
     end
 
     # The extended attributes a received file carries, applied to the
@@ -1648,7 +2346,7 @@ module OpenRsyncCrystalCore
     # nothing from the peer.
     private def apply_temp_xattrs(entry : FileEntry, file : IO::FileDescriptor,
                                   basis : String) : Nil
-      return unless @options.xattrs
+      return unless @options.carries_attributes?
 
       @errors += Xattrs.apply_fd(file.fd, entry.xattrs, xattr_policy, basis)
     end
@@ -1660,7 +2358,7 @@ module OpenRsyncCrystalCore
     # the sender did not send are removed at the same time, which is what makes
     # `-X` reach the same set on both sides.
     private def apply_xattrs(entry : FileEntry, path : String) : Nil
-      return unless @options.xattrs
+      return unless @options.carries_attributes?
       return unless @options.dry_run.disabled?
 
       @errors += Xattrs.apply_path(path, entry.xattrs, xattr_policy)
@@ -1673,15 +2371,18 @@ module OpenRsyncCrystalCore
     # rest of its metadata (`apply_directory_metadata`), and a transferred
     # file took its own through the temp file's descriptor.
     private def apply_reported_xattrs(list : FileList) : Nil
-      return unless @options.xattrs
+      return unless @options.carries_attributes?
       return unless @options.dry_run.disabled?
 
       list.entries.each_with_index do |entry, index|
         path = path_for(entry)
         if entry.symlink?
           # A link this run dropped (`--safe-links`) or never made is not one
-          # to dress, and the sink's own link is the caller's business.
-          next unless @options.preserve_links && File.symlink?(path)
+          # to dress, and the sink's own link is the caller's business. A
+          # fake-super sink stood a regular file in for it, and that file is
+          # what the set goes on.
+          next unless @options.preserve_links
+          next unless @options.fake_super ? File.file?(path) : File.symlink?(path)
 
           guard_parents!(entry.name)
           apply_xattrs(entry, path)
@@ -1698,7 +2399,8 @@ module OpenRsyncCrystalCore
     # Whose attribute names this side may write, which is the namespace an
     # unprivileged process owns unless it runs as a superuser.
     private def xattr_policy : Xattrs::Policy
-      Xattrs::Policy.new(root: LibC.geteuid.zero?, acls: @options.acls)
+      Xattrs::Policy.new(root: LibC.geteuid.zero?, acls: @options.acls,
+        copy_all: @options.copy_all_xattrs)
     end
 
     # The access ACL a received file carries, applied to the descriptor its
@@ -1753,6 +2455,11 @@ module OpenRsyncCrystalCore
     # whenever `-g` asked for it. A permission failure is not fatal: it means
     # this host cannot express the id, which the reference only warns about.
     private def apply_owner(entry : FileEntry, path : String) : Nil
+      # `--fake-super` never gives a file away: the owner it describes is the
+      # owner the sink's `rsync.%stat` records, and a receiving side that could
+      # apply it would not have needed the encoding at all.
+      return if @options.fake_super
+
       uid = if @options.preserve_uids && LibC.getuid.zero?
               entry.uid
             else
@@ -1817,12 +2524,28 @@ module OpenRsyncCrystalCore
       end
 
       apply_acls(entry, path)
-      File.chmod(path, (entry.mode & 0o7777).to_i) if @options.preserve_perms?
+      apply_mode(entry, path)
+      apply_fake_stat(entry, path)
       return unless @options.preserve_times
-      return if @options.omit_dir_times
+      return if omit_dir_times?
 
       stamp = stamp_of(entry)
       File.utime(stamp, stamp, path)
+    end
+
+    # Whether a directory keeps the sink's own stamp rather than the sender's.
+    #
+    # `--omit-dir-times` is the caller's answer, and rsync forces the same
+    # answer on for an in-place backup scheme: a copy written beside the name
+    # it came from puts that directory's stamp back after the receiver has set
+    # it, so the run could not promise the sender's. `--backup-dir` writes
+    # elsewhere and leaves the option alone. Neither form says so on the wire —
+    # a stock client sends no `-O` for `-b` — so the receiving side is where
+    # the rule has to live.
+    private def omit_dir_times? : Bool
+      return true if @options.omit_dir_times
+
+      @options.backups? && @options.backup_dir.nil?
     end
 
     # Stamps the symlinks the sender described, which `File.utime` cannot do:

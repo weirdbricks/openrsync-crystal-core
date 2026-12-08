@@ -72,9 +72,16 @@ module OpenRsyncCrystalCore
     # stand in for a mount boundary it cannot create. `max_depth` is the
     # scan's depth ceiling, `MAX_DEPTH` by default; a sink deeper than it
     # raises instead of exhausting the fiber stack.
+    #
+    # `backup` is the backup scheme a name this side already copied is
+    # protected by, and nil when the caller wants no protection: rsync adds a
+    # `P *<suffix>` rule to the end of its filter list for an in-place scheme,
+    # so a `--delete` run does not take back the copy an earlier one kept.
+    # `--delete-excluded` and `--backup-dir` are the two forms that add no such
+    # rule, and the caller passes nil for them.
     def scan(root : String, list : FileList, rules : Rules,
              options : Options, walk_device : Int64? = nil,
-             max_depth : Int32 = MAX_DEPTH) : Array(Candidate)
+             max_depth : Int32 = MAX_DEPTH, backup : Backup? = nil) : Array(Candidate)
       candidates = [] of Candidate
       return candidates unless options.recursive
 
@@ -110,7 +117,7 @@ module OpenRsyncCrystalCore
 
         scan_directory(candidates, path, top == "." ? "" : top,
           wanted, rules, options, perishing: false, device: device,
-          depth: 0, max_depth: max_depth, one_level: false)
+          depth: 0, max_depth: max_depth, one_level: false, backup: backup)
       end
 
       candidates
@@ -128,7 +135,8 @@ module OpenRsyncCrystalCore
     # every name a *later* chunk describes as extraneous and delete it.
     def scan_one(root : String, directory : String, list : FileList,
                  rules : Rules, options : Options, walk_device : Int64? = nil,
-                 max_depth : Int32 = MAX_DEPTH) : Array(Candidate)
+                 max_depth : Int32 = MAX_DEPTH,
+                 backup : Backup? = nil) : Array(Candidate)
       candidates = [] of Candidate
       return candidates unless options.recursive
 
@@ -143,7 +151,7 @@ module OpenRsyncCrystalCore
 
       scan_directory(candidates, path, directory == "." ? "" : normalise(directory),
         wanted, rules, options, perishing: false, device: device,
-        depth: 0, max_depth: max_depth, one_level: true)
+        depth: 0, max_depth: max_depth, one_level: true, backup: backup)
       candidates
     end
 
@@ -188,7 +196,8 @@ module OpenRsyncCrystalCore
                                prefix : String, wanted : Set(String), rules : Rules,
                                options : Options, perishing : Bool,
                                device : Int64?, depth : Int32,
-                               max_depth : Int32, one_level : Bool) : Bool
+                               max_depth : Int32, one_level : Bool,
+                               backup : Backup?) : Bool
       check_depth!(path, depth, max_depth)
 
       survivors = false
@@ -201,7 +210,8 @@ module OpenRsyncCrystalCore
 
       children.each do |child|
         survivors = true if scan_child(candidates, child, path, prefix, wanted,
-                              rules, options, perishing, device, depth, max_depth, one_level) || survivors
+                              rules, options, perishing, device, depth, max_depth,
+                              one_level, backup) || survivors
       end
 
       survivors
@@ -214,7 +224,7 @@ module OpenRsyncCrystalCore
                            prefix : String, wanted : Set(String), rules : Rules,
                            options : Options, perishing : Bool, device : Int64?,
                            depth : Int32, max_depth : Int32,
-                           one_level : Bool) : Bool
+                           one_level : Bool, backup : Backup?) : Bool
       name = prefix.empty? ? child : "#{prefix}/#{child}"
       child_path = File.join(path, child)
       info = child_info(child_path)
@@ -232,17 +242,12 @@ module OpenRsyncCrystalCore
         # directory and says nothing about the ones below it.
         if info.directory? && !one_level && same_device?(device, child_path)
           scan_directory(candidates, child_path, name, wanted, rules, options,
-            perishing, device, depth + 1, max_depth, one_level)
+            perishing, device, depth + 1, max_depth, one_level, backup)
         end
         return true
       end
 
-      # A rule that hides a path also keeps it from being deleted, unless
-      # --delete-excluded says the excluded files go too. A directory the rules
-      # hide is not walked into.
-      if !options.del_excl && rules.match(name, info.directory?, Side::Receiver, perishing) == -1
-        return true
-      end
+      return true if protected?(name, info, rules, options, perishing, backup)
 
       unless info.directory?
         candidates << Candidate.new(name, child_path, false)
@@ -255,10 +260,27 @@ module OpenRsyncCrystalCore
 
       return false if scan_directory(candidates, child_path, name, wanted, rules,
                         options, perishing: true, device: device, depth: depth + 1,
-                        max_depth: max_depth, one_level: false)
+                        max_depth: max_depth, one_level: false, backup: backup)
 
       candidates << Candidate.new(name, child_path, true)
       false
+    end
+
+    # Whether a name the sender did not offer stays where it is. Two things
+    # keep it: a rule that hides it, unless `--delete-excluded` says the hidden
+    # names go too, and a copy the sink's backup scheme already made under the
+    # suffix. rsync spells the second as a `P *<suffix>` rule at the end of the
+    # filter list; this asks the scheme directly, since the rule would have to
+    # travel over the wire to mean anything to a peer and a receiver-side rule
+    # is not something rsync forwards. A directory either of them hides is not
+    # walked into either.
+    private def protected?(name : String, info : File::Info, rules : Rules,
+                           options : Options, perishing : Bool,
+                           backup : Backup?) : Bool
+      return true if backup.try(&.copy_of_backup?(name))
+      return false if options.del_excl
+
+      rules.match(name, info.directory?, Side::Receiver, perishing) == -1
     end
 
     # Refuses a descent past the ceiling, so a pathological sink fails with
@@ -295,8 +317,15 @@ module OpenRsyncCrystalCore
     #
     # `report` is where `-i` marks a name it removed with a star, ported from
     # `flist_gen_dels()`; nil reports nothing.
+    #
+    # `backup` moves each removed name into the backup scheme instead of
+    # unlinking it, which is rsync's rule that a file deleted under `-b` is
+    # renamed rather than removed. A directory is never copied, and a name that
+    # is already a copy is not copied again, so both go the ordinary way; the
+    # counts are the same either way, because rsync reports a backed-up name as
+    # a deletion too.
     def apply(candidates : Array(Candidate), options : Options,
-              report : IO? = nil) : Counts
+              report : IO? = nil, backup : Backup? = nil) : Counts
       limit = options.max_delete
       return Counts.new if limit < 0
 
@@ -314,7 +343,7 @@ module OpenRsyncCrystalCore
           next
         end
 
-        next unless remove(candidate)
+        next unless remove(candidate, backup)
 
         count += 1
         counts = tally(counts, kind)
@@ -374,7 +403,13 @@ module OpenRsyncCrystalCore
     # what `flist_del()` does: a name already gone, a directory this side may
     # not write into and a directory that came back are all left behind while
     # the scan goes on.
-    private def remove(candidate : Candidate) : Bool
+    #
+    # A backup scheme takes the name instead of letting it go: the copy is what
+    # `--backup` asked for, and it is the same move an overwrite makes, so a
+    # name the sink already had survives in the place the caller named. Only a
+    # name that is not there, which loses no data, and one that is already a
+    # copy fall through to the removal.
+    private def remove(candidate : Candidate, backup : Backup?) : Bool
       if candidate.directory?
         # A protected entry inside kept the directory alive, which is not an
         # error: openrsync warns "not empty, cannot delete" and moves on.
@@ -382,6 +417,10 @@ module OpenRsyncCrystalCore
 
         Dir.delete(candidate.path)
       else
+        scheme = backup
+        return true if scheme && !scheme.copy_of_backup?(candidate.name) &&
+                       scheme.keep(candidate.name, candidate.path)
+
         File.delete(candidate.path)
       end
       true

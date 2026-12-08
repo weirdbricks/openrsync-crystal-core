@@ -147,7 +147,12 @@ changes on the wire:
 
 A non-root receiver only writes and removes `user.*` names. A peer that offers
 an ACL name under `-X` alone is refused with it, since an ACL is `-A`'s to
-carry. `--fake-super` (`-XX`) stays refused.
+carry. `--fake-super` is carried too: it changes no wire bytes, and what it
+changes is what each side does with the stat — a sending walk describes the
+owner, mode and device stored in each name's `user.rsync.%stat`, and a
+receiving side stores what it could not apply there instead. A doubled `-X` is
+not a spelling of it: `-XX` copies rsync's own names as data, and rsync refuses
+the two together, which this side does as well.
 
 The access-control-list work (`-A`) follows it, and is complete in both
 directions. What it changes on the wire:
@@ -281,11 +286,13 @@ What a server has to do that a client does not:
   three answers from the list it gets — an existing directory is the sink, a
   path that has to become one is made, and a transfer of one entry takes the
   name it was given.
-- **Refuse what it cannot act on**: backups, `--inplace`,
-  `--append`, `--fake-super` (and the `-XX` that spells it), batch files,
-  alternate basis directories, iconv, `--protect-args`, `--dirs` and the rest
+- **Refuse what it cannot act on**: `--inplace`,
+  `--append`, batch files, iconv, `--protect-args`, `--dirs` and the rest
   of rsync's options that change what a transfer does are refused with the
-  reason, rather than dropped. `-X`/`--xattrs`, `-A`/`--acls` and the
+  reason, rather than dropped. `-X`/`--xattrs`, `-A`/`--acls`, `--fake-super`,
+  `-XX`, backups (`-b`, `--backup-dir`, `--suffix`), `--temp-dir`, `--partial`,
+  `--partial-dir`, the alternate basis directories (`--compare-dest`,
+  `--copy-dest`, `--link-dest`) and the
   compression options (`-z`, `--compress-choice`, `--compress-level`,
   `--skip-compress`) are accepted, since both roles here carry them: the
   server announces no `v` capability, so a stock client's `-z` settles on the
@@ -301,17 +308,16 @@ What is not ported yet, and what this port does instead:
 
 | Missing | This port's answer |
 |---|---|
-| alternate basis directories (`--compare-dest`, `--copy-dest`, `--link-dest`) | not implemented; the sink's own copy is the only basis |
-| `--temp-dir` on the receiving side | the temp file is built beside its target, so the rename stays on one filesystem |
+| alternate basis directories | `--compare-dest`, `--copy-dest` and `--link-dest` are searched in the order given, for a name the sink does not hold: the first copy is the delta basis and the first agreeing copy leaves the name absent, copies it, or hard-links it. Nothing is ever written into those directories, and a linked name keeps the attributes it already has |
 | `fmap`, `copy`, `mkpath` helpers | stdlib file operations stand in, through `Chunks` |
 | append mode | a file is built whole, then renamed into place |
 | `fts` | `Delete`, `LocalTree` and the sending walk walk their own trees |
 | `iobuf` | a blocking read on a fiber that yields; `Wire` hands back whole messages |
-| extended attributes | complete in both directions, a value over 32 bytes included: the list names it by digest and the request round fetches it (stages X1 and X2). What the attribute feature as a whole still misses is `--fake-super` below |
-| ACLs (`-A`) | complete in both directions as the kernel's `system.posix_acl_access`/`_default` attribute (stages A1 and A2): nothing of either stage is left, and with X2 landed the attribute feature's only remaining gap is `--fake-super` |
-| `--fake-super` (`-XX`) | not carried at all, and refused by name |
+| extended attributes | complete in both directions, a value over 32 bytes included: the list names it by digest and the request round fetches it (stages X1 and X2), and stage X4 added `--fake-super` below. What is left of the attribute feature is `--fake-super`'s ACL half |
+| ACLs (`-A`) | complete in both directions as the kernel's `system.posix_acl_access`/`_default` attribute (stages A1 and A2): nothing of either stage is left |
+| `--fake-super` | the `rsync.%stat` encoding of owner, mode, device and the placeholder a special or a symlink becomes, in both roles; the ACL half (`rsync.%aacl`/`%dacl`) is not implemented. It never travels to a peer, and `-XX` is not a spelling of it but a doubled `-X`, refused together with it |
 | `-z` compression | `zstd`, `lz4` (when liblz4 is installed), `zlibx` and the legacy `zlib`, negotiated over the protocol-30 strings or named with `--compress-choice`; `--compress-level` and `--skip-compress` are carried as rsync carries them |
-| `--partial`, `--backup` with `--backup-dir` and `--suffix`, `--max-size`, `--min-size`, `--ignore-errors`, `--force`, `-J` | forwarded to the peer's command line and acted on there only, as `fargs.c` passes them through |
+| `--max-size`, `--min-size`, `--ignore-errors`, `--force`, `-J` | forwarded to the peer's command line and acted on there only, as `fargs.c` passes them through |
 | `--out-format` | forwarded the same way; the report a caller wants is `Itemized` through `Receiver#itemize_io` |
 | incremental recursion in **both directions** | a pull asks for a chunked list and reads it (`i`, `CF_INC_RECURSE`, `FileChunks`); a push asks for one and writes it (`FlistWriter`, `LocalTree::Walk`). A chunked *pull* applies its deletions after the last chunk rather than per directory, which reaches the same entries (recorded in `AGENTS.md`) |
 | iconv, protocol 34 and above | gated on the capability string or on negotiation |
@@ -329,7 +335,21 @@ Covered, in brief:
   the receiver remaps, and `-x` lists a mount point without entering it.
 - **`-A` and `-X`** carry each entry's access control list (and a directory's
   default ACL) and its attribute set in both roles, listed by the sending walk
-  and applied as the kernel's own attributes by the receiving one.
+  and applied as the kernel's own attributes by the receiving one. A tree the
+  sender could not describe honestly can carry its stat in `rsync.%stat`
+  instead (`--fake-super`), in both directions.
+- **Scratch and part files.** `--temp-dir` builds the copy in the named
+  directory and renames it in (a cross-filesystem rename is refused, not
+  copied); `--partial` keeps an interrupted transfer's bytes at the
+  destination's name, `--partial-dir` in the named directory, and the next run
+  offers them as the delta basis.
+- **Backups.** `-b` keeps a replaced or deleted name as `name<suffix>` or, with
+  `--backup-dir`, as the same path under it; `--suffix` names the suffix and
+  `--backup-dir` implies `-b`.
+- **Alternate basis directories.** `--compare-dest`, `--copy-dest` and
+  `--link-dest` give the receiver more places to look for a file the sink does
+  not hold, so an unchanged copy costs no transfer and a changed one travels as
+  a delta against it.
 - **`--no-implied-dirs`** is honoured by the sending walk; a stock receiver
   below protocol 30 refuses such a list, so the interop suite pins our
   receiving side only. From 30 the peer marks the implied directories instead

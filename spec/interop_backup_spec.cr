@@ -1,0 +1,541 @@
+require "./spec_helper"
+require "file_utils"
+
+# The receiving side's backups against a *stock rsync 3.5.0*: the same source
+# tree and the same seeded sink are run through both implementations, and the
+# two sinks are compared name by name, byte by byte. Running the reference peer
+# on an identical copy is what makes "matches stock rsync" a measurement rather
+# than a reading of its documentation.
+#
+# Both roles are covered. A pull drives this shard's `Receiver` against a stock
+# sender through `Transport::Child`; a push drives this shard's server (built
+# from `spec/support/rsync_server.cr` and named to the client through
+# `--rsync-path`) with a stock client and its own `-b`.
+class InteropBackupTest < Minitest::Test
+  include OpenRsyncCrystalCore
+
+  # The stand-in runs as `<program> <host> <remote words...>`, so the host is
+  # `$1` and the rest is the command a remote login shell would run.
+  STAND_IN = "#!/bin/sh\nhost=\"$1\"; shift\nexec /bin/sh -c \"$*\"\n"
+
+  # A file big enough to span several literal runs of a sender's chunking, so a
+  # delta meets the framing more than once per file.
+  NESTED_TEXT = "nested line\n" * 5000
+
+  # The stamp every fixture and every seeded sink file carries: old enough that
+  # a transfer always sees a difference, and the same on both sides so a kept
+  # copy carries the same bytes *and* the same time.
+  OLD = Time.unix(1_600_000_000)
+
+  PROTOCOLS = [30, 31]
+
+  @@server : String?
+  @@stand_in : String?
+
+  # A pull that overwrites and deletes: every name the sink held and the sender
+  # does not is copied aside under the suffix, and every name that changed is
+  # replaced with its old bytes kept beside it.
+  def test_a_pull_with_backup_matches_stock_rsync
+    PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, reference|
+        pull(options(backup: true, del: DeleteMode::Before), source, dest, protocol)
+        stock(source, reference, ["-b", "--delete-before"])
+
+        assert_equal tree(reference), tree(dest), "at protocol #{protocol}"
+        assert_equal "seeded hello\n", File.read(File.join(dest, "hello.txt~"))
+        assert_equal "seeded nested\n", File.read(File.join(dest, "sub", "nested.txt~"))
+        assert_equal "seeded stale\n", File.read(File.join(dest, "sub", "stale.txt~"))
+        assert_equal "seeded top-level stale\n", File.read(File.join(dest, "stale.txt~"))
+        assert_equal "not in the source\n", File.read(File.join(dest, "was-not-here.txt~"))
+        # The arriving link took the place of a regular file: the copy is the
+        # file and the name itself is now the link.
+        assert_equal "seeded link\n", File.read(File.join(dest, "hello.link~"))
+        refute File.symlink?(File.join(dest, "hello.link~"))
+        assert_equal "link:hello.txt", tree(dest)["hello.link"]
+      end
+    end
+  end
+
+  # The same transfer with the copies moved into a directory of their own: the
+  # path under the sink is kept, and a directory the deletions emptied goes with
+  # them because nothing is left inside it.
+  def test_a_pull_with_a_backup_directory_matches_stock_rsync
+    PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, reference, root|
+        bak = File.join(root, "bak")
+        refbak = File.join(root, "refbak")
+
+        pull(options(backup_dir: bak, del: DeleteMode::Before), source, dest, protocol)
+        stock(source, reference, ["-b", "--backup-dir", refbak, "--delete-before"])
+
+        assert_equal tree(reference), tree(dest), "at protocol #{protocol}"
+        assert_equal tree(refbak), tree(bak), "the copies, at protocol #{protocol}"
+        # No suffix in this form by default: the copy keeps the name it had.
+        assert_equal "seeded hello\n", File.read(File.join(bak, "hello.txt"))
+        assert_equal "seeded top-level stale\n", File.read(File.join(bak, "stale.txt"))
+        assert_equal "gone from the sink\n", File.read(File.join(bak, "gone", "x.txt"))
+        refute File.exists?(File.join(dest, "gone")), "an emptied directory goes"
+        refute File.exists?(File.join(dest, "stale.txt"))
+      end
+    end
+  end
+
+  # `--suffix` inside the backup directory is appended there too, which is the
+  # one thing about the pair that is easy to get wrong: the suffix belongs to
+  # the copy whether or not a directory holds it.
+  def test_a_pull_with_a_suffix_in_the_backup_directory_matches_stock_rsync
+    with_pair do |source, dest, reference, root|
+      bak = File.join(root, "bak")
+      refbak = File.join(root, "refbak")
+
+      pull(options(backup_dir: bak, backup_suffix: ".old", del: DeleteMode::Before),
+        source, dest, 31)
+      stock(source, reference, ["-b", "--backup-dir", refbak, "--suffix", ".old",
+                                "--delete-before"])
+
+      assert_equal tree(reference), tree(dest)
+      assert_equal tree(refbak), tree(bak)
+      assert_equal "seeded hello\n", File.read(File.join(bak, "hello.txt.old"))
+      assert_equal "seeded stale\n", File.read(File.join(bak, "sub", "stale.txt.old"))
+    end
+  end
+
+  # And an in-place scheme with a suffix of its own.
+  def test_a_pull_with_a_named_suffix_matches_stock_rsync
+    with_pair do |source, dest, reference|
+      pull(options(backup: true, backup_suffix: ".old", del: DeleteMode::Before),
+        source, dest, 31)
+      stock(source, reference, ["-b", "--suffix", ".old", "--delete-before"])
+
+      assert_equal tree(reference), tree(dest)
+      assert_equal "seeded hello\n", File.read(File.join(dest, "hello.txt.old"))
+      assert_equal "seeded top-level stale\n", File.read(File.join(dest, "stale.txt.old"))
+      refute File.exists?(File.join(dest, "hello.txt~"))
+    end
+  end
+
+  # An in-place copy makes a directory's stamp unknowable — the copy is written
+  # inside it — so rsync forces `--omit-dir-times` on for this form. A backup
+  # directory writes elsewhere and leaves the stamp alone.
+  def test_an_in_place_copy_drops_directory_stamps_and_a_backup_directory_keeps_them
+    with_pair do |source, dest, reference, root|
+      pull(options(backup: true), source, dest, 31)
+      stock(source, reference, ["-b"])
+
+      assert_equal tree(reference), tree(dest)
+      refute_equal OLD.to_unix, stamp_of(File.join(dest, "sub")),
+        "an in-place copy cannot promise the sender's directory stamp"
+
+      bak = File.join(root, "bak")
+      refbak = File.join(root, "refbak")
+      second = File.join(root, "second")
+      refsecond = File.join(root, "refsecond")
+      seed(second)
+      seed(refsecond)
+
+      pull(options(backup_dir: bak), source, second, 31)
+      stock(source, refsecond, ["-b", "--backup-dir", refbak])
+
+      assert_equal tree(refsecond), tree(second)
+      assert_equal OLD.to_unix, stamp_of(File.join(second, "sub")),
+        "a backup directory leaves the sender's directory stamp alone"
+    end
+  end
+
+  # A type change: a directory arriving where the sink holds a file, and a file
+  # arriving where it holds a link. What the sink had is kept under the suffix
+  # either way, and the copy of a link is the link itself.
+  def test_a_type_change_keeps_what_it_replaces
+    with_pair do |source, dest, reference|
+      Dir.mkdir_p(File.join(source, "thing"))
+      File.write(File.join(source, "thing", "inner.txt"), "inner\n")
+      File.utime(OLD, OLD, File.join(source, "thing", "inner.txt"))
+      File.utime(OLD, OLD, File.join(source, "thing"))
+
+      [dest, reference].each do |sink|
+        File.write(File.join(sink, "thing"), "was a file\n")
+        File.utime(OLD, OLD, File.join(sink, "thing"))
+        File.delete(File.join(sink, "hello.link"))
+        File.symlink("/etc/hostname", File.join(sink, "hello.link"))
+      end
+
+      pull(options(backup: true, del: DeleteMode::Before), source, dest, 31)
+      stock(source, reference, ["-b", "--delete-before"])
+
+      assert_equal tree(reference), tree(dest)
+      assert_equal "was a file\n", File.read(File.join(dest, "thing~"))
+      assert File.directory?(File.join(dest, "thing"))
+      assert_equal "link:/etc/hostname", tree(dest)["hello.link~"]
+      assert_equal "hello.txt", File.readlink(File.join(dest, "hello.link"))
+    end
+  end
+
+  # A dry run changes nothing at all, in either form: no copy, no directory, no
+  # removal, no attribute. The full form does not even ask the peer for the
+  # bytes; the transfer-only form reads them and drops them.
+  def test_a_dry_run_with_backup_changes_nothing
+    [DryRun::Full, DryRun::TransferOnly].each do |dry|
+      (PROTOCOLS + [27]).each do |protocol|
+        with_pair do |source, dest, _, root|
+          before = tree(dest)
+          bak = File.join(root, "bak")
+
+          pull(options(backup_dir: bak, del: DeleteMode::Before, dry_run: dry),
+            source, dest, protocol)
+
+          assert_equal before, tree(dest), "#{dry} at protocol #{protocol}"
+          refute Dir.exists?(bak), "a dry run made the backup directory"
+        end
+      end
+    end
+  end
+
+  # `--delete-excluded` asks for what the rules hide to go too, and rsync adds
+  # no protect rule for it: a name that is already a copy is removed rather than
+  # copied again, which is why the earlier copy goes and no doubled one appears.
+  def test_a_pull_with_delete_excluded_matches_stock_rsync
+    with_pair do |source, dest, reference|
+      {"dest" => dest, "ref" => reference}.each_value do |sink|
+        path = File.join(sink, "earlier.txt~")
+        File.write(path, "an earlier copy\n")
+        File.utime(OLD, OLD, path)
+      end
+
+      pull(options(backup: true, del_excl: true), source, dest, 31)
+      stock(source, reference, ["-b", "--delete-before", "--delete-excluded"])
+
+      assert_equal tree(reference), tree(dest)
+      refute File.exists?(File.join(dest, "earlier.txt~"))
+      refute File.exists?(File.join(dest, "earlier.txt~~"))
+    end
+  end
+
+  # Under `--delete` an in-place scheme keeps the copies an earlier run made,
+  # which is rsync's auto-added `P *<suffix>` rule. A backup directory adds no
+  # such rule — there is no suffix in the sink to protect — so the same name is
+  # moved into the directory like any other stale one.
+  def test_a_delete_keeps_earlier_copies_in_place_and_moves_them_under_a_directory
+    with_pair do |source, dest, reference, root|
+      [dest, reference].each do |sink|
+        path = File.join(sink, "earlier.txt~")
+        File.write(path, "an earlier copy\n")
+        File.utime(OLD, OLD, path)
+      end
+
+      pull(options(backup: true, del: DeleteMode::Before), source, dest, 30)
+      stock(source, reference, ["-b", "--delete-before"])
+
+      assert_equal tree(reference), tree(dest)
+      assert_equal "an earlier copy\n", File.read(File.join(dest, "earlier.txt~"))
+
+      bak = File.join(root, "bak")
+      refbak = File.join(root, "refbak")
+      second = File.join(root, "second")
+      refsecond = File.join(root, "refsecond")
+      seed(second)
+      seed(refsecond)
+      [second, refsecond].each do |sink|
+        path = File.join(sink, "earlier.txt~")
+        File.write(path, "an earlier copy\n")
+        File.utime(OLD, OLD, path)
+      end
+
+      pull(options(backup_dir: bak, del: DeleteMode::Before), source, second, 30)
+      stock(source, refsecond, ["-b", "--backup-dir", refbak, "--delete-before"])
+
+      assert_equal tree(refsecond), tree(second)
+      assert_equal tree(refbak), tree(bak)
+      assert_equal "an earlier copy\n", File.read(File.join(bak, "earlier.txt~"))
+    end
+  end
+
+  # A backup directory may be anywhere the caller names, including outside the
+  # sink: it is the caller's own path and not the peer's to choose.
+  def test_a_backup_directory_outside_the_sink_matches_stock_rsync
+    with_pair do |source, dest, reference|
+      outside = File.join(Dir.tempdir, "openrsync-bak-#{Random::Secure.hex(6)}")
+      beside = File.join(Dir.tempdir, "openrsync-refbak-#{Random::Secure.hex(6)}")
+      begin
+        pull(options(backup_dir: outside, del: DeleteMode::Before), source, dest, 31)
+        stock(source, reference, ["-b", "--backup-dir", beside, "--delete-before"])
+
+        assert_equal tree(reference), tree(dest)
+        assert_equal tree(beside), tree(outside)
+        assert_equal "seeded hello\n", File.read(File.join(outside, "hello.txt"))
+      ensure
+        FileUtils.rm_rf(outside)
+        FileUtils.rm_rf(beside)
+      end
+    end
+  end
+
+  # The server role with a stock client's `-b`: the client names the option on
+  # the remote command line and this side has to keep the copies. The reference
+  # is the same command run by stock rsync on both ends.
+  def test_a_stock_push_with_backup_keeps_the_copies_this_side_would
+    with_pair do |source, dest, reference|
+      run_rsync(push_argv(source, dest, ["-b", "--delete", "--protocol=31"]))
+      stock(source, reference, ["-b", "--delete-before"])
+
+      assert_equal tree(reference), tree(dest)
+      assert_equal "seeded hello\n", File.read(File.join(dest, "hello.txt~"))
+      assert_equal "seeded top-level stale\n", File.read(File.join(dest, "stale.txt~"))
+    end
+  end
+
+  def test_a_stock_push_with_a_backup_directory_keeps_the_copies_this_side_would
+    with_pair do |source, dest, reference, root|
+      bak = File.join(root, "bak")
+      refbak = File.join(root, "refbak")
+
+      run_rsync(push_argv(source, dest, ["-b", "--backup-dir", bak, "--delete",
+                                         "--protocol=30"]))
+      stock(source, reference, ["-b", "--backup-dir", refbak, "--delete-before"])
+
+      assert_equal tree(reference), tree(dest)
+      assert_equal tree(refbak), tree(bak)
+      assert_equal "seeded hello\n", File.read(File.join(bak, "hello.txt"))
+      assert_equal "gone from the sink\n", File.read(File.join(bak, "gone", "x.txt"))
+    end
+  end
+
+  # A stock client's `--suffix`, in its own spelling on the remote command line.
+  def test_a_stock_push_with_a_suffix_keeps_the_copies_this_side_would
+    with_pair do |source, dest, reference|
+      run_rsync(push_argv(source, dest, ["-b", "--suffix=.old", "--protocol=31"]))
+      stock(source, reference, ["-b", "--suffix", ".old"])
+
+      assert_equal tree(reference), tree(dest)
+      assert_equal "seeded hello\n", File.read(File.join(dest, "hello.txt.old"))
+      refute File.exists?(File.join(dest, "hello.txt~"))
+    end
+  end
+
+  # The other direction: a pull from this side's server, where the client
+  # receiver does the copying. The words still arrive here, and a server that
+  # refused them would break the run before a byte moved.
+  def test_a_stock_pull_with_backup_keeps_the_copies_the_client_would
+    with_pair do |source, dest, reference|
+      run_rsync(["-a", "-b", "--delete", "--protocol=31", "-e", stand_in,
+                 "--rsync-path=#{server_binary}", "host:#{source}/", "#{dest}/"])
+      stock(source, reference, ["-b", "--delete-before"])
+
+      assert_equal tree(reference), tree(dest)
+      assert_equal "seeded hello\n", File.read(File.join(dest, "hello.txt~"))
+    end
+  end
+
+  private def options(backup : Bool = false, backup_dir : String? = nil,
+                      backup_suffix : String? = nil,
+                      del : DeleteMode = DeleteMode::None,
+                      del_excl : Bool = false,
+                      dry_run : DryRun = DryRun::Disabled) : Options
+    Options.new(
+      recursive: true,
+      preserve_times: true,
+      preserve_perms: true,
+      preserve_links: true,
+      del: del,
+      del_excl: del_excl,
+      dry_run: dry_run,
+      backup: backup,
+      backup_dir: backup_dir,
+      backup_suffix: backup_suffix,
+      backup_suffix_given: !backup_suffix.nil?,
+    )
+  end
+
+  # A pull: this side's receiver against a stock rsync sender, over the same
+  # seam a transport shard uses.
+  private def pull(options : Options, source : String, dest : String,
+                   protocol : Int32 = Session::DEFAULT_PROTOCOL) : Nil
+    argv = ServerArgs.build(options, :receiver, sources: ["#{source}/"],
+      protocol: protocol)
+    child = Transport::Child.new(argv)
+    session = Session.new(Wire.new(child), local_version: protocol)
+    Handshake.client(session)
+    Receiver.new(session, options, dest).run
+    child.close_write
+    stderr = child.stderr.gets_to_end
+    status = child.wait(30.seconds)
+    assert_equal 0, status, "rsync exited #{status}: #{stderr}"
+    assert_equal "", stderr
+  end
+
+  # The reference run: stock rsync on both ends, the same tree, the same flags.
+  # rsync's own receiver reports an emptied-but-surviving directory on stderr
+  # under an in-place `-b --delete`, so exit 23 with that warning is a
+  # legitimate outcome here and the tree comparison is what this spec is about.
+  private def stock(source : String, dest : String, args : Array(String)) : Nil
+    output = IO::Memory.new
+    status = Process.run("rsync", ["-a"] + args + ["#{source}/", "#{dest}/"],
+      output: output, error: output)
+    if status.exit_code != 0 && status.exit_code != 23
+      raise Error.new("the reference run exited #{status.exit_code}: #{output}")
+    end
+  end
+
+  # A stock client talking to this shard's server role.
+  private def run_rsync(argv : Array(String)) : String
+    output = IO::Memory.new
+    diagnostics = IO::Memory.new
+    process = Process.new("rsync", argv, output: output, error: diagnostics)
+    finished = Channel(Process::Status).new(1)
+    spawn { finished.send(process.wait) }
+
+    status = select
+    when result = finished.receive
+      result
+    when timeout(2.minutes)
+      process.terminate(graceful: false)
+      raise Error.new("rsync did not finish: #{argv}")
+    end
+
+    unless status.success?
+      raise Error.new(
+        "rsync exited #{status.exit_code}: #{output}\n#{diagnostics}")
+    end
+    output.to_s
+  end
+
+  private def push_argv(source : String, dest : String, words : Array(String)) : Array(String)
+    ["-a"] + words + ["-e", stand_in, "--rsync-path=#{server_binary}",
+                      "#{source}/", "host:#{dest}/"]
+  end
+
+  # The stand-in for ssh: it hands the remote words to a shell the way ssh
+  # does, so the client's command line reaches the server as one string.
+  private def stand_in : String
+    @@stand_in ||= begin
+      root = File.join(Dir.tempdir, "openrsync-bak-prog-#{Random::Secure.hex(6)}")
+      Dir.mkdir_p(root)
+      path = File.join(root, "stand-in")
+      File.write(path, STAND_IN)
+      File.chmod(path, 0o755)
+      at_exit { FileUtils.rm_rf(root) }
+      path
+    end
+  end
+
+  # The program a stock client runs as its peer, built once per suite from this
+  # shard's own source, so what it exercises is the server role and not a second
+  # implementation of one.
+  private def server_binary : String
+    @@server ||= build_server
+  end
+
+  # The build takes the compile lock every other compiler here takes, but only
+  # when the lock is free: a suite that was itself started under `flock` would
+  # otherwise wait for the process that spawned it, which is the deadlock this
+  # check exists to avoid.
+  private def build_server : String
+    root = File.join(Dir.tempdir, "openrsync-bak-server-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    binary = File.join(root, "rsync-server")
+    source = File.expand_path("support/rsync_server.cr", __DIR__)
+    command = ["crystal", "build", "--no-debug", source, "-o", binary]
+    lock = File.join(ENV["HOME"]? || Dir.tempdir, ".cache", "agent-compile.lock")
+    if File.directory?(File.dirname(lock)) && Process.run("flock", ["-n", lock, "true"]).success?
+      command = ["flock", lock] + command
+    end
+    output = IO::Memory.new
+    status = Process.run(command.first, command[1..], output: output, error: output,
+      chdir: File.expand_path("..", __DIR__))
+    raise "could not build #{source}:\n#{output}" unless status.success?
+
+    at_exit { FileUtils.rm_rf(root) }
+    binary
+  end
+
+  # A source tree and two identical sinks: one this side writes, one the
+  # reference run writes.
+  private def with_pair(&)
+    root = File.join(Dir.tempdir, "openrsync-bak-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    reference = File.join(root, "reference")
+    begin
+      build_source(source)
+      seed(dest)
+      seed(reference)
+      yield source, dest, reference, root
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  private def build_source(root : String) : Nil
+    {
+      "hello.txt"         => "hello\n",
+      "empty.txt"         => "",
+      "sub/nested.txt"    => NESTED_TEXT,
+      "sub/deep/more.txt" => "deeper\n" * 400,
+    }.each do |name, content|
+      path = File.join(root, name)
+      Dir.mkdir_p(File.dirname(path))
+      File.write(path, content)
+      File.utime(OLD, OLD, path)
+    end
+    File.symlink("hello.txt", File.join(root, "hello.link"))
+
+    # An old stamp on the directories, so a transfer that fails to restore them
+    # is visible even when both runs land in the same second.
+    ["", "sub", "sub/deep"].each { |dir| File.utime(OLD, OLD, File.join(root, dir)) }
+  end
+
+  # The sink both runs start from: names the source changes, names only the sink
+  # holds, a file where the source has a link, and a directory whose whole
+  # content is gone from the source.
+  private def seed(root : String) : Nil
+    {
+      "hello.txt"        => "seeded hello\n",
+      "sub/nested.txt"   => "seeded nested\n",
+      "sub/stale.txt"    => "seeded stale\n",
+      "stale.txt"        => "seeded top-level stale\n",
+      "hello.link"       => "seeded link\n",
+      "gone/x.txt"       => "gone from the sink\n",
+      "was-not-here.txt" => "not in the source\n",
+    }.each do |name, content|
+      path = File.join(root, name)
+      Dir.mkdir_p(File.dirname(path))
+      File.write(path, content)
+      File.utime(OLD, OLD, path)
+    end
+    ["", "sub", "gone"].each do |dir|
+      File.utime(OLD, OLD, dir.empty? ? root : File.join(root, dir))
+    end
+  end
+
+  # Paths, contents, symlink targets and permission bits, plus file times, which
+  # only match when both sides kept them. A directory's stamp is left out on
+  # purpose: the two runs are seconds apart, and the rule about it has its own
+  # spec.
+  private def tree(root : String) : Hash(String, String)
+    entries = {} of String => String
+    return entries unless Dir.exists?(root)
+
+    prefix = root.ends_with?("/") ? root : "#{root}/"
+    Dir.glob("#{prefix}**/*").sort!.each do |path|
+      name = path[prefix.size..]
+      entries[name] =
+        if File.symlink?(path)
+          "link:#{File.readlink(path)}"
+        elsif File.directory?(path)
+          "dir:#{perms(path)}"
+        else
+          info = File.info(path)
+          "file:#{perms(path)}:#{info.modification_time.to_unix}:#{File.read(path)}"
+        end
+    end
+    entries
+  end
+
+  private def stamp_of(path : String) : Int64
+    File.info(path).modification_time.to_unix
+  end
+
+  private def perms(path : String) : String
+    (File.info(path).permissions.value & 0o777).to_s(8)
+  end
+end

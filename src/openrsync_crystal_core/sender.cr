@@ -342,10 +342,12 @@ module OpenRsyncCrystalCore
     end
 
     # Describes the entries of one list or one chunk: the identities `-H`
-    # groups by, the digests `--checksum` puts in the list, and the two
+    # groups by, the stat `--fake-super` reads out of an attribute, the digests
+    # `--checksum` puts in the list, and the two
     # attribute blocks `-X` and `-A` put there.
     private def prepare(entries : Array(LocalTree::Node)) : Nil
       fill_identities(entries)
+      fill_fake_super(entries)
       fill_digests(entries)
       fill_xattrs(entries)
       fill_acls(entries)
@@ -441,6 +443,43 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # `--fake-super` makes the walk describe what a sink kept in attributes
+    # rather than what the name on this machine really is: the owner, the mode
+    # and a device's number come out of the entry's `rsync.%stat`, so a backup
+    # taken by an unprivileged receiver can be read back and restored by a
+    # receiver that is not one either.
+    #
+    # Two things follow from the same attribute. A described symlink is stored
+    # as a regular file whose *content* is the link's target, so the target is
+    # read out of the file. And the read is skipped for a name that is already a
+    # device or a special, which is what stock rsync 3.5.0 does: a real node's
+    # own stat is the truth there, and only a placeholder — a regular file
+    # standing in for something else — has anything to recover.
+    private def fill_fake_super(nodes : Array(LocalTree::Node)) : Nil
+      return unless @options.fake_super
+
+      nodes.each do |node|
+        entry = node.entry
+        next if entry.char_device? || entry.block_device?
+        next if entry.fifo? || entry.socket?
+
+        # The kind the name really has, before the attribute describes another
+        # one. A symlink stored by a fake-super sink is a regular file, and its
+        # content is what the link pointed at.
+        regular = entry.regular?
+        stat = Xattrs.read_stat(node.path)
+        next unless stat
+
+        entry.mode = stat.mode
+        entry.uid = stat.uid
+        entry.gid = stat.gid
+        entry.rdev = stat.rdev if entry.char_device? || entry.block_device?
+
+        target = Xattrs.placeholder_link(node.path) if entry.symlink? && regular
+        entry.link = target if target
+      end
+    end
+
     # `-X` puts each entry's extended attributes into the list, which the peer
     # applies before it renames a received file into place. They are read with
     # `llistxattr`/`lgetxattr`, so a name carries its own attributes and a
@@ -449,14 +488,15 @@ module OpenRsyncCrystalCore
     # only in order are the same set.
     #
     # Names this port does not carry are dropped here rather than sent and
-    # refused by the peer: `rsync.%` is `--fake-super`'s encoding, and a
+    # refused by the peer: rsync's own `user.rsync.%` names are `--fake-super`'s
+    # encoding (only a doubled `-X` carries them as data), and a
     # `system.posix_acl_*` name belongs to `-A`, which carries it in a block of
     # its own rather than as an attribute set.
     private def fill_xattrs(nodes : Array(LocalTree::Node)) : Nil
-      return unless @options.xattrs
+      return unless @options.carries_attributes?
 
       nodes.each do |node|
-        node.entry.xattrs = Xattrs.collect(node.path)
+        node.entry.xattrs = Xattrs.collect(node.path, @options.copy_all_xattrs)
       end
     end
 

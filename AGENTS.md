@@ -331,9 +331,12 @@ lists, and the block is `src/openrsync_crystal_core/xattrs.cr`.
   reference to its group's first entry, and the set follows that reference;
   reading the entry as anything shorter takes the next entry's flags out of the
   middle of the block.
-- **Namespaces.** A name without a `user.`-style prefix is refused, `rsync.%`
-  names are `--fake-super`'s and are dropped (read past so the stream stays in
-  step), and a `system.posix_acl_*` name is refused without `-A`: an ACL is
+- **Namespaces.** A name without a `user.`-style prefix is refused, and the
+  names rsync keeps its own metadata in — `user.rsync.%*`, and the bare
+  `rsync.%*` spelling — are dropped under `-X` (read past so the stream stays in
+  step) and carried as data under `-XX`, which is what a doubled `-X` means (see
+  `--fake-super` below); `user.rsync.foo` is an ordinary attribute. A
+  `system.posix_acl_*` name is refused without `-A`: an ACL is
   `-A`'s to carry, and `-X` alone must not import one through the back door. A
   stock peer with `-AX` does copy the ACL into the set as well, so with `-A` the
   name is accepted and then dropped by a non-root receiver (which may write
@@ -942,25 +945,87 @@ used for everything else.
   transfer, so neither the digest nor the block offer describes a file outside
   the sink.
 
+- **`--fake-super` is rsync's, and it changes no wire bytes.** The file list is
+  identical with and without it, so `FileList::Options` knows nothing about it;
+  what changes is what each side does with the stat. A *sending* walk reads each
+  name's `user.rsync.%stat` and describes the stored owner, mode and device
+  (`Xattrs::Stat`, measured off stock rsync 3.5.0: `<octal mode with type bits>
+  <major>,<minor> <uid>:<gid>`) instead of the real ones, and a described symlink
+  takes its target from the regular file a fake-super sink stores it in. A
+  *receiving* side writes the attribute when the landed stat differs from what
+  the sender described and removes it when they agree, masks the mode to `0777`
+  (a stored `4755` lands as `0755`, the setuid bit living in the attribute),
+  never `chown`s, and turns a fifo, socket, device or symlink into an empty
+  regular file plus the attribute, which is exactly what stock rsync leaves
+  behind. A malformed attribute stops the run rather than being guessed at, and
+  nothing reads it unless the option says so: a foreign `user.rsync.%stat` never
+  becomes an owner, mode or device. **The flag never travels** — stock rsync
+  puts no `--fake-super` and no `-X` on the peer's command line, so `ServerArgs`
+  writes neither, and the server role meets the option only through the
+  `-M--fake-super` a client can pass. `-XX` is *not* a spelling of it: a doubled
+  `-X` copies rsync's own names as data, and rsync refuses the two together,
+  which this side does too. Deliberate divergence: the ACL half
+  (`rsync.%aacl`/`%dacl`) is not implemented, so a fake-super receiver applies an
+  ACL through `-A`'s ordinary path and stores none.
+
+- **Backups are rsync's too, and the rules were measured off it.** `Backup`
+  owns the scheme: in place a replaced name becomes `name<suffix>` (default
+  `~`), inside `--backup-dir` it becomes `dir/<same path>` with an empty default
+  suffix that an explicit `--suffix` fills in, and `--backup-dir` alone implies
+  `--backup`. A directory is never copied, an in-place name that already ends in
+  the suffix is removed rather than copied twice, and `--delete` grows rsync's
+  `P *<suffix>` protection only for the in-place form and not under
+  `--delete-excluded`. Four divergences: the protection is applied inside the
+  delete scan instead of being added to the filter list (a receiver-side rule is
+  never forwarded, and `P` cannot be spelled below protocol 29); the scan runs
+  before anything this side creates, so a copy the same run makes is not a
+  delete candidate; the copy of a replaced name is taken just before the rename
+  into place, so the destination is still the delta basis and a failed transfer
+  moves nothing; and a backup that straddles filesystems is copied for a file
+  and recreated for a link rather than refused. `RSYNC_BACKUP_SUFFIX` is not
+  read, because rsync 3.5.0 ignores it too.
+
+- **An alternate basis directory is read, never written.** `BasisDirs` searches
+  the caller's `--compare-dest`/`--copy-dest`/`--link-dest` directories in the
+  order given (an absolute one as it stands, a relative one against the
+  destination, as rsync resolves it) and only for a plain relative name whose
+  existing parents are all real directories and whose copy is not a symlink
+  standing in for a regular file. The destination's own copy is looked at
+  first, so a directory only answers for a name the sink does not hold; the
+  first copy found is the delta basis and the first copy that agrees is the one
+  that settles the file (size, then `--size-only`/`--ignore-times`, then the
+  stamp, then the digest under `-c`). `--compare-dest` leaves a stale
+  destination copy removed and writes nothing; `--copy-dest` and `--link-dest`
+  build through the exclusive temp name like a received file, a link falling
+  back to a copy when the link itself fails. Three divergences: a hard-linked
+  name is never given metadata, since after linking that name *is* the caller's
+  inode (a preserved attribute that disagrees refuses the link instead), which
+  means `--link-dest` with `-X` leaves the copy's own attributes and the
+  directory is never written; a symlink is linked only when its own stamp
+  agrees, because this port stamps link times; and a relative `--partial-dir`
+  copy is preferred over the caller's directories, where rsync keeps both in
+  one list.
+
 - **Device and inode travel for every regular file.** At protocol 27 the
   identity is sent for all regular entries, not only for names with `nlink >
   1`, and stock rsync refuses a zero inode outright. `FileIdentity` reads the
   pair with `lstat()`, because Crystal's `File::Info` keeps it private.
 
 - **The server refuses what it cannot act on instead of dropping it.**
-  `ServerArgv` names every rsync option the roles cannot carry out — backups,
-  `--inplace`, `--append`, `--fake-super` (and the `-XX` that spells it), batch
-  files, alternate basis directories, iconv, `--protect-args`, `--dirs`, a
-  client-supplied rule file, and a compression method this port does not write
-  (an unknown name, `auto`, or `lz4` where its library is absent) — and refuses
-  the command line with the reason,
+  `ServerArgv` names every rsync option the roles cannot carry out — `--inplace`,
+  `--append`, batch files, iconv,
+  `--protect-args`, `--dirs`, a client-supplied rule file, and a compression
+  method this port does not write (an unknown name, `auto`, or `lz4` where its
+  library is absent) — and refuses the command line with the reason,
   because a dropped flag runs a different transfer than the one that was asked
-  for. The options that are read and act on nothing are the ones where doing
-  nothing *is* the faithful answer: `--skip-compress`, whose per-file skip
-  logic rsync 3.5 compiles out so the list changes no bytes, `-J` and `-O` on a
-  receiver, `-W` where the receiver always offers
-  blocks, `--partial` on a transfer that aborts rather than keeping a half
-  file, `--stats`, `--info` and `--log-format`, which name output this shard
+  for. Backups (`-b`, `--backup-dir`, `--suffix`), `--temp-dir`, `--partial`,
+  `--partial-dir`, `--fake-super`, `-XX` and the alternate basis directories
+  (`--compare-dest`, `--copy-dest`, `--link-dest`) were on that list and are
+  carried in both roles now. The options that are read and act on nothing are the ones
+  where doing nothing *is* the faithful answer: `--skip-compress`, whose per-file
+  skip logic rsync 3.5 compiles out so the list changes no bytes, `-J` and `-O`
+  on a receiver, `-W` where the receiver always offers
+  blocks, `--stats`, `--info` and `--log-format`, which name output this shard
   does not print, and a size filter on a receiving side, whose sender has
   already dropped what the filter hides.
 
@@ -1048,10 +1113,27 @@ price of not having a mmap.
   never happened).
 
 - **The temporary file is created exclusively.** `Receiver` builds a received
-  file at a random name beside its target, with `O_CREAT|O_EXCL` and mode
-  `0600`, so a peer cannot pre-create a link there and redirect the write
-  (openrsync's `mkstempat()`). `--temp-dir` is not honoured on the receiving
-  side yet: the rename into place has to stay within one filesystem.
+  file at `<last component>.openrsync.<random>`, beside its target or inside
+  `--temp-dir` when one is named, with `O_CREAT|O_EXCL` and mode `0600`, so a
+  peer cannot pre-create a link there and redirect the write (openrsync's
+  `mkstempat()`), and renames it into place from there. A rename that crosses
+  filesystems is refused with the reason rather than copied, which is where this
+  port refuses something stock rsync does silently (`rename_into_place`). Only
+  the last component of a `validate_path!`-validated name is spent, and both
+  directories are checked once before the list is read (`Receiver.work_dir`: an
+  empty name, a `/`, a control byte or a `..` component is refused, and the
+  caller's `--temp-dir` must exist).
+
+- **A part file outlives the run that made it.** An aborted transfer keeps its
+  temp file at the destination's own name under `--partial` or inside
+  `--partial-dir` (relative to the destination file's directory when the option
+  is relative, as stock rsync resolves it), and the next run offers it as the
+  delta basis before the destination's own copy. The copy is removed once the
+  file lands, and the directory with it when it was relative. `--partial-dir`
+  implies `--partial`, a file that failed its digest is a redo rather than an
+  abort so its bytes are still discarded, and a leftover partial copy is used as
+  a basis only when it is a real file that resolves inside the directory it
+  appears to be in.
 
 - **A dry run changes nothing on disk.** `--dry-run` creates no directory,
   link or file, applies no attributes and deletes nothing. Its full form does
@@ -1062,6 +1144,6 @@ price of not having a mmap.
 - **Directory attributes are set last.** `Receiver` applies a directory's
   mode and mtime once the transfer and the deletions are done, because writing
   or removing a child puts the mtime back. `--omit-dir-times` skips the time
-  and keeps the mode.
+  and keeps the mode, and an in-place `--backup` turns it on as rsync does.
 
 [or]: https://github.com/kristapsdz/openrsync

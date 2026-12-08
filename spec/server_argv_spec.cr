@@ -141,8 +141,9 @@ class ServerArgvTest < Minitest::Test
   end
 
   # `-X` is one of the two ways rsync spells `--xattrs`, and the only one a
-  # stock client puts in a flag cluster. A doubled one is `--fake-super`, which
-  # this port refuses rather than run a transfer whose attributes it would drop.
+  # stock client puts in a flag cluster. A doubled one is the wider form that
+  # copies rsync's own names as data too, which `spec/fake_super_spec.cr`
+  # covers beside `--fake-super` itself.
   def test_the_attribute_letter_and_its_long_form_are_read
     short = parse_words("--server -rX . dest/")
     assert short.options.xattrs
@@ -241,17 +242,12 @@ class ServerArgvTest < Minitest::Test
   # the option and says why.
   def test_options_this_port_cannot_act_on_are_refused
     {
-      "-br"                      => "backups",
       "-dr"                      => "recursive",
       "-sr"                      => "protected arguments",
-      "-XXr"                     => "fake-super",
       "-Cr"                      => "cvsignore",
       "--inplace"                => "in-place",
       "--append"                 => "appended",
       "--checksum-choice=md5"    => "digest",
-      "--temp-dir"               => "temporary directory",
-      "--partial-dir=.partial"   => "partial directory",
-      "--link-dest=/tmp/base"    => "alternate basis",
       "--iconv=UTF-8,UTF-8"      => "name conversion",
       "--usermap=*:nobody"       => "id mapping",
       "--super"                  => "super-user",
@@ -259,7 +255,6 @@ class ServerArgvTest < Minitest::Test
       "--read-batch=x"           => "batch files",
       "--files-from=/etc/passwd" => "name list",
       "--protect-args"           => "protected arguments",
-      "--fake-super"             => "fake-super",
       "--dirs"                   => "recursive",
     }.each do |word, expected|
       error = assert_raises(OpenRsyncCrystalCore::Error) do

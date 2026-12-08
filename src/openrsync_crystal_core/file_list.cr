@@ -1472,9 +1472,19 @@ module OpenRsyncCrystalCore
       (entry.rdev & 0xFF) | ((entry.rdev >> 12) & ~0xFF)
     end
 
-    # The number the two halves name, as `makedev()` builds it.
-    private def self.makedev(major : Int32, minor : Int32) : Int32
+    # The number the two halves name, as `makedev()` builds it. Public because
+    # the fake-super encoding keeps a device apart in two halves that have to
+    # be put back together the same way.
+    def self.makedev(major : Int32, minor : Int32) : Int32
       ((major & MAX_RDEV_MAJOR) << 8) | (minor & 0xFF) | ((minor & ~0xFF) << 12)
+    end
+
+    # Both halves of a device number, for a caller that holds the number rather
+    # than the entry a special file would report as zero. `rdev_minor` above is
+    # the wire's view, which zeroes a special's minor; this one splits whatever
+    # number it is given, which is what the fake-super attribute records.
+    def self.rdev_halves(rdev : Int32) : {Int32, Int32}
+      {rdev_major(rdev), (rdev & 0xFF) | ((rdev >> 12) & ~0xFF)}
     end
 
     protected def self.write_link(wire : Wire, entry : FileEntry, options : Options) : Nil

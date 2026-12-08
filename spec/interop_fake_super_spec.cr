@@ -1,0 +1,284 @@
+require "./spec_helper"
+require "file_utils"
+
+# `--fake-super` against stock rsync 3.5.0, from both sides of the same seam
+# spec/interop uses: this port's client driving a real `rsync --server` through
+# `Transport::Child`, and a real `rsync --server` filling this port's sink.
+#
+# The subject is one encoding seen from two directions. A receiving side that
+# cannot put an owner, a mode or a device on a file keeps them in
+# `user.rsync.%stat`; a sending side reads that attribute instead of the file's
+# own stat. Every expectation below is therefore about *bytes another
+# implementation wrote*, not about this port agreeing with itself.
+class InteropFakeSuperTest < Minitest::Test
+  # The attribute the encoding lives under. Spelled out rather than read from
+  # the library: a spec that used the port's own constant could not tell a
+  # renamed attribute from a changed one.
+  STAT = "user.rsync.%stat"
+
+  # An owner no unprivileged receiver can give a file away to, with a setuid
+  # bit beside it: the one combination a fake-super sink must keep.
+  STORED_STAT = "104755 0,0 5000:6000"
+
+  # A character device as a backup keeps it: a regular file standing in for
+  # /dev/null's neighbour, with the number in the attribute.
+  STORED_DEVICE = "20644 1,3 0:0"
+
+  # The protocols the attribute block exists at, which is also the spread the
+  # plan pins every feature to.
+  PROTOCOLS = [30, 31]
+
+  # Our sender pushing to a stock receiver: what the walk described is what the
+  # peer's sink stored. The two entries whose stat only the attribute knows —
+  # the stored owner and the stored device — come back byte for byte.
+  def test_a_push_lands_the_stored_stat_in_a_stock_sink
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        options = options(fake_super: true, xattrs: true)
+        argv = OpenRsyncCrystalCore::ServerArgs.build(options, :sender,
+          sink: dest, protocol: protocol)
+        # `--fake-super` never travels on a command line this port builds, so a
+        # spec that wants a stock receiver running with it has to say so: it is
+        # the same word a client sends with `-M--fake-super`, in the place rsync
+        # puts it.
+        argv.insert(-2, "--fake-super")
+
+        run_client(argv, protocol) do |session|
+          OpenRsyncCrystalCore::Sender.new(session, options, ["#{source}/"]).run
+        end
+
+        assert_equal STORED_STAT, spec_xattr_text(File.join(dest, "owned.txt"), STAT)
+        assert_equal STORED_DEVICE, spec_xattr_text(File.join(dest, "dev"), STAT),
+          "the device's number did not survive the encoding"
+        assert_equal "120777 0,0 #{our_uid(dest)}:#{our_gid(dest)}",
+          spec_xattr_text(File.join(dest, "link"), STAT)
+        assert_equal "41777 0,0 #{our_uid(dest)}:#{our_gid(dest)}",
+          spec_xattr_text(File.join(dest, "sticky"), STAT)
+        # A file the source described as a link through its attribute is a
+        # placeholder holding the target, which is what the peer wrote there.
+        forged = File.join(dest, "forged.txt")
+        assert File.file?(forged), "a described link lands as a placeholder file"
+        assert_equal "forged\n", File.read(forged)
+        assert_equal "120777 0,0 5000:6000", spec_xattr_text(forged, STAT)
+        # A plain file whose stat landed as described keeps no attribute at
+        # all, which is what makes the encoding a record of what is missing
+        # rather than a second copy of everything.
+        assert_nil spec_xattr_text(File.join(dest, "plain.txt"), STAT)
+        assert_equal "content\n", File.read(File.join(dest, "plain.txt"))
+      end
+    end
+  end
+
+  # Our receiver pulling from a stock sender: the sink keeps the source's real
+  # stat where it could not apply it, and reads nothing into an entry whose
+  # stat the sender never described that way.
+  def test_a_pull_stores_the_sources_real_stat
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        options = options(fake_super: true, xattrs: true)
+        argv = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
+          sources: ["#{source}/"], protocol: protocol)
+
+        run_client(argv, protocol) do |session|
+          OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
+        end
+
+        # The setuid bit and the ids the sink could not apply are in the
+        # attribute, and the file itself carries its access bits only.
+        assert_equal "104755 0,0 #{our_uid(dest)}:#{our_gid(dest)}",
+          spec_xattr_text(File.join(dest, "setuid.txt"), STAT).to_s
+        assert_equal 0o755, perms(File.join(dest, "setuid.txt")),
+          "the privileged bit must not be set on the file itself"
+        assert_equal "41777 0,0 #{our_uid(dest)}:#{our_gid(dest)}",
+          spec_xattr_text(File.join(dest, "sticky"), STAT)
+
+        # A link is kept as a regular file holding its target, because an
+        # unprivileged process cannot put an attribute on a link at all.
+        link = File.join(dest, "link")
+        assert File.file?(link), "a fake-super sink keeps a link as a file"
+        refute File.symlink?(link)
+        assert_equal "plain.txt", File.read(link)
+        assert_equal "120777 0,0 #{our_uid(dest)}:#{our_gid(dest)}", spec_xattr_text(link, STAT)
+
+        # A plain file needs no attribute, and an attribute the sender never
+        # described as metadata must not become one: `forged.txt` carries a
+        # `rsync.%stat` of its own in the source, which a sender without
+        # `--fake-super` lists as the plain file it is. Nothing here may turn
+        # that into an owner, a mode or a device.
+        assert_nil spec_xattr_text(File.join(dest, "plain.txt"), STAT)
+        assert_nil spec_xattr_text(File.join(dest, "forged.txt"), STAT)
+        assert_equal perms(File.join(source, "forged.txt")),
+          perms(File.join(dest, "forged.txt"))
+        refute File.directory?(File.join(dest, "forged.txt"))
+        refute File.symlink?(File.join(dest, "forged.txt"))
+      end
+    end
+  end
+
+  # And back out again: our sender reading the sink the pull just filled
+  # describes the stored owner and mode, so a second stock sink ends up with
+  # the same attribute the first one holds.
+  def test_a_round_trip_reproduces_the_owner_and_mode
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, first, second|
+        options = options(fake_super: true, xattrs: true)
+        run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
+          sources: ["#{source}/"], protocol: protocol), protocol) do |session|
+          OpenRsyncCrystalCore::Receiver.new(session, options, first).run
+        end
+
+        argv = OpenRsyncCrystalCore::ServerArgs.build(options, :sender,
+          sink: second, protocol: protocol)
+        argv.insert(-2, "--fake-super")
+        run_client(argv, protocol) do |session|
+          OpenRsyncCrystalCore::Sender.new(session, options, ["#{first}/"]).run
+        end
+
+        %w[setuid.txt sticky link].each do |name|
+          assert_equal spec_xattr_text(File.join(first, name), STAT),
+            spec_xattr_text(File.join(second, name), STAT),
+            "#{name} did not come back out of the second sink as it went in"
+        end
+        assert_equal 0o755, perms(File.join(second, "setuid.txt"))
+      end
+    end
+  end
+
+  # The decisive comparison: a sink this port filled and a sink stock rsync
+  # filled, from the same source, hold the same attribute on every name. Both
+  # runs are a `-aX --fake-super` transfer of the same tree, so a difference
+  # here is a difference in what the encoding means.
+  def test_our_sink_matches_a_stock_sink_of_the_same_source
+    with_trees do |source, dest, second|
+      options = options(fake_super: true, xattrs: true)
+      argv = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
+        sources: ["#{source}/"], protocol: 31)
+      # Both ends of the comparison have to be doing the same thing, so the
+      # stock sender is asked for `--fake-super` too: it is what makes it read
+      # the stored stat instead of the file's own, and without it the two sinks
+      # would be descriptions of two different trees.
+      argv.insert(-2, "--fake-super")
+      run_client(argv, 31) do |session|
+        OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
+      end
+
+      # The reference run is a local copy, which is how stock rsync applies
+      # `--fake-super` to both ends of one command line.
+      status = Process.run("rsync", ["-aX", "--fake-super", "#{source}/", "#{second}/"],
+        output: Process::Redirect::Close, error: Process::Redirect::Close)
+      assert status.success?, "the reference run failed"
+
+      %w[plain.txt setuid.txt owned.txt dev sticky].each do |name|
+        assert_equal spec_xattr_text(File.join(second, name), STAT),
+          spec_xattr_text(File.join(dest, name), STAT),
+          "#{name} holds a different attribute than a stock rsync sink of the same source"
+        assert_equal perms(File.join(second, name)), perms(File.join(dest, name)),
+          "#{name} landed with different permission bits than in a stock rsync sink"
+      end
+    end
+  end
+
+  # The whole tree has to arrive, not only the metadata: a fake-super run is
+  # still a transfer.
+  def test_the_data_and_the_tree_arrive_too
+    with_trees do |source, dest|
+      options = options(fake_super: true)
+      argv = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
+        sources: ["#{source}/"], protocol: 31)
+
+      run_client(argv, 31) do |session|
+        OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
+      end
+
+      assert_equal "content\n", File.read(File.join(dest, "plain.txt"))
+      assert_equal "owned content\n", File.read(File.join(dest, "owned.txt"))
+      assert File.directory?(File.join(dest, "sticky"))
+    end
+  end
+
+  private def options(fake_super : Bool = false,
+                      xattrs : Bool = false) : OpenRsyncCrystalCore::Options
+    OpenRsyncCrystalCore::Options.new(
+      preserve_uids: true, preserve_gids: true, preserve_perms: true,
+      preserve_times: true, preserve_links: true, devices: true,
+      specials: true, recursive: true, fake_super: fake_super, xattrs: xattrs)
+  end
+
+  # The source tree every spec starts from: one file per thing the encoding has
+  # to keep, plus a file that lies about itself.
+  private def with_trees(&)
+    root = File.join(Dir.tempdir, "openrsync-fake-super-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    second = File.join(root, "second")
+    begin
+      Dir.mkdir_p(source)
+      Dir.mkdir_p(dest)
+      Dir.mkdir_p(second)
+      File.write(File.join(source, "plain.txt"), "content\n")
+      File.chmod(File.join(source, "plain.txt"), 0o644)
+
+      File.write(File.join(source, "setuid.txt"), "setuid content\n")
+      File.chmod(File.join(source, "setuid.txt"), 0o4755)
+
+      # The entry a backup keeps for something it could not create: a regular
+      # file whose attribute says it is a device owned by root.
+      File.write(File.join(source, "dev"), "")
+      spec_set_xattr(File.join(source, "dev"), STAT, STORED_DEVICE)
+
+      # The same idea for an owner and a mode the receiver cannot apply.
+      File.write(File.join(source, "owned.txt"), "owned content\n")
+      spec_set_xattr(File.join(source, "owned.txt"), STAT, STORED_STAT)
+
+      # ... and the hostile case: an attribute that describes something else
+      # entirely, on an entry a plain sender lists as a regular file.
+      File.write(File.join(source, "forged.txt"), "forged\n")
+      File.chmod(File.join(source, "forged.txt"), 0o640)
+      spec_set_xattr(File.join(source, "forged.txt"), STAT, "120777 0,0 5000:6000")
+
+      Dir.mkdir(File.join(source, "sticky"))
+      File.chmod(File.join(source, "sticky"), 0o1777)
+
+      File.symlink("plain.txt", File.join(source, "link"))
+
+      old = Time.unix(1_600_000_000)
+      [".", "sticky"].each { |dir| File.utime(old, old, File.join(source, dir)) }
+      yield source, dest, second
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  private def run_client(argv : Array(String),
+                         protocol : Int32,
+                         &) : Nil
+    child = OpenRsyncCrystalCore::Transport::Child.new(argv)
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(child), local_version: protocol)
+    OpenRsyncCrystalCore::Handshake.client(session)
+    yield session
+    child.close_write
+    # Read the peer's diagnostics to EOF first: it closes them as it exits, and
+    # waiting first would close the stream under us.
+    stderr = child.stderr.gets_to_end
+    status = child.wait(30.seconds)
+    assert_equal 0, status, "rsync exited #{status}: #{stderr}"
+    assert_equal "", stderr
+  end
+
+  private def our_uid(dir : String) : UInt32
+    File.info(File.join(dir, "plain.txt")).owner_id.to_u32
+  end
+
+  # The group a file of the tree just written is in, which is the one a
+  # receiving side describes for it: Crystal declares `getgid` nowhere, and the
+  # stat of a file this process made already carries the answer.
+  private def our_gid(dir : String) : UInt32
+    File.info(File.join(dir, "plain.txt")).group_id.to_u32
+  end
+
+  private def perms(path : String) : Int32
+    (File.info(path).permissions.value & 0o7777).to_i32
+  end
+end

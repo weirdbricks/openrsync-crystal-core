@@ -230,7 +230,7 @@ module OpenRsyncCrystalCore
             size: size,
             mtime: mtime_of(stat),
             mtime_nsec: nsec_of(stat),
-            mode: type_bits(stat) | stat.permissions.value.to_u32,
+            mode: type_bits(stat) | permission_bits(stat),
             uid: stat.owner_id.to_u32,
             gid: stat.group_id.to_u32,
             link: link,
@@ -248,6 +248,21 @@ module OpenRsyncCrystalCore
 
       private def type_bits(stat : File::Info) : UInt32
         TYPE_BITS[stat.type]? || 0_u32
+      end
+
+      # The permission bits of a mode, the three behaviour-changing ones
+      # included. `File::Permissions` carries only the `0777` bits — Crystal
+      # keeps setuid, setgid and sticky apart in `File::Info#flags` — while the
+      # wire, `chmod(2)` and a `--fake-super` sink all speak the `07777` mode,
+      # so leaving them out would describe a file permission set the sender
+      # never had.
+      private def permission_bits(stat : File::Info) : UInt32
+        mode = stat.permissions.value.to_u32
+        flags = stat.flags
+        mode |= 0o4000_u32 if flags.set_user?
+        mode |= 0o2000_u32 if flags.set_group?
+        mode |= 0o1000_u32 if flags.sticky?
+        mode
       end
 
       # The wire's mtime: seconds since the epoch in 32 bits. A file stamped

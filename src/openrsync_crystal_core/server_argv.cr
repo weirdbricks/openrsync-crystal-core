@@ -86,6 +86,8 @@ module OpenRsyncCrystalCore
       "stats",
       "acls",
       "xattrs",
+      "fake-super",
+      "backup",
     }
 
     # Long switches that carry their value in `--name=value`.
@@ -101,7 +103,25 @@ module OpenRsyncCrystalCore
       "log-format",
       "skip-compress",
       "files-from",
+      "backup-dir",
+      "suffix",
+      "temp-dir",
+      "partial-dir",
+      "compare-dest",
+      "copy-dest",
+      "link-dest",
     }
+
+    # The options rsync's own server command line may spell as a value word of
+    # their own (`--backup-dir /tmp/bak`) instead of with `=` attached. A stock
+    # client's push puts `--backup-dir`, `--temp-dir` and `--partial-dir` there
+    # as two words while it spells `--suffix=.old` with the value attached, so
+    # both shapes of each have to be read: a value taken for a path would
+    # desynchronise the run. rsync's `server_options()` is what writes them
+    # that way, and its own parser (`popt`) accepts either for either option,
+    # which is why this side does too.
+    VALUE_WORD_OPTIONS = Set{"backup-dir", "suffix", "temp-dir", "partial-dir",
+                             "compare-dest", "copy-dest", "link-dest"}
 
     # The compression methods `--compress-choice` may name, in the spelling
     # rsync's own table uses. `auto` is deliberately absent: it means "let the
@@ -120,11 +140,7 @@ module OpenRsyncCrystalCore
     REFUSED = {
       "append"                        => "an appended transfer is not implemented",
       "atimes"                        => "access times are not preserved",
-      "backup"                        => "backups are not implemented",
-      "backup-dir"                    => "backups are not implemented",
       "checksum-choice"               => "only the digest the protocol dictates is implemented",
-      "compare-dest"                  => "an alternate basis directory is not implemented",
-      "copy-dest"                     => "an alternate basis directory is not implemented",
       "copy-devices"                  => "copying a device's contents is not implemented",
       "crtimes"                       => "creation times are not preserved",
       "cvs-exclude"                   => "the .cvsignore rules are not implemented",
@@ -134,7 +150,6 @@ module OpenRsyncCrystalCore
       "delay-updates"                 => "a delay-updates directory is not implemented",
       "dirs"                          => "a transfer has to be recursive",
       "executability"                 => "executability-only permission handling is not implemented",
-      "fake-super"                    => "the attribute encoding of --fake-super is not implemented",
       "force"                         => "forcing a deletion inside an excluded directory is not implemented",
       "fsync"                         => "fsync is not implemented",
       "fuzzy"                         => "fuzzy basis matching is not implemented",
@@ -143,7 +158,6 @@ module OpenRsyncCrystalCore
       "ignore-missing-args"           => "missing arguments are not implemented",
       "ignore-non-existing-directory" => "implied-directory filtering is not implemented",
       "inplace"                       => "an in-place transfer is not implemented",
-      "link-dest"                     => "an alternate basis directory is not implemented",
       "list-only"                     => "a listing-only run is not implemented",
       "log-file"                      => "a remote log file is not implemented",
       "max-alloc"                     => "the allocation ceiling is not implemented",
@@ -152,7 +166,6 @@ module OpenRsyncCrystalCore
       "only-write-batch"              => "batch files are not implemented",
       "open-noatime"                  => "opening without atime is not implemented",
       "out-format"                    => "the peer's log format is not ours to honour",
-      "partial-dir"                   => "a partial directory is not implemented",
       "preallocate"                   => "preallocation is not implemented",
       "protect-args"                  => "protected arguments arrive over the connection, which this port does not read",
       "prune-empty-dirs"              => "pruning empty directories is not implemented",
@@ -160,9 +173,7 @@ module OpenRsyncCrystalCore
       "remove-sent-files"             => "removing source files is not implemented",
       "remove-source-files"           => "removing source files is not implemented",
       "stream-source"                 => "a stream source is not implemented",
-      "suffix"                        => "backups are not implemented",
       "super"                         => "super-user behaviour is the caller's",
-      "temp-dir"                      => "a temporary directory outside the sink is not implemented",
       "update-links"                  => "updating links is not implemented",
       "use-qsort"                     => "the list is always sorted the protocol's way",
       "usermap"                       => "id mapping by name is not implemented",
@@ -172,11 +183,10 @@ module OpenRsyncCrystalCore
 
     # Short flags this side can act on, apart from `-e` and `-B`, which take
     # the rest of their cluster as a value and are read on their own.
-    ACCEPTED_LETTERS = "ABDHIJKLORSWXcegklnoprtuxz"
+    ACCEPTED_LETTERS = "ABDbHIJKLORSWXcegklnoprtuxz"
 
     # Short flags this port cannot act on, with the reason.
     REFUSED_LETTERS = {
-      'b' => "backups are not implemented",
       'd' => "a transfer has to be recursive",
       'm' => "pruning empty directories is not implemented",
       'y' => "fuzzy basis matching is not implemented",
@@ -261,6 +271,13 @@ module OpenRsyncCrystalCore
       @compress_choice : Compression?
       @compress_level : Int32?
 
+      # The alternate basis directories, in the order they were given, and the
+      # family they belong to. They are the one thing on this command line that
+      # repeats, so they do not live in `@values` with the single-valued ones:
+      # a second `--link-dest` appends rather than overwrites.
+      @basedirs : Array(String)
+      @base_mode : BaseMode
+
       def initialize(@words : Array(String))
         @sender = false
         @letters = Hash(Char, Int32).new(0)
@@ -270,6 +287,8 @@ module OpenRsyncCrystalCore
         @paths = [] of String
         @compress_choice = nil
         @compress_level = nil
+        @basedirs = [] of String
+        @base_mode = BaseMode::Off
       end
 
       # The invocation the words describe, once every one has been read.
@@ -307,6 +326,7 @@ module OpenRsyncCrystalCore
 
           refuse_files_from_sources if @values["files-from"]?
           refuse_size_filters
+          refuse_basedirs
         else
           @paths << DOT if @paths.empty?
           if @paths.size > 1
@@ -338,12 +358,24 @@ module OpenRsyncCrystalCore
         end
       end
 
+      # A basis directory is the receiving side's: it is searched for a copy the
+      # sender's file may be measured against, which is a side that holds the
+      # destination. Stock rsync writes these onto a receiver's command line and
+      # never onto a sender's, so one arriving here is a command line whose
+      # meaning this side would have to invent.
+      private def refuse_basedirs : Nil
+        return if @basedirs.empty?
+
+        raise Error.new("refusing #{@base_mode.label}: a sending side has no " \
+                        "destination to look a basis directory up in")
+      end
+
       # One word, and the index after it: an option takes no word of its own,
-      # while a `-B` or `-e` ending a cluster takes the next one.
+      # while a `-B` or `-e` ending a cluster and a value word after an option
+      # that wants one take the next.
       private def word(word : String, index : Int32) : Int32
         if word.starts_with?("--")
-          long(word)
-          index + 1
+          long(word, index)
         elsif word.size > 1 && word.starts_with?('-')
           short(word, @words[index + 1]?) ? index + 2 : index + 1
         elsif word == "-"
@@ -364,8 +396,9 @@ module OpenRsyncCrystalCore
         @paths << word
       end
 
-      # A long option, which is either a switch or `--name=value`.
-      private def long(word : String) : Nil
+      # A long option, which is either a switch or `--name=value`, and the
+      # index of the word after it.
+      private def long(word : String, index : Int32) : Int32
         name, separator, value = word[2..].partition('=')
 
         case name
@@ -373,14 +406,28 @@ module OpenRsyncCrystalCore
           raise Error.new("--sender takes no value: #{word.inspect}") unless separator.empty?
 
           @sender = true
-          return
+          return index + 1
         when "server"
           raise Error.new("--server appears twice: #{word.inspect}")
         end
 
-        return if compression_option(name, word, separator, value)
+        return index + 1 if compression_option(name, word, separator, value)
+
+        # A value that arrives as a word of its own rather than after `=`: see
+        # `VALUE_WORD_OPTIONS`. The two words are one option, so both come off
+        # the command line together and the value never reaches `path`.
+        if separator.empty? && VALUE_WORD_OPTIONS.includes?(name)
+          taken = @words[index + 1]?
+          if taken.nil? || taken.empty?
+            raise Error.new("--#{name} needs a value: #{word.inspect} ends the command line")
+          end
+
+          store_value(name, taken)
+          return index + 2
+        end
 
         plain_option(name, word, separator, value)
+        index + 1
       end
 
       # Everything that is not compression: a switch this side acts on, a
@@ -405,13 +452,47 @@ module OpenRsyncCrystalCore
           raise Error.new("--#{name} needs a value: #{word.inspect}")
         end
 
+        store_value(name, value)
+      end
+
+      # One option value, checked and kept: a control byte is refused before it
+      # reaches a path call or a diagnostic, and the one value that names a
+      # file this side would have to open is checked for what it may be.
+      private def store_value(name : String, value : String) : Nil
         reject_control!("--#{name} value", value)
         if name == "files-from" && value != "-"
           raise Error.new("refusing --files-from=#{value.inspect}: a name list " \
                           "arrives over the connection, not from a file here")
         end
 
+        if mode = BaseMode.from_option(name)
+          store_basedir(mode, name, value)
+          return
+        end
+
         @values[name] = value
+      end
+
+      # One alternate basis directory, kept in the order it was given. The
+      # three options share one list and one meaning — what happens to a copy
+      # that agrees is the family's decision for the whole search order — so a
+      # repeat of the same family appends and a second family is refused, which
+      # is stock rsync's own answer ("the --copy-dest option conflicts with the
+      # --link-dest option").
+      private def store_basedir(mode : BaseMode, name : String, value : String) : Nil
+        label = "--#{name}"
+        if value.empty?
+          raise Error.new("#{label} needs a directory: an empty one is no basis")
+        end
+
+        existing = @base_mode.label
+        if existing && existing != label
+          raise Error.new("refusing #{label}: #{existing} is already the " \
+                          "basis directory family of this run")
+        end
+
+        @base_mode = mode
+        @basedirs << value
       end
 
       # A short option cluster, as rsync writes one: `-logDtpre.iLsfxCIvu`
@@ -457,14 +538,10 @@ module OpenRsyncCrystalCore
         unless ACCEPTED_LETTERS.includes?(letter)
           raise Error.new("unknown option -#{letter}: this port cannot act on it")
         end
-        # A doubled `-X` is rsync's `--xattrs --fake-super`, which keeps a
-        # file's owner, mode and devices in attributes this port does not
-        # write or read back. Refuse the second one rather than run a transfer
-        # that silently loses them.
-        if letter == 'X' && @letters['X'] > 0
-          raise Error.new("refusing -XX: --fake-super's attribute encoding is not implemented")
-        end
 
+        # A doubled `-X` is not a second helping of the same flag: stock rsync
+        # reads it as "copy rsync's own attribute names as data too", which is
+        # why it counts here and why it is refused beside `--fake-super`.
         @letters[letter] += 1
       end
 
@@ -656,9 +733,32 @@ module OpenRsyncCrystalCore
       private def options : Options
         devices = letter?('D')
 
+        # A command line that asks for both halves of the attribute story is
+        # refused, with stock rsync's own reason ("--fake-super conflicts with
+        # -XX"): one keeps privileged metadata in attributes, the other copies
+        # attributes as the sender's data, and a run that named both would have
+        # no single meaning.
+        if switch?("fake-super") && @letters['X'] > 1
+          raise Error.new("--fake-super conflicts with -XX")
+        end
+
         Options.new(
           del: delete_mode,
           del_excl: switch?("delete-excluded"),
+          # The alternate basis directories and the family they belong to, in
+          # the order the peer gave them: a stock client writes one word per
+          # directory (`--link-dest /a --link-dest /b`), and the order is the
+          # order the receiving side searches them in.
+          basedir: @basedirs,
+          alt_base_mode: @base_mode,
+          # `-b` and `--backup` are the same flag, and `--backup-dir` implies
+          # it through `Options#backups?` rather than by being copied in here:
+          # the field is what the remote command line spells as `--backup`, and
+          # rsync does not write that word for a directory-only run either.
+          backup: letter?('b') || switch?("backup"),
+          backup_dir: @values["backup-dir"]?,
+          backup_suffix: @values["suffix"]?,
+          backup_suffix_given: !@values["suffix"]?.nil?,
           dry_run: letter?('n') ? DryRun::Full : DryRun::Disabled,
           numeric_ids: switch?("numeric-ids") ? NumericIds::Full : NumericIds::Off,
           one_file_system: @letters['x'],
@@ -681,12 +781,24 @@ module OpenRsyncCrystalCore
           omit_dir_times: letter?('O'),
           omit_link_times: letter?('J'),
           partial: switch?("partial"),
+          # The two directories the receiving side builds its scratch and
+          # partial copies in. A stock client only writes them for a push,
+          # where this side is the receiver; a client that wrote them for a
+          # pull would be asking a sender to keep files it never writes.
+          temp_dir: @values["temp-dir"]?,
+          partial_dir: @values["partial-dir"]?,
           preserve_gids: letter?('g'),
           preserve_links: letter?('l'),
           preserve_perms: letter?('p'),
           preserve_times: letter?('t'),
           preserve_uids: letter?('o'),
           xattrs: letter?('X') || switch?("xattrs"),
+          copy_all_xattrs: @letters['X'] > 1,
+          # `--fake-super` is this side's own business, which is why stock rsync
+          # leaves it off the command line it hands a peer: it only reaches a
+          # server when the client asked for it on the far side
+          # (`-M--fake-super`), and then it is read here.
+          fake_super: switch?("fake-super"),
           acls: letter?('A') || switch?("acls"),
           recursive: letter?('r'),
           relative: switch?("relative") && !switch?("no-relative"),

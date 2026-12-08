@@ -99,6 +99,29 @@ module OpenRsyncCrystalCore
 
     # `BASE_MODE_LINK`: `--link-dest`.
     Link
+
+    # The option that names this family, or nil for `Off`. One spelling for
+    # both directions: `ServerArgs` writes it onto the peer's command line and
+    # `ServerArgv` reads it back and diagnoses with it, so the two cannot drift.
+    def label : String?
+      case self
+      when Compare then "--compare-dest"
+      when Copy    then "--copy-dest"
+      when Link    then "--link-dest"
+      when Off     then nil
+      end
+    end
+
+    # The family one option name spells, or nil for a word that is not one of
+    # the three. `ServerArgv` is the only caller: a stock client's command line
+    # names the family once per directory.
+    def self.from_option(name : String) : BaseMode?
+      case name
+      when "compare-dest" then Compare
+      when "copy-dest"    then Copy
+      when "link-dest"    then Link
+      end
+    end
   end
 
   # The options the remote command line depends on: the fields of
@@ -196,7 +219,18 @@ module OpenRsyncCrystalCore
     noimpdirs : Bool = false,
     omit_dir_times : Bool = false,
     omit_link_times : Bool = false,
+
+    # `--partial`: keep the part of a file a transfer got through when it is
+    # interrupted, at the destination's own name, so the next run has a copy
+    # to resume from.
     partial : Bool = false,
+
+    # `--partial-dir`: keep that part in this directory instead, and look there
+    # for the basis of the next run. A relative directory is resolved against
+    # the destination file's own directory. Naming one implies `partial`, which
+    # is what rsync's parser settles on and what `Options#keeps_partial?`
+    # reads.
+    partial_dir : String? = nil,
     preserve_gids : Bool = false,
     preserve_links : Bool = false,
     preserve_perms : Bool = false,
@@ -210,6 +244,24 @@ module OpenRsyncCrystalCore
     # `-A`: carry access control lists. Like `-X` it changes the file list
     # itself, so both command lines have to ask for it.
     acls : Bool = false,
+
+    # A doubled `-X`: carry rsync's own attribute names (`rsync.%stat` and
+    # friends) as ordinary data too. It is the one mode in which such a name is
+    # the sender's to send, and stock rsync refuses it together with
+    # `--fake-super`. It implies `-X`, so a caller sets `xattrs` beside it.
+    copy_all_xattrs : Bool = false,
+
+    # `--fake-super`: keep the owner, mode and device a receiver cannot apply
+    # in the `rsync.%stat` attribute instead, and describe that attribute
+    # rather than the file's own stat when this side sends.
+    #
+    # It never travels to the peer. Stock rsync 3.5.0 leaves it off its own
+    # server command line (`rsync -a --fake-super -e … src/ host:dst/` asks the
+    # peer for `-logDtpre.iLsfxCIvu` and nothing more), because the option
+    # describes what *this* side does with metadata it cannot express, so
+    # `ServerArgs.build` writes no word for it and `ServerArgv` reads the one a
+    # peer sends with `-M--fake-super`.
+    fake_super : Bool = false,
     recursive : Bool = false,
     relative : Bool = false,
     safe_links : Bool = false,
@@ -350,7 +402,7 @@ module OpenRsyncCrystalCore
       # An attribute set is written with the byte-reduced integers protocol 30
       # added, so a run below it would put a block on the peer's command line
       # that this side cannot spell.
-      if options.xattrs && protocol < 30
+      if options.carries_attributes? && protocol < 30
         raise Error.new(
           "extended attributes need protocol 30 or higher, and this run announces #{protocol}")
       end
@@ -584,6 +636,13 @@ module OpenRsyncCrystalCore
 
     # Which side keeps what: checksums, excluded deletes, numeric ids, group
     # and link preservation, dry runs and partial transfers.
+    #
+    # The three partial-file options are the receiving side's, so only a push
+    # carries them: a pull keeps its partial copies here and its peer, the
+    # sender, has nothing to do with them. rsync spells `--partial-dir` as the
+    # option and its directory as a second word, and does not write `--partial`
+    # beside it — naming a directory is the stronger request, and the flag it
+    # implies is settled by the peer's own parser.
     private def append_transfer_flags(args : Array(String), options : Options, receiver : Bool) : Nil
       args << "-c" if options.checksum
       args << "--delete-excluded" if options.del_excl
@@ -592,6 +651,15 @@ module OpenRsyncCrystalCore
       args << "-l" if options.preserve_links
       args << "-n" if options.dry_run.full?
       args << "--partial" if options.partial && !receiver
+      append_partial_dir(args, options) unless receiver
+    end
+
+    # `--partial-dir`, which only a receiving peer acts on.
+    private def append_partial_dir(args : Array(String), options : Options) : Nil
+      return unless dir = options.partial_dir
+
+      args << "--partial-dir"
+      append_word(args, "partial directory", dir)
     end
 
     # Preservation and metadata flags, in openrsync's order: uids, perms,
@@ -608,9 +676,17 @@ module OpenRsyncCrystalCore
       args << "-O" if options.omit_dir_times
       args << "-S" if options.sparse
       args << "-H" if options.hard_links
-      args << "-X" if options.xattrs
+      append_attribute_data(args, options)
       args << "-A" if options.acls
       args << "-u" if options.update
+    end
+
+    # The two attribute switches, in the order rsync writes them. The doubled
+    # form travels as the same letter twice, which is how rsync spells `-XX` on
+    # a peer's command line.
+    private def append_attribute_data(args : Array(String), options : Options) : Nil
+      args << "-X" if options.carries_attributes?
+      args << "-X" if options.copy_all_xattrs
     end
 
     # One `-v` per verbose level, or `-q` when quiet: openrsync repeats the
@@ -781,26 +857,20 @@ module OpenRsyncCrystalCore
 
     # `--compare-dest=`, `--copy-dest=` or `--link-dest=`, one per directory,
     # and only for the sender.
+    #
+    # The basis directories are the *receiving* side's to honour, which for a
+    # push means the peer's, so they go to a receiving peer and never to a
+    # sending one: a pull's directories are this side's own business and it
+    # reads them itself (see `BasisDirs`), exactly as stock rsync leaves them
+    # off the command line it hands a sender. The order they were given in is
+    # the order they are searched in, so it is the order they are written in.
     private def append_basedirs(args : Array(String), options : Options) : Nil
-      prefix = base_mode_arg(options.alt_base_mode)
+      prefix = options.alt_base_mode.label
       return unless prefix
 
       options.basedir.each do |dir|
         validate_word!("alternate base directory", dir)
         args << "#{prefix}=#{dir}"
-      end
-    end
-
-    # The argv spelling of the alternate base mode, or nil when unset.
-    private def base_mode_arg(mode : BaseMode) : String?
-      case mode
-      when BaseMode::Compare
-        "--compare-dest"
-      when BaseMode::Copy
-        "--copy-dest"
-      when BaseMode::Link
-        "--link-dest"
-      when BaseMode::Off
       end
     end
 

@@ -167,10 +167,34 @@ module OpenRsyncCrystalCore
     USER_PREFIX = "user."
 
     # Names with this prefix are the metadata a `--fake-super` peer keeps in
-    # attributes (`rsync.%stat` and friends). `-XX` is not implemented here, so
-    # they are neither sent nor acted on: they describe a file's owner, mode
-    # and devices, and reading them back as data would be a second truth.
-    RSYNC_PREFIX = "rsync.%"
+    # attributes (`rsync.%stat` and friends). They describe an entry's owner,
+    # mode and device, so carrying one as data would be a second truth: only a
+    # doubled `-X` copies them, and only a `--fake-super` run reads or writes
+    # them as metadata.
+    #
+    # Linux hands the names back with the kernel's own namespace in front, so
+    # what a reader meets is `user.rsync.%stat` and not the bare `rsync.%stat`
+    # an rsync on a system with its own namespace scheme would use. The rule
+    # was measured off stock rsync 3.5.0: `-X` alone drops
+    # `user.rsync.%stat`, `user.rsync.%aacl` and `user.rsync.%`, `-XX` keeps
+    # them, and `user.rsync.foo` — rsync's namespace without the `%` that marks
+    # a name as rsync's own — is an ordinary attribute either way.
+    RSYNC_PREFIX = "user.rsync.%"
+
+    # The same marker without the kernel's namespace in front. This port drops
+    # it too, so a name whose placement it cannot know is never mistaken for
+    # the sender's own data.
+    BARE_RSYNC_PREFIX = "rsync.%"
+
+    # Whether a name is one of rsync's own, in either spelling.
+    def rsync_name?(name : String) : Bool
+      name.starts_with?(RSYNC_PREFIX) || name.starts_with?(BARE_RSYNC_PREFIX)
+    end
+
+    # The name the `--fake-super` encoding of an entry's owner, mode and device
+    # lives under, in the namespace a receiver that is not the superuser may
+    # write.
+    STAT_NAME = "#{RSYNC_PREFIX}stat"
 
     # The two names the kernel keeps a POSIX access control list in. They
     # belong to `-A`, not to `-X`, and this port refuses one that arrives on
@@ -187,11 +211,15 @@ module OpenRsyncCrystalCore
       root : Bool = false,
       # Whether `-A` is carrying access control lists, which is the only way a
       # `system.posix_acl_*` name is ever this side's to set.
-      acls : Bool = false do
-      # Whether a name is this side's to write. `rsync.%` never is, whatever
-      # the privilege, and neither is anything outside `user.` without one.
+      acls : Bool = false,
+      # Whether a doubled `-X` asked for rsync's own names to be copied as
+      # data, which is the one thing that makes them this side's to write.
+      # Stock rsync refuses that form together with `--fake-super`.
+      copy_all : Bool = false do
+      # Whether a name is this side's to write. `rsync.%` is only with a
+      # doubled `-X`, and anything outside `user.` needs the privilege.
       def manages?(name : String) : Bool
-        return false if name.starts_with?(RSYNC_PREFIX)
+        return @copy_all if Xattrs.rsync_name?(name)
         return true if name.starts_with?(USER_PREFIX)
 
         @root
@@ -206,6 +234,165 @@ module OpenRsyncCrystalCore
 
         !name.starts_with?("system.")
       end
+    end
+
+    # What `--fake-super` keeps of an entry's privileged metadata: the owner,
+    # mode and device a receiver could not apply, stored beside the file so the
+    # file itself can belong to whoever ran the backup.
+    #
+    # The value is stock rsync's own, measured off its sinks:
+    #
+    #     120777 0,0 1000:1000
+    #     ^mode  ^rdev ^uid:gid
+    #
+    # an octal mode with its file-type bits, the device's major and minor
+    # (both zero for anything that is not a device), and the two ids. A
+    # receiver stores it for an entry whose described stat it could not put
+    # on the file; a sender reads it back and describes the stored stat
+    # instead of the file's own.
+    struct Stat
+      # Longest value this port reads or writes. rsync's own buffer is 256
+      # bytes and it refuses anything longer; no real value comes near it,
+      # since six octal digits and ten decimal ones are the most either field
+      # can need.
+      MAX_LENGTH = 255
+
+      # Widest mode a value may describe: every mode bit Linux defines,
+      # file-type bits included.
+      MAX_MODE = 0o177777_u32
+
+      getter mode : UInt32
+      getter uid : UInt32
+      getter gid : UInt32
+      getter major : Int32
+      getter minor : Int32
+
+      def initialize(@mode : UInt32, @uid : UInt32, @gid : UInt32,
+                     @major : Int32 = 0, @minor : Int32 = 0)
+        if @mode > MAX_MODE
+          raise Error.new("mode #{@mode.to_s(8)} is wider than a file mode")
+        end
+        unless (0..FileList::MAX_RDEV_MAJOR).includes?(@major) &&
+               (0..FileList::MAX_RDEV_MINOR).includes?(@minor)
+          raise Error.new("device #{@major},#{@minor} does not fit a device number")
+        end
+      end
+
+      # The stat an entry of the file list describes, which is what a receiving
+      # side stores when it cannot apply it. The device halves come off the
+      # entry's number the way the wire splits it.
+      def self.for_entry(entry : FileEntry) : Stat
+        major, minor = FileList.rdev_halves(entry.rdev)
+        new(entry.mode, entry.uid, entry.gid, major, minor)
+      end
+
+      # The device number the two halves name, in the layout the file list
+      # carries.
+      def rdev : Int32
+        FileList.makedev(@major, @minor)
+      end
+
+      # The value as the attribute holds it.
+      def to_s(io : IO) : Nil
+        io << @mode.to_s(8) << ' ' << @major << ',' << @minor << ' ' << @uid << ':' << @gid
+      end
+
+      # Reads one value. A value that is not exactly the five fields above,
+      # whose mode is wider than a file mode or which names a device number
+      # that cannot exist, is refused rather than half-understood: acting on
+      # part of it would describe a file the backup never held. Stock rsync
+      # stops the whole run on the same value ("Corrupt ... xattr"), which is
+      # the reading this port takes.
+      def self.parse(value : Bytes) : Stat
+        if value.size > MAX_LENGTH
+          raise Error.new(
+            "#{STAT_NAME} holds #{value.size} bytes, more than the #{MAX_LENGTH} a stat may take")
+        end
+        text = String.new(value)
+        matched = text.match(/\A([0-7]{1,7}) ([0-9]{1,10}),([0-9]{1,10}) ([0-9]{1,10}):([0-9]{1,10})\z/)
+        unless matched
+          raise Error.new("corrupt #{STAT_NAME} value #{text.inspect}")
+        end
+
+        mode = matched[1].to_u32(8)
+        if mode > MAX_MODE
+          raise Error.new("#{STAT_NAME} mode #{matched[1]} is wider than a file mode")
+        end
+        new(mode, matched[4].to_u32, matched[5].to_u32,
+          matched[2].to_i32, matched[3].to_i32)
+      end
+
+      # Whether this and another description say the same thing about a file,
+      # which is what decides whether a receiving side still has something to
+      # keep: an entry whose stat landed as described needs no attribute.
+      def ==(other : Stat) : Bool
+        @mode == other.mode && @uid == other.uid && @gid == other.gid &&
+          @major == other.major && @minor == other.minor
+      end
+
+      # Kept with #== so two descriptions compare the same way in a hash key.
+      def hash(hasher)
+        hasher = @mode.hash(hasher)
+        hasher = @uid.hash(hasher)
+        hasher = @gid.hash(hasher)
+        hasher = @major.hash(hasher)
+        @minor.hash(hasher)
+      end
+    end
+
+    # Reads one path's stored stat, or nil when it carries none. Only a
+    # superuser's own file system can hold an attribute this side could not
+    # read, so a name the kernel refuses to describe is the same absence as one
+    # that was never set.
+    def read_stat(path : String) : Stat?
+      value = value_at(path, STAT_NAME)
+      return unless value
+
+      Stat.parse(value)
+    end
+
+    # Stores one path's stat, replacing a value that said something else, and
+    # returns whether the kernel took it. Nothing is removed here: a caller
+    # that finds the entry's stat landed as described asks for that on its own
+    # (#clear_stat), which is what keeps a sink free of attributes that only
+    # repeat what the file already says.
+    def write_stat(path : String, stat : Stat) : Bool
+      text = stat.to_s
+      value = text.to_slice
+      LibC.lsetxattr(path, STAT_NAME, value.to_unsafe.as(Void*), value.size.to_u64, 0).zero?
+    end
+
+    # Removes one path's stored stat, if it has one. An entry whose stat landed
+    # as the sender described it has nothing left to keep, and a value that
+    # only repeats the file's own metadata would be a second truth.
+    def clear_stat(path : String) : Nil
+      LibC.lremovexattr(path, STAT_NAME)
+    end
+
+    # Longest link target this port recovers from a placeholder. A target is a
+    # path, and no path is longer than this port's own ceiling for one; the
+    # bound is here because the value is a file's content, which a listing
+    # cannot cap on its own.
+    MAX_LINK_TARGET = 4_096
+
+    # The target of a symlink a fake-super sink stored as a regular file whose
+    # content is the target, or nil when the name is not a regular file at all.
+    #
+    # This is how the encoding keeps a link it could not dress with an
+    # attribute: an unprivileged process cannot set `user.*` on a symlink, so
+    # the sink keeps the target as file data instead. A file too long to be a
+    # path is refused rather than cut down to a link pointing somewhere else.
+    def placeholder_link(path : String) : String?
+      info = File.info?(path, follow_symlinks: false)
+      return unless info && info.file?
+
+      if info.size > MAX_LINK_TARGET
+        raise Error.new(
+          "#{path}: #{info.size} bytes of link target is more than the " \
+          "#{MAX_LINK_TARGET} a placeholder may hold")
+      end
+
+      String.new(Chunks.read(path))
     end
 
     # Writes one entry's set: the index of a set already sent, or a literal
@@ -248,10 +435,13 @@ module OpenRsyncCrystalCore
     # Names this port does not carry are dropped here (see #RSYNC_PREFIX and
     # #ACL_NAMES), and so is a value above #MAX_DATUM, because a reader of this
     # port's own would refuse a set that described one.
-    def collect(path : String) : Array(Xattr)
+    #
+    # `copy_all` is the doubled `-X`: rsync's own names travel as data then,
+    # which is the one mode in which a `rsync.%stat` is the sender's to send.
+    def collect(path : String, copy_all : Bool = false) : Array(Xattr)
       items = [] of Xattr
       names(path).each do |name|
-        next if name.starts_with?(RSYNC_PREFIX)
+        next if !copy_all && rsync_name?(name)
         next if ACL_NAMES.includes?(name)
 
         datum = value_at(path, name)
@@ -589,7 +779,7 @@ module OpenRsyncCrystalCore
       datum, digest = read_value(wire, datum_length)
       # A name this port drops still costs the stream the bytes it described,
       # so it is read and thrown away rather than skipped.
-      return if name.starts_with?(RSYNC_PREFIX)
+      return if !policy.copy_all && rsync_name?(name)
 
       Xattr.new(name, datum, datum_length, digest)
     end
