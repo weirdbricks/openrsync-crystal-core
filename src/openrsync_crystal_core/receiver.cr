@@ -27,6 +27,11 @@ module OpenRsyncCrystalCore
     # cannot drift apart.
     MAX_LITERAL = Sender::MAX_LITERAL
 
+    # The one change flag a request needs to carry at protocol 29: it says the
+    # data is wanted. The rest of rsync's `ITEM_*` bits in the same word
+    # describe the report, which this side computes itself.
+    ITEM_TRANSFER = 0x8000_u16
+
     # The rules that shape what the peer offers us. They go out before the
     # file list, so the sending peer never even lists what we protect.
     getter rules : Rules
@@ -614,6 +619,10 @@ module OpenRsyncCrystalCore
 
     private def request(index : Int32, entry : FileEntry, csum : Int32 = PHASE_CSUM_SIZE) : Nil
       @session.wire.write_int(index)
+      # A protocol-29 generator says what it wants in a change-flag word after
+      # every index; without it the peer reads the flags as part of the block
+      # prologue below and neither side can make sense of the other.
+      @session.wire.write_short(ITEM_TRANSFER) if @session.protocol >= 29
 
       basis = basis_blocks(entry, csum)
       @session.wire.write_bytes(basis.ack_bytes)

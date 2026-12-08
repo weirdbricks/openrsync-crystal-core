@@ -10,8 +10,19 @@ module OpenRsyncCrystalCore
     # size so the peer never has to buffer an entire file.
     MAX_LITERAL = 32768
 
-    # Number of end-of-phase markers that close the transfer.
+    # Number of end-of-phase markers that close a transfer below protocol 29.
+    # That version adds the round rsync's generator runs for its delay-updates
+    # phase, so one more marker arrives and gets its answer.
     MARKERS = 2
+
+    # The change flags a protocol-29 generator puts after every index it asks
+    # for. Only the transfer bit asks for data; the rest travel for the
+    # report and still have to come off the wire, or the next index would be
+    # read out of their middle. The values are rsync's `ITEM_*` bits.
+    ITEM_BASIS_TYPE_FOLLOWS = 0x0800_u16
+    ITEM_XNAME_FOLLOWS      = 0x1000_u16
+    ITEM_IS_NEW             = 0x2000_u16
+    ITEM_TRANSFER           = 0x8000_u16
 
     # The digest that closes an answer whose source could not be read to the
     # end it was listed with. No received file can match it, so the peer asks
@@ -169,12 +180,25 @@ module OpenRsyncCrystalCore
 
     private def serve_requests(nodes : Array(LocalTree::Node)) : Nil
       markers = 0
-      while markers < MARKERS
+      needed = @session.protocol >= 29 ? MARKERS + 1 : MARKERS
+      while markers < needed
         index = @session.wire.read_int
         if index == -1
           markers += 1
           @session.wire.write_int(-1)
           next
+        end
+
+        if @session.protocol >= 29
+          flags = read_request_attrs
+          # A protocol-29 peer keeps the pipe alive by naming the index just
+          # past the list with nothing but the new-file bit set. It is not a
+          # request and has no answer.
+          next if index == nodes.size && flags == ITEM_IS_NEW
+          # Everything else it names without asking for data is a report of a
+          # change this side knows nothing about: the file was asked for, so
+          # the answer would be unsolicited.
+          next if (flags & ITEM_TRANSFER).zero?
         end
 
         # An index is a position in the list that was announced, and Crystal
@@ -189,6 +213,31 @@ module OpenRsyncCrystalCore
 
       tail = @session.wire.read_int
       raise ProtocolError.new("expected the end of the transfer, got #{tail}") unless tail == -1
+    end
+
+    # The change flags that follow an index at protocol 29, plus whatever they
+    # promise: a byte naming the basis a delta came from and a short string
+    # naming it, neither of which changes what this side sends, since the
+    # block checksums arrived with the request.
+    private def read_request_attrs : UInt16
+      flags = @session.wire.read_short
+      @session.wire.read_byte unless (flags & ITEM_BASIS_TYPE_FOLLOWS).zero?
+      read_vstring unless (flags & ITEM_XNAME_FOLLOWS).zero?
+      flags
+    end
+
+    # A length byte, a high-bit continuation for a length past 127, and the
+    # bytes themselves, ported from `read_vstring`. The length is bounded by
+    # the encoding itself, but a hostile peer can still make this side read
+    # two bytes for every promised character, so the cap is explicit.
+    private def read_vstring : Nil
+      length = @session.wire.read_byte.to_i32
+      length = ((length & ~0x80) << 8) + @session.wire.read_byte if (length & 0x80) != 0
+      return if length.zero?
+
+      raise ProtocolError.new("over-long basis name (#{length} bytes)") if length >= FileList::MAX_PATH
+
+      @session.wire.read_bytes(length)
     end
 
     # Answers one request, or leaves it unanswered when the source cannot be
