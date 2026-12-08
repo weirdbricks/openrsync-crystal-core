@@ -33,29 +33,24 @@ rsync 3.5, including a delta pull that reuses the destination's existing copy.
 The suite drives a real `rsync --server` over pipes and compares whole trees,
 exit status and stderr.
 
-Ported so far, each with byte-level goldens captured from openrsync's own C:
+What is not ported yet, and what this port does instead:
 
-| openrsync | Crystal | Notes |
-|---|---|---|
-| `md4.c` | `MD4` | RFC 1320 vectors plus reference goldens |
-| `hash.c` | `Checksum` | fast sum, seeded block and whole-file digests, seedless list digest |
-| `blocks.c` | `BlockBuilder`, `BlkSet`, `BlkSetReader`, `BlkMatcher` | no append mode, no `fmap` |
-| `io.c` | `Mplex`, `Wire` | no `iobuf`; reads block on a fiber instead |
-| `flist.c` | `FileEntry`, `FileList`, `LocalTree` | send/recv plus the argv and explicit-name walks; no `fts` |
-| `fargs.c` | `ServerArgs`, `Options` | remote-shell mode only |
-| `rules.c`, `rmatch.c` | `Rules`, `FilterRule`, `RMatch` | include/exclude, merge and dir-merge, side-specific rules |
-| `rules.c` (wire) | `Rules#write`, `Rules#read` | the rule list both ends exchange before the file list |
-| `client.c` | `Session`, `Handshake` | version, seed, framing directions |
-| `sender.c`, `receiver.c`, `uploader.c`, `downloader.c` | `Sender`, `Receiver`, `LocalTree` | whole-file and delta |
-| `flist.c` (deletes) | `Delete` | scan and apply, before or after the transfer |
-| `receiver.c` (`-H`) | `HardLinks`, `FileIdentity` | group by device and inode, link followers afterwards |
-| `copy.c` | `LinkTarget` | the textual test for a target that could leave the tree |
-| `ids.c` | `Idents` | uid and gid names travel with the list, the peer remaps them |
-| `downloader.c` (`-S`) | `SparseWriter` | a long run of zeros becomes a hole |
-| `log.c` (`-i`) | `Itemized` | the change string, filled in by the receiver |
-| `log.c`, `session.c` (`--stats`), `client.c` (`--progress`) | `TransferStats`, `Progress` | counters and lines, printed only where a caller points them |
-| none | `Chunks` | bounded file reads and writes with `Fiber.yield` |
-| none | `FilesFrom` | `--files-from`, modelled on rsync: openrsync has no such option |
+| Missing | This port's answer |
+|---|---|
+| alternate basis directories (`--compare-dest`, `--copy-dest`, `--link-dest`) | not implemented; the sink's own copy is the only basis |
+| `--temp-dir` on the receiving side | the temp file is built beside its target, so the rename stays on one filesystem |
+| `fmap`, `copy`, `mkpath` helpers | stdlib file operations stand in, through `Chunks` |
+| append mode | a file is built whole, then renamed into place |
+| `fts` | `Delete`, `LocalTree` and the sending walk walk their own trees |
+| `iobuf` | a blocking read on a fiber that yields; `Wire` hands back whole messages |
+| xattrs and ACLs | not carried at all |
+| `-z` compression | refused rather than advertised, since nothing here deflates |
+| `--partial`, `--backup` with `--backup-dir` and `--suffix`, `--max-size`, `--min-size`, `--ignore-errors`, `--force`, `-J` | forwarded to the peer's command line and acted on there only, as `fargs.c` passes them through |
+| `--out-format` | forwarded the same way; the report a caller wants is `Itemized` through `Receiver#itemize_io` |
+| protocol 28 and above, the server role, daemon mode | gated on negotiation or outside this shard's scope |
+
+The notes in `AGENTS.md` cover the rest: the places where this port deliberately
+does something different from the C rather than lacking it.
 
 Filter rules cover what the reference client does at this protocol:
 `-`/`+`, `!`, the long command names, every modifier, merge files,
@@ -164,16 +159,6 @@ geometry is bounded before it can size a buffer. `Chunks.read` still builds a
 whole-file image and keeps its 2 GiB refusal, but nothing on a transfer path
 calls it any more.
 
-Not ported yet: the alternate basis directories (`--compare-dest`,
-`--copy-dest`, `--link-dest`), `--temp-dir` on the receiving side (the rename
-into place has to stay on one filesystem), and the `fmap`/`copy`/`mkpath`
-helpers, for which stdlib file operations stand in. Some switches only reach the
-peer's command line and change nothing on this side, the way openrsync's
-`fargs.c` passes them through: `--partial`, `--backup` with `--backup-dir` and
-`--suffix`, `--max-size`, `--min-size`, `--ignore-errors`, `--force` and `-J`.
-`--out-format` is forwarded the same way; the itemize report a caller wants is
-`Itemized` through `Receiver#itemize_io`, not a format string.
-
 The phased plan lives in the workspace at `../OPENRSYNC_PLAN.md`.
 
 ## Requirements
@@ -182,7 +167,6 @@ Crystal >= 1.20.0. Metadata comes from the stdlib's own `LibC` bindings
 (`lstat`, `fstat`, `mkfifo`, `mknod`, `lchown`, an `open` with `O_EXCL`, and
 `ftruncate`), and offset reads from `IO::FileDescriptor#system_pread`. The one
 declaration this shard adds is `geteuid`, which the stdlib does not expose.
-xattrs and ACLs are not ported.
 
 The test suite spawns stock `rsync` (3.x, protocol 27 or newer) as the
 reference peer, so it must be on `PATH`. The paths a cooperative peer never
