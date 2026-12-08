@@ -1120,6 +1120,32 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # A directory whose name sorts below the slash another directory carries is
+  # exactly where a component-wise sort and rsync's path sort disagree, so both
+  # directions would ask for the wrong index there: the peer refuses a request
+  # for a directory it knows as a file, or the bytes land on the wrong name.
+  def test_names_that_sort_near_the_slash_travel_at_protocol_29
+    root = File.join(Dir.tempdir, "openrsync-order-#{Random::Secure.hex(6)}")
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    begin
+      Dir.mkdir_p(File.join(source, "a b"))
+      Dir.mkdir_p(File.join(source, "a"))
+      File.write(File.join(source, "a b", "f"), "f\n")
+      File.write(File.join(source, "a", "g"), "g\n")
+      Dir.mkdir_p(dest)
+
+      push_tree(options, source, dest, protocol: 29)
+      assert_same_tree source, dest
+
+      FileUtils.rm_rf(Dir.glob(File.join(dest, "*")))
+      pull_tree(options, source, dest, protocol: 29)
+      assert_same_tree source, dest
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
   # A fifo is the one special this port can make as a non-root user, and it is
   # encoded through the split device number a 28 peer uses (major reused, one
   # byte of minor), so it exercises that path end to end.

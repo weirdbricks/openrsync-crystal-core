@@ -788,6 +788,25 @@ class FileListTest < Minitest::Test
       list.entries.map(&.name)
   end
 
+  # The slash a directory carries is part of the comparison, which is why a
+  # directory named "a b" sorts before one named "a": a space is below a
+  # slash. A comparison of bare component names would get this backwards, and
+  # every index it handed the peer would then name the wrong entry.
+  def test_the_protocol_29_order_compares_the_slash_a_directory_carries
+    list = OpenRsyncCrystalCore::FileList.new([
+      OpenRsyncCrystalCore::FileEntry.new("."),
+      OpenRsyncCrystalCore::FileEntry.new("a b", mode: OpenRsyncCrystalCore::FileEntry::FORMAT_DIR),
+      OpenRsyncCrystalCore::FileEntry.new("a b/f"),
+      OpenRsyncCrystalCore::FileEntry.new("a b/x y"),
+      OpenRsyncCrystalCore::FileEntry.new("a", mode: OpenRsyncCrystalCore::FileEntry::FORMAT_DIR),
+      OpenRsyncCrystalCore::FileEntry.new("a/g"),
+    ])
+
+    list.sort_by_name!(29)
+
+    assert_equal [".", "a b", "a b/f", "a b/x y", "a", "a/g"], list.entries.map(&.name)
+  end
+
   # Below 29 nothing is compared as a path, so the same list keeps plain byte
   # order and the sibling directory stays with its name.
   def test_the_protocol_27_order_is_plain_byte_order

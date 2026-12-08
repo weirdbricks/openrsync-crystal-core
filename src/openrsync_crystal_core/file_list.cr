@@ -289,8 +289,10 @@ module OpenRsyncCrystalCore
     # name sits in the list a protocol-29 peer sorts. A path component is a
     # directory level, an item is a file's own name, and the trailing marker is
     # the slash a directory carries after its name.
+    # The kind of one position in a wire name. A path position is a directory
+    # level and carries the slash that follows it; an item is a file's own last
+    # position, which has no slash.
     private enum PieceKind
-      Trailing
       Item
       Path
     end
@@ -301,31 +303,36 @@ module OpenRsyncCrystalCore
     # is what turns a position into an index. Below 29 that is a plain byte
     # comparison of the names.
     #
-    # From 29 rsync compares the two as paths: a directory's name ends with a
-    # slash and a file's does not, so the trailing marker sorts before any
-    # component (a directory comes before its own children) and an item sorts
-    # before a path (a file comes before a sibling directory of the same
-    # name). `f_name_cmp` is that comparison written as a state machine over
-    # the name's components.
+    # From 29 rsync compares the two as paths, which is `f_name_cmp` written
+    # as a state machine: a directory's name is followed by a slash and a
+    # file's is not, an item sorts before a path (a file before a sibling
+    # directory of the same name), and the slash itself takes part in the
+    # byte comparison. That last part is not a detail: `a b/` sorts before
+    # `a/` because a space is below a slash, which a comparison of bare
+    # component names would get backwards. The transfer root is the exception,
+    # an item with no name at all, which is what puts it first.
     def self.compare_entries(a : FileEntry, b : FileEntry, protocol : Int32) : Int32
       return compare_names(a.name, b.name) if protocol < 29
 
       compare_pieces(pieces(a), pieces(b))
     end
 
-    # The components of one entry's name, each tagged with what it is.
+    # The positions of one entry's name, each with the slash a directory
+    # carries after it.
     private def self.pieces(entry : FileEntry) : Array(Piece)
-      # The transfer root is the one directory a 29 peer compares as an item
-      # with no name at all, which is what puts it first.
       return [Piece.new("", PieceKind::Item)] if entry.name == "."
 
       parts = entry.name.split('/')
       unless entry.directory?
         last = parts.pop
-        return parts.map { |part| Piece.new(part, PieceKind::Path) } + [Piece.new(last, PieceKind::Item)]
+        return path_pieces(parts) + [Piece.new(last, PieceKind::Item)]
       end
 
-      parts.map { |part| Piece.new(part, PieceKind::Path) } + [Piece.new("", PieceKind::Trailing)]
+      path_pieces(parts)
+    end
+
+    private def self.path_pieces(parts : Array(String)) : Array(Piece)
+      parts.map { |part| Piece.new("#{part}/", PieceKind::Path) }
     end
 
     private def self.compare_pieces(a : Array(Piece), b : Array(Piece)) : Int32
