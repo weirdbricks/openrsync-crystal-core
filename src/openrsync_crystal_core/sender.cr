@@ -110,7 +110,10 @@ module OpenRsyncCrystalCore
 
     # `-H` carries each regular file's device and inode so the peer can group
     # the names that share one. Every regular file needs a real pair: the
-    # reference groups by inode, and zero is a key it refuses.
+    # reference groups by inode, and zero is a key it refuses. The link count
+    # is what says the name is one of a group at all, which the encoder reads
+    # when the protocol has room for the flag; a name of a group of one is
+    # left exactly as the walk described it.
     private def fill_identities(nodes : Array(LocalTree::Node)) : Nil
       return unless @options.hard_links
 
@@ -120,9 +123,11 @@ module OpenRsyncCrystalCore
 
         # A followed link is known by its target's identity, which is what the
         # entry describes.
-        device, inode = FileIdentity.of(node.path, follow: follow)
+        device, inode, nlink = FileIdentity.group(node.path, follow: follow)
         node.entry.device = device
         node.entry.inode = inode
+        node.entry.nlink = nlink
+        node.entry.hard_linked = nlink > 1
       end
     end
 

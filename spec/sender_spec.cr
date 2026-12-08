@@ -90,6 +90,18 @@ class SenderTest < Minitest::Test
     end
   end
 
+  # A sender that hands back what its walk filled in. The link count and the
+  # flag built from it never reach the wire at this protocol, so this is the
+  # only place a spec can read them; it is what an encoder reads to decide
+  # whether an entry is hard-linked at all.
+  class IdentityProbe < OpenRsyncCrystalCore::Sender
+    def fill : Array(OpenRsyncCrystalCore::FileEntry)
+      nodes = local_nodes
+      fill_identities(nodes)
+      nodes.map(&.entry)
+    end
+  end
+
   def test_a_file_goes_in_bounded_literals
     with_tree do |root|
       File.write(File.join(root, "big.bin"), Bytes.new(100_000))
@@ -250,6 +262,45 @@ class SenderTest < Minitest::Test
     end
   end
 
+  # The count a name carries and the flag built from it. The walk is where they
+  # come from, and the encoder reads them to decide what travels when the
+  # protocol has room for the flag, so a name of a group of one is told apart
+  # from one that is part of a group.
+  def test_a_hard_linked_pair_is_marked_and_a_lone_file_is_not
+    with_tree do |root|
+      first = File.join(root, "first.txt")
+      second = File.join(root, "second.txt")
+      File.write(first, "same\n")
+      File.link(first, second)
+      File.write(File.join(root, "lone.txt"), "lone\n")
+
+      entries = probe(OpenRsyncCrystalCore::Options.new(recursive: true, hard_links: true),
+        root).fill.to_h { |entry| {entry.name, entry} }
+
+      linked = entries["first.txt"]
+      twin = entries["second.txt"]
+      lone = entries["lone.txt"]
+
+      assert_equal 2, linked.nlink
+      assert linked.hard_linked?
+      assert_equal 2, twin.nlink
+      assert twin.hard_linked?
+      assert_equal 1, lone.nlink
+      refute lone.hard_linked?
+
+      # The pair is still what a protocol 27 peer groups by, and it is one
+      # file, not two.
+      assert_equal linked.device, twin.device
+      assert_equal linked.inode, twin.inode
+      refute_equal linked.inode, lone.inode
+
+      # Nothing but a regular file is ever one of a group.
+      root_entry = entries["."]
+      assert_equal 1, root_entry.nlink
+      refute root_entry.hard_linked?
+    end
+  end
+
   private def with_tree(&)
     root = File.join(Dir.tempdir, "openrsync-sender-#{Random::Secure.hex(6)}")
     Dir.mkdir_p(root)
@@ -258,6 +309,16 @@ class SenderTest < Minitest::Test
     ensure
       FileUtils.rm_rf(root)
     end
+  end
+
+  # A sender whose walk can be read with no peer on the other end, since
+  # nothing of the identity pass touches the wire.
+  private def probe(options : OpenRsyncCrystalCore::Options, root : String) : IdentityProbe
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new))
+    session.negotiate(OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL, 0x1234)
+
+    IdentityProbe.new(session, options, ["#{root}/"])
   end
 
   # What the fake peer does besides answering: what it reports in the file

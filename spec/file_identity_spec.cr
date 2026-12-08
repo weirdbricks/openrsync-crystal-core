@@ -67,4 +67,41 @@ class FileIdentityTest < Minitest::Test
     refute_equal OpenRsyncCrystalCore::FileIdentity.of(target),
       OpenRsyncCrystalCore::FileIdentity.of(link)
   end
+
+  def test_a_fresh_file_has_one_link
+    path = File.join(@root, "one.txt")
+    File.write(path, "one\n")
+
+    assert_equal 1, FileIdentity.links(path)
+  end
+
+  def test_both_names_of_a_hard_link_report_two_links
+    first = File.join(@root, "one.txt")
+    second = File.join(@root, "two.txt")
+    File.write(first, "same\n")
+    File.link(first, second)
+
+    assert_equal 2, FileIdentity.links(first)
+    assert_equal 2, FileIdentity.links(second)
+  end
+
+  # The single call a walk uses has to say what the two narrower ones say: the
+  # pair from `of` and the count from `links`, out of one `lstat()`.
+  def test_the_group_agrees_with_the_narrower_calls
+    first = File.join(@root, "one.txt")
+    second = File.join(@root, "two.txt")
+    File.write(first, "same\n")
+    File.link(first, second)
+
+    device, inode, nlink = FileIdentity.group(second)
+
+    assert_equal FileIdentity.of(second), {device, inode}
+    assert_equal FileIdentity.links(second), nlink
+    assert_equal 2, nlink
+  end
+
+  def test_a_missing_path_is_an_error_for_the_link_count
+    error = assert_raises(File::Error) { FileIdentity.links(File.join(@root, "gone")) }
+    assert_includes error.message.to_s, "ENOENT"
+  end
 end
