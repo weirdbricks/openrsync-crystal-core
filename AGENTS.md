@@ -56,13 +56,23 @@ every request carries a change-flag word, one more end-of-phase round is
 exchanged for rsync's delay-updates phase, and the closing statistics carry the
 two file-list times.
 
-Two things to know before touching the request channel. The change-flag word
-after an index has to be consumed even when it asks for nothing, or the next
-index is read out of its middle; and a 29 peer keeps the pipe alive by naming
-the index just past the list with `ITEM_IS_NEW` alone, which is not a request
-and has no answer. `Sender#read_request_attrs` reads the two fields those flags
-can promise (a basis byte and a basis name) for the same reason, even though
-neither changes what this side sends.
+Three things to know before touching the channel between the two roles. The
+change-flag word after an index has to be consumed even when it asks for
+nothing, and the two fields it can promise (a basis byte and a basis name) have
+to be read with it, or the next index is read out of their middle. A 29 peer
+keeps the pipe alive by naming the index just past the list with `ITEM_IS_NEW`
+alone, which is not a request and has no answer. And every item it names gets
+an answer even when no data follows: its report reads what happened to a
+directory or a link from that answer, which is why `Sender` answers a
+non-transfer item with its index and flags alone.
+
+The other thing 29 changes is the order of the list itself. A wire index is a
+position in the list the *peer* sorted, and from 29 the list is sorted as
+paths: a directory's name carries a trailing slash, so a file comes before its
+sibling directory and a directory before its own children.
+`FileList.compare_entries` is that comparison; both roles sort with it, and
+using the plain byte order of 27 at 29 makes the peer refuse a request for a
+file it knows as a directory.
 
 ## Commands
 
