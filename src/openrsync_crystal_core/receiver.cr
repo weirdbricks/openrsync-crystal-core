@@ -147,6 +147,14 @@ module OpenRsyncCrystalCore
       apply_directory_metadata(list)
       @session.wire.write_int(-1)
       expect_marker("the second phase")
+      if @session.protocol >= 29
+        # rsync's generator runs one more round at 29 for its delay-updates
+        # phase. Nothing is left to do here, but the peer closes that round
+        # with a marker of its own, and a side that stopped talking would
+        # leave it waiting.
+        @session.wire.write_int(-1)
+        expect_marker("the third phase")
+      end
       read_peer_stats
       @session.wire.write_int(-1)
       @stats.count_wire(@session.wire)
@@ -162,10 +170,15 @@ module OpenRsyncCrystalCore
     # The sending side closes with how much it wrote, how much it read and the
     # size of the whole transfer, ported from `sess_stats_send()`. Only a
     # server sends them, which at this protocol means the sender of a pull.
+    # Protocol 29 adds the two file-list times to the same message.
     private def read_peer_stats : Nil
       @stats.peer_sent = @session.wire.read_long
       @stats.peer_received = @session.wire.read_long
       @session.wire.read_long # the sender's own total size
+      return if @session.protocol < 29
+
+      @session.wire.read_long # how long the peer spent building its list
+      @session.wire.read_long # and how long that list took to cross
     end
 
     # Reads the answers to the requests that were sent, and reports the indexes
