@@ -569,6 +569,24 @@ module OpenRsyncCrystalCore
       flag | rdev_flag(entry, state, options) | identity_flag(entry, state, options)
     end
 
+    # Writes that word. From protocol 28 it grows a second byte, and the low
+    # byte says whether that byte follows. A zero flag would end the list
+    # instead, so the two zero cases are spelled out: TOP_DIR is meaningless on
+    # anything but a directory and a harmless way to spend a bit, while a
+    # directory takes the two-byte form.
+    private def write_flag(wire : Wire, flag : UInt32, entry : FileEntry, options : Options) : Nil
+      if options.protocol >= 28
+        flag |= TOP_LEVEL if flag.zero? && !entry.directory?
+        flag |= EXTENDED_FLAGS if (flag & 0xFF00) != 0 || flag.zero?
+        unless (flag & EXTENDED_FLAGS).zero?
+          wire.write_short((flag & 0xFFFF_u32).to_u16!)
+          return
+        end
+      end
+
+      wire.write_byte(flag.to_u8)
+    end
+
     # Only a regular file the sending walk called hard-linked carries its
     # identity from protocol 28, and the device is left out when the peer
     # already has it. The inode always travels.
@@ -597,7 +615,7 @@ module OpenRsyncCrystalCore
 
       return if (flag & HARDLINKED).zero?
 
-      wire.write_long(entry.device + 1) unless (flag & DEV_SAME) != 0
+      wire.write_long(entry.device + 1) if (flag & DEV_SAME).zero?
       wire.write_long(entry.inode)
     end
 
@@ -654,24 +672,6 @@ module OpenRsyncCrystalCore
       return 0 if entry.fifo? || entry.socket?
 
       entry.rdev & 0xFF
-    end
-
-    # The flag word of one entry. From protocol 28 it grows a second byte, and
-    # the low byte says whether that byte follows. A zero flag would end the
-    # list instead, so the two zero cases are spelled out: TOP_DIR is
-    # meaningless on anything but a directory and a harmless way to spend a
-    # bit, while a directory takes the two-byte form.
-    private def write_flag(wire : Wire, flag : UInt32, entry : FileEntry, options : Options) : Nil
-      if options.protocol >= 28
-        flag |= TOP_LEVEL if flag.zero? && !entry.directory?
-        flag |= EXTENDED_FLAGS if (flag & 0xFF00) != 0 || flag.zero?
-        unless (flag & EXTENDED_FLAGS).zero?
-          wire.write_short((flag & 0xFFFF_u32).to_u16!)
-          return
-        end
-      end
-
-      wire.write_byte(flag.to_u8)
     end
 
     private def write_link(wire : Wire, entry : FileEntry) : Nil
