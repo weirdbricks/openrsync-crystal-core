@@ -144,10 +144,12 @@ module OpenRsyncCrystalCore
       end
 
       # Terminates the peer without waiting for it. A peer that already exited
-      # has nothing left to signal, so a late terminate is not an error.
+      # has nothing left to signal, so a late terminate is not an error. The
+      # kill is recorded only once it is sent: a terminate that raises killed
+      # nothing, so a death the peer caused is not mistaken for ours.
       def terminate : Nil
-        @killed_by_us = true
         @process.terminate
+        @killed_by_us = true
       rescue RuntimeError
         # Nothing to signal: the peer exited before the terminate reached it.
       end
@@ -177,13 +179,13 @@ module OpenRsyncCrystalCore
         end
       end
 
-      # Sends SIGKILL, ignoring a peer that already exited while the deadline
-      # ran out and has nothing left to signal. The kill is recorded first:
-      # even if the peer had already died on its own signal, a death after our
-      # deadline is treated as ours, so #signaled? stays false.
+      # Sends SIGKILL to a peer that overran its deadline. The kill is recorded
+      # once it is sent, before the death it causes is reaped, so a SIGKILL we
+      # sent is never read as the peer dying on its own. A kill that raises
+      # sends nothing, so it records nothing.
       private def kill : Nil
-        @killed_by_us = true
         @process.terminate(graceful: false)
+        @killed_by_us = true
       rescue RuntimeError
         # Nothing to signal: the peer exited while the deadline ran out.
       end
