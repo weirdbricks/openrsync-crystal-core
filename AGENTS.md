@@ -69,10 +69,17 @@ non-transfer item with its index and flags alone.
 The other thing 29 changes is the order of the list itself. A wire index is a
 position in the list the *peer* sorted, and from 29 the list is sorted as
 paths: a directory's name carries a trailing slash, so a file comes before its
-sibling directory and a directory before its own children.
-`FileList.compare_entries` is that comparison; both roles sort with it, and
-using the plain byte order of 27 at 29 makes the peer refuse a request for a
-file it knows as a directory.
+sibling directory and a directory before its own children. The slash is part of
+the bytes compared, so `a b/` sorts before `a/` even though `a` sorts before
+`a b`. `FileList.compare_entries` is that comparison; both roles sort with it,
+and using the plain byte order of 27 at 29 makes the peer refuse a request for
+a file it knows as a directory.
+
+Two numeric layouts in the file list are easy to get wrong. A device number is
+not split on the byte boundary: a Linux `dev_t` puts the major in the twelve
+bits above the low half of the minor and the rest of the minor above the fourth
+byte, so `major()`/`minor()`/`makedev()` are the only correct views of it, and
+a minor above 255 travels as a full int rather than the one-byte form.
 
 ## Commands
 
