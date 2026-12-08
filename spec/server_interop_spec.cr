@@ -1,0 +1,598 @@
+require "./spec_helper"
+require "file_utils"
+
+# The server role against a *stock rsync client*: the same seam spec/interop
+# runs from the other side, with the parts swapped.
+#
+# The client reaches this shard the way it reaches a real peer: `--rsync-path`
+# names a program, and a stand-in for ssh joins the remote words with spaces
+# and hands them to a shell, which is exactly what ssh does with a remote
+# command. That program is `spec/support/rsync_server.cr`, built once per run
+# from the shard's own source, so a passing spec means the library spoke the
+# protocol and not a second implementation of it.
+class ServerInteropTest < Minitest::Test
+  # The stand-in runs as `<program> <host> <remote words...>`, so the host is
+  # `$1` and the rest is the command a remote login shell would run.
+  STAND_IN = "#!/bin/sh\nhost=\"$1\"; shift\nexec /bin/sh -c \"$*\"\n"
+
+  # A file big enough to span several literal runs of a sender's chunking, so a
+  # transfer meets the framing more than once per file.
+  NESTED_TEXT = "nested line\n" * 5000
+
+  # The protocols a stock rsync 3.5 client can be pinned to, which is also the
+  # spread of wire formats this port claims: the first version it speaks, the
+  # first with the client's own framing, and the first with the closed rounds.
+  PROTOCOLS = [27, 30, 31]
+
+  @@server : String?
+
+  def test_a_push_from_a_stock_client_reaches_the_sink
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, program|
+        run_rsync(["-a", "--protocol=#{protocol}", "-e", program,
+                   "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+
+        assert_same_tree source, dest
+        assert_equal NESTED_TEXT, File.read(File.join(dest, "sub", "nested.txt"))
+        assert_equal "deeper\n" * 400, File.read(File.join(dest, "sub", "deep", "more.txt"))
+      end
+    end
+  end
+
+  def test_a_pull_from_our_server_reaches_the_sink
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, program|
+        run_rsync(["-a", "--protocol=#{protocol}", "-e", program,
+                   "--rsync-path=#{server_binary}", "host:#{source}/", "#{dest}/"])
+
+        assert_same_tree source, dest
+        assert_equal "hello\n", File.read(File.join(dest, "hello.txt"))
+        assert_equal "hello.txt", File.readlink(File.join(dest, "hello.link"))
+      end
+    end
+  end
+
+  # A push onto a copy the sink already holds: the client sender reads its own
+  # block checksums out of our prologue and sends the delta, which only works
+  # when the receiver offered them against a basis of the same size.
+  def test_a_push_rebuilds_from_the_copy_the_sink_already_holds
+    with_trees do |source, dest, program|
+      target = File.join(dest, "sub", "nested.txt")
+      Dir.mkdir_p(File.dirname(target))
+      File.write(target, NESTED_TEXT.sub("nested line", "changed line"))
+      File.utime(Time.unix(1_500_000_000), Time.unix(1_500_000_000), target)
+
+      output = run_rsync(["-a", "--protocol=31", "--stats", "-e", program,
+                          "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+
+      assert_same_tree source, dest
+      assert matched_bytes(output) > 0,
+        "the sender matched nothing, so the sink's copy was not offered as a basis"
+    end
+  end
+
+  # And the other way round: our sender has to read the client receiver's block
+  # checksums and answer with a token stream that rebuilds the file.
+  def test_a_pull_rebuilds_from_the_copy_the_sink_already_holds
+    with_trees do |source, dest, program|
+      target = File.join(dest, "sub", "nested.txt")
+      Dir.mkdir_p(File.dirname(target))
+      File.write(target, NESTED_TEXT.sub("nested line", "changed line"))
+      File.utime(Time.unix(1_500_000_000), Time.unix(1_500_000_000), target)
+
+      output = run_rsync(["-a", "--protocol=31", "--stats", "-e", program,
+                          "--rsync-path=#{server_binary}", "host:#{source}/", "#{dest}/"])
+
+      assert_same_tree source, dest
+      assert matched_bytes(output) > 0,
+        "the receiver matched nothing, so the delta was not rebuilt from the basis"
+    end
+  end
+
+  # A destination the client creates: rsync makes the directory when the list
+  # holds more than one entry or the argument ends in a slash, and takes the
+  # name itself for a transfer of one.
+  def test_a_push_makes_the_destination_the_client_named
+    with_trees do |source, dest, program|
+      missing = File.join(dest, "made-here")
+      run_rsync(["-a", "--protocol=31", "-e", program,
+                 "--rsync-path=#{server_binary}", "#{source}/", "host:#{missing}/"])
+
+      assert File.directory?(missing), "the destination directory was not made"
+      assert_same_tree source, missing
+
+      renamed = File.join(dest, "renamed.txt")
+      run_rsync(["-a", "--protocol=31", "-e", program,
+                 "--rsync-path=#{server_binary}", "#{source}/hello.txt", "host:#{renamed}"])
+
+      assert_equal "hello\n", File.read(renamed),
+        "a single file did not take the destination's own name"
+    end
+  end
+
+  # `--delete` makes the receiving side ask the client sender for its filter
+  # list, so this exercises the one direction the roles read rules in a push.
+  def test_a_push_deletes_what_the_source_no_longer_holds_and_keeps_excluded_names
+    with_trees do |source, dest, program|
+      File.write(File.join(dest, "stale.txt"), "old\n")
+      File.write(File.join(dest, "empty.txt"), "kept\n")
+
+      run_rsync(["-a", "--delete", "--exclude=empty.txt", "--protocol=31",
+                 "-e", program, "--rsync-path=#{server_binary}",
+                 "#{source}/", "host:#{dest}/"])
+
+      refute File.exists?(File.join(dest, "stale.txt")), "the push left a stale name"
+      assert_equal "kept\n", File.read(File.join(dest, "empty.txt")),
+        "an excluded name did not survive the deletion it was protected from"
+    end
+  end
+
+  # A pull always sends the client's rules to the server sender, which is what
+  # keeps an excluded name out of the list before it is even built.
+  def test_a_pull_applies_the_clients_exclude_rules_to_the_list
+    with_trees do |source, dest, program|
+      run_rsync(["-a", "--exclude=deep", "--protocol=31", "-e", program,
+                 "--rsync-path=#{server_binary}", "host:#{source}/", "#{dest}/"])
+
+      refute File.exists?(File.join(dest, "sub", "deep")), "an excluded directory was sent"
+      assert_equal "hello\n", File.read(File.join(dest, "hello.txt"))
+    end
+  end
+
+  # A pull with `--files-from` hands the names to the sender over the
+  # connection: unframed below protocol 31, which is the one window where the
+  # client answers with a bare write on a framed connection, and inside the
+  # frame at 31.
+  def test_a_pull_sends_only_the_names_an_explicit_list_holds
+    [27, 30, 31].each do |protocol|
+      with_trees do |source, dest, program|
+        list = File.join(dest, "..", "names-#{protocol}")
+        File.write(list, "hello.txt\nsub/\n")
+
+        run_rsync(["-a", "--files-from=#{list}", "--protocol=#{protocol}", "-e", program,
+                   "--rsync-path=#{server_binary}", "host:#{source}/", "#{dest}/"])
+
+        assert_equal "hello\n", File.read(File.join(dest, "hello.txt"))
+        assert_equal NESTED_TEXT, File.read(File.join(dest, "sub", "nested.txt"))
+        refute File.exists?(File.join(dest, "empty.txt")), "a name outside the list came through"
+        refute File.exists?(File.join(dest, "hello.link")), "a name outside the list came through"
+      end
+    end
+  end
+
+  # `-X` on a stock client's command line reaches both roles. The push proves
+  # the argv parser accepts the flag and the list a stock client writes is read
+  # and applied here, and it is the round's sending half: the stock receiver
+  # names the values it could only be given by digest and this side answers
+  # them. The pull is the receiving half: the block this side writes is one a
+  # stock receiver applies, and the values this side's own receiver asks for are
+  # the ones a stock sender fetches.
+  def test_a_push_with_extended_attributes_reaches_the_sink
+    [30, 31].each do |protocol|
+      with_trees do |source, dest, program|
+        spec_set_xattr(File.join(source, "hello.txt"), "user.tag", "hello")
+        spec_set_xattr(File.join(source, "hello.txt"), "user.big", "A" * 40)
+        spec_set_xattr(File.join(source, "sub", "nested.txt"), "user.tag", "nested")
+
+        run_rsync(["-aX", "--protocol=#{protocol}", "-e", program,
+                   "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+
+        assert_same_tree source, dest
+        assert_equal "hello", spec_xattr_text(File.join(dest, "hello.txt"), "user.tag"),
+          "the push lost an attribute at protocol #{protocol}"
+        assert_equal "A" * 40, spec_xattr_text(File.join(dest, "hello.txt"), "user.big"),
+          "the push lost a value the list could only describe at protocol #{protocol}"
+      end
+    end
+  end
+
+  def test_a_pull_with_extended_attributes_reaches_the_sink
+    [30, 31].each do |protocol|
+      with_trees do |source, dest, program|
+        spec_set_xattr(File.join(source, "hello.txt"), "user.tag", "hello")
+        spec_set_xattr(File.join(source, "hello.txt"), "user.big", "A" * 40)
+        spec_set_xattr(File.join(source, "sub"), "user.dir", "d")
+
+        run_rsync(["-aX", "--protocol=#{protocol}", "-e", program,
+                   "--rsync-path=#{server_binary}", "host:#{source}/", "#{dest}/"])
+
+        assert_same_tree source, dest
+        assert_equal "hello", spec_xattr_text(File.join(dest, "hello.txt"), "user.tag"),
+          "the pull lost an attribute at protocol #{protocol}"
+        assert_equal "A" * 40, spec_xattr_text(File.join(dest, "hello.txt"), "user.big"),
+          "the pull lost a value the list could only describe at protocol #{protocol}"
+        assert_equal "d", spec_xattr_text(File.join(dest, "sub"), "user.dir")
+      end
+    end
+  end
+
+  # `-A` on a stock client's command line, in both directions: the push proves
+  # the argv parser accepts the flag and that the ACL block a stock client
+  # writes is read and applied here, and the pull proves this side's own sender
+  # writes a block the client's receiver takes. A sender that answered with
+  # empty ACLs would strip the sink's.
+  def test_a_push_with_access_control_lists_reaches_the_sink
+    [30, 31].each do |protocol|
+      with_trees do |source, dest, program|
+        spec_set_acl(File.join(source, "hello.txt"), [
+          {ACL_TAG_USER_OBJ, 6_u8, ACL_ID_UNDEFINED},
+          {ACL_TAG_USER, 7_u8, 1000_u32},
+          {ACL_TAG_GROUP_OBJ, 6_u8, ACL_ID_UNDEFINED},
+          {ACL_TAG_MASK, 7_u8, ACL_ID_UNDEFINED},
+          {ACL_TAG_OTHER, 4_u8, ACL_ID_UNDEFINED},
+        ])
+        spec_set_acl(File.join(source, "sub"), [
+          {ACL_TAG_USER_OBJ, 7_u8, ACL_ID_UNDEFINED},
+          {ACL_TAG_USER, 7_u8, 1000_u32},
+          {ACL_TAG_GROUP_OBJ, 7_u8, ACL_ID_UNDEFINED},
+          {ACL_TAG_MASK, 7_u8, ACL_ID_UNDEFINED},
+          {ACL_TAG_OTHER, 5_u8, ACL_ID_UNDEFINED},
+        ], default: true)
+
+        run_rsync(["-aA", "--protocol=#{protocol}", "-e", program,
+                   "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+
+        assert_same_tree source, dest
+        assert_equal spec_xattr(File.join(source, "hello.txt"), "system.posix_acl_access"),
+          spec_xattr(File.join(dest, "hello.txt"), "system.posix_acl_access"),
+          "the push lost an ACL at protocol #{protocol}"
+        assert_equal spec_xattr(File.join(source, "sub"), "system.posix_acl_default"),
+          spec_xattr(File.join(dest, "sub"), "system.posix_acl_default"),
+          "the push lost a default ACL at protocol #{protocol}"
+        assert_nil spec_xattr(File.join(dest, "sub", "nested.txt"), "system.posix_acl_access"),
+          "a name created by the push inherited an ACL nobody described"
+      end
+    end
+  end
+
+  # The other direction: this side's sender has to list each name's ACL (and
+  # strip it the way the client's receiver expects) for a stock client to put
+  # the same `system.posix_acl_*` bytes on the sink.
+  def test_a_pull_with_access_control_lists_reaches_the_sink
+    [30, 31].each do |protocol|
+      with_trees do |source, dest, program|
+        spec_set_acl(File.join(source, "hello.txt"), [
+          {ACL_TAG_USER_OBJ, 6_u8, ACL_ID_UNDEFINED},
+          {ACL_TAG_USER, 7_u8, 1000_u32},
+          {ACL_TAG_GROUP_OBJ, 6_u8, ACL_ID_UNDEFINED},
+          {ACL_TAG_MASK, 7_u8, ACL_ID_UNDEFINED},
+          {ACL_TAG_OTHER, 4_u8, ACL_ID_UNDEFINED},
+        ])
+        spec_set_acl(File.join(source, "sub"), [
+          {ACL_TAG_USER_OBJ, 7_u8, ACL_ID_UNDEFINED},
+          {ACL_TAG_USER, 7_u8, 1000_u32},
+          {ACL_TAG_GROUP_OBJ, 7_u8, ACL_ID_UNDEFINED},
+          {ACL_TAG_MASK, 7_u8, ACL_ID_UNDEFINED},
+          {ACL_TAG_OTHER, 5_u8, ACL_ID_UNDEFINED},
+        ], default: true)
+
+        run_rsync(["-aA", "--protocol=#{protocol}", "-e", program,
+                   "--rsync-path=#{server_binary}", "host:#{source}/", "#{dest}/"])
+
+        assert_same_tree source, dest
+        assert_equal spec_xattr(File.join(source, "hello.txt"), "system.posix_acl_access"),
+          spec_xattr(File.join(dest, "hello.txt"), "system.posix_acl_access"),
+          "the pull lost an ACL at protocol #{protocol}"
+        assert_equal spec_xattr(File.join(source, "sub"), "system.posix_acl_default"),
+          spec_xattr(File.join(dest, "sub"), "system.posix_acl_default"),
+          "the pull lost a default ACL at protocol #{protocol}"
+        assert_nil spec_xattr(File.join(dest, "sub", "nested.txt"), "system.posix_acl_access"),
+          "a name created by the pull inherited an ACL nobody described"
+      end
+    end
+  end
+
+  # Nothing the client can put on this side's command line is dropped: an
+  # option the roles cannot carry out stops the transfer with the reason on
+  # the client's stderr instead of running a different one.
+  def test_an_option_the_server_cannot_act_on_stops_the_transfer
+    with_trees do |source, dest, program|
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        run_rsync(["-a", "--inplace", "--protocol=31", "-e", program,
+                   "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+      end
+
+      assert_includes error.message.to_s, "in-place"
+    end
+  end
+
+  # `-z` in both directions. The client's flag settles on the legacy `zlib`
+  # stream, because this side announces no `v` capability for the compression
+  # name lists to travel over: the method goes with the flag, and both ends
+  # write the same stream without a word about it.
+  def test_a_zlib_compressed_push_and_pull_reach_the_sink
+    [30, 31].each do |protocol|
+      with_trees do |source, dest, program|
+        run_rsync(push_argv(source, dest, program, ["-z", "--protocol=#{protocol}"]))
+
+        assert_same_tree source, dest
+        assert_equal NESTED_TEXT, File.read(File.join(dest, "sub", "nested.txt"))
+        assert_equal "hello.txt", File.readlink(File.join(dest, "hello.link"))
+      end
+
+      with_trees do |source, dest, program|
+        run_rsync(pull_argv(source, dest, program, ["-z", "--protocol=#{protocol}"]))
+
+        assert_same_tree source, dest
+        assert_equal NESTED_TEXT, File.read(File.join(dest, "sub", "nested.txt"))
+        assert_equal "hello.txt", File.readlink(File.join(dest, "hello.link"))
+      end
+    end
+  end
+
+  # An explicit method needs no negotiation either: rsync puts the name on this
+  # side's command line, so both ends write the stream it names.
+  def test_an_explicit_compression_choice_reaches_the_sink_in_both_directions
+    ["zstd", "zlibx"].each do |method|
+      [30, 31].each do |protocol|
+        word = "--compress-choice=#{method}"
+
+        with_trees do |source, dest, program|
+          run_rsync(push_argv(source, dest, program, [word, "--protocol=#{protocol}"]))
+
+          assert_same_tree source, dest
+          assert_equal NESTED_TEXT, File.read(File.join(dest, "sub", "nested.txt"))
+        end
+
+        with_trees do |source, dest, program|
+          run_rsync(pull_argv(source, dest, program, [word, "--protocol=#{protocol}"]))
+
+          assert_same_tree source, dest
+          assert_equal "deeper\n" * 400, File.read(File.join(dest, "sub", "deep", "more.txt"))
+        end
+      end
+    end
+  end
+
+  # lz4 is the one method whose library is loaded at run time, so it is only
+  # writable where the library is; without it the name is refused with the
+  # library it needs, which is rsync's own build-time condition.
+  def test_the_lz4_choice_reaches_the_sink_where_the_library_is
+    unless OpenRsyncCrystalCore::Lz4.available?
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        OpenRsyncCrystalCore::ServerArgv.parse(
+          %w[--server -r --compress-choice=lz4 . dest/])
+      end
+      assert_includes error.message.to_s, "liblz4"
+      return
+    end
+
+    [30, 31].each do |protocol|
+      with_trees do |source, dest, program|
+        run_rsync(push_argv(source, dest, program,
+          ["--compress-choice=lz4", "--protocol=#{protocol}"]))
+
+        assert_same_tree source, dest
+        assert_equal NESTED_TEXT, File.read(File.join(dest, "sub", "nested.txt"))
+      end
+
+      with_trees do |source, dest, program|
+        run_rsync(pull_argv(source, dest, program,
+          ["--compress-choice=lz4", "--protocol=#{protocol}"]))
+
+        assert_same_tree source, dest
+        assert_equal NESTED_TEXT, File.read(File.join(dest, "sub", "nested.txt"))
+      end
+    end
+  end
+
+  # `--compress-level` rides beside the flag and both ends read the same
+  # number: nine is the strongest deflate level, and zero is rsync's way of
+  # asking for no compression at all, which has to leave a plain transfer that
+  # both sides agree on rather than a stream one of them is not writing.
+  def test_a_compression_level_reaches_both_ends
+    ["9", "0"].each do |level|
+      [30, 31].each do |protocol|
+        words = ["-z", "--compress-level=#{level}", "--protocol=#{protocol}"]
+
+        with_trees do |source, dest, program|
+          run_rsync(push_argv(source, dest, program, words))
+
+          assert_same_tree source, dest
+          assert_equal NESTED_TEXT, File.read(File.join(dest, "sub", "nested.txt"))
+        end
+
+        with_trees do |source, dest, program|
+          run_rsync(pull_argv(source, dest, program, words))
+
+          assert_same_tree source, dest
+          assert_equal "hello\n", File.read(File.join(dest, "hello.txt"))
+        end
+      end
+    end
+  end
+
+  # A delta through a compressed stream, in both directions. The legacy zlib
+  # dictionary keeps the data it never sends, so the receiving side of each
+  # direction rebuilds it from the blocks it copies out of its own basis: a
+  # mismatch there shows up as a digest the answer cannot match.
+  def test_a_compressed_delta_rebuilds_from_the_basis_in_both_directions
+    [30, 31].each do |protocol|
+      with_trees do |source, dest, program|
+        held = File.join(dest, "sub", "nested.txt")
+        Dir.mkdir_p(File.dirname(held))
+        File.write(held, NESTED_TEXT.sub("nested line", "changed line"))
+        File.utime(Time.unix(1_500_000_000), Time.unix(1_500_000_000), held)
+
+        output = run_rsync(push_argv(source, dest, program,
+          ["-z", "--protocol=#{protocol}", "--stats"]))
+
+        assert_same_tree source, dest
+        assert matched_bytes(output) > 0,
+          "the compressed push matched nothing at protocol #{protocol}"
+      end
+
+      with_trees do |source, dest, program|
+        held = File.join(dest, "sub", "nested.txt")
+        Dir.mkdir_p(File.dirname(held))
+        File.write(held, NESTED_TEXT.sub("nested line", "changed line"))
+        File.utime(Time.unix(1_500_000_000), Time.unix(1_500_000_000), held)
+
+        output = run_rsync(pull_argv(source, dest, program,
+          ["-z", "--protocol=#{protocol}", "--stats"]))
+
+        assert_same_tree source, dest
+        assert matched_bytes(output) > 0,
+          "the compressed pull matched nothing at protocol #{protocol}"
+      end
+    end
+  end
+
+  # `--skip-compress` names the suffixes rsync's per-file skip logic would
+  # leave uncompressed. rsync 3.5 compiles that logic out, so the list changes
+  # no bytes, but the option still reaches this side and has to be accepted
+  # rather than refused.
+  def test_a_skip_compress_list_changes_nothing
+    [30, 31].each do |protocol|
+      with_trees do |source, dest, program|
+        run_rsync(push_argv(source, dest, program,
+          ["-z", "--skip-compress=gz/jpg", "--protocol=#{protocol}"]))
+
+        assert_same_tree source, dest
+      end
+
+      with_trees do |source, dest, program|
+        run_rsync(pull_argv(source, dest, program,
+          ["-z", "--skip-compress=gz/jpg", "--protocol=#{protocol}"]))
+
+        assert_same_tree source, dest
+      end
+    end
+  end
+
+  # A stock client's words for one direction, with the options the spec under
+  # test adds in front of the ones every run needs.
+  private def push_argv(source : String, dest : String, program : String,
+                        words : Array(String)) : Array(String)
+    ["-a"] + words + ["-e", program, "--rsync-path=#{server_binary}",
+                      "#{source}/", "host:#{dest}/"]
+  end
+
+  private def pull_argv(source : String, dest : String, program : String,
+                        words : Array(String)) : Array(String)
+    ["-a"] + words + ["-e", program, "--rsync-path=#{server_binary}",
+                      "host:#{source}/", "#{dest}/"]
+  end
+
+  # The program the client runs, built once per spec run into a directory of
+  # its own that goes away with the process.
+  private def server_binary : String
+    @@server ||= build_server
+  end
+
+  private def build_server : String
+    root = File.join(Dir.tempdir, "openrsync-server-bin-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    binary = File.join(root, "rsync-server")
+    source = File.expand_path("support/rsync_server.cr", __DIR__)
+    output = IO::Memory.new
+    status = Process.run("crystal", ["build", "--no-debug", source, "-o", binary],
+      output: output, error: output, chdir: File.expand_path("..", __DIR__))
+    raise "could not build #{source}:\n#{output}" unless status.success?
+
+    at_exit { FileUtils.rm_rf(root) }
+    binary
+  end
+
+  # Runs stock rsync as a client and insists on a clean exit. The output is
+  # returned because `--stats` is how a spec sees that a delta happened.
+  private def run_rsync(argv : Array(String)) : String
+    output = IO::Memory.new
+    diagnostics = IO::Memory.new
+    process = Process.new("rsync", argv, output: output, error: diagnostics)
+    finished = Channel(Process::Status).new(1)
+    spawn { finished.send(process.wait) }
+
+    status = select
+    when result = finished.receive
+      result
+    when timeout(2.minutes)
+      # A regression in the closing rounds would otherwise wedge the
+      # suite instead of failing the spec that caused it.
+      process.terminate(graceful: false)
+      raise OpenRsyncCrystalCore::Error.new("rsync did not finish: #{argv}")
+    end
+
+    unless status.success?
+      raise OpenRsyncCrystalCore::Error.new(
+        "rsync exited #{status.exit_code}: #{output}\n#{diagnostics}")
+    end
+    assert_equal "", diagnostics.to_s, "the client complained on stderr"
+    output.to_s
+  end
+
+  # The bytes a `--stats` run says it took from the copy already at the
+  # destination, which is zero when a whole file crossed instead.
+  private def matched_bytes(output : String) : Int64
+    matched = output.match(/Matched data: ([\d,]+) bytes/)
+    return 0_i64 unless matched
+
+    matched[1].gsub(",", "").to_i64
+  end
+
+  private def with_trees(&)
+    root = File.join(Dir.tempdir, "openrsync-server-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    program = File.join(root, "stand-in")
+    begin
+      build_fixture(source)
+      Dir.mkdir_p(dest)
+      File.write(program, STAND_IN)
+      File.chmod(program, 0o755)
+      yield source, dest, program
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  private def build_fixture(root : String) : Nil
+    {
+      "hello.txt"         => "hello\n",
+      "empty.txt"         => "",
+      "sub/nested.txt"    => NESTED_TEXT,
+      "sub/deep/more.txt" => "deeper\n" * 400,
+    }.each do |name, content|
+      path = File.join(root, name)
+      Dir.mkdir_p(File.dirname(path))
+      File.write(path, content)
+    end
+    File.symlink("hello.txt", File.join(root, "hello.link"))
+
+    # An old stamp on the directories, so a transfer that fails to restore them
+    # is visible even when both runs land in the same second.
+    old = Time.unix(1_600_000_000)
+    %w[. sub sub/deep].each { |dir| File.utime(old, old, File.join(root, dir)) }
+  end
+
+  private def assert_same_tree(expected : String, actual : String) : Nil
+    assert_equal tree(expected), tree(actual)
+  end
+
+  # Paths, contents, symlink targets, permission bits and file mtimes, which
+  # only match when both sides preserved them.
+  private def tree(root : String) : Hash(String, String)
+    entries = {} of String => String
+    prefix = root.ends_with?("/") ? root : "#{root}/"
+
+    Dir.glob("#{prefix}**/*").sort!.each do |path|
+      relative = path[prefix.size..]
+      entries[relative] =
+        if File.symlink?(path)
+          "link:#{File.readlink(path)}"
+        elsif File.directory?(path)
+          "dir:#{perms(path)}"
+        else
+          info = File.info(path)
+          "file:#{perms(path)}:#{info.modification_time.to_unix}:#{File.read(path)}"
+        end
+    end
+
+    entries
+  end
+
+  private def perms(path : String) : String
+    (File.info(path).permissions.value & 0o777).to_s(8)
+  end
+end

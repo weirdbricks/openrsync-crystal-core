@@ -286,6 +286,58 @@ class SessionTest < Minitest::Test
     assert_includes error.message.to_s, "cannot negotiate a compression method"
   end
 
+  # The server role settles its compression off its own command line, with no
+  # name list anywhere: the method is the one the peer named, and the level the
+  # one it asked for.
+  def test_a_command_line_settles_the_method_and_the_level
+    session = settled_session(OpenRsyncCrystalCore::Compression::Zlib, 9)
+
+    assert_equal OpenRsyncCrystalCore::Compression::Zlib, session.compression
+    assert session.compress?
+    assert_equal 9, session.compression_level
+    assert_equal 9, session.compression_level_request
+  end
+
+  # A zlib level of zero is rsync's way of asking for no compression at all, so
+  # the method survives the level only when the level leaves something to
+  # write. Both ends read the same number, which is why this is settled on the
+  # method rather than at the option.
+  def test_a_zlib_level_of_zero_leaves_a_plain_session
+    session = settled_session(OpenRsyncCrystalCore::Compression::Zlib, 0)
+
+    assert_equal OpenRsyncCrystalCore::Compression::None, session.compression
+    refute session.compress?
+  end
+
+  # The other methods count zero differently: zstd's zero is its "unspecified"
+  # and becomes its default, and lz4 has a single level no number can turn off.
+  def test_a_level_of_zero_means_what_the_method_says_it_means
+    assert_equal OpenRsyncCrystalCore::Compressed::ZSTD_DEFAULT_LEVEL,
+      settled_session(OpenRsyncCrystalCore::Compression::Zstd, 0).compression_level
+    assert_equal OpenRsyncCrystalCore::Compression::Lz4,
+      settled_session(OpenRsyncCrystalCore::Compression::Lz4, 0).compression
+    assert_equal OpenRsyncCrystalCore::Compressed::DEFAULT_LEVEL,
+      settled_session(OpenRsyncCrystalCore::Compression::Zlibx, nil).compression_level
+  end
+
+  # A session where nothing was asked for stays plain, level and all.
+  def test_a_session_with_no_method_stays_plain
+    session = settled_session(OpenRsyncCrystalCore::Compression::None, 9)
+
+    assert_equal OpenRsyncCrystalCore::Compression::None, session.compression
+    refute session.compress?
+  end
+
+  # A session over a pipe that is going nowhere, settled the way the server
+  # role settles one from its argv.
+  private def settled_session(method : OpenRsyncCrystalCore::Compression,
+                              level : Int32?) : OpenRsyncCrystalCore::Session
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new), local_version: 31)
+    session.settle_compression(method, level)
+    session
+  end
+
   # A handshake where the peer is a scripted protocol-30 server. Passing nil
   # name lists writes none, which is what a server without `v` does.
   private def compression_handshake(checksums : String?, compressions : String?)

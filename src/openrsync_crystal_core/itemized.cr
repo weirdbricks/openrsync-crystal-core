@@ -25,8 +25,9 @@ module OpenRsyncCrystalCore
   #   itemize.
   # * `X` the file type: `f`, `d`, `L`, `D` or `S`.
   # * then one letter per attribute that moved: checksum, size, time, perms,
-  #   owner, group, and the two slots for ACLs and extended attributes, which
-  #   this port never sets.
+  #   owner, group, the reserved slot, access control lists and extended
+  #   attributes. The reserved slot is rsync's `u` (its atime, `--atimes`),
+  #   which this port never compares and never sets.
   #
   # A brand new item fills every attribute slot with `+`, and an item whose
   # attributes are all unchanged leaves those slots blank, so the line stays
@@ -71,6 +72,12 @@ module OpenRsyncCrystalCore
     # The owning group differs.
     getter? group : Bool
 
+    # The access control list differs.
+    getter? acl : Bool
+
+    # The extended attribute set differs.
+    getter? xattr : Bool
+
     # Whether the transfer keeps modification times; when it does not, a time
     # that moved is reported as `T` rather than `t`.
     getter? preserving_times : Bool
@@ -80,6 +87,7 @@ module OpenRsyncCrystalCore
                    @checksum : Bool = false, @size : Bool = false,
                    @time : Bool = false, @perms : Bool = false,
                    @owner : Bool = false, @group : Bool = false,
+                   @acl : Bool = false, @xattr : Bool = false,
                    @preserving_times : Bool = true)
     end
 
@@ -98,6 +106,9 @@ module OpenRsyncCrystalCore
         chars[5] = mark(@perms, 'p')
         chars[6] = mark(@owner, 'o')
         chars[7] = mark(@group, 'g')
+        # chars[8] is the reserved (atime) slot, which nothing here compares.
+        chars[9] = mark(@acl, 'a')
+        chars[10] = mark(@xattr, 'x')
         blank_if_unchanged(chars)
       end
 

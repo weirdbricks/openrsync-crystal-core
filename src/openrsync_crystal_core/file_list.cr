@@ -100,11 +100,40 @@ module OpenRsyncCrystalCore
     # index to the leader's name and copies the rest of the entry from it.
     property hard_link_leader : String? = nil
 
+    # The extended attributes this entry carries, as `-X` lists them. Empty
+    # for a transfer that does not ask for them, and for an entry that has
+    # none: the set travels for every entry either way, a count of zero being
+    # the empty set the cache keeps as set #0.
+    property xattrs : Array(Xattr) = [] of Xattr
+
+    # The access control list this entry carries, as `-A` sends it, or nil when
+    # the transfer does not ask for one, when the entry is a symlink (a link
+    # has no permissions of its own), or when the ACL says nothing the mode does
+    # not already say. What the nil means for a received entry is "the mode
+    # describes this entry completely", which is what clears a sink's stale
+    # ACL.
+    property access_acl : Acl? = nil
+
+    # The default ACL this directory carries, or nil. Only a directory has one:
+    # it is what names created below it inherit.
+    property default_acl : Acl? = nil
+
     # Whether the peer marked this directory as one it carries no content for,
     # which is how a protocol-30 sender says "this parent exists only because
     # a name reaches through it" (`--no-implied-dirs`). Such a directory is
     # created but keeps the sink's own attributes.
     property? implied_dir : Bool = false
+
+    # The index this entry holds in the *peer's* index space, or -1 when the
+    # list it came from has no index of its own yet.
+    #
+    # With incremental recursion the index is not the entry's position in any
+    # list this side sorts: it is the order the entry arrived in, which is the
+    # order the sending walk wrote it (`unsort_ndx`). The chunked reader fills
+    # this in as each entry arrives, and every request names it; a single list
+    # below protocol 30 leaves it at -1 because there the index really is the
+    # position in the sorted list.
+    property wire_index : Int32 = -1
 
     def initialize(
       @name : String,
@@ -124,6 +153,7 @@ module OpenRsyncCrystalCore
       @nlink : Int32 = 1,
       @hard_link_leader : String? = nil,
       @implied_dir : Bool = false,
+      @wire_index : Int32 = -1,
     )
     end
 
@@ -160,6 +190,38 @@ module OpenRsyncCrystalCore
     end
   end
 
+  # Where a reader of a file list resolves the wire index a hard-link follower
+  # names, and how far the index space has got.
+  #
+  # A single list answers all three from its own entries, since below protocol
+  # 30 the wire index *is* the position in that list. Incremental recursion
+  # spreads the entries over chunks that arrive during the transfer, in one
+  # index space with a gap between chunks, so the chunk reader answers them
+  # from the chunks it has read.
+  module LeaderLookup
+    # The entry a wire index names, or nil when nothing sits there.
+    abstract def entry_at(index : Int32) : FileEntry?
+
+    # The entry a hard-link reference names, or nil when nothing sits there.
+    #
+    # Not the same question as #entry_at: a reference is numbered by where its
+    # group's first entry *arrived*, because that is what the sending side can
+    # name as it writes the entry, while a request names an entry by where it
+    # sorts. Only a chunked transfer can tell the two apart, and only when a
+    # chunk's names do not arrive in sorted order.
+    abstract def leader_at(index : Int32) : FileEntry?
+
+    # The highest wire index read so far, or -1 before any entry arrived. A
+    # reference past it names an entry the peer never sent, which is refused
+    # rather than looked up in a list that will grow later.
+    abstract def last_index : Int32
+
+    # The wire index of the first entry of the list being read right now. A
+    # reference below it names an entry of an earlier chunk, which the peer
+    # sends in full rather than abbreviated.
+    abstract def wire_base : Int32
+  end
+
   # The file list one side hands the other before any data moves, ported from
   # openrsync `flist_send()` and `flist_recv()`.
   #
@@ -168,6 +230,7 @@ module OpenRsyncCrystalCore
   # peer is assumed hostile, so empty, absolute and backtracking paths are all
   # rejected.
   class FileList
+    include LeaderLookup
     # Wire flags, part of the rsync protocol.
     TOP_LEVEL = 0x0001_u32
     MODE_SAME = 0x0002_u32
@@ -184,8 +247,16 @@ module OpenRsyncCrystalCore
     # major travels once per list, and a minor that fits a byte travels as one.
     RDEV_MAJOR_SAME = 0x0100_u32
     HARDLINKED      = 0x0200_u32
-    DEV_SAME        = 0x0400_u32
-    RDEV_MINOR_8    = 0x0800_u32
+    # Bits 10 and 11 mean one thing at protocols 28 and 29 and another from 30.
+    # Below 30 they abbreviate a device number that repeats; from 30 the same
+    # bits say an owner's name follows its id, which is how a chunked list
+    # carries the owners of an entry with no id lists to look them up in. They
+    # are separate constants on purpose: a reader that merged them would take
+    # the first byte of a name for a device number.
+    DEV_SAME           = 0x0400_u32
+    RDEV_MINOR_8       = 0x0800_u32
+    USER_NAME_FOLLOWS  = 0x0400_u32
+    GROUP_NAME_FOLLOWS = 0x0800_u32
     # Protocol 30 reuses bits 8, 10 and 11. A directory with no content is
     # marked instead of left out, a hard-link group is named by the index of
     # its first entry (`HARDLINKED` alone marks a follower), and the same bit
@@ -246,7 +317,17 @@ module OpenRsyncCrystalCore
       # asked for the negotiated strings with the `v` capability, and then every
       # flag in the list is written the varint way, including the zero that ends
       # it and the I/O error count that follows.
-      varint_flags : Bool = false
+      varint_flags : Bool = false,
+      # Whether every entry carries its extended attributes (`-X`). The set is
+      # a field of its own at the end of each entry, so both command lines have
+      # to ask for it or the entries desynchronise. `-X` is refused below
+      # protocol 30, where the block's byte-reduced integers do not exist.
+      preserve_xattrs : Bool = false,
+      # Whether every entry but a symlink carries its access control list, and
+      # every directory its default ACL as well (`-A`). Like the attribute set
+      # it is a field of its own in every entry, so both command lines have to
+      # ask for it, and it is refused below protocol 30 for the same reason.
+      preserve_acls : Bool = false
 
     # What one direction of a list repeats from the entry before it: the
     # previous name, the previous entry, and the device numbers this side or
@@ -262,6 +343,12 @@ module OpenRsyncCrystalCore
                      @last_dev = 0_i64)
       end
     end
+
+    # The two ACL caches one file list reads or writes. Access ACLs and default
+    # ACLs are numbered apart, so an index means a different ACL in one list
+    # than in the other, and both are filled in the order the ACLs appeared.
+    record AclCaches, access : Array(Acl) = [] of Acl,
+      default : Array(Acl) = [] of Acl
 
     # Entries in the order they are sent.
     getter entries : Array(FileEntry)
@@ -282,27 +369,59 @@ module OpenRsyncCrystalCore
       @gids = [] of Ident
     end
 
+    # The entry a wire index names. One list's index space starts at zero and
+    # has no gaps, so the index is the position.
+    def entry_at(index : Int32) : FileEntry?
+      index >= 0 && index < @entries.size ? @entries[index] : nil
+    end
+
+    # The entry a hard-link reference names. A list is read in arrival order, so
+    # while it is being read this is the same question #entry_at answers.
+    def leader_at(index : Int32) : FileEntry?
+      entry_at(index)
+    end
+
+    # The highest wire index this list holds, or -1 while it is empty.
+    def last_index : Int32
+      @entries.size - 1
+    end
+
+    # The wire index of the first entry. One list means zero; a chunk of an
+    # incremental transfer starts wherever the chunk before it left off.
+    def wire_base : Int32
+      0
+    end
+
     # Fills the id lists from the entries, so the peer can look the same
     # names up and use its own numbers. Only the default mode names ids:
     # `--numeric-ids` sends no list at all, and its stealth form sends the
     # numbers without their names, so neither has anything to look up. A side
-    # that does not preserve uids or gids has no owner to name either.
+    # that does not preserve uids or gids has no owner to name either, but
+    # `-A` names the ids a received ACL holds, so it needs both lists whatever
+    # the owner switches say.
     def resolve_idents(options : Options = Options.new) : Nil
       return unless options.numeric_ids.off?
 
-      @uids = Idents.collect(@entries) if options.preserve_uids
-      @gids = Idents.collect(@entries, is_gid: true) if options.preserve_gids
+      @uids = Idents.collect(@entries, acls: options.preserve_acls) if options.preserve_uids || options.preserve_acls
+      @gids = Idents.collect(@entries, is_gid: true, acls: options.preserve_acls) if options.preserve_gids || options.preserve_acls
     end
 
     # Rewrites the owners of the received entries from the id lists, ported
     # from the tail of `flist_recv()`. Only the default mode remaps: with
     # `--numeric-ids` both sides already agree on the numbers, and its
-    # stealth form never carried the names to remap with.
+    # stealth form never carried the names to remap with. With `-A` the same
+    # maps rewrite the ids the received ACLs name, which is `match_acl_ids()`:
+    # an ACL that grants a user by the sender's number grants the wrong user
+    # here unless the lists are applied to it too.
     def assign_idents(options : Options = Options.new) : Nil
       return unless options.numeric_ids.off?
 
-      Idents.assign(@entries, @uids) if options.preserve_uids
-      Idents.assign(@entries, @gids, is_gid: true) if options.preserve_gids
+      if options.preserve_uids || options.preserve_acls
+        Idents.assign(@entries, @uids, acls: options.preserve_acls)
+      end
+      if options.preserve_gids || options.preserve_acls
+        Idents.assign(@entries, @gids, is_gid: true, acls: options.preserve_acls)
+      end
     end
 
     # Writes every entry, the word that closes the list and the id lists.
@@ -314,42 +433,191 @@ module OpenRsyncCrystalCore
     # which the caller writes because it belongs to the transfer's framing
     # rather than the list.
     def write(wire : Wire, options : Options = Options.new, io_error : Int32 = 0) : Nil
-      state = ListState.new
-      # From protocol 30 a hard-link group is named once, by the wire index of
-      # its first entry, so the writer has to remember where each group began.
-      groups = Hash({Int64, Int64}, Int32).new
-
-      @entries.each_with_index do |entry, index|
-        flagged = entry_flag(entry, state, options, groups, index)
-        write_flag(wire, flagged.flag, entry, options)
-        wire.write_varint30(entry.name.bytesize, options.protocol)
-        wire.write_bytes(entry.name.to_slice)
-
-        # A follower's entry stops at the reference: everything else about it
-        # is the first entry's, which the reader copies.
-        if leader = flagged.leader
-          wire.write_varint(leader)
-          next
-        end
-
-        wire.write_varlong30(entry.size, 3, options.protocol)
-        if options.protocol >= 30
-          wire.write_varlong(entry.mtime.to_i64, 4)
-        else
-          wire.write_uint(entry.mtime)
-        end
-        wire.write_varint(entry.mtime_nsec.to_i32) if (flagged.flag & MOD_NSEC) != 0
-        wire.write_uint(entry.mode)
-        FileList.write_owner(wire, entry.uid, options) if options.preserve_uids
-        FileList.write_owner(wire, entry.gid, options) if options.preserve_gids
-        write_rdev(wire, entry, flagged.flag, options)
-        write_link(wire, entry, options) if entry.symlink? && options.preserve_links
-        write_identity(wire, entry, flagged.flag, options)
-        wire.write_bytes(entry.digest) if FileList.sends_digest?(entry, options)
-      end
+      FileList.write_entries(wire, options, @entries, 0, ChunkState.new,
+        names_inline: false)
 
       FileList.write_close(wire, options, io_error)
       write_idents(wire, options)
+    end
+
+    # Writes one chunk of an incremental-recursion list, and the word that
+    # closes it. A chunk is one directory's entries as the sending walk found
+    # them, numbered in the one index space every chunk of the transfer
+    # shares: *first_index* is the wire index its first entry takes, and an
+    # entry's index is its position in the chunk *as written* until both sides
+    # sort it, which is what the reference's `flist_sort_and_clean()` does on
+    # each side once a chunk is complete.
+    #
+    # Two things a chunk cannot leave out and a single list can:
+    #
+    # * The owners travel inline (`USER_NAME_FOLLOWS`/`GROUP_NAME_FOLLOWS`),
+    #   because no id list follows a chunk to look them up in.
+    # * A hard-link reference is numbered in the one space the chunks share, so
+    #   a follower whose leader sits in an *earlier* chunk carries its own
+    #   fields: that chunk, and the leader in it, may already be retired on the
+    #   receiving side. That is the reference's `first_hlink_ndx < first_ndx`,
+    #   and it is the only place a hard-link reference is not abbreviated.
+    #
+    # *state* carries what the whole transfer repeats — the previous name and
+    # entry, the hard-link groups and the two attribute caches — because rsync
+    # keeps those in statics that nothing resets between chunks.
+    def self.write_chunk(wire : Wire, options : Options, entries : Array(FileEntry),
+                         first_index : Int32, state : ChunkState,
+                         io_error : Int32 = 0) : Nil
+      write_entries(wire, options, entries, first_index, state, names_inline: true)
+      write_close(wire, options, io_error)
+    end
+
+    # What one chunked list carries across its chunks. A chunk cannot own any
+    # of it: an attribute set an earlier chunk introduced is one index byte in
+    # a later one, and a hard-link group may begin in a chunk that has been
+    # retired. rsync keeps the same state in statics of `flist.c`.
+    class ChunkState
+      # The previous name and entry, and the device numbers already sent.
+      getter list : ListState
+
+      # The wire index of each hard-link group's first entry, by identity.
+      getter groups : Hash({Int64, Int64}, Int32)
+
+      # The attribute-set cache, filled in the order the sets go out.
+      getter xattrs : Array(Array(Xattr))
+
+      # The ACL caches, kept apart from each other: an index means a different
+      # ACL in the access list than in the default one.
+      getter acls : AclCaches
+
+      # The name each owner id was found to have here, so a chunk of a thousand
+      # files does not ask the system for the same name a thousand times. A nil
+      # is an id this host cannot name: no name travels for it and the peer
+      # keeps the number that was sent.
+      getter names : Hash({UInt32, Bool}, String?)
+
+      def initialize
+        @list = ListState.new
+        @groups = Hash({Int64, Int64}, Int32).new
+        @xattrs = [] of Array(Xattr)
+        @acls = AclCaches.new
+        @names = Hash({UInt32, Bool}, String?).new
+      end
+    end
+
+    # The entries themselves, which a single list and a chunk write the same
+    # way apart from the two differences *names_inline* and *first_index*
+    # carry. A single list starts at zero, so its *first_index* is zero and its
+    # numbers are the positions it already wrote.
+    protected def self.write_entries(wire : Wire, options : Options,
+                                     entries : Array(FileEntry), first_index : Int32,
+                                     chunk : ChunkState, names_inline : Bool) : Nil
+      entries.each_with_index do |entry, index|
+        flagged = FileList.entry_flag(entry, chunk.list, options, chunk.groups,
+          first_index + index, names_inline: names_inline, names: chunk.names)
+        FileList.write_entry(wire, options, entry, flagged, chunk, first_index,
+          names_inline)
+      end
+    end
+
+    # One entry: its flag word, its name, and then either the abbreviated
+    # follower form or every field it carries.
+    protected def self.write_entry(wire : Wire, options : Options, entry : FileEntry,
+                                   flagged : EntryFlag, chunk : ChunkState,
+                                   first_index : Int32, names_inline : Bool) : Nil
+      FileList.write_flag(wire, flagged.flag, entry, options)
+      wire.write_varint30(entry.name.bytesize, options.protocol)
+      wire.write_bytes(entry.name.to_slice)
+
+      # A follower's entry stops at the reference: everything else about it is
+      # the first entry's, which the reader copies. Its attribute set and its
+      # ACL still travel, because the wire carries one of each for every entry
+      # and a peer that is not folding the group would read the next entry's
+      # flags out of the middle of them.
+      #
+      # A leader in an earlier chunk is the exception: its chunk may already be
+      # retired over there, so the entry carries its own fields after the
+      # reference. The reference is written either way.
+      if leader = flagged.leader
+        wire.write_varint(leader)
+        if leader >= first_index
+          FileList.write_tail(wire, options, entry, chunk)
+          return
+        end
+      end
+
+      FileList.write_fields(wire, options, entry, flagged.flag, chunk, names_inline)
+      FileList.write_tail(wire, options, entry, chunk)
+    end
+
+    # Every field an entry carries after its name: its size, its stamp, its
+    # mode, its owners, its device number, its link target, its hard-link
+    # identity and the digest `--checksum` puts in the list. A follower of an
+    # earlier chunk reaches this too, which is what makes it a full entry.
+    protected def self.write_fields(wire : Wire, options : Options, entry : FileEntry,
+                                    flag : UInt32, chunk : ChunkState,
+                                    names_inline : Bool) : Nil
+      wire.write_varlong30(entry.size, 3, options.protocol)
+      if options.protocol >= 30
+        wire.write_varlong(entry.mtime.to_i64, 4)
+      else
+        wire.write_uint(entry.mtime)
+      end
+      wire.write_varint(entry.mtime_nsec.to_i32) if (flag & MOD_NSEC) != 0
+      wire.write_uint(entry.mode)
+      FileList.write_owner_fields(wire, options, entry, flag, chunk, names_inline)
+      FileList.write_rdev(wire, entry, flag, options)
+      FileList.write_link(wire, entry, options) if entry.symlink? && options.preserve_links
+      FileList.write_identity(wire, entry, flag, options)
+      wire.write_bytes(entry.digest) if FileList.sends_digest?(entry, options)
+    end
+
+    # The two owner fields, and the names a chunk carries after them.
+    protected def self.write_owner_fields(wire : Wire, options : Options,
+                                          entry : FileEntry, flag : UInt32,
+                                          chunk : ChunkState, names_inline : Bool) : Nil
+      if options.preserve_uids
+        FileList.write_owner(wire, entry.uid, options)
+        if names_inline && (flag & USER_NAME_FOLLOWS) != 0
+          FileList.write_owner_name(wire, entry.uid, chunk)
+        end
+      end
+      return unless options.preserve_gids
+
+      FileList.write_owner(wire, entry.gid, options)
+      return unless names_inline && (flag & GROUP_NAME_FOLLOWS) != 0
+
+      FileList.write_owner_name(wire, entry.gid, chunk, is_gid: true)
+    end
+
+    # What every entry ends with: the ACL block `-A` puts there and the
+    # attribute set `-X` puts there after it. A follower reaches this with
+    # nothing else before it.
+    protected def self.write_tail(wire : Wire, options : Options, entry : FileEntry,
+                                  chunk : ChunkState) : Nil
+      FileList.write_acls(wire, entry, options, chunk.acls)
+      Xattrs.write(wire, entry.xattrs, chunk.xattrs) if options.preserve_xattrs
+    end
+
+    # The owner's name right after its id, which only a chunked list sends: one
+    # byte of length and then the name, so the peer can look up its own number
+    # for that owner with no id list to help it. The flag is set only when the
+    # name is really there (see #entry_flag), so this always writes the byte
+    # and the bytes the reader is waiting for.
+    protected def self.write_owner_name(wire : Wire, id : UInt32, chunk : ChunkState,
+                                        is_gid : Bool = false) : Nil
+      name = chunk.names[{id, is_gid}]?.to_s
+      wire.write_byte(name.bytesize.to_u8)
+      wire.write_bytes(name.to_slice)
+    end
+
+    # The ACL block `-A` puts in an entry: the access ACL, and then the default
+    # ACL a directory carries. A symlink has neither, because a link has no
+    # permissions of its own. The block comes after every other field and
+    # before the attribute block, which is the order stock rsync writes it in.
+    protected def self.write_acls(wire : Wire, entry : FileEntry, options : Options,
+                                  caches : AclCaches) : Nil
+      return unless options.preserve_acls
+      return if entry.symlink?
+
+      Acls.write(wire, entry.access_acl || Acl.empty, caches.access)
+      Acls.write(wire, entry.default_acl || Acl.empty, caches.default) if entry.directory?
     end
 
     # The word that ends the list: a bare zero, or the marker that carries the
@@ -457,6 +725,8 @@ module OpenRsyncCrystalCore
       state = ListState.new
       names = Set(String).new
       name_bytes = 0
+      xattrs = [] of Array(Xattr)
+      acls = AclCaches.new
 
       loop do
         flag = read_flag(wire, options)
@@ -475,7 +745,7 @@ module OpenRsyncCrystalCore
         end
         break if flag.zero?
 
-        entry = read_entry(wire, flag, state, options, list)
+        entry = read_entry(wire, flag, state, options, list, xattrs, acls)
         state.last_name = entry.name
         name_bytes += entry.name.bytesize
         check_size!(list.entries.size + 1, name_bytes)
@@ -495,7 +765,10 @@ module OpenRsyncCrystalCore
     # keeps that shape; only the meaning of the high bits changed. With
     # `CF_VARINT_FLIST_FLAGS` the whole word is a byte-reduced integer and no
     # marker bit exists at all.
-    private def self.read_flag(wire : Wire, options : Options) : UInt32
+    #
+    # Public because a chunked list (#read_entry's other caller) frames each
+    # chunk with exactly the same word.
+    def self.read_flag(wire : Wire, options : Options) : UInt32
       return wire.read_varint.to_u32 if options.varint_flags
 
       flag = wire.read_byte.to_u32
@@ -504,17 +777,36 @@ module OpenRsyncCrystalCore
       flag | (wire.read_byte.to_u32 << 8)
     end
 
-    private def self.read_entry(
+    # One entry, for a caller that reads a list in pieces: #read loops over
+    # this plus the id lists, and the chunk reader of incremental recursion
+    # calls it once per entry of a chunk. *list* is where a hard-link reference
+    # is resolved, and *state* carries the repeats a whole list shares.
+    def self.read_entry(
       wire : Wire,
       flag : UInt32,
       state : ListState,
       options : Options,
-      list : FileList,
+      list : LeaderLookup,
+      xattrs : Array(Array(Xattr)),
+      acls : AclCaches,
     ) : FileEntry
-      previous = state.previous
       entry = FileEntry.new(read_name(wire, flag, state.last_name, options))
-      return read_follower(wire, flag, options, list, entry) if follower?(flag, options)
+      if follower?(flag, options)
+        return read_follower(wire, flag, state, options, list, entry, xattrs, acls)
+      end
 
+      read_fields(wire, flag, state, options, entry)
+      read_tail(wire, flag, options, entry, xattrs, acls)
+      entry
+    end
+
+    # Every field of an entry from its size onwards, read in the order stock
+    # rsync writes them. Split out of #read_entry because a hard-link follower
+    # of an earlier chunk carries the same fields rather than a reference to a
+    # leader's, so the same reads serve both.
+    private def self.read_fields(wire : Wire, flag : UInt32, state : ListState,
+                                 options : Options, entry : FileEntry) : Nil
+      previous = state.previous
       entry.size = wire.read_varlong30(3, options.protocol)
       entry.mtime = read_mtime(wire, flag, previous, options)
       entry.mtime_nsec = read_nsec(wire) if options.protocol >= 31 && flag?(flag, MOD_NSEC)
@@ -522,11 +814,53 @@ module OpenRsyncCrystalCore
       check_name_shape!(entry)
       entry.top_level = entry.directory? && flag?(flag, TOP_LEVEL)
       entry.implied_dir = options.protocol >= 30 && (flag & NO_CONTENT_DIR) != 0
+      refuse_stray_owner_name!(flag, options)
       read_ownership(wire, flag, previous, options, entry)
       read_linkage(wire, flag, state, options, entry)
+    end
+
+    # A name that follows an owner this side does not read has nowhere to go,
+    # and skipping it would mean reading past a field the peer wrote: refuse
+    # rather than let the next entry's flags be read out of its middle.
+    private def self.refuse_stray_owner_name!(flag : UInt32, options : Options) : Nil
+      return unless options.protocol >= 30
+
+      stray_uid = !options.preserve_uids && flag?(flag, USER_NAME_FOLLOWS)
+      stray_gid = !options.preserve_gids && flag?(flag, GROUP_NAME_FOLLOWS)
+      # Spelled as two raises rather than one message: which of the two was
+      # stray is the whole diagnosis.
+      raise ProtocolError.new("a uid name follows a uid this side does not read") if stray_uid
+      raise ProtocolError.new("a gid name follows a gid this side does not read") if stray_gid
+    end
+
+    # What every entry ends with: the digest `--checksum` puts in the list, the
+    # ACL block `-A` puts there, the attribute set `-X` puts there after it,
+    # and the hard-link marking a protocol-30 peer sets. A follower never
+    # reaches this: its entry stopped at the reference, and only its two blocks
+    # followed.
+    private def self.read_tail(wire : Wire, flag : UInt32, options : Options,
+                               entry : FileEntry, xattrs : Array(Array(Xattr)),
+                               acls : AclCaches) : Nil
       entry.digest = wire.read_bytes(FileEntry::DIGEST_SIZE) if sends_digest?(entry, options)
-      entry.hard_linked = true if options.protocol >= 30 && (flag & HARDLINKED) != 0 && entry.regular?
-      entry
+      read_acls(wire, options, entry, acls)
+      entry.xattrs = Xattrs.read(wire, xattrs) if options.preserve_xattrs
+      return unless options.protocol >= 30 && (flag & HARDLINKED) != 0
+
+      entry.hard_linked = true if entry.regular?
+    end
+
+    # The ACL block `-A` puts in an entry: the access ACL, and then the default
+    # ACL a directory carries. A symlink carries neither, because a link has no
+    # permissions of its own. The block sits before the attribute block and
+    # after every other field of the entry, which is the order stock rsync
+    # writes it in.
+    private def self.read_acls(wire : Wire, options : Options, entry : FileEntry,
+                               caches : AclCaches) : Nil
+      return unless options.preserve_acls
+      return if entry.symlink?
+
+      entry.access_acl = Acls.read(wire, caches.access)
+      entry.default_acl = Acls.read(wire, caches.default) if entry.directory?
     end
 
     # Whether this entry is a protocol-30 hard-link follower, which the list
@@ -536,19 +870,49 @@ module OpenRsyncCrystalCore
         (flag & HARDLINKED) != 0 && (flag & HARDLINK_FIRST).zero?
     end
 
-    # Fills in a follower from its group's first entry. The wire says only
-    # which entry that is; size, time, mode, owner, device and link are all
-    # the leader's, which is already read because a reference only points
-    # backwards.
-    private def self.read_follower(wire : Wire, flag : UInt32, options : Options,
-                                   list : FileList, entry : FileEntry) : FileEntry
+    # A hard-link follower: the index of its group's first entry, and then
+    # either nothing at all or the entry's whole field set.
+    #
+    # A leader in the *same* chunk is named and the entry stops there, since
+    # every field is the leader's and the leader was read a moment ago. A
+    # leader in an *earlier* chunk is named too, but the entry carries its own
+    # fields: by the time it arrives, the chunk the leader lives in may already
+    # be retired on this side (rsync frees a chunk the moment its directory is
+    # done), so the reader cannot copy from it. That is `first_hlink_ndx <
+    # first_ndx` upstream, and it is why the abbreviated and full forms differ.
+    private def self.read_follower(wire : Wire, flag : UInt32, state : ListState,
+                                   options : Options, list : LeaderLookup,
+                                   entry : FileEntry, xattrs : Array(Array(Xattr)),
+                                   acls : AclCaches) : FileEntry
       index = wire.read_varint
-      if index < 0 || index >= list.entries.size
+      if index < 0 || index > list.last_index
         raise ProtocolError.new(
-          "hard-link reference #{index} does not name an entry of this list")
+          "hard-link reference #{index} does not name an entry already read")
       end
 
-      leader = list.entries[index]
+      leader = list.leader_at(index)
+      unless leader
+        raise ProtocolError.new("hard-link reference #{index} names no entry")
+      end
+
+      if index < list.wire_base
+        read_fields(wire, flag, state, options, entry)
+        read_tail(wire, flag, options, entry, xattrs, acls)
+        entry.hard_linked = true if entry.regular?
+        entry.hard_link_leader = leader.name
+        return entry
+      end
+
+      copy_from_leader(wire, options, entry, leader, xattrs, acls)
+    end
+
+    # Fills in an abbreviated follower from its group's first entry. The wire
+    # says only which entry that is; size, time, mode, owner, device and link
+    # are all the leader's, which is already read because a reference only
+    # points backwards.
+    private def self.copy_from_leader(wire : Wire, options : Options, entry : FileEntry,
+                                      leader : FileEntry, xattrs : Array(Array(Xattr)),
+                                      acls : AclCaches) : FileEntry
       entry.size = leader.size
       entry.mtime = leader.mtime
       entry.mtime_nsec = leader.mtime_nsec
@@ -560,6 +924,15 @@ module OpenRsyncCrystalCore
       entry.hard_linked = true
       entry.hard_link_leader = leader.name
       check_name_shape!(entry)
+
+      # The reference is the whole entry, but its two blocks still follow it:
+      # stock rsync sends an ACL and an attribute set for a follower too,
+      # usually as a reuse of the leader's, and a reader that stopped at the
+      # reference would take the next entry's flags out of the middle of them.
+      # They are read once the leader's mode is in place, since which blocks an
+      # entry has is decided by its kind.
+      read_acls(wire, options, entry, acls)
+      entry.xattrs = Xattrs.read(wire, xattrs) if options.preserve_xattrs
       entry
     end
 
@@ -604,11 +977,48 @@ module OpenRsyncCrystalCore
       entry : FileEntry,
     ) : Nil
       if options.preserve_uids
-        entry.uid = flag?(flag, UID_SAME) ? previous.try(&.uid) || 0_u32 : read_owner(wire, options)
+        entry.uid = read_one_owner(wire, flag, previous.try(&.uid), options,
+          UID_SAME, USER_NAME_FOLLOWS, false)
       end
       if options.preserve_gids
-        entry.gid = flag?(flag, GID_SAME) ? previous.try(&.gid) || 0_u32 : read_owner(wire, options)
+        entry.gid = read_one_owner(wire, flag, previous.try(&.gid), options,
+          GID_SAME, GROUP_NAME_FOLLOWS, true)
       end
+    end
+
+    # One of the two owner fields: repeated from the previous entry when the
+    # flag says so, and otherwise read as an id — with the owner's name after it
+    # when a chunked list sent one.
+    private def self.read_one_owner(wire : Wire, flag : UInt32, previous_id : UInt32?,
+                                    options : Options, same_bit : UInt32,
+                                    name_bit : UInt32, is_gid : Bool) : UInt32
+      return previous_id || 0_u32 if flag?(flag, same_bit)
+
+      id = read_owner(wire, options)
+      return id unless options.protocol >= 30 && flag?(flag, name_bit)
+
+      read_owner_name(wire, id, options, is_gid)
+    end
+
+    # The owner's name, which a chunked list carries inline because there are no
+    # id lists to look it up in: one byte of length and then the name, right
+    # after the id. What the name is for is what the id lists are for — finding
+    # this host's own number for that owner — so the local id replaces the
+    # sender's and a name this host does not know leaves the number alone.
+    #
+    # The bytes are always consumed, whatever `--numeric-ids` says: a peer that
+    # sent the flag wrote them, and stopping short would read the next entry's
+    # flags out of the middle of a name.
+    private def self.read_owner_name(wire : Wire, id : UInt32, options : Options,
+                                     is_gid : Bool) : UInt32
+      length = wire.read_byte.to_i32
+      return id if length.zero?
+
+      name = wire.read_bytes(length)
+      raise ProtocolError.new("identifier #{id} name contains a NUL byte") if name.index(0_u8)
+      return id unless options.numeric_ids.off?
+
+      Idents.resolve_name(String.new(name), is_gid) || id
     end
 
     # Reads the device number, symlink target and hard-link identity, each
@@ -845,19 +1255,65 @@ module OpenRsyncCrystalCore
     # would only discard it again.
     private record EntryFlag, flag : UInt32, leader : Int32?
 
-    private def entry_flag(entry : FileEntry, state : ListState,
-                           options : Options, groups : Hash({Int64, Int64}, Int32),
-                           index : Int32) : EntryFlag
+    # *index* is the entry's wire index, which a hard-link group's first entry
+    # is remembered by. *names_inline* is what a chunk sets: the owner names
+    # travel after their ids, since a chunk carries no id list. A name this host
+    # cannot give an id, and a list with `--numeric-ids`, set no bit at all —
+    # the peer then keeps the number, exactly as it would with no id list.
+    protected def self.entry_flag(entry : FileEntry, state : ListState,
+                                  options : Options, groups : Hash({Int64, Int64}, Int32),
+                                  index : Int32, names_inline : Bool = false,
+                                  names : Hash({UInt32, Bool}, String?)? = nil) : EntryFlag
+      flag = FileList.base_flag(entry, options)
+      flag |= FileList.owner_flag(entry, options, names) if names_inline
+      return EntryFlag.new(flag, nil) if options.protocol < 28
+
+      identity = FileList.identity_flag(entry, state, options, groups, index)
+      EntryFlag.new(flag | FileList.rdev_flag(entry, state, options) | identity.flag, identity.leader)
+    end
+
+    # The bits that describe the entry itself: its name is long, a top-level
+    # directory says so, a protocol-31 stamp carries its nanoseconds, and from
+    # protocol 30 a directory the sender has no content for is marked rather
+    # than left out of the list.
+    protected def self.base_flag(entry : FileEntry, options : Options) : UInt32
       flag = NAME_LONG
       flag |= TOP_LEVEL if entry.top_level?
       flag |= MOD_NSEC if options.protocol >= 31 && !entry.mtime_nsec.zero?
-      # From protocol 30 a directory the sender carries no content for is
-      # marked rather than left out of the list.
       flag |= NO_CONTENT_DIR if options.protocol >= 30 && entry.implied_dir?
-      return EntryFlag.new(flag, nil) if options.protocol < 28
+      flag
+    end
 
-      identity = identity_flag(entry, state, options, groups, index)
-      EntryFlag.new(flag | rdev_flag(entry, state, options) | identity.flag, identity.leader)
+    # The two bits that say an owner's name follows its id, which only a chunk
+    # sets: no id list follows a chunk, so the name is the only way the peer can
+    # find its own number for that owner. A name this host cannot give an id,
+    # and a run with `--numeric-ids`, set nothing — the peer then keeps the
+    # number, exactly as it would with no id list.
+    protected def self.owner_flag(entry : FileEntry, options : Options,
+                                  names : Hash({UInt32, Bool}, String?)?) : UInt32
+      return 0_u32 unless options.protocol >= 30 && options.numeric_ids.off?
+
+      flag = 0_u32
+      if options.preserve_uids && FileList.owner_name(entry.uid, names)
+        flag |= USER_NAME_FOLLOWS
+      end
+      if options.preserve_gids && FileList.owner_name(entry.gid, names, is_gid: true)
+        flag |= GROUP_NAME_FOLLOWS
+      end
+      flag
+    end
+
+    # The name an owner id carries here, remembered in *names* so one chunk asks
+    # the system once per id. An id with no name here answers nil, which is what
+    # keeps the flag off the wire.
+    protected def self.owner_name(id : UInt32, names : Hash({UInt32, Bool}, String?)?,
+                                  is_gid : Bool = false) : String?
+      return Idents.name_of(id, is_gid: is_gid) unless names
+
+      key = {id, is_gid}
+      return names[key] if names.has_key?(key)
+
+      names[key] = Idents.name_of(id, is_gid: is_gid)
     end
 
     # Writes that word. From protocol 28 it grows a second byte, and the low
@@ -867,7 +1323,7 @@ module OpenRsyncCrystalCore
     # directory takes the two-byte form. With the byte-reduced flag word there
     # is no marker bit and no second byte: the whole word is one varint, and a
     # zero is still unrepresentable for the same reason.
-    private def write_flag(wire : Wire, flag : UInt32, entry : FileEntry, options : Options) : Nil
+    protected def self.write_flag(wire : Wire, flag : UInt32, entry : FileEntry, options : Options) : Nil
       if options.varint_flags
         wire.write_varint((flag.zero? ? EXTENDED_FLAGS : flag).to_i32)
         return
@@ -891,9 +1347,16 @@ module OpenRsyncCrystalCore
     # not a device and inode at all: the entry names the wire index of its
     # group's first entry, which the writer resolves here, and a follower's
     # entry carries nothing but that index.
-    private def identity_flag(entry : FileEntry, state : ListState,
-                              options : Options, groups : Hash({Int64, Int64}, Int32),
-                              index : Int32) : EntryFlag
+    #
+    # *index* is the entry's wire index, and the value remembered for a group is
+    # the index its first entry had *as it was written*, which is the one
+    # numbering a chunked transfer shares across chunks: both sides number a
+    # group's first entry by where it arrived, not by where it sorts, so a
+    # group that begins in one chunk can be continued in the next (see
+    # FileChunks#leader_at on the reading side).
+    protected def self.identity_flag(entry : FileEntry, state : ListState,
+                                     options : Options, groups : Hash({Int64, Int64}, Int32),
+                                     index : Int32) : EntryFlag
       return EntryFlag.new(0_u32, nil) unless options.hard_links && entry.regular? && entry.hard_linked?
 
       if options.protocol >= 30
@@ -918,8 +1381,8 @@ module OpenRsyncCrystalCore
     # so that a zero never travels. From 30 the pair is gone: the group's
     # first entry was already named by the writer, and a follower's entry ended
     # at that reference.
-    private def write_identity(wire : Wire, entry : FileEntry, flag : UInt32,
-                               options : Options) : Nil
+    protected def self.write_identity(wire : Wire, entry : FileEntry, flag : UInt32,
+                                      options : Options) : Nil
       if options.protocol < 28
         return unless options.hard_links && entry.regular?
 
@@ -940,8 +1403,8 @@ module OpenRsyncCrystalCore
     # Where a device's number goes from protocol 28: its major travels once
     # and is then shared by every later device, and its minor travels as one
     # byte when it fits in one.
-    private def rdev_flag(entry : FileEntry, state : ListState,
-                          options : Options) : UInt32
+    protected def self.rdev_flag(entry : FileEntry, state : ListState,
+                                 options : Options) : UInt32
       return 0_u32 unless FileList.sends_device_number?(entry, options)
       # A fifo or a socket has no number the peer could use, so rsync shares
       # the last major and reports a zero minor rather than a number that
@@ -954,21 +1417,21 @@ module OpenRsyncCrystalCore
       end
 
       flag = 0_u32
-      major = rdev_major(entry.rdev)
+      major = FileList.rdev_major(entry.rdev)
       if major == state.last_major
         flag |= RDEV_MAJOR_SAME
       else
         state.last_major = major
       end
-      flag |= RDEV_MINOR_8 if options.protocol < 30 && rdev_minor(entry) <= 0xFF
+      flag |= RDEV_MINOR_8 if options.protocol < 30 && FileList.rdev_minor(entry) <= 0xFF
       flag
     end
 
     # The device number itself, in the layout #rdev_flag described. Protocol
     # 27 sends the whole number as one int, which is the layout a peer at that
     # version reads.
-    private def write_rdev(wire : Wire, entry : FileEntry, flag : UInt32,
-                           options : Options) : Nil
+    protected def self.write_rdev(wire : Wire, entry : FileEntry, flag : UInt32,
+                                  options : Options) : Nil
       return unless FileList.sends_device_number?(entry, options)
       if options.protocol < 28
         wire.write_int(entry.rdev)
@@ -976,16 +1439,16 @@ module OpenRsyncCrystalCore
       end
 
       if options.protocol >= 30
-        wire.write_varint(rdev_major(entry.rdev)) if (flag & RDEV_MAJOR_SAME).zero?
-        wire.write_varint(rdev_minor(entry))
+        wire.write_varint(FileList.rdev_major(entry.rdev)) if (flag & RDEV_MAJOR_SAME).zero?
+        wire.write_varint(FileList.rdev_minor(entry))
         return
       end
 
-      wire.write_int(rdev_major(entry.rdev)) if (flag & RDEV_MAJOR_SAME).zero?
+      wire.write_int(FileList.rdev_major(entry.rdev)) if (flag & RDEV_MAJOR_SAME).zero?
       if (flag & RDEV_MINOR_8).zero?
-        wire.write_int(rdev_minor(entry))
+        wire.write_int(FileList.rdev_minor(entry))
       else
-        wire.write_byte(rdev_minor(entry).to_u8)
+        wire.write_byte(FileList.rdev_minor(entry).to_u8)
       end
     end
 
@@ -997,13 +1460,13 @@ module OpenRsyncCrystalCore
     MAX_RDEV_MINOR = 0xFFFFF
 
     # The major half of a device number, as `major()` reads it.
-    private def rdev_major(rdev : Int32) : Int32
+    protected def self.rdev_major(rdev : Int32) : Int32
       (rdev >> 8) & MAX_RDEV_MAJOR
     end
 
     # A special file has no device number the peer can use, so rsync reports a
     # zero minor for it rather than a number that means nothing.
-    private def rdev_minor(entry : FileEntry) : Int32
+    protected def self.rdev_minor(entry : FileEntry) : Int32
       return 0 if entry.fifo? || entry.socket?
 
       (entry.rdev & 0xFF) | ((entry.rdev >> 12) & ~0xFF)
@@ -1014,7 +1477,7 @@ module OpenRsyncCrystalCore
       ((major & MAX_RDEV_MAJOR) << 8) | (minor & 0xFF) | ((minor & ~0xFF) << 12)
     end
 
-    private def write_link(wire : Wire, entry : FileEntry, options : Options) : Nil
+    protected def self.write_link(wire : Wire, entry : FileEntry, options : Options) : Nil
       target = entry.link || ""
       raise Error.new("#{entry.name}: symlink entry without a target") if target.empty?
 
@@ -1032,15 +1495,29 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # Both lists travel whatever the owner switches say when `-A` is on: the
+    # ids a received ACL names have to be remapped like any other id, which is
+    # what a stock `-rtpA` list shows (a uid list and an empty gid list).
     private def write_idents(wire : Wire, options : Options) : Nil
-      FileList.write_ident_list(wire, @uids, options) if FileList.sends_idents?(options.preserve_uids, options)
-      FileList.write_ident_list(wire, @gids, options) if FileList.sends_idents?(options.preserve_gids, options)
+      FileList.write_ident_list(wire, @uids, options) if FileList.sends_idents?(FileList.sends_uid_idents?(options), options)
+      FileList.write_ident_list(wire, @gids, options) if FileList.sends_idents?(FileList.sends_gid_idents?(options), options)
     end
 
     private def self.read_idents(wire : Wire, uids : Array(Ident), gids : Array(Ident),
                                  options : Options) : Nil
-      read_ident_list(wire, uids, options) if sends_idents?(options.preserve_uids, options)
-      read_ident_list(wire, gids, options) if sends_idents?(options.preserve_gids, options)
+      read_ident_list(wire, uids, options) if sends_idents?(sends_uid_idents?(options), options)
+      read_ident_list(wire, gids, options) if sends_idents?(sends_gid_idents?(options), options)
+    end
+
+    # Whether the uid list carries anything at all: `-o` for the owners, and
+    # `-A` for the ids an ACL names.
+    protected def self.sends_uid_idents?(options : Options) : Bool
+      options.preserve_uids || options.preserve_acls
+    end
+
+    # The gid list's own question.
+    protected def self.sends_gid_idents?(options : Options) : Bool
+      options.preserve_gids || options.preserve_acls
     end
 
     # Whether an id list's *framing* travels: the default mode names its ids,

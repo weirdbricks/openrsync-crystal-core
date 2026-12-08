@@ -43,6 +43,17 @@ module OpenRsyncCrystalCore
     def deletes_first? : Bool
       before? || unspecified?
     end
+
+    # Whether this timing rules incremental recursion out on the receiving
+    # side, which is rsync's own `set_allow_inc_recurse()`: a chunked list
+    # arrives while the transfer runs, so a run that wants the sink settled
+    # before the first byte (`--delete-before`) or the whole list in hand
+    # (`--delete-after`) cannot have one. `--delete-during` and `--delete-delay`
+    # are the two timings that fit, and the only two a chunked transfer is
+    # asked for with.
+    def disarms_inc_recurse? : Bool
+      before? || unspecified? || after?
+    end
   end
 
   # How much of a run to skip, ported from `enum dryrun` in openrsync
@@ -191,6 +202,14 @@ module OpenRsyncCrystalCore
     preserve_perms : Bool = false,
     preserve_times : Bool = false,
     preserve_uids : Bool = false,
+
+    # `-X`: carry extended attributes. It changes the file list itself, so
+    # both command lines have to ask for it.
+    xattrs : Bool = false,
+
+    # `-A`: carry access control lists. Like `-X` it changes the file list
+    # itself, so both command lines have to ask for it.
+    acls : Bool = false,
     recursive : Bool = false,
     relative : Bool = false,
     safe_links : Bool = false,
@@ -207,6 +226,38 @@ module OpenRsyncCrystalCore
 
       choice = compress_choice
       !choice.nil? && !choice.none?
+    end
+
+    # Whether permission bits are kept, which `-A` implies (rsync's
+    # `options.c:1967-1971`). An access ACL is written as the kernel's
+    # `system.posix_acl_access` attribute, and the mode's group bits *are* that
+    # ACL's mask: a receiving peer that kept its own mode would end up with an
+    # ACL that no longer matches the bits beside it. So `-p` travels with `-A`
+    # on the peer's command line, and every local step that reads
+    # `preserve_perms` reads this instead — the same normalisation rsync makes
+    # while parsing, where the remote command line is built from the settled
+    # value rather than from what was typed.
+    def preserve_perms? : Bool
+      preserve_perms || acls
+    end
+
+    # Whether a *receiving* run with these options honours incremental
+    # recursion, ported from rsync's `set_allow_inc_recurse()`.
+    #
+    # It needs `-r`, since nothing chunks a directory tree that is not walked,
+    # and it needs a delete timing that fits a list arriving mid-transfer.
+    # `-A` is refused here for a reason of this port's own: a chunked list
+    # carries the ids an ACL names inline, and `Acls` refuses an inline name
+    # rather than half-reading it, so a transfer that asked for both would fail
+    # on the first ACL. Leaving the letter off is what keeps that from
+    # happening; the peer then sends one list and the ACL block it contains is
+    # the one this side already reads.
+    def inc_recurse?(protocol : Int32 = Session::SUPPORTED_MAX) : Bool
+      return false if protocol < 30
+      return false unless recursive
+      return false if acls
+
+      !del.disarms_inc_recurse?
     end
   end
 
@@ -270,6 +321,14 @@ module OpenRsyncCrystalCore
     # rsync reads its own global for the same purpose. From 30 the command line
     # has to carry the `-e` capability string, which is the only thing here
     # that depends on it.
+    #
+    # *inc_recurse* asks for a chunked file list, which is the `i` letter: a
+    # pull asks its sending peer to write one, a push asks its receiving peer
+    # whether it can read one. Like *protocol* it is a caller's choice rather
+    # than something the options imply: the peer announces `CF_INC_RECURSE` only
+    # when it is asked, and the session has to be built to honour that
+    # (`Session#inc_recurse?`), so the two must be given the same answer.
+    # `asks_for_inc_recurse?` is what says whether the options allow it at all.
     def build(options : Options,
               mode : Symbol,
               *,
@@ -277,7 +336,8 @@ module OpenRsyncCrystalCore
               sink : String? = nil,
               host : String? = nil,
               verbose : Int32 = 0,
-              protocol : Int32 = Session::DEFAULT_PROTOCOL) : Array(String)
+              protocol : Int32 = Session::DEFAULT_PROTOCOL,
+              inc_recurse : Bool = false) : Array(String)
       # Compression only exists over the protocol-30 negotiation (or a named
       # method only a protocol-30 rsync knows), so a run below 30 would tell the
       # peer to compress and then have no way to agree on a stream both ends
@@ -285,6 +345,20 @@ module OpenRsyncCrystalCore
       if options.compression? && protocol < 30
         raise Error.new(
           "compression needs protocol 30 or higher, and this run announces #{protocol}")
+      end
+
+      # An attribute set is written with the byte-reduced integers protocol 30
+      # added, so a run below it would put a block on the peer's command line
+      # that this side cannot spell.
+      if options.xattrs && protocol < 30
+        raise Error.new(
+          "extended attributes need protocol 30 or higher, and this run announces #{protocol}")
+      end
+
+      # An ACL block is spelled the same way, so the same gate applies to it.
+      if options.acls && protocol < 30
+        raise Error.new(
+          "access control lists need protocol 30 or higher, and this run announces #{protocol}")
       end
 
       # `Options#ipf` holds only 0 (unspecified), 4 (`-4`) or 6 (`-6`); another
@@ -307,7 +381,7 @@ module OpenRsyncCrystalCore
       append_update_flags(args, options, receiver)
       append_size_flags(args, options)
       append_wire_flags(args, options, receiver, verbose)
-      append_capabilities(args, protocol, options.compression?)
+      append_capabilities(args, protocol, options.compression?, inc_recurse)
       append_direction_flags(args, options, receiver)
       append_list_flags(args, options, receiver)
 
@@ -317,6 +391,23 @@ module OpenRsyncCrystalCore
       # local form is exec'd with its argv intact.
       quote_remote_command(args, remote_start) if host
       args
+    end
+
+    # Whether this run asks for incremental recursion, which is the one
+    # decision the remote command line and the session must agree on: the `i`
+    # letter in the capability string is what makes the peer announce
+    # `CF_INC_RECURSE`, and from then on one side writes chunks and the other
+    # reads them.
+    #
+    # It is the same letter in both directions. A pull asks its sending peer
+    # for a chunked list and reads the chunks; a push asks its receiving peer
+    # whether it can read one, and writes them. rsync sends the letter whenever
+    # its options allow it (`set_allow_inc_recurse()`), whichever side it is on,
+    # and the answer to whether they allow it here is `Options#inc_recurse?`,
+    # which is also what disarms the letter for `-A`, `--delete-before`,
+    # `--delete-after` and a bare `--delete`.
+    def asks_for_inc_recurse?(options : Options, protocol : Int32) : Bool
+      options.inc_recurse?(protocol)
     end
 
     # `FARGS_RECEIVER` means the remote end is the sender.
@@ -505,16 +596,20 @@ module OpenRsyncCrystalCore
 
     # Preservation and metadata flags, in openrsync's order: uids, perms,
     # devices, recursion, times, directory times, sparse, hard links,
-    # updates.
+    # updates. `-p` is asked of `preserve_perms?`, so a run that carries access
+    # control lists sends it too: an ACL's mask is the mode's group bits, and a
+    # peer that keeps its own mode ends up with the two disagreeing.
     private def append_attribute_flags(args : Array(String), options : Options) : Nil
       args << "-o" if options.preserve_uids
-      args << "-p" if options.preserve_perms
+      args << "-p" if options.preserve_perms?
       args << "-D" if options.devices
       args << "-r" if options.recursive
       args << "-t" if options.preserve_times
       args << "-O" if options.omit_dir_times
       args << "-S" if options.sparse
       args << "-H" if options.hard_links
+      args << "-X" if options.xattrs
+      args << "-A" if options.acls
       args << "-u" if options.update
     end
 
@@ -616,9 +711,13 @@ module OpenRsyncCrystalCore
     # server reads to decide which protocol-30 features it may announce, so
     # leaving it off would silently downgrade every transfer to the plain
     # byte-oriented forms.
+    #
+    # `i` asks for a chunked file list. Either direction sends it: a pull asks
+    # its sending peer to write the list in chunks, and a push asks its
+    # receiving peer whether it can read them.
     private def append_capabilities(args : Array(String), protocol : Int32,
-                                    compress : Bool) : Nil
-      return unless capabilities = Session.capability_string(protocol, compress)
+                                    compress : Bool, inc_recurse : Bool) : Nil
+      return unless capabilities = Session.capability_string(protocol, compress, inc_recurse)
 
       args << "-#{capabilities}"
     end

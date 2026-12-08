@@ -110,9 +110,40 @@ module OpenRsyncCrystalCore
 
         scan_directory(candidates, path, top == "." ? "" : top,
           wanted, rules, options, perishing: false, device: device,
-          depth: 0, max_depth: max_depth)
+          depth: 0, max_depth: max_depth, one_level: false)
       end
 
+      candidates
+    end
+
+    # What one directory of the sink holds and the sender did not offer, which
+    # is what a chunked transfer deletes: the receiving side of a push finishes
+    # a directory's chunk, compares that one directory against what the chunk
+    # named, and removes the rest — rsync's `delete_in_dir()`.
+    #
+    # *directory* is the transfer-relative name of the directory whose contents
+    # the chunk holds, and *list* holds the chunk's entries: together they say
+    # everything that directory should still contain, since a directory's
+    # children all travel in one chunk. A scan of the whole sink would treat
+    # every name a *later* chunk describes as extraneous and delete it.
+    def scan_one(root : String, directory : String, list : FileList,
+                 rules : Rules, options : Options, walk_device : Int64? = nil,
+                 max_depth : Int32 = MAX_DEPTH) : Array(Candidate)
+      candidates = [] of Candidate
+      return candidates unless options.recursive
+
+      wanted = Set(String).new
+      list.entries.each { |entry| wanted << normalise(entry.name) }
+
+      device = walk_device
+      device = FileIdentity.of(root).first if device.nil? && options.one_file_system > 0
+
+      path = walk_root(root, normalise(directory), device)
+      return candidates unless path
+
+      scan_directory(candidates, path, directory == "." ? "" : normalise(directory),
+        wanted, rules, options, perishing: false, device: device,
+        depth: 0, max_depth: max_depth, one_level: true)
       candidates
     end
 
@@ -148,11 +179,16 @@ module OpenRsyncCrystalCore
     # whether anything in it survived: a directory still holding something is
     # never scheduled. A descent past `max_depth` levels raises instead of
     # exhausting the fiber stack.
+    # *one_level* is what a chunked transfer's per-directory cleanup asks for:
+    # the names of this directory only, because a chunk describes one
+    # directory and says nothing about what is inside the directories below it.
+    # A directory this scan is not looking for is still emptied and removed, so
+    # its contents travel with it.
     private def scan_directory(candidates : Array(Candidate), path : String,
                                prefix : String, wanted : Set(String), rules : Rules,
                                options : Options, perishing : Bool,
                                device : Int64?, depth : Int32,
-                               max_depth : Int32) : Bool
+                               max_depth : Int32, one_level : Bool) : Bool
       check_depth!(path, depth, max_depth)
 
       survivors = false
@@ -164,61 +200,65 @@ module OpenRsyncCrystalCore
       return true unless children
 
       children.each do |child|
-        name = prefix.empty? ? child : "#{prefix}/#{child}"
-        child_path = File.join(path, child)
-        info = child_info(child_path)
-        unless info
-          # What cannot be stat'ed is kept rather than guessed at, and its
-          # parent stays alive because something is still there.
-          survivors = true
-          next
-        end
-        directory = info.directory?
-
-        if wanted.includes?(name)
-          survivors = true
-          # A directory the sender offered still has to be searched: what it
-          # holds may be gone from the sender. Under -x that search stops at
-          # a mount boundary just as the delete branch does, since the
-          # sender's name says nothing about the filesystem below it; the
-          # parent is already a survivor, so the mount stays put.
-          if directory && same_device?(device, child_path)
-            scan_directory(candidates, child_path, name, wanted, rules, options,
-              perishing, device, depth + 1, max_depth)
-          end
-          next
-        end
-
-        # A rule that hides a path also keeps it from being deleted, unless
-        # --delete-excluded says the excluded files go too. A directory the
-        # rules hide is not walked into.
-        if !options.del_excl && rules.match(name, directory, Side::Receiver, perishing) == -1
-          survivors = true
-          next
-        end
-
-        unless directory
-          candidates << Candidate.new(name, child_path, false)
-          next
-        end
-
-        # A directory on another filesystem is left alone under `-x`: what it
-        # holds belongs to a tree this transfer does not own.
-        unless same_device?(device, child_path)
-          survivors = true
-          next
-        end
-
-        if scan_directory(candidates, child_path, name, wanted, rules, options,
-             perishing: true, device: device, depth: depth + 1,
-             max_depth: max_depth)
-          survivors = true
-        else
-          candidates << Candidate.new(name, child_path, true)
-        end
+        survivors = true if scan_child(candidates, child, path, prefix, wanted,
+                              rules, options, perishing, device, depth, max_depth, one_level) || survivors
       end
 
       survivors
+    end
+
+    # One child of the directory being scanned, and whether it stays: what is
+    # kept, what is scheduled, and what survives because a rule protects it or
+    # because it cannot be examined at all.
+    private def scan_child(candidates : Array(Candidate), child : String, path : String,
+                           prefix : String, wanted : Set(String), rules : Rules,
+                           options : Options, perishing : Bool, device : Int64?,
+                           depth : Int32, max_depth : Int32,
+                           one_level : Bool) : Bool
+      name = prefix.empty? ? child : "#{prefix}/#{child}"
+      child_path = File.join(path, child)
+      info = child_info(child_path)
+      # What cannot be stat'ed is kept rather than guessed at, and its parent
+      # stays alive because something is still there.
+      return true unless info
+
+      if wanted.includes?(name)
+        # A directory the sender offered still has to be searched: what it
+        # holds may be gone from the sender. Under -x that search stops at a
+        # mount boundary just as the delete branch does, since the sender's
+        # name says nothing about the filesystem below it; the parent is
+        # already a survivor, so the mount stays put. A chunked transfer's
+        # per-directory cleanup stops here as well: a chunk describes one
+        # directory and says nothing about the ones below it.
+        if info.directory? && !one_level && same_device?(device, child_path)
+          scan_directory(candidates, child_path, name, wanted, rules, options,
+            perishing, device, depth + 1, max_depth, one_level)
+        end
+        return true
+      end
+
+      # A rule that hides a path also keeps it from being deleted, unless
+      # --delete-excluded says the excluded files go too. A directory the rules
+      # hide is not walked into.
+      if !options.del_excl && rules.match(name, info.directory?, Side::Receiver, perishing) == -1
+        return true
+      end
+
+      unless info.directory?
+        candidates << Candidate.new(name, child_path, false)
+        return false
+      end
+
+      # A directory on another filesystem is left alone under `-x`: what it
+      # holds belongs to a tree this transfer does not own.
+      return true unless same_device?(device, child_path)
+
+      return false if scan_directory(candidates, child_path, name, wanted, rules,
+                        options, perishing: true, device: device, depth: depth + 1,
+                        max_depth: max_depth, one_level: false)
+
+      candidates << Candidate.new(name, child_path, true)
+      false
     end
 
     # Refuses a descent past the ceiling, so a pathological sink fails with

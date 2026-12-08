@@ -67,6 +67,17 @@ module OpenRsyncCrystalCore
     # the sender (`MSG_BLOCK_STATS`). Zero until one says so.
     property touched_blocks_4k : Int64
 
+    # How long the sending side took to build its file list, in milliseconds,
+    # and how long that list took to cross. A receiving peer reads both in the
+    # closing statistics from protocol 29 and prints them as the file-list
+    # generation and transfer times (rsync's `stats.flist_buildtime` and
+    # `stats.flist_xfertime`). rsync never reports a build time of zero, so
+    # neither does this port.
+    property file_list_build_ms : Int64
+
+    # The same measurement for the list's own crossing.
+    property file_list_xfer_ms : Int64
+
     def initialize
       @total_files = 0_i64
       @files_transferred = 0_i64
@@ -85,6 +96,8 @@ module OpenRsyncCrystalCore
       @deleted_devices = 0_i64
       @deleted_specials = 0_i64
       @touched_blocks_4k = 0_i64
+      @file_list_build_ms = 0_i64
+      @file_list_xfer_ms = 0_i64
     end
 
     # Per-category ceiling for a deletion count a peer reports, rsync's

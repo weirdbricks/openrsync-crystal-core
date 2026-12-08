@@ -1,0 +1,716 @@
+# Crystal's own bindings carry no extended-attribute calls, so the ones this
+# port uses are declared here. The `l` forms do not follow a symlink, which is
+# what an entry describes, and the `f` form sets a name on an open descriptor,
+# which is where a received file's own attributes belong.
+require "digest/md5"
+
+lib LibC
+  fun llistxattr(path : Char*, list : Char*, size : SizeT) : SSizeT
+  fun lgetxattr(path : Char*, name : Char*, value : Void*, size : SizeT) : SSizeT
+  fun lsetxattr(path : Char*, name : Char*, value : Void*, size : SizeT, flags : Int) : Int
+  fun lremovexattr(path : Char*, name : Char*) : Int
+  fun fsetxattr(fd : Int, name : Char*, value : Void*, size : SizeT, flags : Int) : Int
+end
+
+module OpenRsyncCrystalCore
+  # One extended attribute of a file-list entry: the name as it travels,
+  # including its namespace prefix, and either its value or the digest that
+  # stands in for it.
+  #
+  # A value above #MAX_INLINE_DATUM is not carried in the file list at all:
+  # the list names its real length and a seedless MD5 of it, and the value
+  # itself only moves in the request round `-X` answers after the transfer
+  # (`Xattrs.read_request`/`#write_answer` on the sending side and
+  # `Xattrs.write_request`/`#read_answer` on the receiving one).
+  class Xattr
+    # Length of the digest that stands in for a long value.
+    DIGEST_SIZE = 16
+
+    # The name as it travels, without the NUL that delimits it on the wire,
+    # and with its namespace prefix: `user.foo`, `system.posix_acl_access`.
+    getter name : String
+
+    # The value, when it travelled. Empty for one that was only described by
+    # its digest.
+    getter datum : Bytes
+
+    # The value's real length, which travels either way.
+    getter datum_length : Int32
+
+    # Seedless MD5 of the value, when the value itself did not travel.
+    getter digest : Bytes?
+
+    def initialize(@name : String, @datum : Bytes, @datum_length : Int32,
+                   @digest : Bytes? = nil)
+    end
+
+    # An attribute whose value travelled whole.
+    def self.value(name : String, datum : Bytes) : Xattr
+      new(name, datum, datum.size)
+    end
+
+    # An attribute whose value was too long to travel and is named by its
+    # length and digest instead.
+    def self.described(name : String, length : Int32, digest : Bytes) : Xattr
+      new(name, Bytes.empty, length, digest)
+    end
+
+    # An attribute as the list carries it: the value itself when it fits the
+    # inline limit, and the seedless MD5 of it when it does not. A long value
+    # is dropped here rather than kept beside its digest, so a set this side
+    # built compares equal to the same set read back off the wire.
+    def self.for_wire(name : String, datum : Bytes) : Xattr
+      return value(name, datum) if datum.size <= Xattrs::MAX_INLINE_DATUM
+
+      described(name, datum.size, Digest::MD5.digest(datum))
+    end
+
+    # Whether the value itself arrived, which is the only case this port can
+    # put on the receiving side's file without the request round's answer.
+    def inline? : Bool
+      @digest.nil?
+    end
+
+    # The digest that stands for the value: the seedless MD5 the list carried
+    # when the value did not travel, and the same digest of the value itself
+    # when it did. It is what two descriptions of one value are compared
+    # through, and what a receiver checks a copy it already holds against.
+    def value_digest : Bytes
+      @digest || Digest::MD5.digest(@datum)
+    end
+
+    # Whether this attribute and `other` describe the same name and value,
+    # which is the comparison rsync's `xattr_diff()` makes: a value that
+    # travelled as its digest is the same as one that travelled whole when the
+    # lengths agree and the digests do. Two values that both travelled are
+    # compared as the bytes they are, so a digest collision cannot pass one off
+    # as the other.
+    def same?(other : Xattr) : Bool
+      return false unless @name == other.name && @datum_length == other.datum_length
+      return @datum == other.datum if inline? && other.inline?
+
+      value_digest == other.value_digest
+    end
+
+    # Two attributes are the same set member when their name, their real
+    # length and the bytes that stand for the value all match, which is what
+    # lets a sender reuse a set it has already sent and a reader trust the
+    # index it was given.
+    def ==(other : Xattr) : Bool
+      return false unless @name == other.name && @datum_length == other.datum_length
+
+      @digest == other.digest && @datum == other.datum
+    end
+
+    # Kept with #== so an attribute that lands in a set or a hash key answers
+    # the same way it compares.
+    def hash(hasher)
+      hasher = @name.hash(hasher)
+      hasher = @datum_length.hash(hasher)
+      hasher = @datum.hash(hasher)
+      @digest.hash(hasher)
+    end
+
+    # Orders attributes by name, the way the wire carries them and the way a
+    # sender decides two sets are the same.
+    def <=>(other : Xattr) : Int32
+      @name.to_slice <=> other.name.to_slice
+    end
+  end
+
+  # Extended attributes on the wire and on the file system, as `-X` carries
+  # them, following stock rsync's format (`xattrs.c`, `flist.c`).
+  #
+  # There is no openrsync code to port: openrsync carries no attributes at
+  # all. The wire layout, the namespace rules and the bounds are therefore
+  # taken from what stock rsync 3.5.0 sends and accepts, measured byte for
+  # byte, with this port's own limits on top of it.
+  #
+  # One set travels per file-list entry, after every other field of the entry
+  # (the digest included) and for every kind of entry including a symlink. A
+  # set is either a reference to one already sent (`-X`'s own compression: a
+  # tree where every file carries the same attributes sends them once) or a
+  # literal count followed by that many name/value pairs. The cache is one
+  # flat list per file list on both sides, in the order the sets appeared.
+  module Xattrs
+    extend self
+
+    # Longest value that travels whole. Above it the list carries a digest and
+    # the value waits for the request round, which is rsync's `MAX_FULL_DATUM`.
+    MAX_INLINE_DATUM = 32
+
+    # Most attributes one entry may carry. A count is a wire value, so it is
+    # bounded before it can size an array.
+    MAX_COUNT = 65_536
+
+    # Longest name that may arrive, trailing NUL included. It is this port's
+    # `MAX_PATH` for attribute names: well past any real name (255 is what
+    # Linux accepts) and short enough to refuse outright.
+    MAX_NAME_LEN = 4_096
+
+    # Largest value one attribute may describe, which is this port's own cap:
+    # a peer cannot make this side hold a value it would never apply.
+    MAX_DATUM = 1 << 20
+
+    # Most value bytes one entry's set may describe, across all its attributes.
+    MAX_BYTES = 8 << 20
+
+    # What one answer message carried: the entry's set with each digest
+    # replaced by the value that answered it, and how many values arrived.
+    # The count is what a caller reads to tell a transfer that had to be given
+    # a long value from one that resolved it against the copy it already had.
+    record Answer, items : Array(Xattr), values : Int32
+
+    # The namespace a non-root receiver may touch, and the only one it may
+    # remove from. Everything else needs a privilege this port does not rely
+    # on.
+    USER_PREFIX = "user."
+
+    # Names with this prefix are the metadata a `--fake-super` peer keeps in
+    # attributes (`rsync.%stat` and friends). `-XX` is not implemented here, so
+    # they are neither sent nor acted on: they describe a file's owner, mode
+    # and devices, and reading them back as data would be a second truth.
+    RSYNC_PREFIX = "rsync.%"
+
+    # The two names the kernel keeps a POSIX access control list in. They
+    # belong to `-A`, not to `-X`, and this port refuses one that arrives on
+    # the xattr wire rather than copying an ACL through the back door. A peer
+    # with `-X` alone does not send them; one that does is not being honest
+    # about what it is carrying.
+    ACL_NAMES = {"system.posix_acl_access", "system.posix_acl_default"}
+
+    # Who is receiving, which decides whose names this side may write and
+    # delete. A non-root receiver only touches `user.`, which is the namespace
+    # an unprivileged process owns; a superuser may also set the others.
+    record Policy,
+      # Whether this side runs as a superuser.
+      root : Bool = false,
+      # Whether `-A` is carrying access control lists, which is the only way a
+      # `system.posix_acl_*` name is ever this side's to set.
+      acls : Bool = false do
+      # Whether a name is this side's to write. `rsync.%` never is, whatever
+      # the privilege, and neither is anything outside `user.` without one.
+      def manages?(name : String) : Bool
+        return false if name.starts_with?(RSYNC_PREFIX)
+        return true if name.starts_with?(USER_PREFIX)
+
+        @root
+      end
+
+      # Whether a name the sender did not send may be deleted from the sink.
+      # `system.*` never is: a file system's own attribute (an ACL, a
+      # capability, a security label is not `system.`) is not `-X`'s to take
+      # away, and removing one would be a change the sender never described.
+      def removable?(name : String) : Bool
+        return false unless manages?(name)
+
+        !name.starts_with?("system.")
+      end
+    end
+
+    # Writes one entry's set: the index of a set already sent, or a literal
+    # set that joins the cache. `cache` is the file list's own, in the order
+    # the sets appeared, so both sides number them the same way.
+    def write(wire : Wire, items : Array(Xattr), cache : Array(Array(Xattr))) : Nil
+      check_set!(items)
+
+      if index = cache.index(items)
+        wire.write_varint(index + 1)
+        return
+      end
+
+      cache << items
+      wire.write_varint(0)
+      wire.write_varint(items.size)
+      items.each { |item| write_item(wire, item) }
+    end
+
+    # Reads one entry's set, resolving a reference against the sets already
+    # read. A reference past the cache is refused rather than clamped: both
+    # sides count sets in the same order, so a peer that names one that does
+    # not exist has lost track of the stream and every later entry would be
+    # read out of the wrong set.
+    def read(wire : Wire, cache : Array(Array(Xattr)), policy : Policy = Policy.new) : Array(Xattr)
+      reference = read_varint(wire, "extended-attribute set index")
+      return read_set(wire, cache, policy) if reference.zero?
+
+      index = reference - 1
+      if index >= cache.size
+        raise ProtocolError.new(
+          "extended-attribute set #{index} was never sent; only #{cache.size} have been")
+      end
+
+      cache[index]
+    end
+
+    # Reads one path's attributes with `llistxattr`/`lgetxattr`, which do not
+    # follow a symlink: an entry describes the name it lists, not its target.
+    # Names this port does not carry are dropped here (see #RSYNC_PREFIX and
+    # #ACL_NAMES), and so is a value above #MAX_DATUM, because a reader of this
+    # port's own would refuse a set that described one.
+    def collect(path : String) : Array(Xattr)
+      items = [] of Xattr
+      names(path).each do |name|
+        next if name.starts_with?(RSYNC_PREFIX)
+        next if ACL_NAMES.includes?(name)
+
+        datum = value_at(path, name)
+        items << Xattr.for_wire(name, datum) if datum
+      end
+      items.sort!
+    end
+
+    # Whether `held` already describes the same value as `item`, by name. The
+    # `-i` report and the round's own bookkeeping ask it, so one comparison
+    # answers both.
+    def holds?(held : Array(Xattr), item : Xattr) : Bool
+      held.any? { |other| item.same?(other) }
+    end
+
+    # The 1-based positions, in one entry's sorted set, of the values this side
+    # has to be given: a value the list could only describe by its digest that
+    # the sink does not already hold, for a name this side may write at all.
+    #
+    # A name whose value the digest of the sink's own copy already answers is
+    # left alone, which is rsync's `XSTATE_ABBREV` case: the peer keeps the
+    # value and nothing travels. A name this side may not write is never asked
+    # for, because applying it would be refused anyway.
+    def wanted(sent : Array(Xattr), held : Array(Xattr), policy : Policy) : Array(Int32)
+      by_name = {} of String => Xattr
+      held.each { |item| by_name[item.name] = item }
+
+      positions = [] of Int32
+      sent.each_with_index do |item, index|
+        next if item.inline?
+        next unless policy.manages?(item.name)
+
+        found = by_name[item.name]?
+        next if found && item.same?(found)
+
+        positions << index + 1
+      end
+      positions
+    end
+
+    # Sets one received set on an open descriptor: what a transferred file
+    # takes, since the descriptor is the one its bytes were written through
+    # and the rename into place keeps what it carries. Nothing is removed
+    # here: the descriptor names a file this side just made.
+    #
+    # A value that did not travel is copied from the copy the destination
+    # already holds at `basis` when that copy really is the value the digest
+    # stands for — the same comparison rsync's `rsync_xal_set()` makes against
+    # its basis file, which is why a delta over a file whose long attributes
+    # did not change costs no attribute bytes. A value nothing answers for is
+    # counted, since the file would otherwise land without a name the sender
+    # described. Returns the number of names the kernel refused or the transfer
+    # could not supply.
+    def apply_fd(fd : Int32, items : Array(Xattr), policy : Policy,
+                 basis : String? = nil) : Int32
+      failures = 0
+      items.each do |item|
+        next unless policy.manages?(item.name)
+
+        value = item.inline? ? item.datum : basis.try { |path| held_value(path, item) }
+        if value
+          failures += 1 unless set_fd(fd, item.name, value)
+        else
+          failures += 1
+        end
+      end
+      failures
+    end
+
+    # Sets one received set through a path, which is how an attributes-only
+    # update and a directory are done: both are reached by name, after
+    # `Receiver#guard_parents!` has shown every parent is real and inside the
+    # sink. The destination's own names the sender did not send are deleted at
+    # the same time, which is what makes `-X` reach the same set on both
+    # sides; only names this side may remove are considered (see
+    # `Policy#removable?`).
+    #
+    # A value that did not travel is already in place when the path holds the
+    # value its digest stands for, which is rsync's "value is already set when
+    # identical"; anything else is a value this side never got, and is counted.
+    def apply_path(path : String, items : Array(Xattr), policy : Policy) : Int32
+      failures = 0
+      sent = Set(String).new
+      items.each do |item|
+        next unless policy.manages?(item.name)
+
+        sent << item.name
+        if item.inline?
+          failures += 1 unless set_path(path, item.name, item.datum)
+          next
+        end
+
+        failures += 1 unless held_value(path, item)
+      end
+      failures + remove_extras(path, sent, policy)
+    end
+
+    # Writes one entry's request: the 1-based positions, in the set the list
+    # carried, of the values this side needs, each relative to the position
+    # before it and ended by a single zero byte. rsync's
+    # `send_xattr_request()` writes the same list and its reader tolerates a
+    # negative step, so a position may go backwards; what it may never be is
+    # the position just written, because a step of zero is how the message
+    # ends.
+    def write_request(wire : Wire, positions : Array(Int32)) : Nil
+      previous = 0
+      positions.each do |position|
+        wire.write_varint(step_from(previous, position))
+        previous = position
+      end
+      wire.write_byte(0_u8)
+    end
+
+    # Reads a request and returns the positions it named, checked against the
+    # set it refers to. Every refusal here is a peer's claim that cannot be
+    # acted on: a list longer than the entry's own set can fill, a position the
+    # set does not hold, a value nothing abbreviated stands at, and an
+    # accumulator that would wrap. A position cannot repeat, because a step of
+    # zero is how the message ends.
+    def read_request(wire : Wire, items : Array(Xattr)) : Array(Int32)
+      positions = [] of Int32
+      current = 0
+      loop do
+        step = wire.read_varint
+        break if step.zero?
+
+        if positions.size >= items.size
+          raise ProtocolError.new(
+            "peer asked for #{positions.size + 1} attribute values where the entry's set holds #{items.size}")
+        end
+        current = advance(current, step)
+        item = item_at(items, current)
+        if item.inline?
+          raise ProtocolError.new(
+            "attribute ##{current} (#{item.name}) was not listed by its digest, so it cannot be asked for")
+        end
+        positions << current
+      end
+      positions
+    end
+
+    # Writes one entry's answer: each value this side can supply, as the
+    # position it belongs at (relative to the one before it), its real length —
+    # the length read off the source now, which may differ from the one the
+    # list described — and the value itself, ended by a single zero byte. The
+    # same per-value and per-set caps a reader applies hold here, so this side
+    # never writes an answer its own reader would refuse.
+    def write_answer(wire : Wire, answers : Array(Tuple(Int32, Bytes))) : Nil
+      previous = 0
+      total = 0_i64
+      answers.each do |(position, value)|
+        if value.size > MAX_DATUM
+          raise Error.new("#{value.size} bytes of extended-attribute value is more than the #{MAX_DATUM} a transfer carries")
+        end
+
+        total += value.size
+        if total > MAX_BYTES
+          raise Error.new("#{total} bytes of extended-attribute values is more than the #{MAX_BYTES} one entry may carry")
+        end
+
+        wire.write_varint(step_from(previous, position))
+        wire.write_varint(value.size)
+        wire.write_bytes(value)
+        previous = position
+      end
+      wire.write_byte(0_u8)
+    end
+
+    # Reads one entry's answer and returns the set with each digest replaced by
+    # the value that answered it, plus how many values arrived. The length the
+    # answer carries is the value's real one and may differ from the length the
+    # list described — the source can have changed since the walk — so the
+    # answered length is what the set goes on to apply and what counts against
+    # the per-set cap. A zero-length answer is legal: a value can be empty even
+    # when the list described forty bytes of it.
+    def read_answer(wire : Wire, items : Array(Xattr)) : Answer
+      updated = items.dup
+      total = 0_i64
+      items.each { |item| total += item.datum_length }
+      current = 0
+      count = 0
+      loop do
+        step = wire.read_varint
+        break if step.zero?
+
+        count += 1
+        if count > items.size
+          raise ProtocolError.new(
+            "peer answered #{count} attribute values where the entry's set holds #{items.size}")
+        end
+        current = advance(current, step)
+        item = item_at(updated, current)
+        if item.inline?
+          raise ProtocolError.new(
+            "peer answered attribute ##{current} (#{item.name}), which was not listed by its digest")
+        end
+
+        length = read_bounded(wire, "extended-attribute value length", MAX_DATUM)
+        value = wire.read_bytes(length)
+        total = total - item.datum_length + length
+        if total > MAX_BYTES
+          raise ProtocolError.new(
+            "#{total} bytes of extended-attribute values is more than the #{MAX_BYTES} one entry may carry")
+        end
+
+        updated[current - 1] = Xattr.value(item.name, value)
+      end
+      Answer.new(updated, count)
+    end
+
+    # The step from one position to the next. A step of zero is how the message
+    # ends, so a caller that names one position twice is a bug on this side of
+    # the wire rather than something to put on it.
+    private def step_from(previous : Int32, position : Int32) : Int32
+      if position == previous
+        raise Error.new("extended-attribute position #{position} named twice in one message")
+      end
+
+      position - previous
+    end
+
+    # The position a step lands on, with the addition checked: a peer whose
+    # steps would wrap the accumulator would otherwise name an arbitrary
+    # attribute, which is the overflow rsync's `recv_xattr_request()` refuses
+    # before it adds.
+    private def advance(current : Int32, step : Int32) : Int32
+      if (step > 0 && current > Int32::MAX - step) || (step < 0 && current < Int32::MIN - step)
+        raise ProtocolError.new("extended-attribute position #{current} + #{step} overflows")
+      end
+
+      current + step
+    end
+
+    # The attribute one position names, refused when the set does not hold it.
+    private def item_at(items : Array(Xattr), position : Int32) : Xattr
+      if position < 1 || position > items.size
+        raise ProtocolError.new(
+          "extended-attribute position #{position} is outside the #{items.size}-name set")
+      end
+
+      items[position - 1]
+    end
+
+    # One attribute of a value that has no name a sink could use, which is
+    # what a peer offers when it invents one.
+    private def check_name!(name : String, policy : Policy) : Nil
+      dot = name.index('.')
+      if dot.nil? || dot.zero?
+        raise ProtocolError.new(
+          "extended-attribute name #{name.inspect} carries no namespace prefix")
+      end
+      return if policy.acls || !ACL_NAMES.includes?(name)
+
+      raise ProtocolError.new(
+        "refusing extended-attribute name #{name} under -X: an access control list is -A's to carry")
+    end
+
+    # A set this side is about to send, checked against the same bounds a
+    # reader applies, so the two ends cannot disagree about what fits.
+    private def check_set!(items : Array(Xattr)) : Nil
+      if items.size > MAX_COUNT
+        raise Error.new("#{items.size} extended attributes is more than the #{MAX_COUNT} one entry may carry")
+      end
+
+      total = 0
+      items.each do |item|
+        check_item!(item)
+        total += item.datum_length
+      end
+      return unless total > MAX_BYTES
+
+      raise Error.new("#{total} bytes of extended-attribute values is more than the #{MAX_BYTES} one entry may carry")
+    end
+
+    private def check_item!(item : Xattr) : Nil
+      if item.name.bytesize + 1 > MAX_NAME_LEN
+        raise Error.new("#{item.name}: extended-attribute name is too long")
+      end
+      # A long value travels as its digest and never whole: a set that kept one
+      # would put bytes on the wire the peer reads as the next name.
+      if item.inline? && item.datum_length > MAX_INLINE_DATUM
+        raise Error.new("#{item.name}: a value of #{item.datum_length} bytes needs its digest, not the value")
+      end
+      return unless item.datum_length.negative? || item.datum_length > MAX_DATUM
+
+      raise Error.new("#{item.name}: extended-attribute value is #{item.datum_length} bytes, more than the #{MAX_DATUM} a transfer carries")
+    end
+
+    private def write_item(wire : Wire, item : Xattr) : Nil
+      wire.write_varint(item.name.bytesize + 1)
+      wire.write_varint(item.datum_length)
+      wire.write_bytes(item.name.to_slice)
+      wire.write_byte(0_u8)
+      if digest = item.digest
+        wire.write_bytes(digest)
+      else
+        wire.write_bytes(item.datum)
+      end
+    end
+
+    # A literal set: how many names follow, then each one's name and value.
+    private def read_set(wire : Wire, cache : Array(Array(Xattr)), policy : Policy) : Array(Xattr)
+      count = read_bounded(wire, "extended-attribute count", MAX_COUNT)
+      items = [] of Xattr
+      total = 0
+      count.times do
+        item = read_item(wire, policy)
+        next unless item
+
+        total += item.datum_length
+        if total > MAX_BYTES
+          raise ProtocolError.new(
+            "#{total} bytes of extended-attribute values is more than the #{MAX_BYTES} one entry may carry")
+        end
+
+        items << item
+      end
+      cache << items
+      items
+    end
+
+    # One name/value pair. The value's length is read and bounded before
+    # anything is allocated for it, and a value longer than #MAX_INLINE_DATUM
+    # costs the list sixteen bytes however large it claims to be: the bytes
+    # that follow are its digest, never the value.
+    private def read_item(wire : Wire, policy : Policy) : Xattr?
+      name_length = read_bounded(wire, "extended-attribute name length", MAX_NAME_LEN)
+      if name_length.zero?
+        raise ProtocolError.new("extended-attribute name is empty")
+      end
+
+      datum_length = read_bounded(wire, "extended-attribute value length", MAX_DATUM)
+      name = read_name(wire, name_length)
+      check_name!(name, policy)
+      datum, digest = read_value(wire, datum_length)
+      # A name this port drops still costs the stream the bytes it described,
+      # so it is read and thrown away rather than skipped.
+      return if name.starts_with?(RSYNC_PREFIX)
+
+      Xattr.new(name, datum, datum_length, digest)
+    end
+
+    # The name, which includes its trailing NUL on the wire and may not carry
+    # one anywhere else: a NUL would end a C string early, so the name a sink
+    # acted on would not be the one the peer meant.
+    private def read_name(wire : Wire, length : Int32) : String
+      raw = wire.read_bytes(length)
+      unless raw[length - 1].zero?
+        raise ProtocolError.new("extended-attribute name does not end in a NUL byte")
+      end
+      if raw[0, length - 1].index(0_u8)
+        raise ProtocolError.new("extended-attribute name holds a NUL byte")
+      end
+
+      String.new(raw[0, length - 1])
+    end
+
+    # The value itself when it is short enough to travel, and its digest when
+    # it is not. Only sixteen bytes are read for a long one, whatever length
+    # it claims.
+    private def read_value(wire : Wire, length : Int32) : {Bytes, Bytes?}
+      return {Bytes.empty, wire.read_bytes(Xattr::DIGEST_SIZE)} if length > MAX_INLINE_DATUM
+
+      {wire.read_bytes(length), nil}
+    end
+
+    private def read_varint(wire : Wire, what : String) : Int32
+      value = wire.read_varint
+      return value if value >= 0
+
+      raise ProtocolError.new("#{what} #{value} is negative")
+    end
+
+    private def read_bounded(wire : Wire, what : String, limit : Int32) : Int32
+      value = read_varint(wire, what)
+      return value if value <= limit
+
+      raise ProtocolError.new("#{what} #{value} is more than the #{limit} a transfer carries")
+    end
+
+    private def names(path : String) : Array(String)
+      size = LibC.llistxattr(path, nil, 0)
+      # A file system with no attribute support, or a name that vanished,
+      # carries nothing: the walk has already counted a file it could not read.
+      return [] of String if size <= 0
+
+      buffer = Bytes.new(size)
+      read = LibC.llistxattr(path, buffer.to_unsafe.as(LibC::Char*), size.to_u64)
+      return [] of String if read <= 0
+
+      split_names(buffer[0, read])
+    end
+
+    # A `llistxattr` buffer is the names one after another, each ended by a
+    # NUL. A trailing entry with no NUL is not a name and is left out.
+    private def split_names(bytes : Bytes) : Array(String)
+      names = [] of String
+      start = 0
+      bytes.each_with_index do |byte, index|
+        next unless byte.zero?
+        next if index == start
+
+        names << String.new(bytes[start, index - start])
+        start = index + 1
+      end
+      names
+    end
+
+    # One attribute's value, or nil when it is not one this side may carry: a
+    # name the kernel will not hand over, a value past #MAX_DATUM, and one
+    # whose length moved between the two calls all read as absent here, and
+    # the cap is what keeps a sender from describing a set its peer's reader
+    # would refuse.
+    def value_at(path : String, name : String) : Bytes?
+      size = LibC.lgetxattr(path, name, nil, 0)
+      return if size.negative? || size > MAX_DATUM
+
+      value = Bytes.new(size)
+      read = LibC.lgetxattr(path, name, value.to_unsafe.as(Void*), size.to_u64)
+      return if read.negative?
+
+      value[0, read]
+    end
+
+    # The value a path already holds for one abbreviated attribute, when that
+    # copy really is the value the digest stands for: rsync's `rsync_xal_set()`
+    # compares the copy it already has against the length and checksum the list
+    # carried and copies it from there, which is how a delta over a file whose
+    # long attributes did not change costs no attribute bytes at all.
+    def held_value(path : String, item : Xattr) : Bytes?
+      value = value_at(path, item.name)
+      return unless value
+      return unless value.size == item.datum_length
+
+      digest = item.digest
+      return unless digest
+      return unless Digest::MD5.digest(value) == digest
+
+      value
+    end
+
+    private def set_fd(fd : Int32, name : String, value : Bytes) : Bool
+      LibC.fsetxattr(fd, name, value.to_unsafe.as(Void*), value.size.to_u64, 0).zero?
+    end
+
+    private def set_path(path : String, name : String, value : Bytes) : Bool
+      LibC.lsetxattr(path, name, value.to_unsafe.as(Void*), value.size.to_u64, 0).zero?
+    end
+
+    # The destination's names the sender did not send, removed one by one.
+    private def remove_extras(path : String, sent : Set(String), policy : Policy) : Int32
+      failures = 0
+      names(path).each do |name|
+        next if sent.includes?(name)
+        next unless policy.removable?(name)
+
+        failures += 1 unless LibC.lremovexattr(path, name).zero?
+      end
+      failures
+    end
+  end
+end

@@ -38,6 +38,12 @@ module OpenRsyncCrystalCore
     ITEM_BASIS_TYPE_FOLLOWS = 0x0800_u16
     ITEM_XNAME_FOLLOWS      = 0x1000_u16
 
+    # `-X`: this item's attribute set differs from the sink's, so the request
+    # carries one more message naming the values the list could only describe
+    # by digest, and the answer carries them back. The bit is the sender's own
+    # constant, so the two ends cannot drift apart.
+    ITEM_REPORT_XATTR = Sender::ITEM_REPORT_XATTR
+
     # The rules that shape what the peer offers us. They go out before the
     # file list, so the sending peer never even lists what we protect.
     getter rules : Rules
@@ -55,11 +61,22 @@ module OpenRsyncCrystalCore
     # Where `-i` lines go, or nil to itemize nothing.
     property itemize_io : IO?
 
+    # How many extended-attribute values the peer's answers actually carried.
+    # A delta over a file whose long attributes did not change resolves them
+    # against the copy the sink already holds, so it pays nothing here; a spec
+    # reads this to tell that apart from a transfer that had to be given them.
+    getter xattr_values_received : Int32
+
     # How many entries this side could not do anything with: openrsync counts
     # a failed `pre_xxx()` in `sess->total_errors` and warns about the ones it
     # skips on purpose, and this is where both land. The transfer carries on
     # past every one of them.
     getter errors : Int64
+
+    # How many file-list chunks this transfer read. One for a list that
+    # arrived in one piece, and one per directory of a chunked pull, which is
+    # what tells a spec that incremental recursion really happened.
+    getter chunks_received : Int32 = 0
 
     # The sink as `realpath` resolves it, filled on first use. The prefix test
     # that keeps a write inside the sink runs per entry and per component, so
@@ -72,35 +89,87 @@ module OpenRsyncCrystalCore
     # and the step that expects it afterwards must not wait for a second one.
     @marker_seen : Bool
 
+    # Whether this side is the server half of the connection, which is what
+    # rsync's `am_server` decides for a receiver: only a client sends its
+    # filter list, so a server writes none and reads the peer's instead, and
+    # only when that peer sent one.
+    getter? server : Bool
+
+    # The destination exactly as the peer's command line named it, or nil
+    # when the caller resolved the sink itself. A server receiver resolves it
+    # from the file list, the way rsync's `get_local_name()` does, because
+    # whether the argument is a directory or a name the one received file
+    # takes depends on how many entries the list turned out to hold.
+    getter dest : String?
+
+    # The list this transfer walks: one list read before any data moved, or the
+    # one growing index space a chunked transfer accumulates.
+    @list : FileList?
+
+    # The chunk reader of an incremental-recursion pull, or nil when the whole
+    # list arrived at once.
+    @chunks : FileChunks?
+
     def initialize(@session : Session, @options : Options, @sink : String,
-                   @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil)
+                   @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil,
+                   *, @server : Bool = false, @dest : String? = nil)
       @stats = TransferStats.new
       @progress = nil
       @itemize_io = nil
       @errors = 0_i64
       @marker_seen = false
+      @xattr_values_received = 0
+      # The entries whose request carried `ITEM_REPORT_XATTR`, so an answer's
+      # own flag can be checked against a report this side really sent, and the
+      # ones that asked for attributes alone, whose set is applied once the
+      # round's answers are in.
+      @xattr_reported = Set(Int32).new
+      @xattr_deferred = Set(Int32).new
+      # The list this transfer walks, and - for a transfer that arrives in
+      # chunks - the reader that accumulates it. Which one a run uses is what
+      # the handshake settled on, so both are set once the transfer starts.
+      @list = nil
+      @chunks = nil
       # Every path this side builds joins the sink to a received name, and the
       # prefix tests that keep a write inside it spell that prefix with one
       # slash, so a sink handed over with a trailing one is folded once here.
-      @sink = sink.rstrip('/')
-      @sink = "/" if @sink.empty? && !sink.empty?
+      @sink = fold_sink(sink)
     end
 
     # Reads the file list and writes everything the sender offers.
     def run : Nil
       @session.wire.bwlimit = @options.bwlimit
 
-      # The receiver always sends its filter rules first; an empty list is a
-      # single zero, and stock rsync desyncs without it.
-      @rules.write(@session.wire, Side::Receiver, @session.protocol,
-        @options.del_excl)
+      if @server
+        # A server receiver never writes its own list: the client sender sent
+        # its own when this side asked for one, and reads nothing back.
+        @rules.read(@session.wire, @session.protocol) if peer_sends_rules?
+      else
+        # The receiver always sends its filter rules first; an empty list is a
+        # single zero, and stock rsync desyncs without it.
+        @rules.write(@session.wire, Side::Receiver, @session.protocol,
+          @options.del_excl)
+      end
 
       # A pull with --files-from sends the names while the list comes back,
       # so neither side can fill its pipe and block the other.
       forwarding = forward_names
 
+      if @session.inc_recurse?
+        run_chunked(forwarding)
+      else
+        run_single(forwarding)
+      end
+    end
+
+    # The pull of a list that arrived in one piece, which is every transfer
+    # below protocol 30 and every one whose peer did not announce
+    # `CF_INC_RECURSE`.
+    private def run_single(forwarding : Channel(Exception?)?) : Nil
       before = @session.wire.total_read
       list = FileList.read(@session.wire, flist_options)
+      @list = list
+      @chunks_received = 1
       @stats.file_list_size = @session.wire.total_read - before
       @stats.count_list(list.entries)
       wait_for(forwarding)
@@ -115,6 +184,11 @@ module OpenRsyncCrystalCore
       list.sort_by_name!(@session.protocol)
       list.assign_idents(@options.flist_options(@session.protocol,
         @session.safe_flist?, @session.varint_flist_flags?))
+      # A server receiver reads its destination from the peer's command line,
+      # and what that argument means depends on the list that just arrived.
+      # This runs before anything is created, so every path below is resolved
+      # against the sink it settles on.
+      resolve_destination(list)
 
       # With -H the list says which names are one file: neither copy of the
       # bytes crosses the wire, and the rest of the group is linked to the
@@ -145,7 +219,13 @@ module OpenRsyncCrystalCore
       requested = request_files(list, links)
       @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
 
-      failed = collect_files(list, requested)
+      failed = collect_files(requested)
+      # The round is over, so the values it fetched are in hand: a file whose
+      # own data already matched and a link that reported its set take it here,
+      # which is later than X1 applied them because the answer could not have
+      # arrived any sooner. A directory's set still goes last, with the rest of
+      # its metadata.
+      apply_reported_xattrs(list)
 
       if deletions && !@options.del.deletes_first?
         @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io))
@@ -156,7 +236,7 @@ module OpenRsyncCrystalCore
       # which has nothing else to do; the hard links are made once nothing
       # else is going to rewrite a leader.
       expect_marker("the first phase")
-      redo_files(list, failed)
+      redo_files(failed)
       link_followers(links) if links
       apply_directory_metadata(list)
       apply_symlink_times(list)
@@ -166,13 +246,268 @@ module OpenRsyncCrystalCore
       @stats.count_wire(@session.wire)
     end
 
+    # How many requests of one chunk are written before their answers are
+    # read. The list keeps growing while requests are in flight, so the two
+    # directions have to take turns: a chunk's requests are written a window at
+    # a time and each window's answers are read before the next goes out. The
+    # bound is what keeps a directory with thousands of files from filling both
+    # pipes at once, which neither side could then drain.
+    WINDOW = 64
+
+    # The pull of a list that arrives in chunks: incremental recursion.
+    #
+    # The first chunk is the list the transfer opens with, and every chunk after
+    # it arrives during the transfer, introduced by
+    # `Wire::NDX_FLIST_OFFSET - dir_ndx`. Each chunk this side retires costs one
+    # round of `NDX_DONE` answered with `NDX_DONE`, and the sender's phase
+    # counter only moves when its last chunk is retired, so the first phase of
+    # the transfer is exactly those rounds.
+    #
+    # What this side gets out of it is the same transfer as a single list
+    # would give: every entry, every file, every directory's attributes. The
+    # difference is when they arrive, which is why this walks the chunks in
+    # order instead of one list.
+    private def run_chunked(forwarding : Channel(Exception?)?) : Nil
+      before = @session.wire.total_read
+      chunks = FileChunks.new(flist_options)
+      @chunks = chunks
+      @list = chunks.list
+      chunks.read_chunk(@session.wire)
+      # rsync reads one more message when the first chunk holds a single entry:
+      # a walk whose first directory is empty would otherwise leave the
+      # generator with nothing to do and no way to learn that it is over.
+      chunks.read_extra(@session.wire) if chunks.entries.size == 1
+      wait_for(forwarding)
+      refuse_io_errors(chunks)
+
+      # No id lists travel with a chunked list — every entry carried its
+      # owners' names — and each chunk was sorted as it was read, so there is
+      # nothing left to sort here: the wire index is the position in the sorted
+      # chunk that `FileChunks` assigned.
+      resolve_destination(chunks.list)
+      failed = [] of Int32
+      transfer_chunks(chunks, failed)
+
+      @chunks_received = chunks.chunks.size
+      @stats.file_list_size = @session.wire.total_read - before
+      @stats.count_list(chunks.entries)
+
+      # Every chunk is in, so the scan sees the whole tree. It is the one
+      # delete timing a chunked transfer can honour: rsync disarms incremental
+      # recursion for `--delete-before` and `--delete-after`, and this side
+      # never asks for it in the first place, which is what keeps the two ends
+      # from disagreeing about what the sink holds.
+      #
+      # `--delete-during` on the receiving side of a *push* is the exception:
+      # there the deletions happen as each chunk retires (see #process_chunk),
+      # which is what the reference's generator does, and a second scan here
+      # would find nothing left to do. A pull keeps the whole-list scan, for
+      # the reason recorded under "Deliberate divergences": its requests go out
+      # a window at a time, and knowing a directory is complete is exactly what
+      # a window cannot promise.
+      deletions = deleting? && !deletes_per_chunk? ? Delete.scan(@sink, chunks.list, @rules, @options) : nil
+      if deletions && !@options.del.deletes_first?
+        @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io))
+      end
+
+      apply_reported_xattrs(chunks.list)
+      # With -H the whole list says which names are one file, including the
+      # followers whose leader arrived in an earlier chunk.
+      links = @options.hard_links ? HardLinks.build(chunks.list) : nil
+      # The chunk rounds end the first phase, so there is no marker left to
+      # read here.
+      redo_files(failed)
+      link_followers(links) if links
+      apply_directory_metadata(chunks.list)
+      apply_symlink_times(chunks.list)
+      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
+      expect_marker("the second phase")
+      close_transfer
+      @stats.count_wire(@session.wire)
+    end
+
+    # Walks the chunks as they arrive, one round of requests and answers each.
+    # A chunk that arrives while the previous one is being answered joins the
+    # queue rather than waiting for the round to end.
+    private def transfer_chunks(chunks : FileChunks, failed : Array(Int32)) : Nil
+      # `chunks.chunks` grows as the transfer runs: a chunk that arrives while
+      # the previous one is being answered is queued and walked in its turn,
+      # and the loop ends when nothing is left to walk. That is also what says
+      # the first phase is over — the sender answers every `NDX_DONE` it has a
+      # successor for without advancing its phase, so the round that retires the
+      # last chunk is the one that moves it on.
+      index = 0
+      while index < chunks.chunks.size
+        chunk = chunks.chunks[index]
+        index += 1
+        process_chunk(chunks, chunk, failed)
+        @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
+        read_until_done(chunks, failed)
+        stamp_chunk_directory(chunks, chunk)
+      end
+    end
+
+    # Makes what one chunk describes and asks for its files, a window of
+    # requests at a time.
+    private def process_chunk(chunks : FileChunks, chunk : FileChunks::Chunk,
+                              failed : Array(Int32)) : Nil
+      entries = chunk_entries(chunks, chunk)
+      delete_chunk_directory(chunks, chunk, entries)
+      return if entries.empty?
+
+      view = FileList.new(entries)
+      # The chunk says which of its names are one file, so the group is built
+      # once for the chunk: a follower needs no request of its own, and the
+      # leader it names may be in a chunk this one never carried.
+      links = @options.hard_links ? HardLinks.build(view) : nil
+      create_implied_dirs(view)
+      report_items(view, links)
+      prepare_directories(view)
+      prepare_links(view)
+      prepare_specials(view)
+      entries.each_slice(WINDOW) do |window|
+        request_window(chunks, window.to_a, links, failed)
+      end
+    end
+
+    # The entries of one chunk, as its own slice of the accumulated list.
+    private def chunk_entries(chunks : FileChunks, chunk : FileChunks::Chunk) : Array(FileEntry)
+      return [] of FileEntry if chunk.count.zero?
+
+      chunks.entries[chunk.first, chunk.count]
+    end
+
+    # One window of a chunk: the requests for what it holds, then the answers
+    # those requests and the window's attribute reports asked for.
+    private def request_window(chunks : FileChunks, entries : Array(FileEntry),
+                               links : HardLinks?, failed : Array(Int32)) : Nil
+      requested = [] of Int32
+      entries.each do |entry|
+        next if links.try(&.follows?(entry.name))
+        guard_parents!(entry.name)
+
+        if entry.regular?
+          request_file(entry.wire_index, entry, requested)
+        else
+          request_entry_xattrs(entry.wire_index, entry)
+        end
+      end
+
+      pending = requested.to_set
+      awaited = @xattr_deferred.dup
+      return if pending.empty? && awaited.empty?
+
+      collect_answers(chunks, pending, failed, awaited)
+    end
+
+    # Reads the answers to one round until the marker that ends it, doing with
+    # each the same thing the request asker would have. Only a peer that left a
+    # request unanswered in its own round — it could not read the source, say —
+    # gets anything in here.
+    private def read_until_done(chunks : FileChunks, failed : Array(Int32)) : Nil
+      reports = 0
+      loop do
+        index = read_answer_index
+        return if index == Wire::NDX_DONE
+
+        reports += 1
+        if reports > chunks.entries.size + 1
+          raise ProtocolError.new("peer sent #{reports} answers in one round of #{chunks.entries.size} entries")
+        end
+        consume_answer(index, failed)
+      end
+    end
+
+    # One answer nothing is waiting for any more: its flags, the attribute
+    # values it may carry, and the file's bytes when it says they follow.
+    private def consume_answer(index : Int32, failed : Array(Int32)) : Nil
+      flags = read_answer_flags
+      entry = entry_at(index)
+      read_xattr_answer(entry, index, flags)
+      return if (flags & ITEM_TRANSFER).zero?
+
+      unless entry
+        raise ProtocolError.new("peer answered unknown file index #{index}")
+      end
+      return unless entry.regular?
+
+      failed << index unless receive_file(entry)
+    end
+
+    # Whether the deletions of this transfer happen as each chunk retires,
+    # which is the receiving side of a *push* under `--delete-during`: the peer
+    # is a stock client's sender, and its generator deletes a directory the
+    # moment that directory's chunk is done (`delete_in_dir()`), not once the
+    # whole tree is known.
+    private def deletes_per_chunk? : Bool
+      @server && @options.del.during? && deleting?
+    end
+
+    # Removes what one directory of the sink holds and the chunk that just
+    # arrived does not name.
+    #
+    # The chunk is the whole of that directory's contents, so this is the
+    # complete answer for one directory and a much smaller question than the
+    # whole-list scan: nothing a later chunk describes is up for deletion,
+    # because none of it is in this directory.
+    private def delete_chunk_directory(chunks : FileChunks, chunk : FileChunks::Chunk,
+                                       entries : Array(FileEntry)) : Nil
+      return unless deletes_per_chunk?
+      return if @options.dry_run.full?
+
+      # The chunk's parent is the directory its contents came from; the first
+      # chunk's is the transfer root itself, which the list names "." and
+      # `FileChunks` does not record as a parent (the reference gives that
+      # chunk the "." entry's directory index, `parent_ndx`).
+      parent = chunk.parent
+      directory = if parent
+                    chunks.directories[parent]
+                  else
+                    entries.find { |entry| entry.name == "." }
+                  end
+      return unless directory
+      return if directory.implied_dir?
+
+      view = FileList.new(entries)
+      deletions = Delete.scan_one(@sink, directory.name, view, @rules, @options)
+      @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io))
+    end
+
+    # A directory's own attributes go on when the chunk it owns retires, which
+    # is when nothing is left to write inside it: the walk sends a directory's
+    # contents before it sends anything a sibling holds. They go on again at the
+    # end of the transfer with the rest of the directories, which is what covers
+    # a name a later round rewrote.
+    private def stamp_chunk_directory(chunks : FileChunks, chunk : FileChunks::Chunk) : Nil
+      return unless @options.dry_run.disabled?
+
+      parent = chunk.parent
+      return if parent.nil?
+
+      entry = chunks.directories[parent]
+      return if entry.implied_dir?
+
+      apply_one_directory(entry)
+    end
+
+    # Refuses a transfer the peer reported an I/O error in, which is the count
+    # a chunk's closing word may carry.
+    private def refuse_io_errors(chunks : FileChunks) : Nil
+      errors = chunks.list.io_error
+      raise ProtocolError.new("peer reported #{errors} I/O errors") unless errors.zero?
+    end
+
     # The rounds that follow the redo, each one closed by a marker the sender
     # answers, and then the goodbye. Protocol 29 adds the delay-updates round
     # and 31 the deletion round; the marker after the last of them is the
     # goodbye, which the sender reads and leaves unanswered.
     private def close_transfer : Nil
       delay_phase if @session.protocol >= 29
-      read_peer_stats
+      # Only a server sender reports its totals (`handle_stats()` writes them
+      # for `am_server && am_sender`), so only a client receiver has anything
+      # to read here. A server receiver's peer is a client sender, which
+      # reports nothing.
+      read_peer_stats unless @server
       deletion_phase if @session.delete_phase?
       @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
       report_stats_messages
@@ -218,6 +553,91 @@ module OpenRsyncCrystalCore
       @options.del != DeleteMode::None || @options.del_excl
     end
 
+    # Whether the sending peer sent a filter list of its own. A client sender
+    # sends one when the receiving side wants it, which is what rsync's
+    # `receiver_wants_list` decides on both ends: a delete transfer asks for
+    # it, and `--delete-excluded` below protocol 29 does not, because there
+    # the sender has already dropped what the rules hide.
+    private def peer_sends_rules? : Bool
+      return false unless deleting?
+      return false if @options.del_excl && @session.protocol < 29
+
+      true
+    end
+
+    # The sink with the frame the rest of this class expects: no trailing
+    # slash, and a root that is still a root.
+    private def fold_sink(path : String) : String
+      folded = path.rstrip('/')
+      folded.empty? && !path.empty? ? "/" : folded
+    end
+
+    # Resolves the destination the peer's command line named, the way rsync's
+    # `get_local_name()` does once the file list is in hand. Three answers,
+    # all decided by what is at the path and how many entries the list holds:
+    #
+    # * an existing directory is the sink itself, and the names land inside;
+    # * a path that has to become a directory — because the list holds more
+    #   than one entry or the argument ended in a slash — is made here and is
+    #   the sink;
+    # * anything else is a name for a transfer of one entry, so its directory
+    #   is the sink and the entry takes the name.
+    #
+    # A peer that named a file where the list needs a directory is refused
+    # rather than having its entries scattered over a name it called a file.
+    private def resolve_destination(list : FileList) : Nil
+      dest = @dest
+      return unless dest
+
+      path = dest.empty? ? ServerArgv::DOT : dest
+      trailing = path.ends_with?('/')
+      info = File.info?(path)
+      if info.try(&.directory?)
+        @sink = fold_sink(path)
+        return
+      end
+
+      # A single entry with no directory part of its own is the one shape a
+      # destination can name: a longer name describes a tree the destination
+      # is a directory of, whatever the argument was called. An existing file
+      # at that name is replaced, which is what rsync does with the same
+      # shape; a directory under a name the peer called a file is refused
+      # instead of being scattered over it.
+      single = list.entries.size == 1 && !list.entries.first.name.includes?('/')
+      if single && !trailing
+        entry = list.entries.first
+        if info && entry.directory?
+          raise ProtocolError.new("#{path}: cannot overwrite a non-directory with a directory")
+        end
+
+        @sink = fold_sink(parent_of(path))
+        name_single_entry(list, File.basename(path))
+        return
+      end
+
+      raise ProtocolError.new("#{path}: the destination is not a directory") if info
+
+      Dir.mkdir(fold_sink(path)) unless @options.dry_run.disabled?
+      @sink = fold_sink(path)
+    end
+
+    # The one entry a destination can name, renamed to the name it was given.
+    # Only the name the peer chose for the bytes changes; the entry itself is
+    # the transfer.
+    private def name_single_entry(list : FileList, name : String) : Nil
+      entry = list.entries.first
+      return if entry.name == name
+
+      entry.name = name
+    end
+
+    # The directory a destination path lives in, spelled so the empty prefix
+    # of a bare name is the current directory rather than nothing at all.
+    private def parent_of(path : String) : String
+      parent = File.dirname(fold_sink(path))
+      parent.empty? ? ServerArgv::DOT : parent
+    end
+
     # The sending side closes with how much it wrote, how much it read and the
     # size of the whole transfer, ported from `sess_stats_send()`. Only a
     # server sends them, which at this protocol means the sender of a pull.
@@ -242,12 +662,30 @@ module OpenRsyncCrystalCore
     # would otherwise be handed a file nobody named and overwrite one that
     # `--ignore-existing` or `--update` promised to leave alone; a directory
     # index would reach the rename and the symlink calls.
-    private def collect_files(list : FileList, requested : Array(Int32)) : Array(Int32)
+    private def collect_files(requested : Array(Int32)) : Array(Int32)
       failed = [] of Int32
-      pending = requested.to_set
+      # The entries that asked for their attributes alone are answered in the
+      # same round, so the loop runs until both queues are empty: a report that
+      # arrived last would otherwise be read as the round's closing marker.
+      collect_answers(@chunks, requested.to_set, failed, @xattr_deferred.dup)
+      failed
+    end
+
+    # The answer loop itself: everything the round asked for, answered in the
+    # order the peer chose, until nothing is left waiting.
+    #
+    # An answer is only good for a file this side really asked for: the index
+    # has to name an entry this side holds, it has to name a regular file, and
+    # it has to be one of the requests still waiting for its bytes. Crystal
+    # reads a negative index from the end of an array, so a peer answering `-2`
+    # would otherwise be handed a file nobody named and overwrite one that
+    # `--ignore-existing` or `--update` promised to leave alone; a directory
+    # index would reach the rename and the symlink calls.
+    private def collect_answers(chunks : FileChunks?, pending : Set(Int32),
+                                failed : Array(Int32), awaited : Set(Int32)) : Nil
       reports = 0
 
-      until pending.empty?
+      until pending.empty? && awaited.empty?
         index = read_answer_index
         if index == Wire::NDX_DONE
           # A sender that cannot read a file leaves it unanswered and counts
@@ -258,25 +696,31 @@ module OpenRsyncCrystalCore
           @marker_seen = true
           break
         end
+
+        entry = entry_at(index)
+        flags = read_answer_flags
+        # `-X`: the answer carries the values this side's own report asked for,
+        # and they have to be in hand before the file's bytes are applied.
+        read_xattr_answer(entry, index, flags)
         # An answer for something this side is not receiving data for is the
         # peer's report of it, and carries its change flags alone. The index
         # after it is the next answer, so both have to come off the wire in
         # order. Each one is a frame a hostile peer could stream forever
         # without ever answering, so they are counted: the peer can have one
         # report per entry it holds.
-        if @session.protocol >= 29 && (read_answer_attrs & ITEM_TRANSFER).zero?
+        if (flags & ITEM_TRANSFER).zero?
+          awaited.delete(index)
           reports += 1
-          if reports > list.entries.size + 1
+          if reports > entry_limit + 1
             raise ProtocolError.new("peer sent #{reports} reports without the files they answer")
           end
           next
         end
 
-        unless index >= 0 && index < list.entries.size
+        unless entry
           raise ProtocolError.new("peer answered unknown file index #{index}")
         end
 
-        entry = list.entries[index]
         unless entry.regular?
           raise ProtocolError.new("peer answered #{entry.name}, which is not a regular file")
         end
@@ -286,8 +730,34 @@ module OpenRsyncCrystalCore
 
         failed << index unless receive_file(entry)
       end
+    end
 
-      failed
+    # The entry a wire index names. One list's index is a position in the list
+    # this side sorted into the sender's order; a chunked list's is arrival
+    # order in the one space every chunk shares.
+    private def entry_at(index : Int32) : FileEntry?
+      chunks = @chunks
+      return chunks.entry_at(index) if chunks
+
+      list = @list
+      list ? list.entry_at(index) : nil
+    end
+
+    # How many entries this side holds, however the list arrived.
+    private def entry_limit : Int32
+      chunks = @chunks
+      return chunks.entries.size if chunks
+
+      @list.try(&.entries.size) || 0
+    end
+
+    # The change flags an answer carries: a protocol-29 answer has its own
+    # word, and below that the wire says nothing and every answer is a file
+    # this side asked for.
+    private def read_answer_flags : UInt16
+      return ITEM_TRANSFER unless @session.protocol >= 29
+
+      read_answer_attrs
     end
 
     # The change flags an answer carries at protocol 29, plus the two fields
@@ -316,12 +786,37 @@ module OpenRsyncCrystalCore
     private def read_answer_index : Int32
       loop do
         index = @session.wire.read_ndx(@session.protocol)
-        return index unless index == Wire::NDX_DEL_STATS
+        return index if index >= 0
+        return index if index == Wire::NDX_DONE
 
-        @stats.read_delete_stats(@session.wire)
+        read_control_index(index)
       end
     rescue IO::EOFError
       raise ProtocolError.new("peer stopped answering before every requested file was sent")
+    end
+
+    # A negative index that is not the end of a round: a deletion report to
+    # swallow, or — with incremental recursion — a file-list chunk to read or
+    # the news that the sending walk is over. None of them is an answer, so the
+    # caller is looped back for the next one.
+    private def read_control_index(index : Int32) : Nil
+      case index
+      when Wire::NDX_DEL_STATS
+        @stats.read_delete_stats(@session.wire)
+      when Wire::NDX_FLIST_EOF
+        # The sending walk has no more chunks. A single list has no such
+        # message at all, so one here means the peer is talking a shape this
+        # side never asked for.
+        chunks = @chunks || raise ProtocolError.new(
+          "peer ended a chunked file list this transfer never asked for")
+        chunks.eof!
+      else
+        chunks = @chunks || raise ProtocolError.new(
+          "peer sent file-list chunk #{Wire.flist_dir(index)}, which only a " \
+          "chunked transfer carries")
+        chunks.read_marked_chunk(@session.wire, index)
+        refuse_io_errors(chunks)
+      end
     end
 
     # Asks for the files that failed their checksum a second time, ported
@@ -335,10 +830,19 @@ module OpenRsyncCrystalCore
     # check. The answers that do come are the requests that were sent, in
     # order and minus the ones skipped; a file that never arrives is counted
     # and the transfer carries on without it.
-    private def redo_files(list : FileList, failed : Array(Int32)) : Nil
+    private def redo_files(failed : Array(Int32)) : Nil
       return if failed.empty?
 
-      failed.each { |index| request(index, list.entries[index], FULL_CSUM_SIZE) }
+      failed.each do |index|
+        entry = entry_at(index)
+        raise ProtocolError.new("the redo names file index #{index}, which this side never read") unless entry
+
+        # A value the first round never delivered is asked for again with the
+        # file, which is what a redo of an entry the peer skipped entirely
+        # needs; one it did answer is no longer abbreviated, so nothing is
+        # named and no message goes out.
+        request(index, entry, FULL_CSUM_SIZE, xattr_requests(entry, path_for(entry)))
+      end
       @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
 
       remaining = failed.dup
@@ -350,11 +854,15 @@ module OpenRsyncCrystalCore
           @marker_seen = true
           break
         end
+
+        entry = entry_at(answer)
+        flags = read_answer_flags
+        read_xattr_answer(entry, answer, flags)
         # The change flags a 29 answer carries, and the report-only answers
         # that are not this side's file: a redo asks for data, so anything
         # without the transfer bit here is still a frame that has to be read,
         # and counted, since it never shortens the queue.
-        if @session.protocol >= 29 && (read_answer_attrs & ITEM_TRANSFER).zero?
+        if (flags & ITEM_TRANSFER).zero?
           reports += 1
           raise ProtocolError.new("peer sent #{reports} reports without the redo they answer") if reports > failed.size + 1
           next
@@ -368,7 +876,9 @@ module OpenRsyncCrystalCore
         @errors += position
         remaining = remaining[(position + 1)..]
 
-        entry = list.entries[answer]
+        unless entry
+          raise ProtocolError.new("peer answered unknown file index #{answer}")
+        end
         next if receive_file(entry)
 
         raise ProtocolError.new("#{entry.name}: received data does not match the sender's checksum")
@@ -457,16 +967,22 @@ module OpenRsyncCrystalCore
 
       list.entries.each do |entry|
         next unless entry.directory?
-        # The sink itself is the caller's, not something a list creates.
-        next if entry.name == "."
 
         path = path_for(entry)
-        next if keep_dirlink?(path)
-        guard_parents!(entry.name)
+        # The sink itself is the caller's, not something a list creates, but
+        # its default ACL is still the peer's to describe: it is the names
+        # below it that inherit it.
+        unless entry.name == "."
+          next if keep_dirlink?(path)
+          guard_parents!(entry.name)
 
-        info = File.info?(path, follow_symlinks: false)
-        File.delete(path) if info && !info.directory?
-        Dir.mkdir_p(path)
+          info = File.info?(path, follow_symlinks: false)
+          File.delete(path) if info && !info.directory?
+          Dir.mkdir_p(path)
+        end
+
+        # Before any child is created, because a child inherits it.
+        apply_dir_default_acl(entry, path)
       end
     end
 
@@ -593,6 +1109,9 @@ module OpenRsyncCrystalCore
         guard_parents!(entry.name)
         File.delete(path) if File.symlink?(path) || File.file?(path)
         File.symlink(target, path)
+        # Its attribute set goes on later, in `apply_reported_xattrs()`: a value
+        # the list could only describe by digest only arrives with the round
+        # that follows every link this list makes.
       end
     end
 
@@ -709,9 +1228,10 @@ module OpenRsyncCrystalCore
       LibC.mknod(path, kind | (entry.mode & 0o7777).to_u, device).zero?
     end
 
-    # Asks for every regular file that is missing or differs, and returns the
-    # indexes of the requests that went out, in the order they were sent, so
-    # the answers can be matched against them.
+    # Asks for every regular file that is missing or differs, and for the
+    # attribute values the list could only describe, and returns the indexes of
+    # the file requests that went out, in the order they were sent, so the
+    # answers can be matched against them.
     #
     # A copy that already matches is left as it is but still gets the
     # attributes the transfer asked for, which is what the reference does
@@ -720,35 +1240,116 @@ module OpenRsyncCrystalCore
     private def request_files(list : FileList, links : HardLinks?) : Array(Int32)
       requested = [] of Int32
       list.entries.each_with_index do |entry, index|
-        next unless entry.regular?
         next if links.try(&.follows?(entry.name))
         guard_parents!(entry.name)
 
-        stat = File.info?(path_for(entry), follow_symlinks: false)
-        case verdict(entry, stat)
-        when Verdict::Skip
-          next
-        when Verdict::Same
-          apply_metadata(entry, path_for(entry))
-          next
-        when Verdict::Transfer
-          # A dry run still works out what it would do, but asks for nothing:
-          # there is no file to write, and the sender is told -n too.
-          next if @options.dry_run.full?
-
-          request(index, entry)
-          requested << index
+        if entry.regular?
+          request_file(index, entry, requested)
+        else
+          request_entry_xattrs(index, entry)
         end
       end
       requested
     end
 
-    private def request(index : Int32, entry : FileEntry, csum : Int32 = PHASE_CSUM_SIZE) : Nil
+    # One regular file's request: the data when the sink does not hold it, or
+    # the attribute values alone when it does. A dry run asks for neither, and
+    # the attributes still follow locally when nothing has to be fetched.
+    private def request_file(index : Int32, entry : FileEntry,
+                             requested : Array(Int32)) : Nil
+      path = path_for(entry)
+      case verdict(entry, File.info?(path, follow_symlinks: false))
+      when Verdict::Skip
+        nil
+      when Verdict::Same
+        # An entry whose data is already right still carries attributes that
+        # may not be: `-X` compares them here, so a name the source dropped is
+        # taken off the sink without the file travelling again. A value the
+        # list could only describe by digest is asked for on its own, which is
+        # a report and not a transfer.
+        positions = xattr_requests(entry, path)
+        if positions.empty?
+          apply_metadata(entry, path)
+          apply_xattrs(entry, path)
+        else
+          request(index, entry, xattr_positions: positions, transfer: false)
+          @xattr_deferred << index
+        end
+      when Verdict::Transfer
+        # A dry run still works out what it would do, but asks for nothing:
+        # there is no file to write, and the sender is told -n too.
+        return if @options.dry_run.full?
+
+        request(index, entry, xattr_positions: xattr_requests(entry, path))
+        requested << index
+      end
+    end
+
+    # A directory, a link or a special file has no data to ask for, but its
+    # attributes can still be too long for the list: that is a report-only
+    # request, and its answer arrives in the same round as the files' ones. A
+    # special file is left out because X1 applies no set to one, and an implied
+    # directory because it keeps the sink's own attributes.
+    private def request_entry_xattrs(index : Int32, entry : FileEntry) : Nil
+      return if entry.implied_dir?
+      return unless entry.directory? || entry.symlink?
+      # A link this run does not make is one there is nothing to dress.
+      return if entry.symlink? && !@options.preserve_links
+
+      positions = xattr_requests(entry, path_for(entry))
+      return if positions.empty?
+
+      request(index, entry, xattr_positions: positions, transfer: false)
+      @xattr_deferred << index
+    end
+
+    # The values this side has to be given for one entry, as positions in the
+    # set the list carried. Empty unless `-X` is on and this run really writes:
+    # a value fetched for a sink nothing is putting it on would be bytes paid
+    # for and thrown away.
+    private def xattr_requests(entry : FileEntry, path : String) : Array(Int32)
+      return EMPTY_POSITIONS unless xattr_round?
+      return EMPTY_POSITIONS unless entry.xattrs.any? { |item| !item.inline? }
+
+      Xattrs.wanted(entry.xattrs, Xattrs.collect(path), xattr_policy)
+    end
+
+    # Whether this side asks the sender for attribute values at all: `-X` on
+    # both command lines, a protocol whose requests carry change flags, and a
+    # run that really writes. Neither dry mode asks. The full one tells the
+    # peer `-n`, so it asks nothing itself, and the transfer-only one leaves
+    # the peer believing it may transfer, where a flag this side never applies
+    # the answer to would be a value fetched for nothing.
+    private def xattr_round? : Bool
+      return false unless @options.xattrs
+      return false unless @session.protocol >= 29
+
+      @options.dry_run.disabled?
+    end
+
+    # The positions of no value, which is what most entries carry.
+    EMPTY_POSITIONS = [] of Int32
+
+    private def request(index : Int32, entry : FileEntry, csum : Int32 = PHASE_CSUM_SIZE,
+                        xattr_positions : Array(Int32) = EMPTY_POSITIONS,
+                        transfer : Bool = true) : Nil
       @session.wire.write_ndx(index, @session.protocol)
       # A protocol-29 generator says what it wants in a change-flag word after
       # every index; without it the peer reads the flags as part of the block
       # prologue below and neither side can make sense of the other.
-      @session.wire.write_short(ITEM_TRANSFER) if @session.protocol >= 29
+      if @session.protocol >= 29
+        flags = transfer ? ITEM_TRANSFER : 0_u16
+        flags |= ITEM_REPORT_XATTR unless xattr_positions.empty?
+        @session.wire.write_short(flags)
+      end
+      # `-X`: the values this side could only name by digest, after the flags
+      # and before the block prologue, which the sender answers in the same
+      # message as its own flags (`send_xattr_request()`).
+      unless xattr_positions.empty?
+        Xattrs.write_request(@session.wire, xattr_positions)
+        @xattr_reported << index
+      end
+      return unless transfer
 
       basis = basis_blocks(entry, csum)
       @session.wire.write_bytes(basis.ack_bytes)
@@ -756,6 +1357,26 @@ module OpenRsyncCrystalCore
         @session.wire.write_int(block.chksum_short.unsafe_as(Int32))
         @session.wire.write_bytes(block.chksum_long)
       end
+    end
+
+    # The values one answer carried, put in place of the digests the list
+    # described. Only a report this side really sent may be answered: the flag
+    # is the peer's claim, and a value arriving for an entry nothing asked
+    # about is a peer writing the sink's attributes out of thin air.
+    private def read_xattr_answer(entry : FileEntry?, index : Int32, flags : UInt16) : Nil
+      return if (flags & ITEM_REPORT_XATTR).zero?
+
+      entry = entry || raise ProtocolError.new(
+        "peer answered attributes for file index #{index}, which the list does not hold")
+
+      unless @xattr_reported.includes?(index)
+        raise ProtocolError.new(
+          "peer answered attributes for #{entry.name}, which this side never reported")
+      end
+
+      answer = Xattrs.read_answer(@session.wire, entry.xattrs)
+      entry.xattrs = answer.items
+      @xattr_values_received += answer.values
     end
 
     # Strong-checksum bytes the first phase keeps, `CSUM_LENGTH_PHASE1`.
@@ -919,13 +1540,20 @@ module OpenRsyncCrystalCore
           writer = SparseWriter.new(file, @options.sparse ? hole_size(file) : 0_i64)
           write_tokens(writer, blocks, basis, digest, entry.name)
           writer.finish(entry.size)
-          file.close
           intact = matches_digest?(finished_digest(digest))
 
           if intact
+            # The attributes go on the descriptor the bytes were written
+            # through, before the rename: the file that lands in place is the
+            # one this side just made, so setting them afterwards would leave a
+            # window in which the destination exists without them, and a name
+            # the peer planted there could be followed instead.
+            apply_temp_xattrs(entry, file, path)
+            apply_temp_acls(entry, file)
             File.delete(path) if File.symlink?(path)
             File.rename(temp, path)
           end
+          file.close
         ensure
           file.close unless file.closed?
           File.delete(temp) if File.file?(temp)
@@ -934,7 +1562,10 @@ module OpenRsyncCrystalCore
         if intact
           @stats.files_transferred += 1
           @stats.transferred_size += entry.size
-          apply_metadata(entry, path)
+          # The ACL and the attribute set already went on through the temp
+          # file's descriptor, so this pass is the owner, the mode and the
+          # stamp alone.
+          apply_metadata(entry, path, acls: false)
           left = @stats.total_files - @stats.files_transferred
           @progress.try(&.update(entry.size, entry.size, true, left))
         end
@@ -991,15 +1622,122 @@ module OpenRsyncCrystalCore
       digest.final
     end
 
-    private def apply_metadata(entry : FileEntry, path : String) : Nil
+    private def apply_metadata(entry : FileEntry, path : String,
+                               acls : Bool = true) : Nil
       return unless @options.dry_run.disabled?
 
       apply_owner(entry, path)
-      File.chmod(path, (entry.mode & 0o7777).to_i) if @options.preserve_perms
+      # The ACL goes on before the chmod and never after it: setting an access
+      # ACL also sets the mode's group bits to the ACL's mask, so a chmod that
+      # ran first would be overwritten by the ACL, and one that runs last is
+      # what settles the mode the sender described.
+      apply_acls(entry, path) if acls
+      File.chmod(path, (entry.mode & 0o7777).to_i) if @options.preserve_perms?
       return unless @options.preserve_times
 
       stamp = stamp_of(entry)
       File.utime(stamp, stamp, path)
+    end
+
+    # The extended attributes a received file carries, applied to the
+    # descriptor its bytes were written through and before the rename into
+    # place. Nothing is removed here: the descriptor names a file this side just
+    # made, so whatever the destination held went with the inode the rename
+    # replaced. That copy is still in place at `basis`, and it is what a value
+    # the list could only describe by digest is read from when the round needs
+    # nothing from the peer.
+    private def apply_temp_xattrs(entry : FileEntry, file : IO::FileDescriptor,
+                                  basis : String) : Nil
+      return unless @options.xattrs
+
+      @errors += Xattrs.apply_fd(file.fd, entry.xattrs, xattr_policy, basis)
+    end
+
+    # An entry's attributes applied through its path: what an attributes-only
+    # update takes, and what a directory and a link take once they are made.
+    # Every caller has already run `guard_parents!`, so the path is below the
+    # sink and its components are real directories. The destination's own names
+    # the sender did not send are removed at the same time, which is what makes
+    # `-X` reach the same set on both sides.
+    private def apply_xattrs(entry : FileEntry, path : String) : Nil
+      return unless @options.xattrs
+      return unless @options.dry_run.disabled?
+
+      @errors += Xattrs.apply_path(path, entry.xattrs, xattr_policy)
+    end
+
+    # The sets the attribute round fetched, applied once its answers are in:
+    # a link, which X1 dressed where it was made, and a file whose own data
+    # already matched, which is the report-only answer an attributes-only
+    # update takes. A directory is not here: its set still goes last, with the
+    # rest of its metadata (`apply_directory_metadata`), and a transferred
+    # file took its own through the temp file's descriptor.
+    private def apply_reported_xattrs(list : FileList) : Nil
+      return unless @options.xattrs
+      return unless @options.dry_run.disabled?
+
+      list.entries.each_with_index do |entry, index|
+        path = path_for(entry)
+        if entry.symlink?
+          # A link this run dropped (`--safe-links`) or never made is not one
+          # to dress, and the sink's own link is the caller's business.
+          next unless @options.preserve_links && File.symlink?(path)
+
+          guard_parents!(entry.name)
+          apply_xattrs(entry, path)
+          next
+        end
+        next unless @xattr_deferred.includes?(index)
+
+        guard_parents!(entry.name)
+        apply_metadata(entry, path)
+        apply_xattrs(entry, path)
+      end
+    end
+
+    # Whose attribute names this side may write, which is the namespace an
+    # unprivileged process owns unless it runs as a superuser.
+    private def xattr_policy : Xattrs::Policy
+      Xattrs::Policy.new(root: LibC.geteuid.zero?, acls: @options.acls)
+    end
+
+    # The access ACL a received file carries, applied to the descriptor its
+    # bytes were written through and before the rename into place, next to the
+    # attribute set: the file lands with the permissions the sender described
+    # rather than gaining them later. Nothing is removed here, because the
+    # descriptor names a file this side just made.
+    private def apply_temp_acls(entry : FileEntry, file : IO::FileDescriptor) : Nil
+      return unless @options.acls
+
+      @errors += 1 unless Acls.apply_fd(file.fd, entry.access_acl || Acl.empty, entry.mode)
+    end
+
+    # An entry's access ACL applied through its path: what an attributes-only
+    # update and a special file take. An empty ACL is applied as the
+    # mode-derived one, which is exactly what clears a stale ACL on the sink.
+    # A transferred file took its own through the temp file's descriptor, so it
+    # does not come here.
+    private def apply_acls(entry : FileEntry, path : String,
+                           mode : UInt32? = nil) : Nil
+      return unless @options.acls
+      return unless @options.dry_run.disabled?
+      return if entry.symlink?
+
+      @errors += 1 unless Acls.apply_path(path, entry.access_acl || Acl.empty,
+                            mode || entry.mode)
+    end
+
+    # A directory's default ACL, installed as soon as the directory exists:
+    # every name created below it inherits it, so it has to be there before the
+    # first child is made. A directory the sender has no default ACL for has
+    # the attribute removed, or its children would inherit entries nobody
+    # described. The directory's own attributes still land late.
+    private def apply_dir_default_acl(entry : FileEntry, path : String) : Nil
+      return unless @options.acls
+      return if entry.implied_dir?
+      return if File.symlink?(path) || !File.directory?(path)
+
+      @errors += 1 unless Acls.apply_default(path, entry.default_acl || Acl.empty, entry.mode)
     end
 
     # The modification time an entry describes. From protocol 31 the field
@@ -1042,24 +1780,49 @@ module OpenRsyncCrystalCore
 
       list.entries.each do |entry|
         next unless entry.directory?
-        next if entry.name == "."
         # From protocol 30 a sender marks the directories it carries no content
         # for (`--no-implied-dirs`). They exist only so a name can reach
         # through them, so they keep the sink's own attributes.
         next if entry.implied_dir?
 
-        path = path_for(entry)
-        guard_parents!(entry.name)
-        next unless File.directory?(path)
-        next if File.symlink?(path)
-
-        File.chmod(path, (entry.mode & 0o7777).to_i) if @options.preserve_perms
-        next unless @options.preserve_times
-        next if @options.omit_dir_times
-
-        stamp = stamp_of(entry)
-        File.utime(stamp, stamp, path)
+        apply_one_directory(entry)
       end
+    end
+
+    # One directory's attributes, once nothing is left to write inside it. A
+    # name that is a symlink is the caller's business, not this: under `-K` it
+    # is a link into the sink that the transfer does not own.
+    #
+    # The transfer root is the directory the caller named. Its mode and time
+    # have always been the sink's own here, and an extended-attribute set and an
+    # access ACL are still the peer's to describe, so only those are applied
+    # there: `-X` and `-A` reach the root of a transfer the way they reach every
+    # other name. Its default ACL went in early, like every directory's (see
+    # `prepare_directories`).
+    private def apply_one_directory(entry : FileEntry) : Nil
+      path = path_for(entry)
+      guard_parents!(entry.name)
+      return unless File.directory?(path)
+      return if File.symlink?(path)
+
+      apply_xattrs(entry, path)
+      # The transfer root keeps the mode the caller gave it, so an ACL that
+      # leaves its entries to the mode is filled in from that mode and not from
+      # the source's: applying it then neither widens nor narrows permissions
+      # nobody described. An ACL with entries of its own still lands, and an
+      # empty one still clears whatever the sink held.
+      if entry.name == "."
+        apply_acls(entry, path, sink_mode(path))
+        return
+      end
+
+      apply_acls(entry, path)
+      File.chmod(path, (entry.mode & 0o7777).to_i) if @options.preserve_perms?
+      return unless @options.preserve_times
+      return if @options.omit_dir_times
+
+      stamp = stamp_of(entry)
+      File.utime(stamp, stamp, path)
     end
 
     # Stamps the symlinks the sender described, which `File.utime` cannot do:
@@ -1161,6 +1924,12 @@ module OpenRsyncCrystalCore
       else
         File.delete(path)
       end
+    end
+
+    # The permission bits the sink's copy of a directory carries now, which is
+    # what the transfer root's ACL is completed from.
+    private def sink_mode(path : String) : UInt32
+      (File.info(path).permissions.value & 0o7777).to_u32
     end
 
     private def path_for(entry : FileEntry) : String

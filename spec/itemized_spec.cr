@@ -41,6 +41,25 @@ class ItemizedTest < Minitest::Test
     assert_equal ">fcstpog...", flags.render(FILE)
   end
 
+  # The last two attribute slots are the ACL and the extended-attribute set,
+  # which only the receiving side can report: it is the one that compares the
+  # sink's `system.posix_acl_*` bytes and attribute names against what the
+  # sender described. An attributes-only update of either prints a line where
+  # every other slot is blank, which is what makes the report worth printing.
+  def test_an_acl_and_an_attribute_set_have_the_last_two_slots
+    acl = OpenRsyncCrystalCore::Itemized.new(acl: true)
+    assert_equal ".f.......a.", acl.render(FILE)
+    assert acl.changed?(FILE)
+
+    xattr = OpenRsyncCrystalCore::Itemized.new(xattr: true)
+    assert_equal ".f........x", xattr.render(FILE)
+    assert xattr.changed?(FILE), "an attribute-only update has to print its line"
+
+    both = OpenRsyncCrystalCore::Itemized.new(acl: true, xattr: true, transfer: true,
+      checksum: true, size: true, time: true, perms: true, owner: true, group: true)
+    assert_equal ">fcstpog.ax", both.render(FILE)
+  end
+
   # A time that only moved because the transfer does not keep times is
   # reported as T, not t.
   def test_a_time_that_cannot_be_set_is_capitalised

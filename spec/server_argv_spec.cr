@@ -1,0 +1,566 @@
+require "./spec_helper"
+
+# The command line a stock client hands its peer, read back into options.
+#
+# The shapes pinned here are the ones rsync 3.5.0 writes: a push carries the
+# destination and no `--sender`, a pull carries `--sender` and the sources, and
+# from protocol 30 both carry the `-e` capability string packed onto the end of
+# the flag cluster.
+class ServerArgvTest < Minitest::Test
+  # What `rsync -a` sends for `rsync -a src/ host:dst/` at protocol 27.
+  PUSH_27 = %w[--server -logDtpr . /tmp/dst/]
+
+  # And what it sends at protocol 30 and above.
+  PUSH_30 = %w[--server -logDtpre.iLsfxCIvu . /tmp/dst/]
+
+  # A pull: `--sender` and the sources after the full stop, with no path of the
+  # local side's in sight.
+  PULL_31 = %w[--server --sender -logDtpre.iLsfxCIvu . /tmp/src/ /tmp/other]
+
+  def test_a_push_carries_the_destination_and_leaves_this_side_receiving
+    invocation = OpenRsyncCrystalCore::ServerArgv.parse(PUSH_27)
+
+    refute invocation.sender?
+    assert_equal :receiver, invocation.mode
+    assert_equal ["/tmp/dst/"], invocation.paths
+    assert invocation.options.recursive
+    assert invocation.options.preserve_times
+    assert invocation.options.preserve_links
+    assert invocation.options.preserve_perms
+    assert_equal "", invocation.capabilities
+  end
+
+  def test_a_pull_carries_the_sources_and_leaves_this_side_sending
+    invocation = OpenRsyncCrystalCore::ServerArgv.parse(PULL_31)
+
+    assert invocation.sender?
+    assert_equal :sender, invocation.mode
+    assert_equal ["/tmp/src/", "/tmp/other"], invocation.paths
+    assert_equal ".iLsfxCIvu", invocation.capabilities
+  end
+
+  def test_the_capability_letters_are_kept_as_the_client_wrote_them
+    invocation = OpenRsyncCrystalCore::ServerArgv.parse(PUSH_30)
+
+    assert_equal ".iLsfxCIvu", invocation.capabilities
+    refute invocation.sender?
+  end
+
+  # The one invariant the two halves of the protocol share: the words
+  # `ServerArgs.build` writes are the words this parser reads back. The program
+  # name is the first element of the built argv and never part of what a peer
+  # sees, since `ARGV` in the peer starts after it.
+  def test_the_argv_builder_and_the_parser_agree
+    options = OpenRsyncCrystalCore::Options.new(
+      recursive: true, preserve_times: true, preserve_perms: true,
+      preserve_links: true, hard_links: true,
+      numeric_ids: OpenRsyncCrystalCore::NumericIds::Full,
+      del: OpenRsyncCrystalCore::DeleteMode::Before, max_delete: 4_i64,
+      bwlimit: 4096_i64, block_size: 2048_i64)
+
+    pushed = OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: "dest/")
+    invocation = OpenRsyncCrystalCore::ServerArgv.parse(pushed[1..])
+
+    refute invocation.sender?
+    assert_equal ["dest/"], invocation.paths
+    assert invocation.options.recursive
+    assert invocation.options.preserve_times
+    assert invocation.options.hard_links
+    assert invocation.options.numeric_ids.full?
+    assert_equal OpenRsyncCrystalCore::DeleteMode::Before, invocation.options.del
+    assert_equal 4_i64, invocation.options.max_delete
+    # `ServerArgs.build` writes whole KiB per second, so the roles read it back
+    # as the bytes they pace themselves in.
+    assert_equal 4096_i64, invocation.options.bwlimit
+    assert_equal 2048_i64, invocation.options.block_size
+
+    pulled = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
+      sources: ["src/"], protocol: 30)
+    invocation = OpenRsyncCrystalCore::ServerArgv.parse(pulled[1..])
+
+    assert invocation.sender?
+    assert_equal ["src/"], invocation.paths
+    assert_equal ".fxC", invocation.capabilities
+  end
+
+  def test_the_capability_string_travels_however_rsync_packs_it
+    ["-e.fxC", "-le.fxC", "-logDtpre.iLsfxCIvu"].each do |cluster|
+      invocation = OpenRsyncCrystalCore::ServerArgv.parse(
+        ["--server", cluster, ".", "dest/"])
+
+      assert_equal cluster.split('e', 2)[1], invocation.capabilities
+    end
+  end
+
+  def test_a_standalone_dash_e_takes_the_next_word
+    invocation = OpenRsyncCrystalCore::ServerArgv.parse(
+      ["--server", "-r", "-e", ".fxC", ".", "dest/"])
+
+    assert_equal ".fxC", invocation.capabilities
+    assert_equal ["dest/"], invocation.paths
+  end
+
+  # A stock client's own option forms, one per family this port can act on.
+  def test_the_switches_a_stock_client_sends_are_read
+    invocation = parse_words(
+      "--server -clHogDtpre.iLsfxCIvu -x -I -B2048 --bwlimit=100 --delete " \
+      "--checksum-seed=7 --numeric-ids --max-delete=5 --ignore-existing " \
+      "--existing --size-only --ignore-errors --safe-links " \
+      "--copy-unsafe-links --no-implied-dirs --relative --specials --partial " \
+      "--from0 --stats --info=STATS2 --log-format=X . /tmp/dst/")
+
+    options = invocation.options
+    assert options.hard_links
+    assert options.preserve_uids
+    assert options.preserve_gids
+    assert options.preserve_times
+    assert options.preserve_perms
+    assert options.preserve_links
+    assert options.devices
+    assert options.specials
+    assert options.checksum
+    assert options.recursive
+    assert_equal 1, options.one_file_system
+    assert_equal OpenRsyncCrystalCore::DeleteMode::Unspecified, options.del
+    assert options.numeric_ids.full?
+    assert options.ignore_existing
+    assert options.ignore_non_existing
+    assert options.size_only
+    assert options.ignore_times
+    assert options.ignore_errors
+    assert options.safe_links
+    assert options.copy_unsafe_links
+    assert options.noimpdirs
+    assert options.relative
+    assert options.partial
+    assert options.from0
+    assert_equal 5_i64, options.max_delete
+    assert_equal 100_i64 * 1024, options.bwlimit
+    assert_equal 2048_i64, options.block_size
+    assert_equal 7, invocation.seed
+  end
+
+  # `-X` is one of the two ways rsync spells `--xattrs`, and the only one a
+  # stock client puts in a flag cluster. A doubled one is `--fake-super`, which
+  # this port refuses rather than run a transfer whose attributes it would drop.
+  def test_the_attribute_letter_and_its_long_form_are_read
+    short = parse_words("--server -rX . dest/")
+    assert short.options.xattrs
+
+    long = parse_words("--server -r --xattrs . dest/")
+    assert long.options.xattrs
+
+    plain = parse_words("--server -r . dest/")
+    refute plain.options.xattrs
+  end
+
+  # `-A` and `--acls` are the two spellings a stock client uses, and a
+  # receiving server acts on both. A doubled one is not `--fake-super` here:
+  # it is the same flag twice, which asks for the same transfer.
+  def test_the_acl_letter_and_its_long_form_are_read
+    short = parse_words("--server -rA . dest/")
+    assert short.options.acls
+
+    long = parse_words("--server -r --acls . dest/")
+    assert long.options.acls
+
+    plain = parse_words("--server -r . dest/")
+    refute plain.options.acls
+  end
+
+  def test_a_repeated_x_is_the_doubled_one_file_system
+    invocation = parse_words("--server -xxr . dest/")
+
+    assert_equal 2, invocation.options.one_file_system
+  end
+
+  # `-D` is `--devices --specials` in one letter, and the long forms adjust it
+  # either way, which is how rsync spells the pair on a server's command line.
+  def test_the_device_and_special_letter_carries_both_until_told_otherwise
+    both = parse_words("--server -Dr . dest/")
+    assert both.options.devices
+    assert both.options.specials
+
+    devices_only = parse_words("--server -Dr --no-specials . dest/")
+    assert devices_only.options.devices
+    refute devices_only.options.specials
+
+    specials_only = parse_words("--server -r --specials . dest/")
+    refute specials_only.options.devices
+    assert specials_only.options.specials
+  end
+
+  def test_a_wiped_argument_list_walks_the_dot_directory
+    invocation = parse_words("--server --sender -r .")
+
+    assert_equal ["."], invocation.paths
+  end
+
+  def test_verbosity_and_eight_bit_output_change_nothing
+    invocation = parse_words("--server -vvvqr8 . dest/")
+
+    assert_equal ["dest/"], invocation.paths
+  end
+
+  # A receiver takes one destination; a peer that names more is asking for
+  # something this side cannot work out.
+  def test_a_receiver_refuses_more_than_one_destination
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server -r . one two")
+    end
+    assert_includes error.message.to_s, "one destination"
+  end
+
+  def test_a_command_line_without_the_server_word_is_refused
+    [["-r", ".", "dest/"], ["--sender", "-r", ".", "dest/"]].each do |words|
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        OpenRsyncCrystalCore::ServerArgv.parse(words)
+      end
+      assert_includes error.message.to_s, "--server"
+    end
+  end
+
+  def test_a_command_line_without_a_full_stop_is_refused
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server -r dest/")
+    end
+    assert_includes error.message.to_s, "full stop"
+  end
+
+  # The full stop is the directory the paths are resolved in, and this port
+  # only ever runs in the current one: any other would be a chdir it would have
+  # to make before a path meant anything.
+  def test_a_full_stop_that_names_another_directory_is_refused
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server -r /tmp/module dest/")
+    end
+    assert_includes error.message.to_s, "full stop"
+  end
+
+  # Nothing this port cannot carry out is silently dropped: each refusal names
+  # the option and says why.
+  def test_options_this_port_cannot_act_on_are_refused
+    {
+      "-br"                      => "backups",
+      "-dr"                      => "recursive",
+      "-sr"                      => "protected arguments",
+      "-XXr"                     => "fake-super",
+      "-Cr"                      => "cvsignore",
+      "--inplace"                => "in-place",
+      "--append"                 => "appended",
+      "--checksum-choice=md5"    => "digest",
+      "--temp-dir"               => "temporary directory",
+      "--partial-dir=.partial"   => "partial directory",
+      "--link-dest=/tmp/base"    => "alternate basis",
+      "--iconv=UTF-8,UTF-8"      => "name conversion",
+      "--usermap=*:nobody"       => "id mapping",
+      "--super"                  => "super-user",
+      "--modify-window=2"        => "modification-time window",
+      "--read-batch=x"           => "batch files",
+      "--files-from=/etc/passwd" => "name list",
+      "--protect-args"           => "protected arguments",
+      "--fake-super"             => "fake-super",
+      "--dirs"                   => "recursive",
+    }.each do |word, expected|
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        OpenRsyncCrystalCore::ServerArgv.parse(["--server", "-r", word, ".", "dest/"])
+      end
+      assert_includes error.message.to_s, expected, "for #{word}"
+    end
+  end
+
+  def test_an_option_that_is_not_rsyncs_is_refused_as_unknown
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server -r --frobnicate . dest/")
+    end
+    assert_includes error.message.to_s, "unknown option"
+
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server -Qr . dest/")
+    end
+    assert_includes error.message.to_s, "unknown option"
+  end
+
+  # A path is a remote argument, so one that reads as an option is that option:
+  # a peer cannot smuggle a path past this parser, and it cannot make an option
+  # it did not ask for either.
+  def test_a_path_that_reads_as_an_option_is_the_option
+    invocation = parse_words("--server -r . -o")
+
+    assert invocation.options.preserve_uids
+    assert_equal ["."], invocation.paths
+
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server -r . --not-an-option")
+    end
+    assert_includes error.message.to_s, "unknown option"
+  end
+
+  def test_an_empty_path_is_refused
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      OpenRsyncCrystalCore::ServerArgv.parse(["--server", "-r", ".", "dest/", ""])
+    end
+    assert_includes error.message.to_s, "empty path"
+  end
+
+  def test_a_control_byte_in_a_path_is_refused
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      OpenRsyncCrystalCore::ServerArgv.parse(["--server", "-r", ".", "dest/\u0007"])
+    end
+    assert_includes error.message.to_s, "control byte"
+  end
+
+  def test_a_capability_string_longer_than_a_command_line_carries_is_refused
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server -e.#{"x" * 100} . dest/")
+    end
+    assert_includes error.message.to_s, "too long"
+  end
+
+  def test_a_switch_that_takes_no_value_refuses_one
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server --delete=yes . dest/")
+    end
+    assert_includes error.message.to_s, "takes no value"
+  end
+
+  def test_a_value_that_is_not_a_number_is_refused
+    ["--bwlimit=lots", "--checksum-seed=abc", "--block-size=x", "--timeout=soon",
+     "--max-delete=many"].each do |word|
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        OpenRsyncCrystalCore::ServerArgv.parse(["--server", word, "-r", ".", "dest/"])
+      end
+      assert_includes error.message.to_s, "number", "for #{word}"
+    end
+  end
+
+  def test_a_value_that_is_missing_altogether_is_refused
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server --bwlimit= -r . dest/")
+    end
+    assert_includes error.message.to_s, "needs a value"
+  end
+
+  def test_a_seed_outside_the_protocol_field_is_refused
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server --checksum-seed=99999999999 . dest/")
+    end
+    assert_includes error.message.to_s, "out of range"
+  end
+
+  def test_max_delete_reads_rsyncs_spelling_of_no_limit
+    invocation = parse_words("--server --max-delete=-1 . dest/")
+
+    assert_equal 0_i64, invocation.options.max_delete
+  end
+
+  def test_a_timeout_becomes_the_read_deadline
+    invocation = parse_words("--server --timeout=30 . dest/")
+
+    assert_equal 30.seconds, invocation.timeout
+  end
+
+  # A sending side builds the list, so a size filter would have to drop entries
+  # there. This port has none, and accepting one would send files the peer asked
+  # not to have.
+  def test_a_size_filter_is_refused_of_a_sending_side
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server --sender --max-size=1m -r . src/")
+    end
+    assert_includes error.message.to_s, "max-size"
+  end
+
+  # A receiving side has had the list filtered for it already, so the same
+  # option asks for nothing there.
+  def test_a_size_filter_is_read_and_ignored_of_a_receiving_side
+    invocation = parse_words("--server --min-size=1m --max-size=2m -r . dest/")
+
+    refute invocation.sender?
+  end
+
+  # Compression, in the shapes a stock rsync 3.5.0 client puts on this side's
+  # command line: `-z` in the flag cluster with nothing else, an explicit
+  # method as a word of its own, and the level beside either. None of it is
+  # negotiated, so the method here is the stream the peer is writing.
+  def test_the_compression_a_stock_client_asks_for_is_read
+    {
+      # `rsync -z`: the flag alone, which is the legacy zlib stream.
+      "-logDtprze.iLsfxCIvu" => OpenRsyncCrystalCore::Compression::Zlib,
+      # `rsync --old-compress` spells both: the flag and the name.
+      "-logDtprze.iLsfxCIvu --old-compress" => OpenRsyncCrystalCore::Compression::Zlib,
+      # `rsync --new-compress` and `--compress-choice=zlibx` write one word.
+      "-logDtpre.iLsfxCIvu --new-compress"         => OpenRsyncCrystalCore::Compression::Zlibx,
+      "-logDtpre.iLsfxCIvu --compress-choice=zstd" => OpenRsyncCrystalCore::Compression::Zstd,
+      "-logDtpre.iLsfxCIvu --compress-choice=none" => OpenRsyncCrystalCore::Compression::None,
+      # `--compress` is the long spelling of `-z`.
+      "-logDtpre.iLsfxCIvu --compress" => OpenRsyncCrystalCore::Compression::Zlib,
+      # A level with no method is compression at the zlib method's default,
+      # which is what rsync's own parser settles on for it.
+      "-logDtpre.iLsfxCIvu --compress-level=9" => OpenRsyncCrystalCore::Compression::Zlib,
+      # A doubled flag is rsync's own spelling of zlibx.
+      "-logDtprzze.iLsfxCIvu" => OpenRsyncCrystalCore::Compression::Zlibx,
+      # `--no-compress` clears the flag, and a later `-z` turns it back on.
+      "-logDtpre.iLsfxCIvu --no-compress"    => OpenRsyncCrystalCore::Compression::None,
+      "-logDtpre.iLsfxCIvu --no-compress -z" => OpenRsyncCrystalCore::Compression::Zlib,
+    }.each do |words, expected|
+      invocation = parse_words("--server #{words} . dest/")
+
+      assert_equal expected, invocation.compression, "for #{words}"
+    end
+  end
+
+  # The level is kept as it arrived, because what it means depends on the
+  # method: a zlib level of zero is rsync's way of asking for no compression at
+  # all, and only `CompressionLevel.resolve` may read it that way.
+  def test_a_compress_level_is_kept_as_it_arrived
+    {
+      "-z --compress-level=9"    => 9,
+      "-z --compress-level=0"    => 0,
+      "-z --compress-level=-1"   => -1,
+      "-z --compress-level=1536" => 1536,
+      # The whole 32-bit range the task's ceiling allows, clamped later.
+      "-z --compress-level=-2147483648" => Int32::MIN,
+      "-z --compress-level=2147483647"  => Int32::MAX,
+    }.each do |words, expected|
+      invocation = parse_words("--server #{words} . dest/")
+
+      assert_equal expected, invocation.compression_level_request, "for #{words}"
+    end
+  end
+
+  def test_a_command_line_that_asks_for_no_compression_carries_none
+    invocation = parse_words("--server -logDtpre.iLsfxCIvu . dest/")
+
+    assert_equal OpenRsyncCrystalCore::Compression::None, invocation.compression
+    assert_nil invocation.compression_level_request
+  end
+
+  # `--skip-compress` names the suffixes rsync's per-file skip logic would
+  # leave alone. rsync 3.5 compiles that logic out, so the list changes no
+  # bytes, but a peer that sends it is asking for nothing this side cannot do:
+  # the option is read and ignored rather than refused.
+  def test_a_skip_compress_list_is_read_and_ignored
+    invocation = parse_words(
+      "--server --sender -logDtprze.iLsfxCIvu --skip-compress=gz/jpg . src/")
+
+    assert_equal OpenRsyncCrystalCore::Compression::Zlib, invocation.compression
+    assert invocation.sender?
+  end
+
+  # An explicit method is a name this port can write, or a refusal that says
+  # which name it could not. `auto` asks for the name lists, which this side
+  # never announces, so there is nothing for it to pick from.
+  def test_a_compression_method_this_port_cannot_write_is_refused
+    {
+      "--compress-choice=brotli" => "not a compression method",
+      "--compress-choice=auto"   => "does not negotiate",
+      "--compress-choice="       => "needs a value",
+      "--compress=yes"           => "takes no value",
+      "--old-compress=zlib"      => "takes no value",
+      "--new-compress=zlibx"     => "takes no value",
+      "--no-compress=1"          => "takes no value",
+    }.each do |word, expected|
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        parse_words("--server -r #{word} . dest/")
+      end
+      assert_includes error.message.to_s, expected, "for #{word}"
+    end
+  end
+
+  def test_a_compress_level_that_is_not_a_number_is_refused
+    ["nine", "9.5", "0x9"].each do |value|
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        parse_words("--server -r --compress-level=#{value} . dest/")
+      end
+      assert_includes error.message.to_s, "not a number", "for #{value}"
+    end
+  end
+
+  def test_a_compress_level_outside_the_32_bit_range_is_refused
+    ["99999999999", "-2147483649"].each do |value|
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        parse_words("--server -r --compress-level=#{value} . dest/")
+      end
+      assert_includes error.message.to_s, "out of range", "for #{value}"
+    end
+  end
+
+  # A control byte cannot reach a diagnostic or a method lookup as something
+  # other than what the peer meant.
+  def test_a_control_byte_in_a_compression_value_is_refused
+    ["--compress-choice=zsta\u{01}", "--compress-level=9\u{01}",
+     "--skip-compress=gz\u{01}"].each do |word|
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        parse_words("--server -r #{word} . dest/")
+      end
+      assert_includes error.message.to_s, "control byte", "for #{word}"
+    end
+  end
+
+  # lz4 is the one method whose library is loaded at run time, so the name is
+  # only writable where the library is: the same condition rsync's own build
+  # applies, moved to where it can be checked.
+  def test_the_lz4_choice_follows_the_library_it_needs
+    if OpenRsyncCrystalCore::Lz4.available?
+      invocation = parse_words("--server -r --compress-choice=lz4 . dest/")
+
+      assert_equal OpenRsyncCrystalCore::Compression::Lz4, invocation.compression
+    else
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        parse_words("--server -r --compress-choice=lz4 . dest/")
+      end
+      assert_includes error.message.to_s, "liblz4"
+    end
+  end
+
+  def test_a_delete_timing_keeps_its_timing
+    {
+      "--delete-before" => OpenRsyncCrystalCore::DeleteMode::Before,
+      "--delete-during" => OpenRsyncCrystalCore::DeleteMode::During,
+      "--delete-delay"  => OpenRsyncCrystalCore::DeleteMode::Delay,
+      "--delete-after"  => OpenRsyncCrystalCore::DeleteMode::After,
+      "--delete"        => OpenRsyncCrystalCore::DeleteMode::Unspecified,
+    }.each do |word, mode|
+      invocation = OpenRsyncCrystalCore::ServerArgv.parse(
+        ["--server", "-r", word, ".", "dest/"])
+
+      assert_equal mode, invocation.options.del, "for #{word}"
+    end
+  end
+
+  def test_a_dry_run_is_the_full_one
+    invocation = parse_words("--server -nrlpt . dest/")
+
+    assert_equal OpenRsyncCrystalCore::DryRun::Full, invocation.options.dry_run
+  end
+
+  def test_files_from_is_the_connection_form_only
+    invocation = parse_words("--server --sender -r --files-from=- --from0 . src/")
+
+    assert invocation.options.files_from
+    assert invocation.options.from0
+  end
+
+  # The names are resolved against one source directory, which is the shape
+  # rsync's sender chdirs into before it reads them.
+  def test_files_from_needs_exactly_one_source
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server --sender -r --files-from=- . one two")
+    end
+    assert_includes error.message.to_s, "one source directory"
+  end
+
+  # And only a sending side builds a list from them.
+  def test_files_from_is_refused_of_a_receiving_side
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server -r --files-from=- . dest/")
+    end
+    assert_includes error.message.to_s, "receiving side"
+  end
+
+  # One command line per test, split where an argument never holds a space in
+  # this port's own use of it.
+  private def parse_words(words : String) : OpenRsyncCrystalCore::ServerArgv::Invocation
+    OpenRsyncCrystalCore::ServerArgv.parse(words.split(' '))
+  end
+end

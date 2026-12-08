@@ -360,6 +360,25 @@ class ServerArgsTest < Minitest::Test
     assert_match(/needs protocol 30 or higher/, error.message)
   end
 
+  # The attribute block is written with the byte-reduced integers protocol 30
+  # added, so `-X` below it would put a field on the peer's command line this
+  # side could not spell. The capability string does not change: `-X` asks for
+  # no feature the handshake negotiates.
+  def test_extended_attributes_below_protocol_30_are_refused
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      ServerArgs.build(Options.new(xattrs: true), :receiver, host: REMOTE,
+        protocol: 29)
+    end
+    assert_match(/protocol 30 or higher/, error.message)
+
+    argv = ServerArgs.build(Options.new(xattrs: true), :receiver, host: REMOTE,
+      protocol: 31)
+    assert_includes argv, "-X"
+    plain = ServerArgs.build(Options.new, :receiver, host: REMOTE, protocol: 31)
+    assert_equal plain.select(&.starts_with?("-e")), argv.select(&.starts_with?("-e")),
+      "-X must not change the capability string"
+  end
+
   # `-z` asks the peer to compress and leaves the method to the name lists,
   # while the capability string grows the `v` that opens those lists.
   def test_compression_asks_the_peer_with_z_and_the_v_capability

@@ -20,6 +20,13 @@ module OpenRsyncCrystalCore
   # the client puts in its `-e` capability string, except for the two symlink
   # ones, which it sets whether or not the client asked.
   module CompatFlags
+    # Incremental recursion: the file list arrives in chunks during the
+    # transfer phase, each introduced by `Wire::NDX_FLIST_OFFSET - dir_ndx` and
+    # closed by its own end-of-list marker. It changes the framing of the whole
+    # connection, so it is announced only to a peer that asked for it with the
+    # `i` letter, and a session that did not ask refuses the flag rather than
+    # misreading the stream. Both directions ask: a pull reads the chunks a
+    # sending peer writes, and a push writes the chunks a receiving peer reads.
     INC_RECURSE         = 1_u32 << 0
     SYMLINK_TIMES       = 1_u32 << 1
     SYMLINK_ICONV       = 1_u32 << 2
@@ -30,19 +37,28 @@ module OpenRsyncCrystalCore
     VARINT_FLIST_FLAGS  = 1_u32 << 7
     ID0_NAMES           = 1_u32 << 8
 
-    # The letters this port puts in `-e` at protocol 30: `f` for the safe
-    # end-of-file-list marker, `x` for the xattr hard-link optimization it does
-    # not want, and `C` for the checksum seed order it computes. Every other
-    # letter names a feature this port does not implement, and leaving it out
-    # is what keeps the peer from announcing it.
+    # The letters this port puts in `-e` at protocol 30 for a transfer that
+    # does not ask for incremental recursion: `f` for the safe end-of-file-list
+    # marker, `x` for the xattr hard-link optimization it does not want, and
+    # `C` for the checksum seed order it computes. Every other letter names a
+    # feature this port does not implement, and leaving it out is what keeps
+    # the peer from announcing it. The `i` that asks for a chunked list is not
+    # in this set: `Session.capability_string` sends it when the caller asks
+    # for one, in either direction.
     CAPABILITIES = "fxC"
 
-    # The flags a peer may announce and this port can honour. The two symlink
-    # flags are tolerated because a stock server sets them regardless of the
-    # client's letters and neither changes a byte this side reads. The varint
-    # flag word is honoured because asking for compression asks for it, since
-    # the negotiated strings and that flag word are the same `v` capability.
-    # Anything else would change the format of something this port parses.
+    # The flag the `i` letter asks the peer to announce.
+    INCREMENTAL = INC_RECURSE
+
+    # The flags a peer may announce and this port can honour in any role. The
+    # two symlink flags are tolerated because a stock server sets them
+    # regardless of the client's letters and neither changes a byte this side
+    # reads. The varint flag word is honoured because asking for compression
+    # asks for it, since the negotiated strings and that flag word are the same
+    # `v` capability. Incremental recursion is deliberately absent: it moves
+    # the whole list into the transfer phase, so only a receive that reads
+    # chunks may honour it (`Session#supported_flags`). Anything else would
+    # change the format of something this port parses.
     SUPPORTED = SYMLINK_TIMES | SYMLINK_ICONV | SAFE_FLIST |
                 AVOID_XATTR_OPTIM | CHKSUM_SEED_FIX | VARINT_FLIST_FLAGS
   end
@@ -117,6 +133,12 @@ module OpenRsyncCrystalCore
     # compression list travels in the handshake at all.
     getter? wants_compression : Bool = false
 
+    # Whether this side's `-e` asked for incremental recursion, which is what
+    # lets a chunked file list be read *or* written. It is the caller's request
+    # and not a role: whichever side asked honours the flag, and a session that
+    # did not ask refuses it when a peer announces it anyway.
+    getter? inc_recurse_requested : Bool = false
+
     # The zstd codec state, created on first use and shared by every file of
     # the transfer: rsync's zstd stream is one frame across files, so it cannot
     # be recreated per file the way the zlib one is reset.
@@ -126,7 +148,13 @@ module OpenRsyncCrystalCore
     def initialize(@wire : Wire, @local_version : Int32 = DEFAULT_PROTOCOL,
                    wants_compression : Bool = false,
                    @compression_choice : Compression? = nil,
-                   @compression_level_request : Int32? = nil)
+                   @compression_level_request : Int32? = nil,
+                   @inc_recurse_requested : Bool = false)
+      if @inc_recurse_requested && @local_version < 30
+        raise ArgumentError.new(
+          "incremental recursion needs protocol 30 or higher, asked for #{@local_version}")
+      end
+
       unless SUPPORTED_MIN <= @local_version <= SUPPORTED_MAX
         raise ArgumentError.new(
           "protocol #{@local_version} is not one this port speaks " \
@@ -208,6 +236,27 @@ module OpenRsyncCrystalCore
       @seed = seed
     end
 
+    # Whether the file list travels in chunks during the transfer, which is
+    # true only when this side asked for it *and* the peer announced it. Which
+    # half of that this side then performs depends on the direction: a
+    # receiving side reads the chunks, a sending side writes them. A peer that
+    # chunks without the flag is refused where a chunk first appears, so there
+    # is no third answer.
+    def inc_recurse? : Bool
+      @inc_recurse_requested && @protocol >= 30 &&
+        !(@compat_flags & CompatFlags::INC_RECURSE).zero?
+    end
+
+    # The flags a peer may announce in this session. Incremental recursion is
+    # added only when this side asked for it, since honouring it means moving
+    # the whole file list into the transfer phase; on every other session the
+    # flag still names a stream layout this side would misread and is refused.
+    private def supported_flags : UInt32
+      return CompatFlags::SUPPORTED unless @inc_recurse_requested
+
+      CompatFlags::SUPPORTED | CompatFlags::INCREMENTAL
+    end
+
     # Records the compatibility flags a protocol-30 server announced. A flag
     # this port cannot honour is a wire format it would misread, so it is
     # refused rather than ignored: the server only sets one of those because
@@ -219,7 +268,7 @@ module OpenRsyncCrystalCore
           "a protocol-#{@protocol} peer announced compatibility flags")
       end
 
-      unsupported = flags & ~CompatFlags::SUPPORTED
+      unsupported = flags & ~supported_flags
       unless unsupported.zero?
         raise ProtocolError.new(
           "peer announced compatibility flags 0x#{unsupported.to_s(16)} " \
@@ -309,6 +358,20 @@ module OpenRsyncCrystalCore
       @compression
     end
 
+    # Settles the compression a command line asked for, with nothing
+    # negotiated. The server role reads the request off its own argv instead of
+    # out of a name list, because it never announces the `v` capability those
+    # lists ride on: a peer that passed `-z` has already settled on the legacy
+    # `zlib` stream that flag names, and an explicit `--compress-choice` names
+    # its method to both sides without a list at all. The level goes through the
+    # same `CompressionLevel.resolve` a negotiated one does, which is what lets
+    # a zlib level of zero leave a plain transfer standing on both ends.
+    def settle_compression(method : Compression, level : Int32? = nil) : Compression
+      @compression_level_request = level
+      @wants_compression = @wants_compression || !method.none?
+      self.compression = method
+    end
+
     # Whether the transfer compresses its token stream.
     def compress? : Bool
       !@compression.none?
@@ -317,11 +380,22 @@ module OpenRsyncCrystalCore
     # The `-e` capability string for the remote command line, or nil below
     # protocol 30 where rsync does not send one. `v` asks for the negotiated
     # strings that carry the checksum and compression names, so it only travels
-    # when this side has a compression method to negotiate.
-    def self.capability_string(protocol : Int32, compress : Bool = false) : String?
+    # when this side has a compression method to negotiate. `i` asks for a
+    # chunked file list, in either direction: a peer that answers
+    # `CF_INC_RECURSE` moves the list into the transfer phase, so a pull reads
+    # the chunks and a push writes them.
+    #
+    # The letters follow rsync's own order (`maybe_add_e_option()`), so `i`
+    # leads and `v` trails.
+    def self.capability_string(protocol : Int32, compress : Bool = false,
+                               inc_recurse : Bool = false) : String?
       return if protocol < 30
 
-      letters = compress ? "#{CompatFlags::CAPABILITIES}v" : CompatFlags::CAPABILITIES
+      letters = String.build do |io|
+        io << 'i' if inc_recurse
+        io << CompatFlags::CAPABILITIES
+        io << 'v' if compress
+      end
       "e.#{letters}"
     end
   end
@@ -367,14 +441,17 @@ module OpenRsyncCrystalCore
 
     # Server side: reads the client's version, then answers with ours. From
     # protocol 30 the flags follow the versions and the seed comes last.
-    # `seed` comes from the caller so a transfer can be replayed.
-    def server(session : Session, seed : Int32) : Nil
+    # `seed` comes from the caller so a transfer can be replayed, and
+    # `capabilities` is the `-e` string the client put on this side's command
+    # line: the letters in it are what asks for the protocol-30 flags.
+    def server(session : Session, seed : Int32,
+               capabilities : String = CompatFlags::CAPABILITIES) : Nil
       remote_version = session.wire.read_int
       session.wire.write_int(session.local_version)
       session.negotiate(remote_version)
 
       if session.protocol >= 30
-        flags = server_flags
+        flags = server_flags(capabilities)
         session.negotiate_flags(flags)
         session.wire.write_varint(flags.to_i32)
       end
@@ -387,12 +464,27 @@ module OpenRsyncCrystalCore
       session.wire.multiplex_reads = true if session.protocol >= 30
     end
 
-    # What a server of this port announces at protocol 30: the seed order it
-    # computes and the safe end-of-list marker it writes, since either side may
-    # be the one sending a file list. It never announces the varint flag word,
-    # because it does not negotiate a compression method with anybody.
-    private def server_flags : UInt32
-      CompatFlags::CHKSUM_SEED_FIX | CompatFlags::SAFE_FLIST
+    # What a server of this port announces at protocol 30, which is rsync's
+    # own formula over the letters the client sent: the two symlink flags
+    # unconditionally, because this port sets a link's own stamp, the safe
+    # end-of-file-list marker, the xattr optimization it does not want, and
+    # the checksum seed order it computes. Every other letter names a format
+    # this port would misread, so the matching flag is never announced and
+    # the peer leaves that format alone: no incremental recursion, no
+    # byte-reduced flag word, no id-0 names and no inplace-partial handling.
+    #
+    # `i` is deliberately not one of them either: announcing
+    # `CF_INC_RECURSE` means moving the file list into the transfer phase,
+    # which a stock client's generator drives chunk by chunk, and this side's
+    # server role asks for no such thing. A stock client that asks for it is
+    # simply answered without the flag and reads a whole list, which is what it
+    # does with any server that does not chunk.
+    private def server_flags(capabilities : String) : UInt32
+      flags = CompatFlags::SYMLINK_TIMES | CompatFlags::SYMLINK_ICONV
+      flags |= CompatFlags::SAFE_FLIST if capabilities.includes?('f')
+      flags |= CompatFlags::AVOID_XATTR_OPTIM if capabilities.includes?('x')
+      flags |= CompatFlags::CHKSUM_SEED_FIX if capabilities.includes?('C')
+      flags
     end
 
     # The checksum names this side offers, strongest first. Every protocol-30

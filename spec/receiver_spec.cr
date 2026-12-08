@@ -431,13 +431,15 @@ class ReceiverTest < Minitest::Test
 
   # Crystal reads a negative index from the end of an array, so an answer of
   # -2 used to name the second-to-last file of a list nobody indexed that way.
+  # -2 is also the index that ends a chunked file list, which this transfer
+  # never asked for, so either way the frame is refused where it arrives.
   def test_an_answer_for_a_negative_index_is_refused
     with_dest do |dest|
       owner, peer = scripted_pair(receiver_options, dest, three_files, [-2])
       spawn_scripted(peer)
 
       error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
-      assert_match(/unknown file index -2/, error.message)
+      assert_match(/-2|chunked file list/, error.message)
     end
   end
 

@@ -6,8 +6,9 @@ Guidance for AI agents working in this repository.
 
 `openrsync-crystal-core` is a Crystal port of the [kristapsdz/openrsync][or]
 protocol core: handshake, file list, checksums, delta algorithm, sender and
-receiver roles, filter rules, and the remote server argv builder. It works on
-any `IO`. No transport, no CLI, no daemon mode, no server role yet.
+receiver roles, filter rules, the remote server argv builder, and the server
+half a stock client talks to. It works on any `IO`. No transport, no CLI, no
+daemon mode.
 
 The workspace plan lives at `../OPENRSYNC_PLAN.md` and is the source of truth
 for phases, gates, and scope. Read it before starting work.
@@ -135,10 +136,139 @@ What 30 changes, in the order a transfer meets it:
   its own `MAX_BLOCK_SIZE`, which is 128 KiB from 30 and 512 MiB below, so
   `BlockBuilder.block_length` takes the protocol and caps accordingly.
 
-Not carried at 30, and therefore not advertised: incremental recursion,
-negotiated checksum/compression strings, iconv, and hard links sent by anything
-other than reference. A server that sets `INC_RECURSE`, `VARINT_FLIST_FLAGS`,
-`ID0_NAMES` or `INPLACE_PARTIAL_DIR` is refused.
+Incremental recursion is carried in both directions; see the section below.
+Not carried at 30, and therefore not advertised: iconv, id-0 names,
+inplace-partial handling, and hard links sent by anything other than reference.
+The negotiated checksum and compression strings travel only from a client that
+compresses, because `v` is the letter that asks for them
+(`Session.capability_string`); the server role never asks for them, for the
+reason under "The server role". A server that sets `ID0_NAMES` or
+`INPLACE_PARTIAL_DIR` is refused, `INC_RECURSE` only when this side never asked
+for it, and `VARINT_FLIST_FLAGS` only arrives when this side's own `v` asked for
+it.
+
+### Incremental recursion (`CF_INC_RECURSE`, the `i` letter)
+
+A transfer can carry the file list *in chunks during the transfer* instead of in
+one piece before it, in either direction: a pull asks its sending peer to write
+it that way and reads the chunks, a push asks its receiving peer whether it can
+read one and writes them. It is the only feature where the framing of the whole
+connection changes, so it is the one to be careful with.
+
+- **The letter is asked for, in either direction, and only when the caller says
+  so.** `i` goes into the `-e` capability string that `ServerArgs.build` writes
+  (`ServerArgs.asks_for_inc_recurse?`, `Options#inc_recurse?`), and the peer
+  answers with `CF_INC_RECURSE` only because it was asked. The `Session` must
+  then be built with `inc_recurse_requested: true`, since that is what makes
+  `Session#supported_flags` accept the flag: on every other session it is still
+  refused as a layout this side would misread, and a peer that announces it
+  unasked is refused too. Both halves of that decision come from the same
+  predicate; keep them together.
+- **The caller's delete timing can disarm it.** rsync's
+  `set_allow_inc_recurse()`: a run with `--delete-before`, `--delete-after` or a
+  bare `--delete` cannot have a list that arrives mid-transfer, so the letter is
+  never sent (`DeleteMode#disarms_inc_recurse?`). `-A` is this port's own third
+  rule, because a chunked list carries an ACL's ids by inline name and `Acls`
+  refuses one.
+- **A server never announces it.** `Handshake.server_flags` derives its flags
+  from the client's letters and leaves `CF_INC_RECURSE` out whatever they say: a
+  chunked list is the client's question in this port, not the server's answer, so
+  a stock client that asks is answered with one whole list.
+- **The first chunk is the command-line arguments**, and every directory below
+  it arrives later, introduced by `write_ndx(NDX_FLIST_OFFSET - dir_ndx)` and
+  closed by its own end-of-list marker. `Wire::NDX_FLIST_EOF` says the walk has
+  no more. `NDX_FLIST_OFFSET` is -101 and `NDX_FLIST_EOF` -2; they travel
+  through the same negative delta base `write_ndx`/`read_ndx` keep for
+  `NDX_DEL_STATS`, and only `NDX_DONE` leaves both bases alone. **One base for
+  the whole session**: resetting it per chunk desynchronises the next index.
+- **Chunks cost a round each.** Every `NDX_DONE` the receiver sends retires one
+  chunk and is answered with `NDX_DONE`, and the sender's phase counter only
+  advances when it retired its *last* chunk — the round that retires it doubles
+  as the first phase's. So a chunked transfer costs one round per chunk plus the
+  phases a single list costs, less that one (`Sender#serve_requests`: retire one
+  chunk, and only count a phase round when none is left).
+- **The wire index is the chunk's sorted position, in one growing space.** Each
+  chunk starts one index past where the last ended (rsync's `flist_new()`), so
+  the space has a gap between chunks and starts at 1. Both sides sort a chunk
+  the moment it is complete, so `FileEntry#wire_index` is the position in the
+  *sorted* chunk — not the order the walk found the names in, and not a position
+  in any list this side sorts later. `FileChunks` assigns it; `Receiver` asks
+  for it rather than for an array position.
+- **The directory list is per-chunk too.** A marker names `dir_ndx`, a position
+  in the list of directories read so far: the chunks concatenated, each with its
+  own directories sorted inside it (`FileChunks#sort_directories`). The sender
+  numbers them the same way (`stats.num_dirs`), and a marker is refused unless
+  it names a directory this side has already read, once.
+- **No id lists, owners inline.** `FileList::USER_NAME_FOLLOWS` and
+  `GROUP_NAME_FOLLOWS` (bits 10 and 11, which below 30 are `DEV_SAME` and
+  `RDEV_MINOR_8`) say a byte of length and then the owner's name follow the id.
+  The name resolves to this host's id exactly as an id list would
+  (`Idents.resolve_name`); a name that is not read is refused rather than
+  skipped.
+- **A hard link may point into an earlier chunk.** A follower whose leader is in
+  the same chunk is abbreviated as always; one whose leader is in an earlier
+  chunk carries its own full field set, because that chunk (and its entries) may
+  already be retired. That is rsync's `first_hlink_ndx < first_ndx`, and it is
+  the only place a hard-link reference is not abbreviated.
+- **Directory attributes go on when their chunk retires**, since the walk sends
+  a directory's contents before anything a sibling holds
+  (`Receiver#stamp_chunk_directory`), and again at the end with every other
+  directory.
+- **The one-entry case**: if the first chunk holds exactly one entry, the
+  receiving side reads one more message before the transfer starts, which is
+  either `NDX_FLIST_EOF` or the next chunk's marker. A single-file or
+  single-empty-directory pull is exactly that shape.
+- **Requests are windowed, not batched.** The list grows while requests are in
+  flight, so `Receiver` writes a window of at most `WINDOW` requests, reads their
+  answers, and only then writes the next window. A directory of thousands of
+  files would otherwise fill both pipes at once and neither side could drain
+  the other. Known divergence: a *sender* that silently skips a requested file
+  (an unreadable source) leaves this side waiting for an answer in that window.
+  rsync does not have the problem, because its receiver is a separate process
+  that reads until the round's marker.
+- **The sending side walks with a pause.** `LocalTree::Walk` is the same walk
+  `LocalTree.scan` performs, handing its entries over a directory at a time:
+  `#start` is the first chunk (each argument, the directories `--relative`
+  implies for it, and the contents of an argument shaped like a dot directory),
+  and `#next_chunk` is one directory after that, depth first. `Sender` writes a
+  chunk, serves what the receiver asks about it, and only then lists the next
+  one, so `FlistWriter::MIN_FILECNT_LOOKAHEAD` (rsync's 1000) entries are
+  written ahead of the receiver and no more. The frame of a directory carries
+  its rule-file state and its ancestors, so a walk that is resumed lists a
+  directory inside exactly the rules its parent contributed.
+- **A chunk is introduced by its directory's position in the directory list**,
+  as above, and `FlistWriter` keeps that list by appending each chunk's
+  directories in the order they were written (sorted within the chunk), which is
+  what the receiving side builds from the same bytes.
+- **A request may name a chunk's parent.** The index one below a chunk's first
+  is not an entry: it names the directory whose contents the chunk carries, which
+  is the one entry a chunk does not hold itself (`FlistWriter#node_at`,
+  rsync's `flist_for_ndx()`). The receiving side asks about it first thing in every
+  round, and a request for it that the chunk has no parent for — a walk that
+  began somewhere other than a dot directory — is refused. The first chunk's
+  parent is the "." argument.
+- **Hard-link leaders are found across chunks.** One `{device, inode}` map spans
+  the transfer (`FileList::ChunkState#groups`), and a group's wire index is the
+  one its first entry had *when it was written*, not where it sorts. Both sides
+  number it that way, which is why `FileChunks` keeps each chunk's arrival order
+  beside the sorted one and `LeaderLookup#leader_at` asks for it: a reference is
+  an arrival position and a request is a sorted one, and only a chunked transfer
+  can tell the two apart.
+- **Deletions follow the chunks on the receiving side of a push.** There
+  `--delete-during` removes a directory's extraneous names when that directory's
+  chunk retires (`Receiver#delete_chunk_directory`, rsync's `delete_in_dir()`),
+  comparing that one directory against the chunk that describes it
+  (`Delete.scan_one`). A chunked *pull* still deletes once the whole tree is
+  known; the entries reached and the result are the same, only the moment
+  differs (see "Deliberate divergences").
+- **A list already in hand is split like a walk's.** rsync reads every
+  `--files-from` name before it writes anything, so such a push has no walk to
+  pause; `Sender#plan_chunks` breaks the resolved list into the same chunks a
+  walk would have produced — the transfer root's entries, then one per
+  directory, a directory before its children and siblings in entry order. It
+  has to: a stock receiver compares each entry's parent with the directory its
+  chunk belongs to and aborts the run on anything else (`flist.c`, "invalid
+  path from sender").
 
 ### Protocol 31 and 33
 
@@ -177,6 +307,302 @@ round, so `Sender#markers_needed` is the number of markers answered and the
 goodbye is the one read after them. One marker too few leaves stock rsync
 waiting and one too many loses the goodbye in its statistics frame.
 
+### Extended attributes (`-X`)
+
+`-X` is the first feature whose wire format has no openrsync counterpart, so
+everything about it comes from stock rsync 3.5.0 measured byte for byte
+(`xattrs.c`, `flist.c`): the goldens in `spec/xattrs_spec.cr` are captured
+lists, and the block is `src/openrsync_crystal_core/xattrs.cr`.
+
+- **Every entry ends with a block**, after every other field the entry has —
+  the digest `--checksum` puts in the list included — and for every kind of
+  entry, symlinks too. It is one byte-reduced integer: `0` says a literal set
+  follows, and `k > 0` says "reuse cached set #k-1" and ends the entry.
+- **A literal set** is a count (bounded at 65536) and then that many items,
+  sorted bytewise by name: the name's length including its trailing NUL
+  (bounded at 4096, and it must end in one), the value's real length, the name
+  with its NUL, and then either the value itself when it is 32 bytes or less or
+  the 16-byte seedless MD5 of it when it is longer. Only those 16 bytes are
+  read for a long value, whatever length it claims.
+- **One cache per file list**, on both sides, in the order the sets appeared —
+  a tree whose files share an attribute set pays for it once, and the empty set
+  that every attribute-less entry shares is set #0.
+- **A hard-link follower carries a block too.** Its entry stops at the
+  reference to its group's first entry, and the set follows that reference;
+  reading the entry as anything shorter takes the next entry's flags out of the
+  middle of the block.
+- **Namespaces.** A name without a `user.`-style prefix is refused, `rsync.%`
+  names are `--fake-super`'s and are dropped (read past so the stream stays in
+  step), and a `system.posix_acl_*` name is refused without `-A`: an ACL is
+  `-A`'s to carry, and `-X` alone must not import one through the back door. A
+  stock peer with `-AX` does copy the ACL into the set as well, so with `-A` the
+  name is accepted and then dropped by a non-root receiver (which may write
+  only `user.*`); the ACL block is the authoritative copy either way. Nothing
+  ever removes a `system.*` name.
+- **Where a set is applied.** A transferred file takes it on the temp file's
+  descriptor before the rename, so the file never exists in place without it; an
+  attribute-only update, a symlink and a directory take it through the path,
+  after `guard_parents!`, and the destination names the sender did not send are
+  deleted there. A dry run changes nothing. X2's round moves the link and
+  attributes-only cases to `Receiver#apply_reported_xattrs`, which runs once the
+  answers are in (see below); a directory still goes last.
+- **Bounds, all with a spec** (`spec/xattrs_spec.cr`): a set index past the
+  cache is refused rather than clamped, a count over 65536, a name length over
+  4096, a name that does not end in a NUL or holds one inside it, a value over
+  1 MiB, and a set whose values total over 8 MiB. The sender is held to the
+  same numbers, so this port never writes a block its own reader would refuse.
+- **`-X` adds no capability letter and no compat flag.** `-rtpX` and `-rtp`
+  handshake identically against stock rsync 3.5.0; the block is asked for by
+  the flag on both command lines and nothing else. `-X` below protocol 30 is
+  refused in `ServerArgs.build`, the way `-z` below 30 is.
+- **The request round (stage X2) moves the values the list could not carry.**
+  Two messages, both spelled with the byte-reduced integer `Wire#write_varint`
+  sends and both ended by a single zero byte, so a step of zero is a terminator
+  and **a position can never repeat**:
+  - the receiver's, written after `ndx + iflags + [basis] + [xname]` and
+    **before** the block prologue: one position per value wanted, 1-based in
+    the entry's sorted set, each relative to the one before it. rsync's reader
+    tolerates a negative step (its writer only ever sends ascending ones), so
+    a position may go backwards; rsync's sender also answers from an order of
+    its own choosing, so the receiver must locate each position rather than
+    assume the order (this port indexes the set, which is stricter and enough);
+  - the sender's, in the same message as the answer's own flags, after
+    `ndx + iflags + [basis] + [xname]` and **before** the sum-head echo:
+    position, length, bytes, repeated, then the zero. A report-only item (no
+    `ITEM_TRANSFER`) answers in exactly the same way, which is what makes an
+    attributes-only update able to fetch a long value.
+- **The flag both sides gate on is `ITEM_REPORT_XATTR` (0x0100)**, plus "not a
+  dry run". The receiver sets it in a request whose set differs *and* that has
+  at least one value it could only describe by digest; it writes the message
+  when it sets the flag and nothing when it does not, which is the pair the
+  peer keys on (rsync's generator uses the same condition, `preserve_xattrs &&
+  do_xfers && iflags & ITEM_REPORT_XATTR`). The dry-run term takes the form each
+  role can see: the receiver asks only when `dry_run.disabled?` — a full dry
+  run told the peer `-n` so it asks nothing itself, and a transfer-only one
+  leaves the peer believing it may transfer, so a flag fetched for a sink this
+  side never writes would be bytes paid for and thrown away — and the sender
+  answers unless `dry_run.full?`, which is the only case where its peer was
+  told `-n`.
+- **What the receiver asks for** is `Xattrs.wanted`: a still-abbreviated value
+  of a name this side may write (`Policy#manages?`) whose length or digest the
+  sink's own copy does not already answer. A value the sink already answers for
+  is not asked for at all — rsync's `XSTATE_ABBREV` case — and a delta over a
+  file whose long attributes did not change therefore pays nothing.
+- **A value that did not cross is resolved locally.** `Xattrs.apply_fd` takes it
+  from the copy the destination already held (the basis, which is still in place
+  until the rename) when that copy is the value the digest stands for — rsync's
+  `rsync_xal_set()` compares length and checksum against its basis file — and
+  counts it as missing otherwise. `Xattrs.apply_path` treats a digest the path
+  already satisfies as "already set" (rsync's comment) and counts anything else.
+  So a zero-byte answer for a name the list described with forty is legal (a
+  value really can be empty) and an unresolved digest is one error, not a
+  silently skipped name. The two counts a spec reads are
+  `Receiver#xattr_values_received` and `Sender#xattr_values_answered`: a
+  transfer that resolved a long value locally leaves both at zero, which is how
+  the "no value crossed" specs tell a local resolution from a fetched one.
+- **Where the receiving side applies a fetched set.** A transferred file takes
+  it on the temp descriptor as before. A file whose data already matched (the
+  report-only answer) and a symlink take it in `apply_reported_xattrs`, which
+  runs after the round — a link cannot be dressed where it is made any more,
+  because its value only arrives later. A directory still takes its set last,
+  with the rest of its metadata, and a special file takes none (unchanged from
+  X1). `collect_files` waits for both queues, the file answers and the
+  report-only ones, or a report that arrives last is read as the round's
+  closing marker.
+- **Bounds and refusals of the round, all with a spec** (`spec/xattrs_spec.cr`
+  and `spec/xattr_round_spec.cr`): a position the set does not hold, a value
+  nothing abbreviated stands at (asked for or answered), a message that names
+  more positions than the set holds (with the terminator, one entry per
+  attribute and no more), an answered value past the 1 MiB per-value cap and an
+  answered set past the 8 MiB one — the answered lengths count, not the listed
+  ones — an answer for an entry this side never reported (the flag is the peer's
+  claim), and the 32-bit accumulator guard rsync keeps (`advance`), which the
+  position bounds make unreachable from the wire but which stays because the
+  accumulator is a peer's number. The sender is held to the same caps, so it
+  never writes an answer its own reader would refuse.
+- **Divergences from stock rsync, all deliberate.** The port's 1 MiB per value
+  and 8 MiB per set are its own caps (rsync allows 128 MiB per answered value
+  and has no per-set cap on the answer channel), and it asks only for values it
+  would apply (rsync asks for every differing abbreviated value, including ones
+  a non-root receiver then drops). An answer replaces the entry's set with a
+  copy (`Xattrs::Answer`), where rsync rewrites the cached list in place and so
+  also rewrites every other entry pointing at that set. And the sending side has
+  no diagnostic sink, so a value that has gone since the walk is answered with a
+  zero length silently where rsync prints "failed to re-read xattr".
+- **A symlink's own set cannot be exercised here.** Linux refuses every
+  extended attribute on a symbolic link to an unprivileged process (`user.*`
+  and `trusted.*` alike), so the interop suite covers a directory's long value
+  and leaves a link's to the codec specs.
+
+### Access control lists (`-A`)
+
+`-A` also has no openrsync counterpart, so its format comes from stock rsync
+3.5.0 the same way `-X`'s did: the golden in `spec/acls_spec.cr` is a captured
+`-rtpA` list (and a second `-rtpAX` one, which is what pins the order of the
+two blocks), and the codec is `src/openrsync_crystal_core/acls.cr`. Both
+directions are carried: the file-list block and the receiving side were stage
+A1, the sending walk and the report were stage A2, and nothing of either is
+left.
+
+- **Two blobs per entry, the access ACL first.** After every other field of an
+  entry, and *before* the attribute block, come the access ACL and then — for a
+  directory only — its default ACL. A symlink carries neither: a link has no
+  permissions of its own. Each blob is one byte-reduced integer: `0` says a
+  literal ACL follows, `k > 0` says "reuse cached ACL #k-1" and ends the blob.
+  **Access and default ACLs have separate caches**, one of each per file list on
+  both sides, so an index means a different ACL in each.
+- **A literal ACL** is a flag byte (`1` owner, `2` owning group, `4` mask,
+  `8` other, `0x10` a name list), then one permission varint for each object bit
+  set in that order (0..7 each), then — with `0x10` — a count (bounded at 65536)
+  and that many `(id, (perm & 7) << 2 | xflags)` pairs, where `xflags` bit 0 says
+  a name follows the entry and bit 1 says it is a user rather than a group. The
+  inline name is the incremental-recursion form; this port's ACL reader refuses
+  one (`-A` and the `i` capability are never offered together), so **an entry
+  that asks for one is refused** rather than
+  half-read.
+- **What travels is what the mode cannot say**, which is `Acls.strip`, the port
+  of `rsync_acl_strip_perms()`, and the exact rules are: the owner and other
+  entries always go (they *are* the mode's user and other bits); the owning
+  group goes when it equals the mode's group bits; and the mask goes when it
+  equals those bits **and** named entries exist, because that is when the mode's
+  group bits hold the mask. A mask with no named entries therefore travels even
+  when the numbers agree — those bits are then the owning group's own
+  permissions. That is why a file with no ACL is a literal ACL with no flag
+  bits (`00 00`), and why the encoder and the cache need no further reduction:
+  the cache compares what travels, so two names whose ACLs differ on disk but
+  strip alike are one cache entry. A *default* ACL is not stripped (there is no
+  mode for it), so it is the one blob that carries all four object entries.
+  Every rule above was measured against stock rsync 3.5.0's own list for the
+  same tree (`spec/acls_spec.cr`), and the push interop test is what fails when
+  one drifts.
+- **The kernel side is the raw attribute, not libacl.** The blob is a four-byte
+  little-endian version (2) and then eight-byte entries `{u16 tag, u16 perm,
+  u32 id}` in the order `USER_OBJ`, `USER*`, `GROUP_OBJ`, `GROUP*`, `MASK`,
+  `OTHER`, with `0xffffffff` where an id does not apply. This host has no
+  `libacl` development symlink either, so a second dlopen path would be worse
+  than writing eight bytes.
+- **A nil object entry is filled in from the mode**, which is exactly why an
+  empty access ACL becomes the three-entry mode-derived ACL the kernel does not
+  store — and that is how a stale ACL is cleared. With named entries and no
+  mask the mask is derived: the mode's group bits for an access ACL, and the
+  union of the named entries and the owning group for a default ACL. An empty
+  *default* ACL removes `system.posix_acl_default` instead.
+- **Ordering, which is where this goes wrong.** A transferred file takes its
+  access ACL on the temp file's own descriptor before the rename, next to its
+  attribute set. The **chmod is the last metadata step** — applying an access
+  ACL rewrites the mode's group bits with the ACL's mask, so a chmod before it
+  would be undone by it. A directory's *default* ACL goes in
+  `prepare_directories`, before a single child is created, because that is what
+  children inherit; the directory's own attributes (its access ACL included)
+  still land late with its mode and stamp. The transfer root completes its own
+  ACL from the sink's mode, since its mode stays the caller's.
+- **`-A` is inert under both dry-run forms**, like every other metadata step.
+- **Bounds, all with a spec** (`spec/acls_spec.cr`): an ACL index past the cache
+  is refused rather than clamped, a name count over 65536, an object permission
+  over 7, a flag byte with a bit above `0x1f`, an inline name, and a resulting
+  kernel entry count over 4096 (checked before `setxattr`, so the kernel's
+  `EINVAL` stays a backstop). The encoder is held to the same numbers.
+- **The id lists travel with `-A` whatever `-o`/`-g` say**, because an ACL
+  names users and groups by number: `sends_idents?` is now
+  `preserve_uids || preserve_acls` and `preserve_gids || preserve_acls`. The
+  names are registered on the side that builds the list (`Idents.collect`) and
+  remapped on the side that reads it (`Idents.assign`, the reference's
+  `match_acl_ids()`), for the entries of a received ACL as well as for owners.
+- **`-A` adds no capability letter and no compat flag**, needs protocol 30
+  (refused below it in `ServerArgs.build`, the same gate as `-X`), and is
+  accepted by `ServerArgv` in both spellings (`-A`, `--acls`) so a stock
+  client's `-A` works against this side's server role.
+- **The sending side reads each name's ACL in the walk** (`Sender#fill_acls`,
+  beside `fill_xattrs`, `fill_identities` and `fill_digests`), with
+  `Acls.fetch_path` and then the strip above, and fills
+  `FileEntry#access_acl`/`#default_acl`. `ENODATA`, `ENOTSUP`/`EOPNOTSUPP` and
+  `EPERM` are all "no ACL here", never an error: a file system without ACLs, a
+  name without one and one this side may not look at are the same absence, and
+  the entry still has to travel with the ACL its mode describes. A symlink
+  carries neither, and a directory without a default ACL carries the empty one,
+  which is what tells the peer to remove the sink's.
+- **`-A` implies `-p`** (rsync's `options.c:1967-1971`): `Options#preserve_perms?`
+  is `preserve_perms || acls`, `ServerArgs` puts `-p` on the peer's command line
+  from it, and the receiver's chmod and the `-i` perms slot read the same
+  method. A receiving peer that kept its own mode would end up with an ACL whose
+  mask no longer matches the mode's group bits.
+- **The `-i` report gains its `a` and `x` slots**, which are the receiver's to
+  fill like every other slot (`Itemized#acl`/`#xattr`): the sink's own
+  `system.posix_acl_access`/`_default` bytes are compared against the blob this
+  run would write, and the sink's attribute names against the set the sender
+  sent (only names this side may write or remove, which is `Xattrs::Policy`'s
+  rule). The ACLs are compared as blobs rather than entry by entry because what
+  the sender listed is stripped: compared the other way, every file that merely
+  repeats its mode would report an ACL change. This is what makes an
+  attributes-only update print `.f.......a.` or `.f........x` instead of
+  nothing.
+
+### The server role
+
+`Server` runs the half a stock client expects on the far side, over any IO
+pair. `ServerArgv` reads the client's remote command line back into options —
+the inverse of `ServerArgs.build`, and the only place a peer's argv is trusted
+at all. What the server does that the client does not:
+
+- **The preamble answers instead of asking.** `Handshake.server` writes this
+  side's version, the protocol-30 compatibility flags the client's `-e`
+  letters ask for (only the six this port honours; never incremental
+  recursion, which is a client's question here rather than a server's answer,
+  and never the varint flag word, id-0 names or inplace-partial), and the
+  seed: the client's `--checksum-seed`, or the clock and the process.
+- **Compression is settled from the argv, and the legacy `zlib` stream is the
+  contract.** `ServerArgv` reads every form a stock client writes — the `z`
+  letter in its flag cluster (and a doubled `-zz`, which rsync spells `zlibx`),
+  `--compress`, `--old-compress`, `--new-compress`,
+  `--compress-choice=<zlib|zlibx|lz4|zstd|none>`, `--no-compress`,
+  `--compress-level=<n>` and a `--skip-compress` list it reads and ignores —
+  and `Server#apply_compression` settles the session from it after the
+  handshake: a bare `-z` (or a level on its own) is the legacy `zlib` method, a
+  named choice is that method, and the level rides along as
+  `compression_level_request` into the same `CompressionLevel.resolve` the
+  client role uses, so a zlib level of zero leaves both ends plain. **Nothing
+  is negotiated and `v` is never announced.** rsync's client only writes the
+  checksum and compression name lists when the server set
+  `CF_VARINT_FLIST_FLAGS`, which is what the `v` capability asks for, so a
+  stock client that passes `-z` skips the lists and settles on `CPRES_ZLIB`:
+  the legacy deflate stream this port already writes in both roles, including
+  the dictionary insert (`TokenWriter#insert_matched`) and the receiver's
+  history rebuild from its basis (`TokenReader#see_token`). Announcing `v`
+  would instead make every entry's file-list flag word a varint and give the
+  peer a method list to negotiate — a wire change this role gains nothing from,
+  since the stream it needs is already named by the flag. Both directions are
+  covered: a compressed push (including a delta, where the dictionary is
+  rebuilt from the basis) and a compressed pull. Compression is a protocol-30
+  feature here, so `-z` on a command line that settles below 30 is refused with
+  the version it settled on.
+- **The rule list travels the other way.** Only a client sends its own rules.
+  A sending server reads the peer's before it builds a list (`Sender` writes
+  none in that role), and a receiving server reads them only when its own
+  options asked for a delete transfer (`Receiver#peer_sends_rules?`). Getting
+  this backwards deadlocks both ends, and it is the reason `Sender` and
+  `Receiver` carry a `server` flag at all.
+- **A server sender reports the closing totals**, because only a client
+  receiver reads them (`handle_stats()`). They sit between the round that ends
+  the transfer and the answer `read_final_goodbye()` sends, which from
+  protocol 31 is one marker later than the rounds below it — `Sender` counts
+  that in `stats_at`. One marker early and every later read lands in the
+  middle of a varlong.
+- **A receiving server resolves its destination from the list**
+  (`Receiver#dest`), the way `get_local_name()` does: an existing directory is
+  the sink, a path that has to become one is made, and a transfer of a single
+  entry takes the name it was given.
+- **`--files-from` names arrive over the connection**, unframed below protocol
+  31 and inside a frame at 31, NUL separated and ended by an empty name
+  (`Server#read_names`). The draining fiber must not be running while they are
+  read raw, so the server starts it after them rather than at the handshake.
+- **Errors are announced, not just printed.** A diagnostic goes to stderr,
+  because the output stream carries the protocol, and the status is rsync's:
+  1 for a command line this port will not act on, 2 for a peer that breaks the
+  protocol or speaks a version outside 27..33, 11 for a local file, 12 for the
+  stream itself, 23 for a transfer that lost entries. From protocol 31 the
+  code also travels as `MSG_ERROR_EXIT`, which is what settles the client's own
+  exit status instead of leaving it to read a truncated stream.
+
 ## Commands
 
 The suite spawns stock `rsync` as the reference peer, so it must be on
@@ -206,6 +632,30 @@ used for everything else.
 
 ## Deliberate divergences from the C
 
+- **A chunked pull is not rsync's split process.** rsync's receiving side is a
+  generator and a receiver child that talk over a socketpair, so its generator
+  can write every request and let the child read the answers in parallel. This
+  port is one process, so a chunk's requests go out a window at a time
+  (`Receiver::WINDOW`) and each window's answers are read before the next goes
+  out. Two consequences: a sender that silently skips a requested file leaves
+  the window's reader waiting for an answer that never comes (rsync's child just
+  sees one fewer answer and stops at the round's marker), and a chunked pull's
+  deletions are applied after the last chunk instead of per directory. The
+  entries reached and the result are the same; the moment differs. The
+  receiving side of a *push* is not affected by either: its peer is a stock
+  client's sender and it deletes per chunk, as the reference does. The
+  single-list paths are unaffected too: their marker is always the last thing
+  the sender writes, so a skipped file is counted where it should be.
+
+- **A chunked sender's lookahead is counted, not estimated.** rsync's
+  `file_old_total` is adjusted in two places that do not quite agree (a chunk
+  that retires subtracts, a chunk that is served adds everything before it), and
+  what it bounds is how far the walk runs ahead of the receiver. `FlistWriter`
+  keeps one watermark instead — the entries of the chunks the receiver has
+  reached, retired or asked about, whichever is further — so `#ahead` is exactly
+  the entries in chunks the receiver has not started. The number it is compared
+  against is the reference's own 1000.
+
 - **No `iobuf`.** openrsync fills `struct iobuf` with non-blocking reads and
   re-enters its parsers until enough bytes arrive. Crystal blocks a fiber
   instead, so the wire reader (src/openrsync_crystal_core/wire.cr) hands back
@@ -232,7 +682,11 @@ used for everything else.
 - **`-i` is the receiving side's report, and it computes its flags.** Only
   the generator can compare the sink as it was against what the sender
   described, so `Itemized` is filled by `Receiver`; a pushing sender knows
-  nothing but that a file was asked for. openrsync's downloader hardcodes
+  nothing but that a file was asked for. That includes the two attribute slots
+  at the end of the string (`a` for an access control list, `x` for an
+  attribute set), because only the receiver can read the sink's own
+  `system.posix_acl_*` bytes and attribute names and say whether they are what
+  the sender described. openrsync's downloader hardcodes
   `IT_TRANSFER | IT_MISSING_DATA` for every item it transfers, so its `-i`
   prints `>f?????????` for all of them, which is the one thing this port
   deliberately does not copy.
@@ -264,7 +718,10 @@ used for everything else.
   throwing the output away, with the receiver rebuilding the same history from
   the blocks it copies out of its basis. That is why a `TokenWriter` in legacy
   mode needs the bytes the matcher found (they are not at the block's own
-  position in the source) and why `TokenReader#see_token` exists.
+  position in the source) and why `TokenReader#see_token` exists. This is the
+  client role's route to a method; the server role takes the other one, with no
+  `v` and no list at all, and so settles on the legacy `zlib` stream a stock
+  client's `-z` already means (see "The server role").
 
 - **Stats and progress are pulled, not pushed.** `TransferStats` and
   `Progress` hold and print the numbers openrsync keeps in `struct sess`, but
@@ -323,12 +780,13 @@ used for everything else.
   rule is reported without the line, because that line is file content.
   Locally supplied rule files (`-f`, `--exclude-from`, a rule file's own
   directive) keep their detailed errors and their freedom to name a path. Two
-  known limits, both unreachable from the wire in this port's client-only
-  roles: a directive inside a per-directory rule file is followed without the
-  same confinement (that file is local content, and a future server sender
-  would have to treat it as client-controlled), and a protocol-29 peer spells
-  an anchored dir-merge as `: /.rsync-filter`, whose leading slash is that
-  anchoring marker rather than an absolute path.
+  known limits: a directive inside a per-directory rule file is followed
+  without the same confinement, because the file is read where it lies — a
+  server sender reads those of the tree it is sending, which its peer cannot
+  write, and a server receiver's delete scan reads those of the sink, which is
+  rsync's own arrangement for the receiving side — and a protocol-29 peer
+  spells an anchored dir-merge as `: /.rsync-filter`, whose leading slash is
+  that anchoring marker rather than an absolute path.
 
 - **A clear rule does not survive the wire.** A `!` rule has no pattern, and
   the receiving parser ignores an empty line, so both openrsync and this port
@@ -361,8 +819,8 @@ used for everything else.
   A protocol 27 receiver insists that every entry's parent directory is in the
   file list, so a peer refuses a list whose implied directories were left out.
   The sending walk still honours the option, which is what our own receiver
-  (and a later server role) reads; the interop suite pins the receiving side
-  only.
+  and a server receiver read; only the client's receiving side is
+  interop-tested against stock rsync.
 
 - **`--delete-during` deletes after the transfer.** openrsync interleaves the
   scan with the uploader's per-directory state machine. This port has no
@@ -407,6 +865,17 @@ used for everything else.
 - **Whole-file and delta both work, but the receiver always offers blocks.**
   It sends real block checksums when a copy exists, and the sender matches
   them.
+
+- **Extended attributes are rsync's, not openrsync's.** openrsync carries none
+  at all, so the block and the request round follow stock rsync's format (see
+  "Extended attributes" above) and two things are this port's own: a name the
+  sender did not send is only deleted from the namespaces this side may write —
+  never `system.*`, and nothing outside `user.*` without root — so a file
+  system's own attribute is not `-X`'s to take away; and `-i` has no `x` slot,
+  so an attribute-only change is applied without printing the `.f........x`
+  line stock rsync prints. A followed symlink (`-L`, `-k`) carries its own
+  attributes rather than its target's, because the walk reads them with
+  `llistxattr` the way rsync does.
 
 - **The delta's geometry is bounded at both ends.** A block prologue sizes the
   sender's window and the receiver's block buffer, so `BlkSet::MAX_BLOCK_LEN`
@@ -478,6 +947,38 @@ used for everything else.
   1`, and stock rsync refuses a zero inode outright. `FileIdentity` reads the
   pair with `lstat()`, because Crystal's `File::Info` keeps it private.
 
+- **The server refuses what it cannot act on instead of dropping it.**
+  `ServerArgv` names every rsync option the roles cannot carry out — backups,
+  `--inplace`, `--append`, `--fake-super` (and the `-XX` that spells it), batch
+  files, alternate basis directories, iconv, `--protect-args`, `--dirs`, a
+  client-supplied rule file, and a compression method this port does not write
+  (an unknown name, `auto`, or `lz4` where its library is absent) — and refuses
+  the command line with the reason,
+  because a dropped flag runs a different transfer than the one that was asked
+  for. The options that are read and act on nothing are the ones where doing
+  nothing *is* the faithful answer: `--skip-compress`, whose per-file skip
+  logic rsync 3.5 compiles out so the list changes no bytes, `-J` and `-O` on a
+  receiver, `-W` where the receiver always offers
+  blocks, `--partial` on a transfer that aborts rather than keeping a half
+  file, `--stats`, `--info` and `--log-format`, which name output this shard
+  does not print, and a size filter on a receiving side, whose sender has
+  already dropped what the filter hides.
+
+- **A server sender's totals carry no file-list times.** Protocol 29 added
+  them to the closing statistics and nothing on either side divides by them, so
+  the two values are zero rather than a measurement this port does not take.
+  A stock client prints no "generation time" line when they are zero.
+
+- **An untimed `--delete` deletes first.** rsync's server turns the bare flag
+  into a before-run below protocol 30 and a during-run from it; this port has
+  no uploader to interleave with, so it scans up front and keeps the
+  before-run timing at every protocol. The entries reached are the same.
+
+- **A destination that cannot hold the list is a protocol error.** A peer that
+  names a file where the arriving list needs a directory is refused with
+  `EXIT_PROTOCOL` and a diagnostic, where rsync settles on its own
+  `RERR_FILESELECT`.
+
 ## File I/O strategy (decided)
 
 A blocking regular-file read on the default scheduler stalls every fiber,
@@ -533,10 +1034,12 @@ price of not having a mmap.
   frames cannot pin memory by frame count alone. Data frames are never
   truncated.
 
-- **Compression is refused, not advertised.** Nothing in this shard deflates,
-  so `compress: true` raises rather than putting `-z` on the peer's command
-  line: an advertised `-z` makes stock rsync send a token stream the parser
-  would misread. Lift this when compression lands.
+- **`v` is what makes compression a negotiation.** A client that compresses
+  puts the flag (or the method it named) and the `v` capability on the peer's
+  command line: `v` opens the checksum and compression name lists, and the two
+  ends then agree on a method between them. The server role names no capability
+  and exchanges no list, so a stock client driving it settles on the legacy
+  `zlib` stream the flag alone means (see "The server role").
 
 - **Specials are made on pull, honestly.** Fifos are created with `mkfifo`,
   and device nodes and sockets with `mknod` when the process is root and the

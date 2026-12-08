@@ -181,9 +181,49 @@ class Protocol30SessionTest < Minitest::Test
     assert_equal 30, session.protocol
     assert session.proper_seed_order?
     assert session.safe_flist?
-    assert_equal "1e000000" + "28" + "0d0c0b0a", output.to_slice.hexstring
+    # The two symlink flags are announced whether or not the client asked, as
+    # rsync's own server does; the seed order and the safe end-of-list marker
+    # follow the `f` and `C` letters of the capability string this port sends.
+    assert_equal "1e000000" + "3e" + "0d0c0b0a", output.to_slice.hexstring
     assert session.wire.multiplex_reads?
     assert session.wire.multiplex_writes?
+  end
+
+  # What the client's letters ask for is what the server announces, and no
+  # more: the flags this port cannot honour stay off even when the peer named
+  # them, which is how a stock client is told to leave those formats out.
+  def test_a_protocol_30_server_announces_only_the_flags_the_client_asked_for
+    output = IO::Memory.new
+    peer = IO::Memory.new
+    peer.write_bytes(32, IO::ByteFormat::LittleEndian)
+    peer.rewind
+
+    session = session_for(peer, output)
+    OpenRsyncCrystalCore::Handshake.server(session, 1, ".ifxLCvIu")
+
+    assert_equal 0x3e_u32, session.compat_flags
+    assert session.safe_flist?
+    assert session.proper_seed_order?
+    refute session.varint_flist_flags?
+  end
+
+  # Neither the safe marker nor the seed order was asked for, so neither is
+  # announced; the two symlink flags are the ones rsync's server sets whatever
+  # the client said.
+  def test_a_protocol_30_server_announces_no_flags_a_client_did_not_ask_for
+    output = IO::Memory.new
+    peer = IO::Memory.new
+    peer.write_bytes(32, IO::ByteFormat::LittleEndian)
+    peer.rewind
+
+    session = session_for(peer, output)
+    OpenRsyncCrystalCore::Handshake.server(session, 1, ".")
+
+    assert_equal OpenRsyncCrystalCore::CompatFlags::SYMLINK_TIMES |
+                 OpenRsyncCrystalCore::CompatFlags::SYMLINK_ICONV,
+      session.compat_flags
+    refute session.proper_seed_order?
+    refute session.safe_flist?
   end
 
   def test_a_30_client_meets_a_29_peer_without_flags

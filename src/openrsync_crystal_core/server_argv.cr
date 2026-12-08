@@ -1,0 +1,762 @@
+# Copyright (c) 2019 Kristaps Dzonsons <kristaps@bsd.lv>
+# Copyright (c) 2024, Klara, Inc.
+#
+# Permission to use, copy, modify, and distribute this software for any
+# purpose with or without fee is hereby granted, provided that the above
+# copyright notice and this permission notice appear in all copies.
+#
+# THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+# WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+# MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+# ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+# WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+# ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+# OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+module OpenRsyncCrystalCore
+  # The command line a remote-shell client hands its peer, read back into the
+  # options the roles run with: the inverse of `ServerArgs.build`.
+  #
+  # A client runs its peer as
+  #
+  #     rsync --server [--sender] <flags> . <path>...
+  #
+  # so what arrives here is one word per remote argument, after the remote
+  # login shell has split them. Every word has to be understood or refused:
+  # an option this parser dropped would leave the peer expecting a transfer
+  # this side is not running, and a word quietly skipped is a desynchronised
+  # stream rather than a visible failure. The peer is hostile by definition,
+  # since it chose this command line, so nothing here is trusted: a value is
+  # parsed and bounded, a path may never look like an option, and an option
+  # whose wire effect this port cannot reproduce is a refusal with the reason
+  # spelled out.
+  module ServerArgv
+    extend self
+
+    # The word every server command line opens with. rsync opens with it
+    # ("This should always remain first on the server's command-line"), so a
+    # word in front of it is not a command line this port recognises.
+    SERVER = "--server"
+
+    # The word that makes this side the sender. Its absence means the
+    # opposite: the peer sends and this side receives.
+    SENDER = "--sender"
+
+    # The full stop the remote command line carries in front of its paths. It
+    # is a daemon module's directory in the protocol, and remote-shell mode
+    # always spells it out as the current directory, which is the only one
+    # this port accepts: anything else would be a chdir this side would have
+    # to perform before a path could be resolved.
+    DOT = "."
+
+    # Longest capability string a command line may carry. The value is a
+    # short run of letters that even a generous client keeps under sixteen;
+    # the ceiling is here so a peer cannot hand this side an unbounded string
+    # to hold.
+    MAX_CAPABILITIES = 64
+
+    # Long switches, carrying no value, that this side can act on. Anything
+    # in none of the three tables is refused.
+    ACCEPTED_SWITCHES = Set{
+      "numeric-ids",
+      "delete",
+      "delete-before",
+      "delete-during",
+      "delete-delay",
+      "delete-after",
+      "delete-excluded",
+      "size-only",
+      "ignore-existing",
+      "ignore-non-existing",
+      "existing",
+      "ignore-times",
+      "ignore-errors",
+      "copy-unsafe-links",
+      "safe-links",
+      "specials",
+      "no-specials",
+      "relative",
+      "no-relative",
+      "no-implied-dirs",
+      "no-r",
+      "partial",
+      "from0",
+      "msgs2stderr",
+      "no-msgs2stderr",
+      "stats",
+      "acls",
+      "xattrs",
+    }
+
+    # Long switches that carry their value in `--name=value`.
+    ACCEPTED_VALUES = Set{
+      "bwlimit",
+      "checksum-seed",
+      "timeout",
+      "max-delete",
+      "min-size",
+      "max-size",
+      "block-size",
+      "info",
+      "log-format",
+      "skip-compress",
+      "files-from",
+    }
+
+    # The compression methods `--compress-choice` may name, in the spelling
+    # rsync's own table uses. `auto` is deliberately absent: it means "let the
+    # name lists pick", and this side announces no such list to pick from.
+    COMPRESSION_METHODS = {
+      "zlib"  => Compression::Zlib,
+      "zlibx" => Compression::Zlibx,
+      "lz4"   => Compression::Lz4,
+      "zstd"  => Compression::Zstd,
+      "none"  => Compression::None,
+    }
+
+    # rsync options this port cannot act on, with the reason. A refusal that
+    # names the option and says why is a diagnosis; a flag dropped without a
+    # word is a transfer that did something other than what was asked for.
+    REFUSED = {
+      "append"                        => "an appended transfer is not implemented",
+      "atimes"                        => "access times are not preserved",
+      "backup"                        => "backups are not implemented",
+      "backup-dir"                    => "backups are not implemented",
+      "checksum-choice"               => "only the digest the protocol dictates is implemented",
+      "compare-dest"                  => "an alternate basis directory is not implemented",
+      "copy-dest"                     => "an alternate basis directory is not implemented",
+      "copy-devices"                  => "copying a device's contents is not implemented",
+      "crtimes"                       => "creation times are not preserved",
+      "cvs-exclude"                   => "the .cvsignore rules are not implemented",
+      "debug"                         => "diagnostics are the caller's, not the peer's",
+      "delete-missing-args"           => "missing arguments are not implemented",
+      "delay-symlinks"                => "delayed symlinks are not implemented",
+      "delay-updates"                 => "a delay-updates directory is not implemented",
+      "dirs"                          => "a transfer has to be recursive",
+      "executability"                 => "executability-only permission handling is not implemented",
+      "fake-super"                    => "the attribute encoding of --fake-super is not implemented",
+      "force"                         => "forcing a deletion inside an excluded directory is not implemented",
+      "fsync"                         => "fsync is not implemented",
+      "fuzzy"                         => "fuzzy basis matching is not implemented",
+      "groupmap"                      => "id mapping by name is not implemented",
+      "iconv"                         => "name conversion is not implemented",
+      "ignore-missing-args"           => "missing arguments are not implemented",
+      "ignore-non-existing-directory" => "implied-directory filtering is not implemented",
+      "inplace"                       => "an in-place transfer is not implemented",
+      "link-dest"                     => "an alternate basis directory is not implemented",
+      "list-only"                     => "a listing-only run is not implemented",
+      "log-file"                      => "a remote log file is not implemented",
+      "max-alloc"                     => "the allocation ceiling is not implemented",
+      "mkpath"                        => "making the destination's parents is not implemented",
+      "modify-window"                 => "the modification-time window is not implemented",
+      "only-write-batch"              => "batch files are not implemented",
+      "open-noatime"                  => "opening without atime is not implemented",
+      "out-format"                    => "the peer's log format is not ours to honour",
+      "partial-dir"                   => "a partial directory is not implemented",
+      "preallocate"                   => "preallocation is not implemented",
+      "protect-args"                  => "protected arguments arrive over the connection, which this port does not read",
+      "prune-empty-dirs"              => "pruning empty directories is not implemented",
+      "read-batch"                    => "batch files are not implemented",
+      "remove-sent-files"             => "removing source files is not implemented",
+      "remove-source-files"           => "removing source files is not implemented",
+      "stream-source"                 => "a stream source is not implemented",
+      "suffix"                        => "backups are not implemented",
+      "super"                         => "super-user behaviour is the caller's",
+      "temp-dir"                      => "a temporary directory outside the sink is not implemented",
+      "update-links"                  => "updating links is not implemented",
+      "use-qsort"                     => "the list is always sorted the protocol's way",
+      "usermap"                       => "id mapping by name is not implemented",
+      "write-batch"                   => "batch files are not implemented",
+      "write-devices"                 => "writing a device is not implemented",
+    }
+
+    # Short flags this side can act on, apart from `-e` and `-B`, which take
+    # the rest of their cluster as a value and are read on their own.
+    ACCEPTED_LETTERS = "ABDHIJKLORSWXcegklnoprtuxz"
+
+    # Short flags this port cannot act on, with the reason.
+    REFUSED_LETTERS = {
+      'b' => "backups are not implemented",
+      'd' => "a transfer has to be recursive",
+      'm' => "pruning empty directories is not implemented",
+      'y' => "fuzzy basis matching is not implemented",
+      'U' => "access times are not preserved",
+      'N' => "creation times are not preserved",
+      'E' => "executability-only permission handling is not implemented",
+      'C' => "the .cvsignore rules are not implemented",
+      's' => "protected arguments arrive over the connection, which this port does not read",
+      '@' => "the modification-time window is not implemented",
+    }
+
+    # One parsed command line: the role this side was started in, the options
+    # the roles run with, and the paths they work on.
+    struct Invocation
+      # What this side does, from `--sender`: the opposite of the mode
+      # `ServerArgs.build` was asked for on the far end.
+      getter mode : Symbol
+
+      # The options the roles run with, built from the flags.
+      getter options : Options
+
+      # The paths after the full stop: a sender's sources, or the single
+      # destination a receiver works on.
+      getter paths : Array(String)
+
+      # The `-e` capability string the client asked for, which is what the
+      # protocol-30 flags this side announces are derived from.
+      getter capabilities : String
+
+      # The checksum seed the client named, or nil when the handshake should
+      # pick one.
+      getter seed : Int32?
+
+      # The read deadline the client asked for, from `--timeout`.
+      getter timeout : Time::Span?
+
+      # The compression method the command line asked for. A bare `-z` and a
+      # level on its own are the legacy `zlib` stream rsync's own server reads
+      # them as; a named choice is that method, and nothing at all is `None`.
+      # Nothing here is negotiated: this side announces no `v` capability, so a
+      # peer that compresses has already settled on a method of its own, and
+      # the stream it writes is the one this names.
+      getter compression : Compression
+
+      # The level asked for with `--compress-level`, or nil. Kept as asked
+      # because its meaning is per method and a zlib level of zero turns the
+      # whole transfer plain on both ends; `CompressionLevel.resolve` is what
+      # reads it once the method is known.
+      getter compression_level_request : Int32?
+
+      def initialize(@mode : Symbol, @options : Options, @paths : Array(String),
+                     @capabilities : String = "", @seed : Int32? = nil,
+                     @timeout : Time::Span? = nil,
+                     @compression : Compression = Compression::None,
+                     @compression_level_request : Int32? = nil)
+      end
+
+      # Whether this side sends. A sender's #paths are its sources; a
+      # receiver's one path is its destination.
+      def sender? : Bool
+        @mode == :sender
+      end
+    end
+
+    # Reads a server command line. `words` is what the remote login shell
+    # left after the program name, exactly as `ARGV` holds it in a peer.
+    def parse(words : Array(String)) : Invocation
+      unless words.first? == SERVER
+        raise Error.new("not a server command line: expected #{SERVER} first, " \
+                        "got #{words.first?.inspect}")
+      end
+
+      Parse.new(words).invocation
+    end
+
+    # One pass over the words. Kept as its own object so a parse is a little
+    # state machine rather than a dozen locals threaded through a loop.
+    private class Parse
+      # The compression request, kept in rsync's own two pieces: the method a
+      # name named, and the level a number asked for, with the `-z` count in
+      # `@letters` beside them.
+      @compress_choice : Compression?
+      @compress_level : Int32?
+
+      def initialize(@words : Array(String))
+        @sender = false
+        @letters = Hash(Char, Int32).new(0)
+        @switches = Set(String).new
+        @values = Hash(String, String).new
+        @capabilities = ""
+        @paths = [] of String
+        @compress_choice = nil
+        @compress_level = nil
+      end
+
+      # The invocation the words describe, once every one has been read.
+      def invocation : Invocation
+        index = 1
+        while index < @words.size
+          index = word(@words[index], index)
+        end
+
+        resolve_paths
+
+        Invocation.new(mode: @sender ? :sender : :receiver, options: options,
+          paths: @paths, capabilities: @capabilities, seed: seed,
+          timeout: timeout, compression: compression,
+          compression_level_request: @compress_level)
+      end
+
+      # The dot directory and the paths under it, checked and completed the
+      # way rsync's own server startup does.
+      private def resolve_paths : Nil
+        raise Error.new("the command line carries no #{DOT.inspect} in front of its paths") if @paths.empty?
+
+        dot = @paths.first
+        unless dot == DOT
+          raise Error.new("the command line's full stop is #{dot.inspect}, and " \
+                          "this port only resolves paths against #{DOT}")
+        end
+        @paths.shift
+
+        if @sender
+          # A sender with no source of its own walks the dot directory, which
+          # is what rsync does for a recursive run.
+          @paths << DOT if @paths.empty? && letter?('r')
+          raise Error.new("a sender needs a source") if @paths.empty?
+
+          refuse_files_from_sources if @values["files-from"]?
+          refuse_size_filters
+        else
+          @paths << DOT if @paths.empty?
+          if @paths.size > 1
+            raise Error.new("a receiver takes one destination, got #{@paths.size}")
+          end
+          if @values["files-from"]?
+            raise Error.new("refusing --files-from of a receiving side: the " \
+                            "names belong to the side that builds the list")
+          end
+        end
+      end
+
+      # A name list is resolved against one source directory, which is what
+      # rsync's sender chdirs into before it reads the names.
+      private def refuse_files_from_sources : Nil
+        return if @paths.size == 1
+
+        raise Error.new("--files-from takes one source directory, got #{@paths.size}")
+      end
+
+      # A sending side builds the list, so it is the side a size filter would
+      # have to drop entries on. This port has no such filter, and a peer that
+      # asked for one would receive files it asked not to have.
+      private def refuse_size_filters : Nil
+        %w[min-size max-size].each do |name|
+          next unless @values[name]?
+
+          raise Error.new("refusing --#{name}: a sending peer cannot drop entries by size here")
+        end
+      end
+
+      # One word, and the index after it: an option takes no word of its own,
+      # while a `-B` or `-e` ending a cluster takes the next one.
+      private def word(word : String, index : Int32) : Int32
+        if word.starts_with?("--")
+          long(word)
+          index + 1
+        elsif word.size > 1 && word.starts_with?('-')
+          short(word, @words[index + 1]?) ? index + 2 : index + 1
+        elsif word == "-"
+          raise Error.new("a bare '-' is neither an option nor a path")
+        else
+          path(word)
+          index + 1
+        end
+      end
+
+      # A path from the command line: never empty, never carrying a control
+      # byte, since both would reach a path call as something other than what
+      # the peer meant.
+      private def path(word : String) : Nil
+        raise Error.new("an empty path is not a transfer") if word.empty?
+
+        reject_control!("path", word)
+        @paths << word
+      end
+
+      # A long option, which is either a switch or `--name=value`.
+      private def long(word : String) : Nil
+        name, separator, value = word[2..].partition('=')
+
+        case name
+        when "sender"
+          raise Error.new("--sender takes no value: #{word.inspect}") unless separator.empty?
+
+          @sender = true
+          return
+        when "server"
+          raise Error.new("--server appears twice: #{word.inspect}")
+        end
+
+        return if compression_option(name, word, separator, value)
+
+        plain_option(name, word, separator, value)
+      end
+
+      # Everything that is not compression: a switch this side acts on, a
+      # `--name=value` it reads, or a word it refuses by name.
+      private def plain_option(name : String, word : String,
+                               separator : String, value : String) : Nil
+        if reason = REFUSED[name]?
+          raise Error.new("refusing --#{name}: #{reason}")
+        end
+
+        if ACCEPTED_SWITCHES.includes?(name)
+          raise Error.new("--#{name} takes no value: #{word.inspect}") unless separator.empty?
+
+          @switches << name
+          return
+        end
+
+        unless ACCEPTED_VALUES.includes?(name)
+          raise Error.new("unknown option --#{name}: this port cannot act on it")
+        end
+        if separator.empty? || value.empty?
+          raise Error.new("--#{name} needs a value: #{word.inspect}")
+        end
+
+        reject_control!("--#{name} value", value)
+        if name == "files-from" && value != "-"
+          raise Error.new("refusing --files-from=#{value.inspect}: a name list " \
+                          "arrives over the connection, not from a file here")
+        end
+
+        @values[name] = value
+      end
+
+      # A short option cluster, as rsync writes one: `-logDtpre.iLsfxCIvu`
+      # carries seven flags and then the `-e` capability string, which eats
+      # the rest of the cluster. Returns whether the next word was taken as a
+      # value.
+      private def short(cluster : String, next_word : String?) : Bool
+        index = 1
+        while index < cluster.size
+          letter = cluster[index]
+          case letter
+          when 'e', 'B'
+            rest = cluster[(index + 1)..]
+            argument = rest.empty? ? next_word : rest
+            if argument.nil? || argument.empty?
+              raise Error.new("-#{letter} needs a value: -#{cluster}")
+            end
+
+            reject_control!("-#{letter} value", argument)
+            if letter == 'e'
+              capabilities(argument)
+            else
+              @values["block-size"] = argument
+            end
+            return rest.empty?
+          when 'v', 'q', '8'
+            # Verbosity, quiet and 8-bit output change nothing on the wire.
+            index += 1
+          else
+            enable(letter)
+            index += 1
+          end
+        end
+
+        false
+      end
+
+      # Records one plain short flag, or refuses it with the reason.
+      private def enable(letter : Char) : Nil
+        if reason = REFUSED_LETTERS[letter]?
+          raise Error.new("refusing -#{letter}: #{reason}")
+        end
+        unless ACCEPTED_LETTERS.includes?(letter)
+          raise Error.new("unknown option -#{letter}: this port cannot act on it")
+        end
+        # A doubled `-X` is rsync's `--xattrs --fake-super`, which keeps a
+        # file's owner, mode and devices in attributes this port does not
+        # write or read back. Refuse the second one rather than run a transfer
+        # that silently loses them.
+        if letter == 'X' && @letters['X'] > 0
+          raise Error.new("refusing -XX: --fake-super's attribute encoding is not implemented")
+        end
+
+        @letters[letter] += 1
+      end
+
+      # The compression options, which are a little state machine of their own:
+      # a flag counts, a name names a method, `--no-compress` clears both and a
+      # level is a number beside either. Returns whether the word was one of
+      # them, so the plain option tables are only consulted for the rest.
+      private def compression_option(name : String, word : String,
+                                     separator : String, value : String) : Bool
+        case name
+        when "compress"
+          compression_flag(word, separator)
+        when "old-compress"
+          compression_choice(word, separator, Compression::Zlib)
+        when "new-compress"
+          compression_choice(word, separator, Compression::Zlibx)
+        when "no-compress"
+          no_compression(word, separator)
+        when "compress-choice"
+          named_compression(word, separator, value)
+        when "compress-level"
+          compression_level(word, separator, value)
+        else
+          return false
+        end
+
+        true
+      end
+
+      # `--compress`, the long spelling of `-z`. Like the short flag it counts:
+      # rsync reads one `z` as the legacy `zlib` method and a doubled `-zz` as
+      # `zlibx`, which is where `compression` below takes the count from.
+      private def compression_flag(word : String, separator : String) : Nil
+        raise Error.new("--compress takes no value: #{word.inspect}") unless separator.empty?
+
+        enable('z')
+      end
+
+      # `--old-compress` and `--new-compress`, which rsync treats as names for
+      # `zlib` and `zlibx` rather than as flags: they override whatever `-z`
+      # said, whatever order the two arrive in.
+      private def compression_choice(word : String, separator : String,
+                                     method : Compression) : Nil
+        raise Error.new("--#{word[2..]} takes no value: #{word.inspect}") unless separator.empty?
+
+        @compress_choice = method
+      end
+
+      # `--no-compress` clears the flag and the name, so a `-z` or a level that
+      # comes after it turns compression back on, which is what rsync's own
+      # parser leaves behind.
+      private def no_compression(word : String, separator : String) : Nil
+        raise Error.new("--no-compress takes no value: #{word.inspect}") unless separator.empty?
+
+        @letters['z'] = 0
+        @compress_choice = nil
+      end
+
+      # `--compress-choice=<method>`, the form that names the stream outright
+      # and needs no name list on either side.
+      private def named_compression(word : String, separator : String,
+                                    value : String) : Nil
+        if separator.empty? || value.empty?
+          raise Error.new("--compress-choice needs a value: #{word.inspect}")
+        end
+
+        reject_control!("--compress-choice value", value)
+        @compress_choice = compression_method(value)
+      end
+
+      # `--compress-level=<n>`. Any 32-bit value is kept as it arrived: what it
+      # means depends on the method, and `CompressionLevel.resolve` is where
+      # rsync's clamping and its "level zero turns compression off" live.
+      private def compression_level(word : String, separator : String,
+                                    value : String) : Nil
+        if separator.empty? || value.empty?
+          raise Error.new("--compress-level needs a value: #{word.inspect}")
+        end
+
+        reject_control!("--compress-level value", value)
+        parsed = value.to_i64?
+        raise Error.new("--compress-level is not a number: #{value.inspect}") unless parsed
+        unless Int32::MIN <= parsed <= Int32::MAX
+          raise Error.new("--compress-level is out of range: #{value.inspect}")
+        end
+
+        @compress_level = parsed.to_i32
+      end
+
+      # The method a `--compress-choice` named, in rsync's own spelling. A name
+      # this port cannot write is refused rather than replaced, and so is
+      # `auto`: that one asks for the name lists, which this side does not
+      # announce, so there is nothing to pick a name from.
+      private def compression_method(value : String) : Compression
+        name = value.downcase
+        method = COMPRESSION_METHODS[name]?
+        unless method
+          if name == "auto"
+            raise Error.new("refusing --compress-choice=auto: this side does not " \
+                            "negotiate a compression method, so one has to be named")
+          end
+
+          raise Error.new("refusing --compress-choice=#{value.inspect}: " \
+                          "#{value.inspect} is not a compression method this port " \
+                          "writes (#{COMPRESSION_METHODS.keys.join(", ")})")
+        end
+
+        # lz4 is the one method whose library is loaded at run time, so a host
+        # without it has no way to write the stream the name asks for. That is
+        # rsync's own build-time condition, moved to where it can be checked.
+        if method.lz4? && !Lz4.available?
+          raise Error.new("refusing --compress-choice=#{value.inspect}: the lz4 " \
+                          "method needs liblz4, which could not be loaded")
+        end
+
+        method
+      end
+
+      # The compression the command line asks for, in rsync's own order: a
+      # named method wins, a doubled `-zz` is its own spelling of `zlibx`, and
+      # one flag or a level on its own is the legacy `zlib` stream that rsync's
+      # parser settles on when no name was given.
+      private def compression : Compression
+        choice = @compress_choice
+        choice ||= Compression::Zlibx if @letters['z'] > 1
+        return choice if choice
+
+        return Compression::Zlib if @letters['z'] > 0 || !@compress_level.nil?
+
+        Compression::None
+      end
+
+      # The `-e` capability string: a run of letters asking for the
+      # protocol-30 features the client knows how to read. What this side
+      # announces is derived from them, so the string is kept as it arrived
+      # and trusted for nothing else.
+      private def capabilities(value : String) : Nil
+        raise Error.new("the capability string appears twice") unless @capabilities.empty?
+        if value.size > MAX_CAPABILITIES
+          raise Error.new("a capability string of #{value.size} bytes is too long")
+        end
+
+        @capabilities = value
+      end
+
+      # The checksum seed the client named, which is what lets a transfer be
+      # replayed. A client that names none leaves the handshake to pick one.
+      private def seed : Int32?
+        value = @values["checksum-seed"]?
+        return unless value
+
+        parsed = number(value, "--checksum-seed")
+        unless Int32::MIN <= parsed <= Int32::MAX
+          raise Error.new("--checksum-seed is out of range: #{value.inspect}")
+        end
+
+        parsed.to_i32
+      end
+
+      # The read deadline `--timeout` asks for, in seconds.
+      private def timeout : Time::Span?
+        value = @values["timeout"]?
+        return unless value
+
+        number(value, "--timeout").seconds
+      end
+
+      private def number(value : String, label : String) : Int64
+        parsed = value.to_i64?
+        raise Error.new("#{label} is not a number: #{value.inspect}") unless parsed
+
+        parsed
+      end
+
+      # Whether a value-less long option was named.
+      private def switch?(name : String) : Bool
+        @switches.includes?(name)
+      end
+
+      # Whether a short flag was given at all: `-x` and `-xx` differ, so the
+      # count is what some of them are read as.
+      private def letter?(letter : Char) : Bool
+        @letters[letter] > 0
+      end
+
+      # The options the roles run with. A stock client always empties
+      # `--files-from` into the connection rather than naming a file this
+      # side could read, which is what the flag is checked for.
+      private def options : Options
+        devices = letter?('D')
+
+        Options.new(
+          del: delete_mode,
+          del_excl: switch?("delete-excluded"),
+          dry_run: letter?('n') ? DryRun::Full : DryRun::Disabled,
+          numeric_ids: switch?("numeric-ids") ? NumericIds::Full : NumericIds::Off,
+          one_file_system: @letters['x'],
+          max_delete: max_delete,
+          bwlimit: bwlimit,
+          block_size: block_size,
+          checksum: letter?('c'),
+          copy_dirlinks: letter?('k'),
+          copy_links: letter?('L'),
+          copy_unsafe_links: switch?("copy-unsafe-links"),
+          from0: switch?("from0"),
+          files_from: !@values["files-from"]?.nil?,
+          hard_links: letter?('H'),
+          ignore_errors: switch?("ignore-errors"),
+          ignore_existing: switch?("ignore-existing"),
+          ignore_non_existing: switch?("ignore-non-existing") || switch?("existing"),
+          ignore_times: letter?('I'),
+          keep_dirlinks: letter?('K'),
+          noimpdirs: switch?("no-implied-dirs"),
+          omit_dir_times: letter?('O'),
+          omit_link_times: letter?('J'),
+          partial: switch?("partial"),
+          preserve_gids: letter?('g'),
+          preserve_links: letter?('l'),
+          preserve_perms: letter?('p'),
+          preserve_times: letter?('t'),
+          preserve_uids: letter?('o'),
+          xattrs: letter?('X') || switch?("xattrs"),
+          acls: letter?('A') || switch?("acls"),
+          recursive: letter?('r'),
+          relative: switch?("relative") && !switch?("no-relative"),
+          safe_links: switch?("safe-links"),
+          size_only: switch?("size-only"),
+          sparse: letter?('S'),
+          devices: devices,
+          specials: specials?(devices),
+          update: letter?('u'),
+          whole_file: letter?('W'),
+        )
+      end
+
+      # Whether special files travel. `-D` is `--devices --specials` in one
+      # letter, and the two long forms adjust it either way.
+      private def specials?(devices : Bool) : Bool
+        return false if switch?("no-specials")
+
+        switch?("specials") || devices
+      end
+
+      # `--delete` and how it is timed. A client that names no timing sends
+      # the bare flag, which this side reads as the delete-first run rsync's
+      # own server picks below protocol 30.
+      private def delete_mode : DeleteMode
+        return DeleteMode::After if switch?("delete-after")
+        return DeleteMode::Delay if switch?("delete-delay")
+        return DeleteMode::During if switch?("delete-during")
+        return DeleteMode::Before if switch?("delete-before")
+        return DeleteMode::Unspecified if switch?("delete")
+
+        DeleteMode::None
+      end
+
+      # `--bwlimit` travels in KiB per second, the unit rsync writes; the
+      # roles pace themselves in bytes.
+      private def bwlimit : Int64
+        value = @values["bwlimit"]?
+        return 0_i64 unless value
+
+        number(value, "--bwlimit") * 1024
+      end
+
+      # `-B`, in its long spelling.
+      private def block_size : Int64
+        value = @values["block-size"]?
+        return 0_i64 unless value
+
+        number(value, "--block-size")
+      end
+
+      # `--max-delete`, where rsync spells "no limit" as -1.
+      private def max_delete : Int64
+        value = @values["max-delete"]?
+        return 0_i64 unless value
+
+        limit = number(value, "--max-delete")
+        limit < 0 ? 0_i64 : limit
+      end
+
+      # Rejects a control byte before it reaches a path call or a diagnostic.
+      private def reject_control!(label : String, value : String) : Nil
+        value.to_slice.each_with_index do |byte, index|
+          next unless byte < 0x20 || byte == 0x7f
+
+          code = byte.to_s(16).rjust(2, '0')
+          raise Error.new("#{label} holds a control byte (0x#{code}) at offset " \
+                          "#{index}: #{value.inspect}")
+        end
+      end
+    end
+  end
+end

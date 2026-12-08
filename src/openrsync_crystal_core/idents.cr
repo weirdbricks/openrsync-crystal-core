@@ -20,17 +20,21 @@ module OpenRsyncCrystalCore
     # here. This is openrsync's `idents_add()` run over every entry: id zero
     # is skipped, a repeat is skipped, and an id whose name cannot be found is
     # left out rather than guessed at.
-    def collect(entries : Enumerable(FileEntry), is_gid : Bool = false) : Array(FileList::Ident)
+    #
+    # With `acls` the ids the entries' access control lists name are collected
+    # too, right after the owner of the entry that carries them, which is where
+    # stock rsync registers them (`send_ida_entries` calls `add_uid`/`add_gid`
+    # as it writes each list). An ACL grants a user by number, so the list is
+    # the only way a peer can look that number up and use its own.
+    def collect(entries : Enumerable(FileEntry), is_gid : Bool = false,
+                acls : Bool = false) : Array(FileList::Ident)
       idents = [] of FileList::Ident
       seen = Set(UInt32).new
 
       entries.each do |entry|
         id = is_gid ? entry.gid : entry.uid
-        next if id.zero?
-        next unless seen.add?(id)
-
-        name = lookup_name(id, is_gid)
-        idents << FileList::Ident.new(id, name) if name
+        collect_one(idents, seen, id, is_gid)
+        collect_acl_idents(entry, idents, seen, is_gid) if acls
       end
 
       idents
@@ -40,8 +44,13 @@ module OpenRsyncCrystalCore
     # from `idents_remap()` and the two `idents_assign_*()` functions. An id
     # zero (root or wheel), an empty name and a name this host does not know
     # all keep their number; anything else takes the local id.
+    #
+    # With `acls` the same map rewrites the ids the entries' access control
+    # lists name, which is the reference's `match_acl_ids()`: a named entry
+    # that keeps the sender's number would grant a different user here. Both
+    # lists are remapped through the one pass, each for its own kind of entry.
     def assign(entries : Enumerable(FileEntry), idents : Array(FileList::Ident),
-               is_gid : Bool = false) : Nil
+               is_gid : Bool = false, acls : Bool = false) : Nil
       return if idents.empty?
 
       local = {} of UInt32 => UInt32
@@ -49,17 +58,93 @@ module OpenRsyncCrystalCore
         local[ident.id] = lookup_id(ident.name, is_gid) || ident.id
       end
 
+      # An ACL is shared by every entry that presented the same one, so it is
+      # remapped the first time it is reached and never again: two passes over
+      # a chain of ids would move an id twice.
+      seen = Set(UInt64).new
       entries.each do |entry|
-        id = is_gid ? entry.gid : entry.uid
-        next if id.zero?
+        assign_owner(entry, local, is_gid)
+        assign_acl_ids(entry, local, is_gid, seen) if acls
+      end
+    end
 
-        mapped = local[id]?
-        next unless mapped
+    # The name an owner's id carries here, or nil when this host has none. A
+    # chunked list carries the name inline — there are no id lists to look an
+    # owner up in — so the sending side asks once per id it writes. An id with
+    # no name, and a name the wire cannot carry, answers nil: no name travels
+    # and the peer keeps the number, which is what an id left out of an id list
+    # leaves it with too.
+    def name_of(id : UInt32, is_gid : Bool = false) : String?
+      lookup_name(id, is_gid)
+    rescue Error
+      nil
+    end
 
-        if is_gid
-          entry.gid = mapped
-        else
-          entry.uid = mapped
+    # The local id an owner's *name* has, or nil when this host does not know
+    # it. This is the one lookup a chunked list needs: incremental recursion
+    # has no id lists, so each entry carries its owner's name inline and the
+    # receiving side resolves it here, exactly as `assign` resolves a whole
+    # list's worth from the maps #collect builds.
+    def resolve_name(name : String, is_gid : Bool = false) : UInt32?
+      raise Error.new("#{name}: identifier name is too long") if name.bytesize > MAX_NAME
+
+      lookup_id(name, is_gid)
+    end
+
+    # One id added to a list, if it is not there already and resolves to a
+    # name here.
+    private def collect_one(idents : Array(FileList::Ident), seen : Set(UInt32),
+                            id : UInt32, is_gid : Bool) : Nil
+      return if id.zero?
+      return unless seen.add?(id)
+
+      name = lookup_name(id, is_gid)
+      idents << FileList::Ident.new(id, name) if name
+    end
+
+    # The ids of one entry's two ACLs, in the order the lists name them.
+    private def collect_acl_idents(entry : FileEntry, idents : Array(FileList::Ident),
+                                   seen : Set(UInt32), is_gid : Bool) : Nil
+      {entry.access_acl, entry.default_acl}.each do |acl|
+        next unless acl
+
+        acl.names.each do |named|
+          next unless named.user? != is_gid
+
+          collect_one(idents, seen, named.id, is_gid)
+        end
+      end
+    end
+
+    # One entry's owner, rewritten from the map.
+    private def assign_owner(entry : FileEntry, local : Hash(UInt32, UInt32),
+                             is_gid : Bool) : Nil
+      id = is_gid ? entry.gid : entry.uid
+      return if id.zero?
+
+      mapped = local[id]?
+      return unless mapped
+
+      if is_gid
+        entry.gid = mapped
+      else
+        entry.uid = mapped
+      end
+    end
+
+    # The ids of one entry's ACLs, rewritten from the same map. An id with no
+    # name in the list keeps its number, exactly as an owner does.
+    private def assign_acl_ids(entry : FileEntry, local : Hash(UInt32, UInt32),
+                               is_gid : Bool, seen : Set(UInt64)) : Nil
+      {entry.access_acl, entry.default_acl}.each do |acl|
+        next unless acl
+        next unless seen.add?(acl.object_id)
+
+        acl.names.each do |named|
+          next unless named.user? != is_gid
+
+          mapped = local[named.id]?
+          named.id = mapped if mapped
         end
       end
     end

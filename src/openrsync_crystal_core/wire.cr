@@ -133,6 +133,32 @@ module OpenRsyncCrystalCore
     # index.
     NDX_DEL_STATS = -3_i32
 
+    # The base of the two markers that carry the chunked file list of
+    # incremental recursion, `NDX_FLIST_OFFSET` in rsync. A chunk is introduced
+    # by `NDX_FLIST_OFFSET - dir_ndx`, where `dir_ndx` is the wire index of a
+    # directory already in the list, and the entries that follow belong to that
+    # directory rather than to the transfer as a whole.
+    NDX_FLIST_OFFSET = -101_i32
+
+    # The index that says the sending walk has no more chunks to send,
+    # `NDX_FLIST_EOF`. It travels where an index would, and the peer's whole
+    # list is then complete.
+    NDX_FLIST_EOF = -2_i32
+
+    # Whether an index introduces a file-list chunk instead of naming an entry.
+    # The two values are far apart on purpose: no transfer has a hundred
+    # negative indexes of its own, and `NDX_DONE`, `NDX_FLIST_EOF` and
+    # `NDX_DEL_STATS` sit above the base, so one comparison covers them all.
+    def self.flist_chunk?(index : Int32) : Bool
+      index <= NDX_FLIST_OFFSET
+    end
+
+    # The directory a chunk marker names, which is the wire index of an entry
+    # the receiving side already holds.
+    def self.flist_dir(index : Int32) : Int32
+      NDX_FLIST_OFFSET - index
+    end
+
     # The running bases of the byte-reduced index form. Each side writes its
     # own indexes and reads the other's, so the two directions keep separate
     # state; this is the `prev_positive`/`prev_negative` pair that rsync keeps
@@ -390,6 +416,14 @@ module OpenRsyncCrystalCore
     # 30 it is the byte-reduced form `write_ndx()` sends, which names an index
     # by its distance from the previous one so a walk over a sorted list mostly
     # costs one byte per request.
+    #
+    # The two chunk markers of incremental recursion, #NDX_FLIST_OFFSET-based
+    # indexes and #NDX_FLIST_EOF, go through here like any other negative
+    # index: rsync moves the negative base for them and for
+    # #NDX_DEL_STATS alike, and only #NDX_DONE leaves both bases where it found
+    # them. A side that special-cased the markers into a full-width form, or
+    # that reset the base between chunks, would desynchronise the very next
+    # index the peer sends.
     def write_ndx(index : Int32, protocol : Int32, tag : IOTag = IOTag::Data) : Nil
       unless protocol >= 30
         write_int(index, tag)
@@ -597,7 +631,9 @@ module OpenRsyncCrystalCore
 
     # Reads a file-list index, the counterpart of #write_ndx. Below protocol 30
     # it is a plain integer; from 30 it is `read_ndx()`'s byte-reduced form,
-    # where a lone zero byte is #NDX_DONE.
+    # where a lone zero byte is #NDX_DONE. The negative base is one running
+    # count for the whole session, chunk markers included: it is not reset when
+    # a chunk retires.
     def read_ndx(protocol : Int32) : Int32
       return read_int unless protocol >= 30
 

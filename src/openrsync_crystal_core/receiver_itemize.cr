@@ -83,6 +83,12 @@ module OpenRsyncCrystalCore
     # and this transfer puts it right", `T` means "the time moved and it will
     # not be set", and which of the two a line carries is `preserving_times`'
     # business, not something to decide by leaving the comparison out.
+    #
+    # The last two slots are the ones that need more than a field of the
+    # entry's: an access control list and an attribute set are compared against
+    # what the sink holds. They are the only way an attributes-only update gets
+    # a line at all — the data of such an entry already matches, so every other
+    # slot stays blank and only `a` or `x` says the run did something.
     private def item_flags(entry : FileEntry, stat : File::Info?, moved : Bool,
                            path : String, follower : Bool) : Itemized
       times = @options.preserve_times
@@ -100,12 +106,75 @@ module OpenRsyncCrystalCore
         checksum: moved && @options.checksum,
         size: entry.regular? && stat.size != entry.size,
         time: mtime_of(stat) != entry.mtime,
-        perms: @options.preserve_perms &&
+        perms: @options.preserve_perms? &&
                (entry.mode & 0o7777).to_i != stat.permissions.value.to_i,
         owner: @options.preserve_uids && stat.owner_id.to_u32 != entry.uid,
         group: @options.preserve_gids && stat.group_id.to_u32 != entry.gid,
+        acl: acl_moved?(entry, path, stat),
+        xattr: xattr_moved?(entry, path),
         preserving_times: times,
       )
+    end
+
+    # The report's ACL slot: whether the sink's own `system.posix_acl_access`
+    # and `_default` bytes are what this run would write.
+    #
+    # The two are compared as the kernel blobs they would become rather than as
+    # the ACLs they were described by, because only one of those is a fair
+    # comparison: what the sender listed is stripped down to what the mode
+    # cannot say, and the mode is what fills it back in on both ends (see
+    # `Acls.strip`). Compared entry by entry instead, every file that merely
+    # repeats its mode would be reported as an ACL change.
+    #
+    # The mode matters for the transfer root alone: its mode stays the sink's
+    # own, so that is the mode the ACL is completed from, which is what
+    # `Receiver#apply_one_directory` does. A link has no ACL of its own and
+    # carries none, so it never reports one.
+    private def acl_moved?(entry : FileEntry, path : String,
+                           stat : File::Info) : Bool
+      return false unless @options.acls
+      return false if entry.symlink?
+
+      mode = entry.name == "." ? (stat.permissions.value & 0o7777).to_u32 : entry.mode
+      return true if Acls.blob(held_acl(path), mode, false) !=
+                       Acls.blob(entry.access_acl || Acl.empty, mode, false)
+      return false unless entry.directory?
+
+      # A directory's default ACL is the attribute a sender with none removes,
+      # so an empty one here is not "nothing to do": it is a change whenever
+      # the sink holds a default ACL at all.
+      Acls.blob(held_acl(path, default: true), mode, true) !=
+        Acls.blob(entry.default_acl || Acl.empty, mode, true)
+    end
+
+    # What the sink holds for one of the two attributes, as an ACL with nothing
+    # in it when the name carries none.
+    private def held_acl(path : String, default : Bool = false) : Acl
+      Acls.fetch_path(path, default: default) || Acl.empty
+    end
+
+    # The report's extended-attribute slot: a name the peer sent that this side
+    # may write and the sink does not already hold, or a name the sink holds
+    # that the peer did not send and this side may remove. Those are the two
+    # things `Xattrs.apply_path` acts on, and the namespace rules are its own,
+    # so a `system.*` name nothing here may take away is not reported as a
+    # change this run makes.
+    #
+    # The comparison is by value rather than by structure: a name the list
+    # could only describe by its digest is the same attribute as the bytes the
+    # sink holds, so a long value that did not change is not reported as one
+    # that did.
+    private def xattr_moved?(entry : FileEntry, path : String) : Bool
+      return false unless @options.xattrs
+
+      policy = xattr_policy
+      held = Xattrs.collect(path)
+      sent = entry.xattrs.select { |item| policy.manages?(item.name) }
+      return true unless sent.all? { |item| Xattrs.holds?(held, item) }
+
+      held.any? do |item|
+        policy.removable?(item.name) && !Xattrs.holds?(sent, item)
+      end
     end
 
     # Whether the link at `path` has to be replaced to name the sender's

@@ -1,0 +1,277 @@
+# Copyright (c) 2019 Kristaps Dzonsons <kristaps@bsd.lv>
+# Copyright (c) 2024, Klara, Inc.
+#
+# Permission to use, copy, modify, and distribute this software for any
+# purpose with or without fee is hereby granted, provided that the above
+# copyright notice and this permission notice appear in all copies.
+#
+# THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+# WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+# MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+# ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+# WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+# ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+# OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+module OpenRsyncCrystalCore
+  # The server half of one rsync connection: the peer of a stock client, run
+  # over an IO pair rather than through any transport.
+  #
+  # A client starts this side with a remote command line (see `ServerArgv`),
+  # announces its protocol version and waits. From there the work is the two
+  # roles this port already had, with the server's own preamble in front:
+  #
+  # * the handshake answers with this side's version, its protocol-30
+  #   compatibility flags and a checksum seed (`Handshake.server`);
+  # * the server frames everything it writes and, from protocol 30, reads
+  #   frames as well, which `Handshake.server` turns on and nothing else has
+  #   to think about;
+  # * a sending server reads the peer's filter list before it builds its own,
+  #   and a receiving server reads the peer's only when its options asked for
+  #   one — the direction rsync's `start_server()` gives each side, and the
+  #   opposite of a client's, which writes its list and reads none;
+  # * the exit status is rsync's, and an error is announced to the peer the
+  #   way rsync announces one, so a client reports a failed transfer instead
+  #   of a broken pipe.
+  #
+  # Nothing here decides how a peer is reached: stdin and stdout by default,
+  # any IO pair for a caller that has its own channel.
+  class Server
+    # rsync's `RERR_*` codes, the subset a server can settle on.
+    EXIT_OK       =  0
+    EXIT_SYNTAX   =  1 # RERR_SYNTAX: the command line was wrong
+    EXIT_PROTOCOL =  2 # RERR_PROTOCOL: the peer broke the protocol
+    EXIT_FILEIO   = 11 # RERR_FILEIO: a local file could not be reached
+    EXIT_STREAMIO = 12 # RERR_STREAMIO: the stream itself failed
+    EXIT_PARTIAL  = 23 # RERR_PARTIAL: some entries did not transfer
+
+    # The protocol this side announces unless a caller says otherwise. The
+    # peer answers with its own and both settle on the lower one, so this is
+    # the newest version this port speaks rather than a surprise.
+    DEFAULT_PROTOCOL = Session::SUPPORTED_MAX
+
+    # The seed a server picks when the client did not name one, from
+    # `setup_protocol()`: the clock and the process, which keeps a replayed
+    # transfer's checksums from matching anything else.
+    def self.pick_seed : Int32
+      (Time.utc.to_unix.to_i32 ^ (Process.pid.to_i32 << 6))
+    end
+
+    # Reads and answers one connection, and returns the status this side
+    # exits with. `words` is what the remote login shell left after the
+    # program name, exactly as `ARGV` holds it.
+    def self.run(words : Array(String) = ARGV, input : IO = STDIN,
+                 output : IO = STDOUT, diagnostics : IO = STDERR,
+                 protocol : Int32 = DEFAULT_PROTOCOL) : Int32
+      new(words, input, output, diagnostics, protocol).run
+    end
+
+    # The peer's diagnostics, which is where a server says what went wrong:
+    # its own output stream carries the protocol, so a message written there
+    # would be read as data.
+    getter diagnostics : IO
+
+    # The status this side settled on, EXIT_OK until the run ends otherwise.
+    getter status : Int32
+
+    # The connection's negotiated state, or nil before the handshake and
+    # after the run, when there is no peer left to report to.
+    @session : Session?
+
+    def initialize(@words : Array(String), input : IO, output : IO,
+                   @diagnostics : IO, @protocol : Int32 = DEFAULT_PROTOCOL)
+      @streams = Streams.new(input, output)
+      @session = nil
+      @status = EXIT_OK
+    end
+
+    # Drives one connection from the command line to the closing goodbye.
+    def run : Int32
+      invocation = ServerArgv.parse(@words)
+      session = open_session(invocation)
+      run_role(session, invocation)
+      session.close
+      @status
+    rescue error : ProtocolError
+      fail(error.message, EXIT_PROTOCOL)
+    rescue error : StreamError
+      fail(error.message, EXIT_STREAMIO)
+    rescue error : Error
+      # A refusal from the command line or from a role: rsync's own code for
+      # a request it will not act on.
+      fail(error.message, EXIT_SYNTAX)
+    rescue error : File::Error
+      fail("a local file could not be reached: #{error.message}", EXIT_FILEIO)
+    rescue error : IO::Error
+      fail("the connection failed: #{error.message}", EXIT_STREAMIO)
+    end
+
+    # The handshake, and the protocol-30 flags the client's `-e` string asks
+    # for. The seed is the client's when it named one, so a transfer with
+    # `--checksum-seed` can be replayed. The compression the command line asked
+    # for is settled here rather than in the handshake, because which stream it
+    # names depends on the method and the level, and because nothing about it
+    # travels: this side announces no `v` capability, so no name list crosses
+    # and the peer has already decided for itself.
+    private def open_session(invocation : ServerArgv::Invocation) : Session
+      session = Session.new(Wire.new(@streams), local_version: @protocol)
+      @session = session
+      session.wire.timeout = invocation.timeout
+      Handshake.server(session, invocation.seed || Server.pick_seed,
+        invocation.capabilities)
+      apply_compression(session, invocation)
+      session
+    end
+
+    # The compression the argv asked for, as the session's stream. A `-z` and a
+    # level on their own are the legacy `zlib` method, a named choice is that
+    # method, and `--no-compress` is none; the level rides along as the request
+    # `CompressionLevel.resolve` reads, so a zlib level of zero leaves this side
+    # plain exactly as it leaves the peer. Compression is a protocol-30 feature
+    # here, so a peer that settled below it is refused with the version it
+    # settled on rather than handed a stream it never asked to read.
+    private def apply_compression(session : Session,
+                                  invocation : ServerArgv::Invocation) : Nil
+      method = invocation.compression
+      return if method.none?
+
+      if session.protocol < 30
+        raise Error.new("refusing compression: it needs protocol 30 or higher, " \
+                        "and this run settled on #{session.protocol}")
+      end
+
+      session.settle_compression(method, invocation.compression_level_request)
+    end
+
+    # The role the command line asks for. A sending server reads the peer's
+    # filter list before anything else, and the names of a `--files-from`
+    # list, both of which arrive unframed below protocol 31 — so the draining
+    # fiber starts after them, not before.
+    private def run_role(session : Session, invocation : ServerArgv::Invocation) : Nil
+      options = invocation.options
+      rules = Rules.new
+      if invocation.sender?
+        rules.read(session.wire, session.protocol)
+        names = options.files_from ? read_names(session) : nil
+        session.wire.start_reader
+        sender = Sender.new(session, options, invocation.paths, rules, names,
+          server: true)
+        sender.run
+        @status = sender.errors.zero? ? EXIT_OK : EXIT_PARTIAL
+      else
+        session.wire.start_reader
+        dest = invocation.paths.first
+        receiver = Receiver.new(session, options, dest, rules, server: true, dest: dest)
+        receiver.run
+        @status = receiver.errors.zero? ? EXIT_OK : EXIT_PARTIAL
+      end
+    end
+
+    # The names a `--files-from` list carries, read from the connection the
+    # way rsync's sender reads them: NUL separated, ended by an empty name,
+    # and unframed below protocol 31, where the client turns its framing off
+    # for exactly this stretch. The names are relative to the single source
+    # directory, which is what the caller resolves them against.
+    private def read_names(session : Session) : Array(FilesFrom::Name)
+      wire = session.wire
+      raw = session.protocol < 31
+      wire.multiplex_reads = false if raw
+
+      text = IO::Memory.new
+      loop do
+        name = read_name(wire)
+        break if name.empty?
+
+        text.write(name)
+        text.write_byte(0x0a_u8)
+      end
+
+      wire.multiplex_reads = true if raw && session.protocol >= 30
+      FilesFrom.parse_all(String.new(text.to_slice))
+    end
+
+    # One name from the connection, up to its NUL. A name longer than the
+    # longest one a file list may carry is refused before it is held.
+    private def read_name(wire : Wire) : Bytes
+      buffer = IO::Memory.new
+      loop do
+        byte = wire.read_byte
+        break if byte.zero?
+        if buffer.size >= FileList::MAX_PATH
+          raise ProtocolError.new("a forwarded name is longer than a file list carries")
+        end
+
+        buffer.write_byte(byte)
+      end
+
+      buffer.to_slice
+    end
+
+    # Reports a failure the way a server reports one: the diagnostic goes to
+    # the peer's stderr, where a client shows it, and the code is announced on
+    # the connection from protocol 31, which is what settles the client's own
+    # exit status instead of leaving it to read a truncated stream.
+    private def fail(message : String?, status : Int32) : Int32
+      complain(message) if message
+      announce(status)
+      @status = status
+    end
+
+    private def complain(message : String) : Nil
+      @diagnostics.puts("openrsync-crystal-core: #{message}")
+      @diagnostics.flush
+    rescue IO::Error
+      # A closed diagnostic stream is not worth failing the run twice over.
+    end
+
+    # Tells the peer this side is stopping with `status`, ported from the
+    # announcement `exit_cleanup()` makes: a message carrying the code on the
+    # framed channel, which only means anything from protocol 31 on, where the
+    # peer reads the four bytes as its own exit status. Below that the same
+    # message is empty or absent, so nothing is sent and the peer learns of
+    # the failure from the stream ending and from our own exit status.
+    private def announce(status : Int32) : Nil
+      session = @session
+      return unless session
+      return unless session.protocol >= 31
+      return unless session.wire.multiplex_writes?
+
+      session.wire.write_int(status, IOTag::ErrorExit)
+      session.wire.flush
+    rescue IO::Error
+      # The peer is gone; there is nobody left to tell.
+    end
+
+    # The two pipes a remote shell hands this side, as the one duplex stream
+    # the protocol reads and writes.
+    class Streams < IO
+      include TimedRead
+
+      def initialize(@input : IO, @output : IO)
+      end
+
+      def read(slice : Bytes) : Int32
+        @input.read(slice)
+      end
+
+      def write(slice : Bytes) : Nil
+        @output.write(slice)
+      end
+
+      # Forwards the deadline to the pipe the peer's bytes come from, so
+      # `Wire#timeout` reaches a child process as it reaches a descriptor.
+      def read_timeout=(value : Time::Span?) : Time::Span?
+        if fd = @input.as?(IO::FileDescriptor)
+          fd.read_timeout = value
+        elsif timed = @input.as?(TimedRead)
+          timed.read_timeout = value
+        end
+        value
+      end
+
+      def flush : Nil
+        @output.flush
+      end
+    end
+  end
+end

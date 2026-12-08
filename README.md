@@ -14,7 +14,7 @@ The shard deliberately ships **no transport and no CLI**:
 
 | Shard | Role |
 |---|---|
-| `openrsync-crystal-core` (this repo) | handshake, file list, checksums, delta algorithm, sender and receiver roles, filter rules, server argv builder |
+| `openrsync-crystal-core` (this repo) | handshake, file list, checksums, delta algorithm, sender and receiver roles, filter rules, server argv builder, the server role |
 | `openrsync-crystal-ssh` | spawns `ssh` and exposes it as a transport |
 | `openrsync-crystal-ssm` | SSM session plus bridge framing |
 | `openrsync-crystal` | thin `rsync`-style command wiring core and transports |
@@ -54,8 +54,10 @@ compatibility-flags word between the versions and the checksum seed, and the
 client's `-e` capability string is what decides which features the peer may
 announce; this port advertises the safe end-of-list marker (`f`), the checksum
 seed order it computes (`C`) and the xattr optimization it does not want (`x`),
-and refuses a flag it cannot honour instead of misreading the format. What
-changes on the wire:
+and refuses a flag it cannot honour instead of misreading the format. The `i`
+letter that asks for a chunked file list is added by a run whose options allow
+one, in either direction; see "Incremental recursion" below. What changes on
+the wire:
 
 - names, sizes, times, owners and device halves travel in rsync's
   byte-reduced integer forms, and the id lists use them too;
@@ -72,8 +74,8 @@ changes on the wire:
 - the word that closes the list can carry an `IOERR_*` count instead of a
   bare zero.
 
-Incremental recursion and iconv are not carried yet, so their capability
-letters are not advertised and a peer that announces them is refused. The
+iconv is not carried, so its capability letter is not advertised and a peer
+that announces it is refused. The
 negotiated strings are advertised only when `-z` asks for a compression method;
 the list carries `md5 md4` and `zstd lz4 zlibx zlib` (`lz4` left out when its
 library is missing), and a peer that shares none of them is refused.
@@ -117,6 +119,184 @@ to a sending peer. What it changes on the wire:
   the four bytes of each run's sync flush trimmed and re-supplied by the
   receiver.
 
+Phase 5 also carries extended attributes: `-X` moves each file-list entry's
+attribute set, in both roles, against stock rsync 3.5 at 30 and 31. What it
+changes on the wire:
+
+- every entry, symlinks included, ends with an attribute block: a reference to
+  a set already sent, or a literal count followed by that many name/value
+  pairs, sorted by name;
+- a value of 32 bytes or less travels whole, and a longer one travels as its
+  real length and a seedless MD5 of it;
+- the sets are cached per file list on both sides, so a tree whose files share
+  one set pays for it once;
+- the values the list could only describe are fetched afterwards by the request
+  round: a receiver that finds a difference sets `ITEM_REPORT_XATTR` and writes
+  the positions of the values it needs after its flags, a sender answers them
+  between its flags and the block checksums, and a report-only item — an entry
+  whose data already matches — is answered the same way, so an attributes-only
+  update can fetch a long value without the file travelling;
+- a value the destination's own copy already answers for is not asked for at
+  all, and is copied from that copy when the file itself is rewritten, so a
+  delta over a file whose long attributes did not change costs no attribute
+  bytes;
+- a receiver applies a set to a received file through the temp file's own
+  descriptor before the rename, and through the path for an attribute-only
+  update, a symlink and a directory, deleting the destination names the sender
+  did not send.
+
+A non-root receiver only writes and removes `user.*` names. A peer that offers
+an ACL name under `-X` alone is refused with it, since an ACL is `-A`'s to
+carry. `--fake-super` (`-XX`) stays refused.
+
+The access-control-list work (`-A`) follows it, and is complete in both
+directions. What it changes on the wire:
+
+- every entry but a symlink's carries an access ACL, and every directory a
+  default ACL after it, both before the attribute block: a reference to an ACL
+  already sent, or a literal flag byte, one permission for each object entry
+  that travelled, and then the named users and groups with their ids;
+- only what the mode cannot say travels — the owner and other entries always,
+  and the owning group, plus the mask when named entries sit beside it,
+  whenever the mode's group bits already spell them — so a file with no ACL of
+  its own is `00 00`, and access and default ACLs are cached separately;
+- the ACL ids ride in the id lists, which is why `-A` sends both of them even
+  without `-o` and `-g`.
+
+On the sending side each name's ACL is read with `lgetxattr` and stripped before
+it is listed; a file system that has none, a name that carries none and a name
+this side may not look at all travel as the ACL the mode describes. On the
+receiving side an ACL is written as the kernel's own
+`system.posix_acl_access`/`_default` attribute, so no libacl is involved: a
+received file takes its ACL on the temp file's descriptor before the rename, the
+directory default ACLs go in before any child of theirs is created, and the
+chmod stays the last metadata step because it is what settles the mask. `-A`
+implies `-p` on the peer's command line, since an ACL's mask is the mode's group
+bits, and `-i` reports an ACL or attribute set that changed on its own with the
+`a` and `x` slots at the end of the line.
+
+## Incremental recursion (`i`)
+
+A transfer can carry its file list *in chunks, during the transfer*, instead of
+one list before it — rsync's incremental recursion, in both directions. A pull
+asks its sending peer for one; a push asks its receiving peer whether it can
+read one. Either way `i` goes into the `-e` capability letters, the peer
+answers `CF_INC_RECURSE`, and the list travels as the walk finds it: the first
+chunk is the command-line arguments, and every directory below them follows,
+introduced by an index of its own and closed by its own end-of-list marker.
+`FileChunks` reads them, `FlistWriter` writes them, `Receiver` walks them, and
+the wire index of an entry becomes its position in the sorted chunk rather than
+a position in one sorted list.
+
+What the receiving side has to get right, all of it measured against stock
+rsync 3.5.0:
+
+- **the index space is one, and it is not contiguous.** A chunk starts one
+  index past where the last one ended, so the numbers have gaps between chunks
+  and begin at 1. A hard-link follower may name a leader in an earlier chunk
+  (`first_hlink_ndx < first_ndx`); that reference is not abbreviated and the
+  follower carries its own fields, because the chunk holding the leader may
+  already be retired;
+- **there are no id lists.** Owners travel inline instead: a flag bit, then a
+  byte of length and the name, right after the id, resolved locally the way an
+  id list would resolve it;
+- **every chunk costs a round.** Each `NDX_DONE` retires one chunk and is
+  answered with `NDX_DONE`, and the sender's phase counter only moves when its
+  last chunk retires, so the first phase of a chunked pull is one round per
+  chunk;
+- **chunks arrive between answers.** The receiver writes a window of requests,
+  reads their answers — reading any chunk that lands between them — and only
+  then writes the next window, since a directory of thousands of files would
+  otherwise fill both pipes at once;
+- **a directory's attributes go on when its chunk retires**, and again with
+  every other directory at the end.
+
+What the sending side has to get right, measured the same way:
+
+- **the walk pauses.** `LocalTree::Walk` stops after the current directory, so
+  the sender writes a chunk, serves the requests that come back, and only then
+  lists the next one. It stays `FlistWriter::MIN_FILECNT_LOOKAHEAD` (1000)
+  entries ahead of the receiver and no further, which is rsync's own number;
+- **the marker loop is dynamic.** Every `NDX_DONE` from the receiver retires
+  one chunk, and the sender's phase counter moves on only when the last one
+  goes — so a chunked transfer costs one round per chunk plus the phases a
+  single list would cost, less the one they share;
+- **a chunk is one directory, introduced by its position in the directory
+  list**, and closed by its own end-of-list marker; the walk that produced it
+  is resumed from the directory's frame, rule files and all;
+- **hard-link leaders are found across chunks.** One `{device, inode}` map spans
+  the transfer, so a follower whose leader arrived in an earlier chunk still
+  names it — and carries its own fields, since that chunk may already be gone
+  on the other side;
+- **owners travel inline and no id list follows a chunk**, exactly as they do on
+  the reading side. The closing totals a receiving peer reads carry the two
+  file-list times, measured rather than left at zero.
+
+Which runs ask for it is rsync's own rule, in either direction: `-r`, and no
+`--delete-before`, `--delete-after` or bare `--delete`, because those want the
+sink settled or the whole list in hand before the first byte. `-A` is refused as
+well, since a chunked list names an ACL's ids inline and this port's ACL reader
+will not read one. A run that asks for it and a peer that answers with the flag
+is what `Session#inc_recurse?` reports; the interop suite covers both directions
+at protocols 30 and 31 over a tree larger than rsync's 1000-file lookahead,
+which is what makes the two sides interleave, plus hard links across chunks,
+`--delete-during`, the disarmed `--delete-before`, a delta, and the
+single-entry cases.
+
+On the receiving side of a push, `--delete-during` removes a directory's
+extraneous names when that directory's chunk retires, which is what the
+reference's generator does. A chunked *pull* still applies its deletions after
+the last chunk; that divergence is recorded in `AGENTS.md` and reaches the same
+entries.
+
+## The server role
+
+`OpenRsyncCrystalCore::Server` runs the half a stock `rsync` client expects to
+find on the far side of its connection: it reads the remote command line
+(`ServerArgv`, the inverse of `ServerArgs.build`), answers the handshake as a
+server, decides from `--sender` whether it sends or receives, and drives
+`Sender` or `Receiver` over the IO pair it is handed. `Server.run` takes the
+words the remote login shell left after the program name, so a peer is a
+program that reads `ARGV`; by default it uses stdin and stdout, and the specs
+hand it pipes instead. Diagnostics go to stderr, since the output stream
+carries the protocol, and the return value is rsync's own exit status
+(`RERR_SYNTAX`, `RERR_PROTOCOL`, `RERR_STREAMIO`, `RERR_PARTIAL`).
+
+What a server has to do that a client does not:
+
+- **Answer the preamble**: version, then the protocol-30 compatibility flags
+  derived from the client's `-e` letters (the six this port can honour — never
+  incremental recursion, since a chunked list is a client's question and not
+  this role's answer — the byte-reduced flag word, id-0 names or
+  inplace-partial), then the checksum seed — the client's when it named one
+  with `--checksum-seed`, otherwise the clock and the process.
+- **Read the client's filter list, not write one**: only a client sends its
+  rules, so a sending server reads the peer's before it builds its list, and a
+  receiving server reads them only when its own options asked for a delete
+  transfer. A server writes none, which is the opposite of the client side.
+- **Report the closing totals**: only a server sender writes them, and they
+  sit between the round that ends the transfer and the answer
+  `read_final_goodbye()` sends, which is one more marker from protocol 31.
+- **Resolve the destination**: a receiving server reads `get_local_name()`'s
+  three answers from the list it gets — an existing directory is the sink, a
+  path that has to become one is made, and a transfer of one entry takes the
+  name it was given.
+- **Refuse what it cannot act on**: backups, `--inplace`,
+  `--append`, `--fake-super` (and the `-XX` that spells it), batch files,
+  alternate basis directories, iconv, `--protect-args`, `--dirs` and the rest
+  of rsync's options that change what a transfer does are refused with the
+  reason, rather than dropped. `-X`/`--xattrs`, `-A`/`--acls` and the
+  compression options (`-z`, `--compress-choice`, `--compress-level`,
+  `--skip-compress`) are accepted, since both roles here carry them: the
+  server announces no `v` capability, so a stock client's `-z` settles on the
+  legacy `zlib` stream with nothing negotiated. A peer below protocol 27 or
+  above every rsync version is refused the way the client refuses one.
+
+The interop suite drives a *stock rsync 3.5 client* against a small program
+built from `spec/support/rsync_server.cr` and reached through `--rsync-path`
+and a stand-in for ssh, covering push, pull, a delta in both directions, nested
+trees, `--delete`, excludes and `--files-from` at protocols 27, 30 and 31.
+
 What is not ported yet, and what this port does instead:
 
 | Missing | This port's answer |
@@ -127,12 +307,15 @@ What is not ported yet, and what this port does instead:
 | append mode | a file is built whole, then renamed into place |
 | `fts` | `Delete`, `LocalTree` and the sending walk walk their own trees |
 | `iobuf` | a blocking read on a fiber that yields; `Wire` hands back whole messages |
-| xattrs and ACLs | not carried at all |
+| extended attributes | complete in both directions, a value over 32 bytes included: the list names it by digest and the request round fetches it (stages X1 and X2). What the attribute feature as a whole still misses is `--fake-super` below |
+| ACLs (`-A`) | complete in both directions as the kernel's `system.posix_acl_access`/`_default` attribute (stages A1 and A2): nothing of either stage is left, and with X2 landed the attribute feature's only remaining gap is `--fake-super` |
+| `--fake-super` (`-XX`) | not carried at all, and refused by name |
 | `-z` compression | `zstd`, `lz4` (when liblz4 is installed), `zlibx` and the legacy `zlib`, negotiated over the protocol-30 strings or named with `--compress-choice`; `--compress-level` and `--skip-compress` are carried as rsync carries them |
 | `--partial`, `--backup` with `--backup-dir` and `--suffix`, `--max-size`, `--min-size`, `--ignore-errors`, `--force`, `-J` | forwarded to the peer's command line and acted on there only, as `fargs.c` passes them through |
 | `--out-format` | forwarded the same way; the report a caller wants is `Itemized` through `Receiver#itemize_io` |
-| incremental recursion, iconv, protocol 34 and above | gated on the capability string or on negotiation |
-| the server role, daemon mode | outside this shard's scope |
+| incremental recursion in **both directions** | a pull asks for a chunked list and reads it (`i`, `CF_INC_RECURSE`, `FileChunks`); a push asks for one and writes it (`FlistWriter`, `LocalTree::Walk`). A chunked *pull* applies its deletions after the last chunk rather than per directory, which reaches the same entries (recorded in `AGENTS.md`) |
+| iconv, protocol 34 and above | gated on the capability string or on negotiation |
+| daemon mode (`rsync://`, `rsyncd.conf`) | outside this shard's scope; remote-shell mode only |
 
 Covered, in brief:
 
@@ -144,6 +327,9 @@ Covered, in brief:
   matching digest skips a copy, and `--update` or a dry run rules a file out whole.
 - **Paths and owners.** `--relative` keeps the named path, `-o`/`-g` send names
   the receiver remaps, and `-x` lists a mount point without entering it.
+- **`-A` and `-X`** carry each entry's access control list (and a directory's
+  default ACL) and its attribute set in both roles, listed by the sending walk
+  and applied as the kernel's own attributes by the receiving one.
 - **`--no-implied-dirs`** is honoured by the sending walk; a stock receiver
   below protocol 30 refuses such a list, so the interop suite pins our
   receiving side only. From 30 the peer marks the implied directories instead

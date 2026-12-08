@@ -24,6 +24,8 @@ module OpenRsyncCrystalCore
         protocol: protocol,
         safe_flist: safe_flist,
         varint_flags: varint_flags,
+        preserve_xattrs: xattrs,
+        preserve_acls: acls,
       )
     end
 

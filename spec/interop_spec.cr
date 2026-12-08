@@ -850,6 +850,49 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # An attributes-only update is the one change `-i` had no way to report: the
+  # data of such a file already matches, so every slot but the ACL's and the
+  # attribute set's stays blank. Stock rsync prints `.f.......a.` and
+  # `.f........x` for exactly these two, and so does this.
+  def test_a_pull_itemizes_an_attribute_only_update
+    with_trees do |source, dest|
+      pull = options(acls: true, xattrs: true)
+      argv = OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
+        sources: ["#{source}/"], protocol: 31)
+
+      # The first run moves everything, so nothing but attributes can differ
+      # afterwards.
+      run_client(argv, 31) do |session|
+        OpenRsyncCrystalCore::Receiver.new(session, pull, dest).run
+      end
+
+      # An ACL whose mask is the mode's own group bits, so only the ACL
+      # changes: the mode stays what the sink already holds.
+      spec_set_acl(File.join(source, "hello.txt"), [
+        {ACL_TAG_USER_OBJ, 6_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_USER, 4_u8, 1000_u32},
+        {ACL_TAG_GROUP_OBJ, 4_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_MASK, 4_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_OTHER, 4_u8, ACL_ID_UNDEFINED},
+      ])
+      spec_set_xattr(File.join(source, "empty.txt"), "user.tag", "hello")
+
+      io = IO::Memory.new
+      run_client(argv, 31) do |session|
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest)
+        receiver.itemize_io = io
+        receiver.run
+      end
+
+      lines = io.to_s.lines
+      lines.sort!
+      assert_equal [".f........x empty.txt", ".f.......a. hello.txt"], lines,
+        "the sink's ACL and attribute set are what moved, and nothing else"
+      refute_nil spec_xattr(File.join(dest, "hello.txt"), "system.posix_acl_access")
+      assert_equal "hello", spec_xattr_text(File.join(dest, "empty.txt"), "user.tag")
+    end
+  end
+
   # -i marks a removal with a star, and a directory it removes with a slash.
   def test_a_pull_itemizes_what_it_deletes
     with_trees do |source, dest|
@@ -1719,6 +1762,554 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # `-X` puts every entry's extended attributes in the file list, and the
+  # receiving side applies them before a received file is renamed into place.
+  # Both directions are checked at 30 and 31, because the block is spelled with
+  # the byte-reduced integers that version added.
+  def test_a_pull_carries_extended_attributes
+    [30, 31].each do |protocol|
+      with_trees do |source, dest|
+        attach_attributes(source)
+
+        pull_tree(options(xattrs: true), source, dest, protocol: protocol)
+
+        assert_same_tree source, dest
+        assert_equal xattr_tree(source), xattr_tree(dest),
+          "the pull lost an attribute at protocol #{protocol}"
+      end
+    end
+  end
+
+  def test_a_push_carries_extended_attributes
+    [30, 31].each do |protocol|
+      with_trees do |source, dest|
+        attach_attributes(source)
+
+        push_tree(options(xattrs: true), source, dest, protocol: protocol)
+
+        assert_same_tree source, dest
+        assert_equal xattr_tree(source), xattr_tree(dest),
+          "the push lost an attribute at protocol #{protocol}"
+      end
+    end
+  end
+
+  # A dry run changes nothing on disk, attributes included: the sink keeps the
+  # set it had even where the source's differs.
+  def test_a_dry_run_leaves_the_sinks_attributes_alone
+    with_trees do |source, dest|
+      attach_attributes(source)
+      pull_tree(options(xattrs: true), source, dest, protocol: 31)
+      before = xattr_tree(dest)
+
+      File.delete(File.join(source, "hello.txt")) if File.exists?(File.join(source, "hello.txt"))
+      File.write(File.join(source, "hello.txt"), "hello\n")
+      spec_set_xattr(File.join(source, "hello.txt"), "user.tag", "changed")
+      pull_tree(options(xattrs: true, dry_run: OpenRsyncCrystalCore::DryRun::Full),
+        source, dest, protocol: 31)
+
+      assert_equal before, xattr_tree(dest), "a dry run changed the sink's attributes"
+    end
+  end
+
+  # The other dry mode leaves the peer believing it may transfer, so this side
+  # must not set the attribute flag at all: a value fetched for a sink nothing
+  # is putting it on would be bytes paid for and thrown away. Nothing changes
+  # and nothing crosses.
+  def test_a_transfer_only_dry_run_fetches_no_attribute_value
+    with_trees do |source, dest|
+      long = "A" * 40
+      spec_set_xattr(File.join(source, "hello.txt"), "user.big", long)
+      pull_tree(options(xattrs: true), source, dest, protocol: 31)
+      target = File.join(dest, "hello.txt")
+      spec_set_xattr(target, "user.big", "B" * 40)
+      stamp = File.info(target).modification_time
+
+      pull = options(xattrs: true,
+        dry_run: OpenRsyncCrystalCore::DryRun::TransferOnly)
+      receiver = receiver_for(pull, source, dest, protocol: 31)
+
+      assert_equal 0, receiver.xattr_values_received,
+        "a dry run must not ask the peer for attribute values"
+      assert_equal "B" * 40, spec_xattr_text(target, "user.big"),
+        "a dry run changed the sink's attributes"
+      assert_equal stamp, File.info(target).modification_time
+    end
+  end
+
+  # The attribute set on the sink is the source's, so a name the source does
+  # not carry is removed even though the file itself is already right: this is
+  # the attributes-only update, which transfers no data at all.
+  def test_a_destination_attribute_the_source_lacks_is_removed
+    with_trees do |source, dest|
+      attach_attributes(source)
+      pull_tree(options(xattrs: true), source, dest, protocol: 31)
+      target = File.join(dest, "hello.txt")
+      spec_set_xattr(target, "user.stale", "stale")
+      stamp = File.info(target).modification_time
+
+      pull_tree(options(xattrs: true), source, dest, protocol: 31)
+
+      assert_nil spec_xattr(target, "user.stale"), "the stale attribute survived"
+      assert_equal xattr_tree(source), xattr_tree(dest)
+      assert_equal stamp, File.info(target).modification_time,
+        "the file was rewritten instead of taking an attribute update"
+    end
+  end
+
+  # The values `-X` lists by digest are fetched by the round that follows the
+  # transfer, in both directions: one byte, the 32-byte limit itself, and three
+  # lengths past it. The 2048-byte value is the one that would have cost the
+  # list sixteen bytes whatever its length; here it crosses as itself.
+  def test_a_long_value_crosses_in_either_direction
+    [30, 31].each do |protocol|
+      lengths = [1, 32, 33, 40, 2048]
+
+      with_trees do |source, dest|
+        attach_long_attributes(source, lengths)
+
+        pull_tree(options(xattrs: true), source, dest, protocol: protocol)
+
+        assert_same_tree source, dest
+        assert_long_attributes(dest, lengths, "the pull")
+        assert_equal xattr_tree(source), xattr_tree(dest),
+          "the pull lost an attribute at protocol #{protocol}"
+      end
+
+      with_trees do |source, dest|
+        attach_long_attributes(source, lengths)
+
+        push_tree(options(xattrs: true), source, dest, protocol: protocol)
+
+        assert_same_tree source, dest
+        assert_long_attributes(dest, lengths, "the push")
+        assert_equal xattr_tree(source), xattr_tree(dest),
+          "the push lost an attribute at protocol #{protocol}"
+      end
+    end
+  end
+
+  # A directory carries an attribute set of its own and has no data to
+  # transfer, so the round is the only thing that can move a value too long for
+  # the list to it. (A symlink's own set is the same case and cannot be built
+  # here: the kernel refuses every extended attribute on a symbolic link to an
+  # unprivileged process, `user.*` and `trusted.*` alike, so there is no
+  # fixture this suite could set one on.)
+  def test_a_long_value_reaches_a_directory
+    [30, 31].each do |protocol|
+      with_trees do |source, dest|
+        long = "A" * 40
+        spec_set_xattr(File.join(source, "sub"), "user.dir", long)
+
+        pull_tree(options(xattrs: true), source, dest, protocol: protocol)
+
+        assert_equal long, spec_xattr_text(File.join(dest, "sub"), "user.dir"),
+          "the pull lost a directory's long value at protocol #{protocol}"
+      end
+
+      with_trees do |source, dest|
+        long = "A" * 40
+        spec_set_xattr(File.join(source, "sub"), "user.dir", long)
+
+        push_tree(options(xattrs: true), source, dest, protocol: protocol)
+
+        assert_equal long, spec_xattr_text(File.join(dest, "sub"), "user.dir"),
+          "the push lost a directory's long value at protocol #{protocol}"
+      end
+    end
+  end
+
+  # The same resolution in the sending direction: a stock receiver whose sink
+  # already holds the long value compares its own copy against the digest and
+  # asks for nothing, so the value costs no bytes on the wire even though the
+  # file itself is sent again.
+  def test_a_push_does_not_resend_a_long_value_the_sink_already_holds
+    with_trees do |source, dest|
+      long = "A" * 40
+      spec_set_xattr(File.join(source, "hello.txt"), "user.big", long)
+      push_tree(options(xattrs: true), source, dest, protocol: 31)
+
+      File.write(File.join(source, "hello.txt"), "hello again\n")
+      sender = sender_for(options(xattrs: true), source, dest, protocol: 31)
+
+      assert_equal 0, sender.xattr_values_answered,
+        "the long value the sink already held should not have been sent"
+      assert_equal long, spec_xattr_text(File.join(dest, "hello.txt"), "user.big"),
+        "the file landed without the value it already had"
+      assert_equal "hello again\n", File.read(File.join(dest, "hello.txt"))
+    end
+  end
+
+  # An attribute-only difference is not a reason to rewrite the file: the round
+  # asks for the values the list could only describe and answers them, and the
+  # data of an entry whose size and stamp already match is never asked for.
+  def test_an_attribute_only_difference_transfers_no_data
+    with_trees do |source, dest|
+      long = "A" * 40
+      spec_set_xattr(File.join(source, "hello.txt"), "user.big", long)
+      pull_tree(options(xattrs: true), source, dest, protocol: 31)
+      target = File.join(dest, "hello.txt")
+      stamp = File.info(target).modification_time
+      inode = inode(target)
+      assert_equal long, spec_xattr_text(target, "user.big")
+
+      # The same file with a different long value, and nothing else changed.
+      spec_set_xattr(File.join(source, "hello.txt"), "user.big", "B" * 40)
+      options = options(xattrs: true)
+      receiver = receiver_for(options, source, dest, protocol: 31)
+
+      assert_equal "B" * 40, spec_xattr_text(target, "user.big")
+      assert_equal 0, receiver.stats.files_transferred,
+        "an attribute-only difference transferred the file"
+      assert_equal 1, receiver.xattr_values_received,
+        "the new value should have crossed the wire"
+      assert_equal stamp, File.info(target).modification_time
+      assert_equal inode, inode(target), "the file was replaced instead of updated"
+    end
+  end
+
+  # A delta whose destination already holds the same long value resolves it
+  # locally: the digest matches the copy the sink has, so the receiver asks for
+  # nothing, and the file is still dressed from that copy when its bytes land
+  # in a new inode.
+  def test_a_delta_resolves_a_long_value_the_sink_already_holds
+    with_trees do |source, dest|
+      long = "A" * 40
+      spec_set_xattr(File.join(source, "hello.txt"), "user.big", long)
+      pull_tree(options(xattrs: true), source, dest, protocol: 31)
+
+      # The file's data changes, so it has to be sent again, but the long
+      # attribute stays exactly as it was.
+      File.write(File.join(source, "hello.txt"), "hello again\n")
+      options = options(xattrs: true)
+      receiver = receiver_for(options, source, dest, protocol: 31)
+
+      assert_equal 1, receiver.stats.files_transferred,
+        "the changed file should have been sent"
+      assert_equal 0, receiver.xattr_values_received,
+        "the long value the sink already held should not have been fetched"
+      assert_equal long, spec_xattr_text(File.join(dest, "hello.txt"), "user.big"),
+        "the file landed without the value it already had"
+      assert_equal "hello again\n", File.read(File.join(dest, "hello.txt"))
+    end
+  end
+
+  # `-A` puts each entry's access ACL in the file list, and a directory's
+  # default ACL right after it. What is compared is the kernel's own bytes on
+  # both sides, not this port's idea of an ACL: a `-A` transfer is right when
+  # `system.posix_acl_access` and `_default` hold the same blob on the sink as
+  # on the source, for every name in the tree.
+  def test_a_pull_carries_access_control_lists
+    [30, 31].each do |protocol|
+      with_trees do |source, dest|
+        attach_acls(source)
+
+        pull_tree(options(acls: true), source, dest, protocol: protocol)
+
+        assert_same_tree source, dest
+        assert_equal acl_tree(source), acl_tree(dest),
+          "the pull lost an ACL at protocol #{protocol}"
+      end
+    end
+  end
+
+  # A socket is not carried by `-a`, so the fixture's symlink is the one entry
+  # `-A` leaves alone: a link has no permissions of its own, and neither side
+  # may end up with an ACL attribute on it.
+  def test_a_pull_leaves_a_symlink_without_an_acl
+    with_trees do |source, dest|
+      attach_acls(source)
+
+      pull_tree(options(acls: true), source, dest, protocol: 31)
+
+      assert_nil spec_xattr(File.join(dest, "hello.link"), "system.posix_acl_access")
+    end
+  end
+
+  # The destination's own ACLs are not the sender's to keep: an ACL the source
+  # does not carry is taken off the sink, and one it starts carrying is put
+  # there, both without a byte of file data moving (the file already matches).
+  def test_the_sinks_acl_follows_the_source_without_a_transfer
+    with_trees do |source, dest|
+      attach_acls(source)
+      pull_tree(options(acls: true), source, dest, protocol: 31)
+      target = File.join(dest, "hello.txt")
+      stamp = File.info(target).modification_time
+      refute_nil spec_xattr(target, "system.posix_acl_access")
+
+      # The source stops having an ACL at all: three mode-derived entries are
+      # not an ACL the kernel stores, so the attribute goes away.
+      spec_set_acl(File.join(source, "hello.txt"), [
+        {ACL_TAG_USER_OBJ, 6_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_GROUP_OBJ, 4_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_OTHER, 4_u8, ACL_ID_UNDEFINED},
+      ])
+      pull_tree(options(acls: true), source, dest, protocol: 31)
+
+      assert_nil spec_xattr(target, "system.posix_acl_access"), "the stale ACL survived"
+      assert_equal stamp, File.info(target).modification_time,
+        "the file was rewritten instead of taking an ACL update"
+
+      # And it gains one again, with a group entry this time.
+      spec_set_acl(File.join(source, "hello.txt"), [
+        {ACL_TAG_USER_OBJ, 6_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_USER, 7_u8, 1000_u32},
+        {ACL_TAG_GROUP_OBJ, 6_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_MASK, 7_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_OTHER, 4_u8, ACL_ID_UNDEFINED},
+      ])
+      pull_tree(options(acls: true), source, dest, protocol: 31)
+
+      assert_equal acl_tree(source), acl_tree(dest)
+    end
+  end
+
+  # A destination directory that already carries a default ACL the source does
+  # not have loses it, and — because it goes before any child is created — the
+  # names below it are not made with it either.
+  def test_a_stale_default_acl_does_not_reach_the_directories_children
+    with_trees do |source, dest|
+      stale = File.join(dest, "sub")
+      Dir.mkdir_p(stale)
+      spec_set_acl(stale, [
+        {ACL_TAG_USER_OBJ, 7_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_USER, 7_u8, 1000_u32},
+        {ACL_TAG_GROUP_OBJ, 7_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_MASK, 7_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_OTHER, 7_u8, ACL_ID_UNDEFINED},
+      ], default: true)
+
+      pull_tree(options(acls: true), source, dest, protocol: 31)
+
+      assert_nil spec_xattr(stale, "system.posix_acl_default"), "the stale default ACL survived"
+      assert_nil spec_xattr(File.join(dest, "sub", "nested.txt"), "system.posix_acl_access"),
+        "a name created below the directory inherited an ACL nobody described"
+      assert_equal acl_tree(source), acl_tree(dest)
+    end
+  end
+
+  # A dry run changes nothing on disk, ACLs included: the sink keeps the ACLs
+  # it had even where the source's differ.
+  def test_a_dry_run_leaves_the_sinks_acls_alone
+    with_trees do |source, dest|
+      attach_acls(source)
+      pull_tree(options(acls: true), source, dest, protocol: 31)
+      before = acl_tree(dest)
+
+      # Everything about the source's ACLs changes, and a file that has none
+      # gains one, so a dry run that applied anything would show it.
+      spec_set_acl(File.join(source, "hello.txt"), [
+        {ACL_TAG_USER_OBJ, 7_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_GROUP_OBJ, 5_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_OTHER, 5_u8, ACL_ID_UNDEFINED},
+      ])
+      spec_set_acl(File.join(source, "empty.txt"), [
+        {ACL_TAG_USER_OBJ, 6_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_USER, 4_u8, 1001_u32},
+        {ACL_TAG_GROUP_OBJ, 6_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_MASK, 4_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_OTHER, 4_u8, ACL_ID_UNDEFINED},
+      ])
+
+      [OpenRsyncCrystalCore::DryRun::Full,
+       OpenRsyncCrystalCore::DryRun::TransferOnly].each do |dry|
+        pull_tree(options(acls: true, dry_run: dry), source, dest, protocol: 31)
+
+        assert_equal before, acl_tree(dest), "a #{dry} dry run changed the sink's ACLs"
+      end
+    end
+  end
+
+  # `-A` and `-X` on one command line: the ACL block and the attribute block
+  # sit side by side in every entry, and a stock peer also copies the ACL into
+  # the attribute set. The ACL block is the authoritative one, and the copy is
+  # a `system.*` name this side may not write anyway, so it is dropped rather
+  # than applied twice over.
+  def test_a_pull_carries_acls_and_attribute_sets_together
+    with_trees do |source, dest|
+      attach_acls(source)
+      attach_attributes(source)
+
+      pull_tree(options(acls: true, xattrs: true), source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+      assert_equal acl_tree(source), acl_tree(dest)
+      assert_equal xattr_tree(source), xattr_tree(dest)
+    end
+  end
+
+  # And the same block in the sending direction: the sink's own
+  # `system.posix_acl_access`/`_default` bytes have to be the source's, for the
+  # same four shapes and at both protocols the block exists at. This is where a
+  # strip that takes away too much — or too little — shows: the pull tests only
+  # ever read the reference's own stripping, while here this side writes it.
+  def test_a_push_carries_access_control_lists
+    [30, 31].each do |protocol|
+      with_trees do |source, dest|
+        attach_acls(source)
+
+        push_tree(options(acls: true), source, dest, protocol: protocol)
+
+        assert_same_tree source, dest
+        assert_equal acl_tree(source), acl_tree(dest),
+          "the push lost an ACL at protocol #{protocol}"
+      end
+    end
+  end
+
+  # `-A` and `-X` on one command line, pushed: the ACL block and the attribute
+  # block sit side by side in every entry the sender writes, and the ACL still
+  # lands as one attribute on the sink rather than being written twice.
+  def test_a_push_carries_acls_and_attribute_sets_together
+    [30, 31].each do |protocol|
+      with_trees do |source, dest|
+        attach_acls(source)
+        attach_attributes(source)
+
+        push_tree(options(acls: true, xattrs: true), source, dest, protocol: protocol)
+
+        assert_same_tree source, dest
+        assert_equal acl_tree(source), acl_tree(dest),
+          "the push lost an ACL at protocol #{protocol}"
+        assert_equal xattr_tree(source), xattr_tree(dest),
+          "the push lost an attribute at protocol #{protocol}"
+      end
+    end
+  end
+
+  # The four ACL shapes `-A` has to carry, none of which the fixture carries on
+  # its own: a named user entry; an ACL that is only a mask, which is the one
+  # access ACL whose mask travels; a file with no ACL at all; and a directory
+  # whose default ACL the names below it inherit, so a child created by the
+  # transfer has to end up without one.
+  private def attach_acls(root : String) : Nil
+    spec_set_acl(File.join(root, "hello.txt"), [
+      {ACL_TAG_USER_OBJ, 6_u8, ACL_ID_UNDEFINED},
+      {ACL_TAG_USER, 7_u8, 1000_u32},
+      {ACL_TAG_GROUP_OBJ, 6_u8, ACL_ID_UNDEFINED},
+      {ACL_TAG_MASK, 7_u8, ACL_ID_UNDEFINED},
+      {ACL_TAG_OTHER, 4_u8, ACL_ID_UNDEFINED},
+    ])
+    spec_set_acl(File.join(root, "empty.txt"), [
+      {ACL_TAG_USER_OBJ, 6_u8, ACL_ID_UNDEFINED},
+      {ACL_TAG_GROUP_OBJ, 7_u8, ACL_ID_UNDEFINED},
+      {ACL_TAG_MASK, 5_u8, ACL_ID_UNDEFINED},
+      {ACL_TAG_OTHER, 4_u8, ACL_ID_UNDEFINED},
+    ])
+    spec_set_acl(File.join(root, "sub"), [
+      {ACL_TAG_USER_OBJ, 7_u8, ACL_ID_UNDEFINED},
+      {ACL_TAG_USER, 7_u8, 1000_u32},
+      {ACL_TAG_GROUP_OBJ, 7_u8, ACL_ID_UNDEFINED},
+      {ACL_TAG_MASK, 7_u8, ACL_ID_UNDEFINED},
+      {ACL_TAG_OTHER, 5_u8, ACL_ID_UNDEFINED},
+    ], default: true)
+  end
+
+  # Every ACL attribute of every name under a tree, the tree's own root
+  # included, hex encoded so the kernel's bytes compare as bytes.
+  private def acl_tree(root : String) : Hash(String, Hash(String, String))
+    prefix = root.ends_with?("/") ? root : "#{root}/"
+    names = ["."] + Dir.glob("#{prefix}**/*").sort!.map { |path| path[prefix.size..] }
+    entries = {} of String => Hash(String, String)
+    names.each do |name|
+      path = name == "." ? root : File.join(root, name)
+      attributes = {} of String => String
+      {"system.posix_acl_access", "system.posix_acl_default"}.each do |attribute|
+        value = spec_xattr(path, attribute)
+        attributes[attribute] = value.hexstring if value
+      end
+      entries[name] = attributes unless attributes.empty?
+    end
+    entries
+  end
+
+  # One attribute per length, all on the same file, so a single entry's set
+  # holds values on both sides of the 32-byte limit and one far past it.
+  private def attach_long_attributes(root : String, lengths : Array(Int32)) : Nil
+    lengths.each do |length|
+      spec_set_xattr(File.join(root, "hello.txt"), "user.v#{length}", value_of(length))
+    end
+  end
+
+  private def assert_long_attributes(root : String, lengths : Array(Int32),
+                                     what : String) : Nil
+    lengths.each do |length|
+      assert_equal value_of(length),
+        spec_xattr_text(File.join(root, "hello.txt"), "user.v#{length}"),
+        "#{what} lost the #{length}-byte value"
+    end
+  end
+
+  private def value_of(length : Int32) : String
+    "x" * length
+  end
+
+  # A push whose sender is handed back, so a spec can read how many attribute
+  # values it was asked for.
+  private def sender_for(options : OpenRsyncCrystalCore::Options, source : String,
+                         dest : String,
+                         protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL) : OpenRsyncCrystalCore::Sender
+    argv = OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: dest,
+      protocol: protocol)
+    child = OpenRsyncCrystalCore::Transport::Child.new(argv)
+    session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
+      local_version: protocol)
+    OpenRsyncCrystalCore::Handshake.client(session)
+    sender = OpenRsyncCrystalCore::Sender.new(session, options, ["#{source}/"])
+    sender.run
+    child.close_write
+    stderr = child.stderr.gets_to_end
+    status = child.wait(30.seconds)
+    assert_equal 0, status, "rsync exited #{status}: #{stderr}"
+    assert_equal "", stderr
+    sender
+  end
+
+  # A pull whose receiver is handed back, so a spec can read what it moved and
+  # how many attribute values it had to be given.
+  private def receiver_for(options : OpenRsyncCrystalCore::Options, source : String,
+                           dest : String,
+                           protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL) : OpenRsyncCrystalCore::Receiver
+    argv = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
+      sources: ["#{source}/"], protocol: protocol)
+    child = OpenRsyncCrystalCore::Transport::Child.new(argv)
+    session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
+      local_version: protocol)
+    OpenRsyncCrystalCore::Handshake.client(session)
+    receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest)
+    receiver.run
+    child.close_write
+    stderr = child.stderr.gets_to_end
+    status = child.wait(30.seconds)
+    assert_equal 0, status, "rsync exited #{status}: #{stderr}"
+    assert_equal "", stderr
+    receiver
+  end
+
+  # A tree whose attributes all fit the inline limit: two files with one set (so
+  # the block's cache is exercised in both directions), one file with a set of
+  # its own, and a directory. Every other entry of the fixture carries the empty
+  # set, which shares set #0.
+  private def attach_attributes(root : String) : Nil
+    spec_set_xattr(File.join(root, "hello.txt"), "user.tag", "hello")
+    spec_set_xattr(File.join(root, "hello.txt"), "user.other", "second")
+    spec_set_xattr(File.join(root, "sub", "nested.txt"), "user.tag", "hello")
+    spec_set_xattr(File.join(root, "sub", "deep", "more.txt"), "user.tag", "hello")
+    spec_set_xattr(File.join(root, "sub"), "user.dir", "d")
+  end
+
+  # The attributes of every name under a tree, hex encoded so a binary value
+  # compares as bytes rather than as text.
+  private def xattr_tree(root : String) : Hash(String, Hash(String, String))
+    prefix = root.ends_with?("/") ? root : "#{root}/"
+    entries = {} of String => Hash(String, String)
+    Dir.glob("#{prefix}**/*").sort!.each do |path|
+      attributes = spec_xattrs(path).transform_values(&.hexstring)
+      entries[path[prefix.size..]] = attributes unless attributes.empty?
+    end
+    entries
+  end
+
   private def options(files_from : Bool = false,
                       preserve_uids : Bool = false,
                       preserve_gids : Bool = false,
@@ -1745,7 +2336,9 @@ class InteropTest < Minitest::Test
                       compress : Bool = false,
                       compress_choice : OpenRsyncCrystalCore::Compression? = nil,
                       compress_level : Int32? = nil,
-                      skip_compress : String? = nil)
+                      skip_compress : String? = nil,
+                      xattrs : Bool = false,
+                      acls : Bool = false)
     OpenRsyncCrystalCore::Options.new(
       recursive: true,
       preserve_times: true,
@@ -1778,6 +2371,8 @@ class InteropTest < Minitest::Test
       compress_choice: compress_choice,
       compress_level: compress_level,
       skip_compress: skip_compress,
+      xattrs: xattrs,
+      acls: acls,
     )
   end
 
