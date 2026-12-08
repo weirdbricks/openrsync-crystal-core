@@ -142,10 +142,10 @@ module OpenRsyncCrystalCore
 
     private def send_file_list(nodes : Array(LocalTree::Node)) : Nil
       list = FileList.new(nodes.map(&.entry))
-      list.resolve_idents(@options.flist_options)
+      list.resolve_idents(@options.flist_options(@session.protocol))
 
       before = @session.wire.total_write
-      list.write(@session.wire, @options.flist_options)
+      list.write(@session.wire, @options.flist_options(@session.protocol))
       @stats.file_list_size = @session.wire.total_write - before
 
       # Write: [io-error-value]. The list is missing every entry the walk

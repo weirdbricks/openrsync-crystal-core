@@ -3,8 +3,10 @@ module OpenRsyncCrystalCore
   struct Options
     # What shapes the file list on the wire. Both ends derive this from their
     # own options, so a flag that changes the list has to be on both command
-    # lines or the entries desynchronise.
-    def flist_options : FileList::Options
+    # lines or the entries desynchronise. `protocol` comes from the session
+    # rather than the options: it is what the handshake settled on, and every
+    # layout difference between 27, 28 and 29 hangs off it.
+    def flist_options(protocol : Int32 = Session::DEFAULT_PROTOCOL) : FileList::Options
       FileList::Options.new(
         preserve_uids: preserve_uids,
         preserve_gids: preserve_gids,
@@ -15,6 +17,7 @@ module OpenRsyncCrystalCore
         checksum: checksum,
         relative: relative,
         numeric_ids: nids_mode,
+        protocol: protocol,
       )
     end
 

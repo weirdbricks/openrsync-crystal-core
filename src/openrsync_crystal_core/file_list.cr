@@ -78,6 +78,17 @@ module OpenRsyncCrystalCore
     # Whole-file checksum, sent only with `checksum`.
     property digest : Bytes
 
+    # How many names share this entry's inode, as the sending walk saw it. The
+    # wire carries no such field; a sender at protocol 28 and above uses it to
+    # decide whether the entry is hard-linked at all, and below that every
+    # regular file carries its identity.
+    property nlink : Int32 = 1
+
+    # Whether the peer called this entry one of a hard-link group (the flag a
+    # protocol 28 peer sets). Below that the bit has no room in the flag byte
+    # and both sides derive the grouping from the options and the mode.
+    property? hard_linked : Bool = false
+
     def initialize(
       @name : String,
       @size : Int64 = 0_i64,
@@ -91,6 +102,8 @@ module OpenRsyncCrystalCore
       @inode : Int64 = 0_i64,
       @top_level : Bool = false,
       @digest : Bytes = Bytes.new(DIGEST_SIZE),
+      @hard_linked : Bool = false,
+      @nlink : Int32 = 1,
     )
     end
 
@@ -167,7 +180,10 @@ module OpenRsyncCrystalCore
     record Ident, id : UInt32, name : String
 
     # What a transfer preserves. The sender and receiver must agree, since
-    # these switch whole fields in and out of every entry.
+    # these switch whole fields in and out of every entry. `protocol` is the
+    # version the handshake settled on: from 28 the flag word grows a second
+    # byte, a device numbers its two halves separately, only a genuinely
+    # linked entry carries an identity and only a regular one a digest.
     record Options,
       preserve_uids : Bool = true,
       preserve_gids : Bool = true,
@@ -177,7 +193,8 @@ module OpenRsyncCrystalCore
       hard_links : Bool = false,
       checksum : Bool = false,
       relative : Bool = false,
-      numeric_ids : NidsMode = NidsMode::Off
+      numeric_ids : NidsMode = NidsMode::Off,
+      protocol : Int32 = Session::DEFAULT_PROTOCOL
 
     # Entries in the order they are sent.
     getter entries : Array(FileEntry)

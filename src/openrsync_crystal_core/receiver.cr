@@ -89,7 +89,7 @@ module OpenRsyncCrystalCore
       forwarding = forward_names
 
       before = @session.wire.total_read
-      list = FileList.read(@session.wire, @options.flist_options)
+      list = FileList.read(@session.wire, @options.flist_options(@session.protocol))
       @stats.file_list_size = @session.wire.total_read - before
       @stats.count_list(list.entries)
       wait_for(forwarding)
@@ -99,7 +99,7 @@ module OpenRsyncCrystalCore
       # The peer indexes files by their sorted position, so the order has to
       # match the sender's before any request goes out.
       list.sort_by_name!
-      list.assign_idents(@options.flist_options)
+      list.assign_idents(@options.flist_options(@session.protocol))
 
       # With -H the list says which names are one file: neither copy of the
       # bytes crosses the wire, and the rest of the group is linked to the
