@@ -49,71 +49,29 @@ What is not ported yet, and what this port does instead:
 | `--out-format` | forwarded the same way; the report a caller wants is `Itemized` through `Receiver#itemize_io` |
 | protocol 28 and above, the server role, daemon mode | gated on negotiation or outside this shard's scope |
 
-The notes in `AGENTS.md` cover the rest: the places where this port deliberately
-does something different from the C rather than lacking it.
+Covered, in brief:
 
-Filter rules cover what the reference client does at this protocol:
-`-`/`+`, `!`, the long command names, every modifier, merge files,
-dir-merge files with per-directory inheritance, CVS ignores, and the
-show/hide/protect/risk split between sender and receiver. The list travels
-between the two ends before the file list. A dir-merge directive needs
-protocol 29 and is refused below it, as openrsync's `check_send_rules` does.
+- **Filter rules** cover what the reference client does at this protocol, every
+  modifier included, and travel before the file list; dir-merge needs protocol 29.
+- **`--files-from` and `--delete`** keep a name's place under the source and
+  remove what the sender stopped offering, timed as asked.
+- **`-H`, `--checksum` and the skip switches.** Identities group followers, a
+  matching digest skips a copy, and `--update` or a dry run rules a file out whole.
+- **Paths and owners.** `--relative` keeps the named path, `-o`/`-g` send names
+  the receiver remaps, and `-x` lists a mount point without entering it.
+- **`--no-implied-dirs`** is honoured by the sending walk; a stock protocol 27
+  receiver refuses such a list, so the interop suite pins our receiving side only.
+- **Reports are pulled.** `-i`, `--stats` and `--progress` print only where a
+  caller hands them an `IO`; `-S` holes block-long zero runs and `--bwlimit` paces writes.
+- **Transfers continue past damage.** A bad digest is re-asked in the redo phase,
+  a failed source is counted in `Sender#errors`, and a partial push still exits 23.
+- **Symlinks** are described by target only where `-L`, `-k` or
+  `--copy-unsafe-links` says so; `--safe-links` drops escapes and `-K` keeps a dirlink.
+- **File I/O** runs in bounded chunks that yield the fiber, and a reader fiber
+  drains the peer's log and error frames while a large file is written.
 
-`--files-from` keeps the place of every name under the source directory,
-adds the implied directories it hangs off, and hands a pull's list to the
-remote sender over the wire. `--delete` removes what the sink holds and the
-sender no longer offers, keeping whatever the rules protect unless
-`--delete-excluded` says otherwise; that option asks for the scan on its own,
-because stock rsync reads it as a delete transfer and the two ends have to
-reach the same names. An unqualified `--delete` is spelled `--delete-before`
-on the peer's command line, matching what openrsync's `main.c` makes of it.
-`--max-delete` and dry runs are honoured. `--delete-during` deletes after the
-transfer rather than per directory, since this port has no uploader state
-machine to interleave with.
-
-`-H` sends every regular file's device and inode, groups the names that share
-one, asks the peer for the leader only and links the rest to it once the
-transfer is done. `--checksum` puts each file's seedless whole-file MD4 in the
-list and skips a destination copy whose digest matches, even when its
-timestamp moved; `--size-only` and attribute repair on a skipped file follow.
-`--update`, `--ignore-existing` and `--ignore-non-existing` rule a file out
-completely, attributes included, and a dry run changes nothing on disk while
-still reporting what it would have done. `-x` keeps both the sending walk and the
-delete scan on the filesystem they started from: a mount point is listed but
-never entered.
-
-`--relative` keeps the whole named path on the wire and sends the directories
-it hangs off, attributes included; `--no-implied-dirs` leaves them out, and the
-receiving side makes them with default permissions. The interop suite pins that
-receiving side only: a stock protocol 27 receiver insists every entry's parent is
-in the file list, so it refuses a list whose implied directories were left out,
-while our own receiver makes them; the sending walk honours the option for that
-receiver and a later server role. `-o`/`-g` name every owner in the lists that
-follow the file list, the receiving side looks those names up and uses its own
-numbers, and the file is handed over with `lchown` (`--numeric-ids` sends no
-list at all). A file whose bytes fail their checksum is dropped and asked for
-again in the redo phase, with the full-length strong checksums the second look
-needs. `-S` leaves a run of zeros at least a filesystem block long as a hole,
-`--bwlimit` paces the write side, and `-i`, `--stats` and `--progress` report
-what moved once a caller hands them somewhere to say it.
-
-A push reports what it could not send the way a pull does: `Sender#errors`
-counts the sources the walk could not read, the ones that changed size before
-the peer asked for them, and the ones that could not be opened or read while
-being sent, and the transfer carries on past each. The file list trailer tells
-the peer when the list is incomplete, and the receiving side counts a request
-the sender gave up on instead of waiting for bytes that are never coming, so a
-partial push can return rsync's exit 23 rather than claiming a clean run.
-
-Symlinks are handled on both sides: `-L`, `-k` and `--copy-unsafe-links`
-decide which links the sending walk describes by their target, `--safe-links`
-drops a received target that could leave the tree, and a destination dirlink
-is replaced rather than written through unless `-K` keeps it, which it does
-only when the link resolves inside the sink.
-
-File I/O runs in bounded chunks that yield the fiber between them, and the wire
-runs a reader fiber so a peer's log and error frames are drained while a large
-file is being written.
+Where this port deliberately says something different from the C, `AGENTS.md`
+records the reason.
 
 ## Hostile peers
 
