@@ -216,19 +216,20 @@ class RulesTest < Minitest::Test
   # a modern directive is a plain exclude there, because that is exactly how
   # the C's `XFLG_OLD_PREFIXES` branch parses it.
   def test_a_protocol_27_peer_reads_a_directive_as_a_pattern
-    {"dir-merge .excl" => "dir-merge .excl",
-     ": .excl"         => ": .excl",
-     "- foo"           => "foo",
-     "+ bar"           => "bar",
-     "! trailing"      => "! trailing"}.each do |line, pattern|
+    {"dir-merge .excl" => {RuleType::Exclude, "dir-merge .excl"},
+     ": .excl"         => {RuleType::Exclude, ": .excl"},
+     "- foo"           => {RuleType::Exclude, "foo"},
+     "+ bar"           => {RuleType::Include, "bar"},
+     "! trailing"      => {RuleType::Exclude, "! trailing"}}.each do |line, (type, pattern)|
       received = read_rule(line, 27)
       assert_equal 1, received.rules.size, "line #{line.inspect}"
       assert_equal pattern, received.rules.first.pattern, "line #{line.inspect}"
-      assert_equal RuleType::Exclude, received.rules.first.type, "line #{line.inspect}"
+      assert_equal type, received.rules.first.type, "line #{line.inspect}"
     end
 
-    clear = read_rule("!", 27)
-    assert_equal RuleType::Clear, clear.rules.first.type
+    # A bare "!" is the one modern-looking line the old grammar still knows,
+    # and it clears the list it is read into rather than being stored.
+    assert_empty read_rule("!", 27).rules
   end
 
   def test_delete_excluded_silences_a_sender
@@ -347,7 +348,7 @@ class RulesTest < Minitest::Test
   # resolves to. The refusal is left to the walk, which is the first point
   # that knows the directory and can tell a link from a child.
   def test_a_received_dir_merge_may_name_a_file_in_a_subdirectory
-    rules = read_rule("dir-merge elsewhere/.excl")
+    rules = read_rule("dir-merge elsewhere/.excl", 29)
     assert_equal RuleType::DirMerge, rules.rules.first.type
     assert_equal "elsewhere/.excl", rules.rules.first.pattern
 
