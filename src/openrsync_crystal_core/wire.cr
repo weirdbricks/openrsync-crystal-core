@@ -415,6 +415,18 @@ module OpenRsyncCrystalCore
       IO::ByteFormat::LittleEndian.decode(UInt16, read_bytes(2))
     end
 
+    # Reads a short string, ported from `read_vstring`: a length byte, a
+    # second byte when the high bit says the length needs one, then the bytes.
+    # The encoding caps the length at 32767, which is also the cap here, so a
+    # peer cannot make this side allocate more than the format allows.
+    def read_vstring : Bytes
+      length = read_byte.to_i32
+      length = ((length & ~0x80) << 8) + read_byte if (length & 0x80) != 0
+      return Bytes.empty if length.zero?
+
+      read_bytes(length)
+    end
+
     # Reads a 32-bit integer.
     def read_int : Int32
       read_uint.unsafe_as(Int32)

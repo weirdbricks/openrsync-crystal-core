@@ -32,6 +32,12 @@ module OpenRsyncCrystalCore
     # describe the report, which this side computes itself.
     ITEM_TRANSFER = 0x8000_u16
 
+    # The bits that make an answer longer than its flag word. They name the
+    # basis a delta came from; this side offers its own copy and never asks
+    # for one, so they are read and dropped.
+    ITEM_BASIS_TYPE_FOLLOWS = 0x0800_u16
+    ITEM_XNAME_FOLLOWS      = 0x1000_u16
+
     # The rules that shape what the peer offers us. They go out before the
     # file list, so the sending peer never even lists what we protect.
     getter rules : Rules
@@ -195,7 +201,7 @@ module OpenRsyncCrystalCore
       failed = [] of Int32
       pending = requested.to_set
 
-      requested.each do
+      until pending.empty?
         index = read_answer_index
         if index == -1
           # A sender that cannot read a file leaves it unanswered and counts
@@ -206,6 +212,12 @@ module OpenRsyncCrystalCore
           @marker_seen = true
           break
         end
+        # An answer for something this side is not receiving data for is the
+        # peer's report of it, and carries its change flags alone. The index
+        # after it is the next answer, so both have to come off the wire in
+        # order.
+        next if @session.protocol >= 29 && (read_answer_attrs & ITEM_TRANSFER).zero?
+
         unless index >= 0 && index < list.entries.size
           raise ProtocolError.new("peer answered unknown file index #{index}")
         end
@@ -222,6 +234,18 @@ module OpenRsyncCrystalCore
       end
 
       failed
+    end
+
+    # The change flags an answer carries at protocol 29, plus the two fields
+    # they can promise: a byte naming the basis the delta came from and a
+    # short string naming it. Neither changes what this side does with the
+    # answer, but both have to be read or the next index is read out of their
+    # middle.
+    private def read_answer_attrs : UInt16
+      flags = @session.wire.read_short
+      @session.wire.read_byte unless (flags & ITEM_BASIS_TYPE_FOLLOWS).zero?
+      @session.wire.read_vstring unless (flags & ITEM_XNAME_FOLLOWS).zero?
+      flags
     end
 
     # One answer's index, with a peer that falls silent turned into the
@@ -259,13 +283,16 @@ module OpenRsyncCrystalCore
           @marker_seen = true
           break
         end
+        # The change flags a 29 answer carries, and the report-only answers
+        # that are not this side's file: a redo asks for data, so anything
+        # without the transfer bit here is still a frame that has to be read.
+        next if @session.protocol >= 29 && (read_answer_attrs & ITEM_TRANSFER).zero?
 
         position = remaining.index(answer)
         unless position
           raise ProtocolError.new(
             "peer answered #{answer} where the redo of #{remaining.first} was asked for")
         end
-
         @errors += position
         remaining = remaining[(position + 1)..]
 

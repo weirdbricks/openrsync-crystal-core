@@ -191,16 +191,15 @@ module OpenRsyncCrystalCore
           next
         end
 
+        # Below 29 a request says nothing but the index: every one of them is
+        # a file to send, and no flags travel either way.
+        flags = ITEM_TRANSFER
         if @session.protocol >= 29
           flags = read_request_attrs
           # A protocol-29 peer keeps the pipe alive by naming the index just
           # past the list with nothing but the new-file bit set. It is not a
           # request and has no answer.
           next if index == nodes.size && flags == ITEM_IS_NEW
-          # Everything else it names without asking for data is a report of a
-          # change this side knows nothing about: the file was asked for, so
-          # the answer would be unsolicited.
-          next if (flags & ITEM_TRANSFER).zero?
         end
 
         # An index is a position in the list that was announced, and Crystal
@@ -210,7 +209,15 @@ module OpenRsyncCrystalCore
           raise ProtocolError.new("peer requested unknown file index #{index}")
         end
 
-        answer(index, nodes[index])
+        if (flags & ITEM_TRANSFER).zero?
+          # Every item the peer names is answered, even the ones it is not
+          # sending data for: its report reads what happened to a directory or
+          # a link from this side's answer (`write_ndx_and_attrs`).
+          write_answer_attrs(index, flags) if @session.protocol >= 29
+          next
+        end
+
+        answer(index, nodes[index], flags)
       end
 
       tail = @session.wire.read_int
@@ -224,22 +231,16 @@ module OpenRsyncCrystalCore
     private def read_request_attrs : UInt16
       flags = @session.wire.read_short
       @session.wire.read_byte unless (flags & ITEM_BASIS_TYPE_FOLLOWS).zero?
-      read_vstring unless (flags & ITEM_XNAME_FOLLOWS).zero?
+      @session.wire.read_vstring unless (flags & ITEM_XNAME_FOLLOWS).zero?
       flags
     end
 
-    # A length byte, a high-bit continuation for a length past 127, and the
-    # bytes themselves, ported from `read_vstring`. The length is bounded by
-    # the encoding itself, but a hostile peer can still make this side read
-    # two bytes for every promised character, so the cap is explicit.
-    private def read_vstring : Nil
-      length = @session.wire.read_byte.to_i32
-      length = ((length & ~0x80) << 8) + @session.wire.read_byte if (length & 0x80) != 0
-      return if length.zero?
-
-      raise ProtocolError.new("over-long basis name (#{length} bytes)") if length >= FileList::MAX_PATH
-
-      @session.wire.read_bytes(length)
+    # The change flags an answer carries at protocol 29. The two fields they
+    # can promise are cleared, because this side sends whole files: a basis it
+    # never used must not be named.
+    private def write_answer_attrs(index : Int32, flags : UInt16) : Nil
+      @session.wire.write_int(index)
+      @session.wire.write_short(flags & ~(ITEM_BASIS_TYPE_FOLLOWS | ITEM_XNAME_FOLLOWS))
     end
 
     # Answers one request, or leaves it unanswered when the source cannot be
@@ -251,7 +252,7 @@ module OpenRsyncCrystalCore
     # that goes away mid-file ends its frame the way `sender_terminate_file()`
     # does: the token terminator the peer is waiting for, then a digest that
     # cannot match, which sends the peer back for the file in the redo phase.
-    private def answer(index : Int32, node : LocalTree::Node) : Nil
+    private def answer(index : Int32, node : LocalTree::Node, flags : UInt16 = 0_u16) : Nil
       unless node.entry.regular?
         raise ProtocolError.new("peer asked for #{node.entry.name}, which is not a regular file")
       end
@@ -272,7 +273,11 @@ module OpenRsyncCrystalCore
         @stats.files_transferred += 1
         @stats.transferred_size += node.entry.size
 
-        @session.wire.write_int(index)
+        if @session.protocol >= 29
+          write_answer_attrs(index, flags)
+        else
+          @session.wire.write_int(index)
+        end
         @session.wire.write_bytes(blocks.ack_bytes)
 
         # The file is walked through a window rather than read into an image,
