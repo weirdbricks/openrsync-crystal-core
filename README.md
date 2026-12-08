@@ -93,8 +93,6 @@ protocol core rather than an optional hardening pass:
 - **Large files still transfer.** Both delta sides read by offset through one
   bounded window, so a source or basis at or above 2 GiB needs no special path.
 
-The phased plan lives in the workspace at `../OPENRSYNC_PLAN.md`.
-
 ## Requirements
 
 Crystal >= 1.20.0. Metadata comes from the stdlib's own `LibC` bindings
