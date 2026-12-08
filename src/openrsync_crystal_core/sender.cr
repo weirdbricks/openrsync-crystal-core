@@ -233,6 +233,8 @@ module OpenRsyncCrystalCore
       @session.wire.read_byte unless (flags & ITEM_BASIS_TYPE_FOLLOWS).zero?
       @session.wire.read_vstring unless (flags & ITEM_XNAME_FOLLOWS).zero?
       flags
+    rescue IO::EOFError
+      raise ProtocolError.new("peer stopped asking in the middle of a request")
     end
 
     # The change flags an answer carries at protocol 29. The two fields they

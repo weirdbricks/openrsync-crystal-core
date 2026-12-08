@@ -661,6 +661,44 @@ class ReceiverTest < Minitest::Test
     end
   end
 
+  # A protocol-29 answer for an item this side is not receiving data for says so
+  # in its change flags and carries nothing else. A peer that sent only those
+  # would keep the collecting loop fed forever, so they are counted and the
+  # transfer fails once the peer has sent more than the list can hold.
+  def test_a_protocol_29_peer_that_only_reports_changes_is_stopped
+    with_dest do |dest|
+      options = receiver_options
+      seed = 0x1234_5678
+      ours_in, peer_out = IO.pipe
+      peer_in, ours_out = IO.pipe
+      session = OpenRsyncCrystalCore::Session.new(
+        OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(ours_in, ours_out)),
+        local_version: 29)
+      session.negotiate(29, seed)
+
+      peer = OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer_in, peer_out))
+      OpenRsyncCrystalCore::FileList.new(three_files).write(peer, options.flist_options(29))
+      peer.write_int(0)
+
+      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest)
+      done = spawn_watching { receiver.run }
+
+      begin
+        (three_files.size + 2).times do
+          peer.write_int(0)
+          peer.write_short(OpenRsyncCrystalCore::Sender::ITEM_IS_NEW)
+        end
+        peer.write_int(-1)
+      rescue IO::Error
+        # The receiver stopped reading once it had counted enough reports.
+      end
+
+      error = done.receive
+      error = error.as(OpenRsyncCrystalCore::ProtocolError?)
+      assert_match "reports without the files they answer", error.try(&.message).to_s
+    end
+  end
+
   private def with_dest(&)
     dest = File.join(Dir.tempdir, "openrsync-receiver-#{Random::Secure.hex(6)}")
     Dir.mkdir_p(dest)

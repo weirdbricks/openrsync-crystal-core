@@ -200,6 +200,7 @@ module OpenRsyncCrystalCore
     private def collect_files(list : FileList, requested : Array(Int32)) : Array(Int32)
       failed = [] of Int32
       pending = requested.to_set
+      reports = 0
 
       until pending.empty?
         index = read_answer_index
@@ -215,8 +216,16 @@ module OpenRsyncCrystalCore
         # An answer for something this side is not receiving data for is the
         # peer's report of it, and carries its change flags alone. The index
         # after it is the next answer, so both have to come off the wire in
-        # order.
-        next if @session.protocol >= 29 && (read_answer_attrs & ITEM_TRANSFER).zero?
+        # order. Each one is a frame a hostile peer could stream forever
+        # without ever answering, so they are counted: the peer can have one
+        # report per entry it holds.
+        if @session.protocol >= 29 && (read_answer_attrs & ITEM_TRANSFER).zero?
+          reports += 1
+          if reports > list.entries.size + 1
+            raise ProtocolError.new("peer sent #{reports} reports without the files they answer")
+          end
+          next
+        end
 
         unless index >= 0 && index < list.entries.size
           raise ProtocolError.new("peer answered unknown file index #{index}")
@@ -246,6 +255,8 @@ module OpenRsyncCrystalCore
       @session.wire.read_byte unless (flags & ITEM_BASIS_TYPE_FOLLOWS).zero?
       @session.wire.read_vstring unless (flags & ITEM_XNAME_FOLLOWS).zero?
       flags
+    rescue IO::EOFError
+      raise ProtocolError.new("peer stopped answering in the middle of an answer")
     end
 
     # One answer's index, with a peer that falls silent turned into the
@@ -276,6 +287,7 @@ module OpenRsyncCrystalCore
       @session.wire.write_int(-1)
 
       remaining = failed.dup
+      reports = 0
       until remaining.empty?
         answer = read_answer_index
         if answer == -1
@@ -285,8 +297,13 @@ module OpenRsyncCrystalCore
         end
         # The change flags a 29 answer carries, and the report-only answers
         # that are not this side's file: a redo asks for data, so anything
-        # without the transfer bit here is still a frame that has to be read.
-        next if @session.protocol >= 29 && (read_answer_attrs & ITEM_TRANSFER).zero?
+        # without the transfer bit here is still a frame that has to be read,
+        # and counted, since it never shortens the queue.
+        if @session.protocol >= 29 && (read_answer_attrs & ITEM_TRANSFER).zero?
+          reports += 1
+          raise ProtocolError.new("peer sent #{reports} reports without the redo they answer") if reports > failed.size + 1
+          next
+        end
 
         position = remaining.index(answer)
         unless position
