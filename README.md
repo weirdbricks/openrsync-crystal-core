@@ -72,9 +72,10 @@ changes on the wire:
 - the word that closes the list can carry an `IOERR_*` count instead of a
   bare zero.
 
-Incremental recursion, the negotiated checksum and compression strings, and
-iconv are not carried yet, so the matching capability letters are not
-advertised and a peer that announces them is refused.
+Incremental recursion and iconv are not carried yet, so their capability
+letters are not advertised and a peer that announces them is refused. The
+negotiated strings are advertised only when `-z` asks for a compression method;
+the list carries `md5 md4` and `zlibx`, and any other method is refused.
 
 Phase 4 adds protocols 31 and 33, still opt-in. What changes on the wire:
 
@@ -97,6 +98,19 @@ Protocol 32 changes nothing on the wire, so a 33 client that meets a 32 peer
 speaks 32 and leaves the block statistics out. The daemon's timeout notice
 (`MSG_IO_TIMEOUT`) is not carried: there is no daemon here.
 
+Phase 5 starts with compression, `zlibx` only. What it changes on the wire:
+
+- a client that compresses adds `v` to its capability string, and the server
+  answers by announcing the byte-reduced file-list flag word;
+- each side writes its own checksum and compression name lists before reading
+  the peer's, and a method the two do not share is refused;
+- the flag word of every file-list entry then travels as one varint, and the
+  list closes with a zero followed by its I/O error count;
+- a file's token stream is deflate frames behind a two-byte flag, block
+  references as flags with a 16-bit run count, and an end flag per file, with
+  the four bytes of each run's sync flush trimmed and re-supplied by the
+  receiver.
+
 What is not ported yet, and what this port does instead:
 
 | Missing | This port's answer |
@@ -108,10 +122,10 @@ What is not ported yet, and what this port does instead:
 | `fts` | `Delete`, `LocalTree` and the sending walk walk their own trees |
 | `iobuf` | a blocking read on a fiber that yields; `Wire` hands back whole messages |
 | xattrs and ACLs | not carried at all |
-| `-z` compression | refused rather than advertised, since nothing here deflates |
+| `-z` compression | `zlibx` only, negotiated over the protocol-30 strings; the legacy `zlib` stream and `zstd`/`lz4` are refused, as are `--compress-level` and `--skip-compress` |
 | `--partial`, `--backup` with `--backup-dir` and `--suffix`, `--max-size`, `--min-size`, `--ignore-errors`, `--force`, `-J` | forwarded to the peer's command line and acted on there only, as `fargs.c` passes them through |
 | `--out-format` | forwarded the same way; the report a caller wants is `Itemized` through `Receiver#itemize_io` |
-| incremental recursion, negotiated checksum/compression strings, iconv, protocol 34 and above | gated on the capability string or on negotiation |
+| incremental recursion, iconv, protocol 34 and above | gated on the capability string or on negotiation |
 | the server role, daemon mode | outside this shard's scope |
 
 Covered, in brief:

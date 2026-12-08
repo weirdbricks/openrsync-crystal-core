@@ -39,10 +39,12 @@ module OpenRsyncCrystalCore
 
     # The flags a peer may announce and this port can honour. The two symlink
     # flags are tolerated because a stock server sets them regardless of the
-    # client's letters and neither changes a byte this side reads. Anything
-    # else would change the format of something this port parses.
+    # client's letters and neither changes a byte this side reads. The varint
+    # flag word is honoured because asking for compression asks for it, since
+    # the negotiated strings and that flag word are the same `v` capability.
+    # Anything else would change the format of something this port parses.
     SUPPORTED = SYMLINK_TIMES | SYMLINK_ICONV | SAFE_FLIST |
-                AVOID_XATTR_OPTIM | CHKSUM_SEED_FIX
+                AVOID_XATTR_OPTIM | CHKSUM_SEED_FIX | VARINT_FLIST_FLAGS
   end
 
   # The negotiated parameters of one transfer: the stream both sides share and
@@ -89,13 +91,29 @@ module OpenRsyncCrystalCore
     # where the handshake carries none.
     getter compat_flags : UInt32
 
-    def initialize(@wire : Wire, @local_version : Int32 = DEFAULT_PROTOCOL)
+    # The compression method the negotiation settled on. A caller only ever
+    # gets `Zlibx` when it asked for compression and the peer offered that
+    # method by name; the legacy `zlib` stream is one this port cannot write.
+    getter compression : Compression = Compression::None
+
+    # Whether this side asked for compression, which decides whether a
+    # compression list travels in the handshake at all.
+    getter? wants_compression : Bool = false
+
+    def initialize(@wire : Wire, @local_version : Int32 = DEFAULT_PROTOCOL,
+                   wants_compression : Bool = false)
       unless SUPPORTED_MIN <= @local_version <= SUPPORTED_MAX
         raise ArgumentError.new(
           "protocol #{@local_version} is not one this port speaks " \
           "(#{SUPPORTED_MIN}..#{SUPPORTED_MAX})")
       end
 
+      if wants_compression && @local_version < 30
+        raise ArgumentError.new(
+          "compression needs protocol 30 or higher, asked for #{@local_version}")
+      end
+
+      @wants_compression = wants_compression
       @protocol = @local_version
       @remote_version = 0
       @seed = 0
@@ -213,19 +231,35 @@ module OpenRsyncCrystalCore
       @protocol >= 31 || !(@compat_flags & CompatFlags::SAFE_FLIST).zero?
     end
 
-    # Whether both sides speak the byte-reduced file-list flag word. This port
-    # never advertises it, so it is only ever false here; the accessor exists
-    # so the encoder asks the session instead of assuming.
+    # Whether both sides speak the byte-reduced file-list flag word. It only
+    # travels when a side advertises the `v` capability, which this port does
+    # when it has a compression method to negotiate, so a peer that sets it is
+    # telling this side to expect the negotiated strings that go with it.
     def varint_flist_flags? : Bool
       !(@compat_flags & CompatFlags::VARINT_FLIST_FLAGS).zero?
     end
 
+    # Records the compression method the negotiation agreed on. Only a method
+    # this port can write is accepted; anything else would put a stream on the
+    # wire the other side could not read.
+    def compression=(method : Compression) : Compression
+      @compression = method
+    end
+
+    # Whether the transfer compresses its token stream.
+    def compress? : Bool
+      !@compression.none?
+    end
+
     # The `-e` capability string for the remote command line, or nil below
-    # protocol 30 where rsync does not send one.
-    def self.capability_string(protocol : Int32) : String?
+    # protocol 30 where rsync does not send one. `v` asks for the negotiated
+    # strings that carry the checksum and compression names, so it only travels
+    # when this side has a compression method to negotiate.
+    def self.capability_string(protocol : Int32, compress : Bool = false) : String?
       return if protocol < 30
 
-      "e.#{CompatFlags::CAPABILITIES}"
+      letters = compress ? "#{CompatFlags::CAPABILITIES}v" : CompatFlags::CAPABILITIES
+      "e.#{letters}"
     end
   end
 
@@ -243,7 +277,8 @@ module OpenRsyncCrystalCore
     extend self
 
     # Client side: announces our version, then learns the peer's version, its
-    # compatibility flags and the seed.
+    # compatibility flags, the negotiated method names (when this side asked for
+    # compression) and the seed.
     def client(session : Session) : Nil
       session.wire.write_int(session.local_version)
       remote_version = session.wire.read_int
@@ -252,7 +287,8 @@ module OpenRsyncCrystalCore
       if session.protocol >= 30
         flags = session.wire.read_varint.to_u32
         session.negotiate_flags(flags)
-        refuse_negotiated_strings(session)
+        refuse_unnegotiable_compression(session)
+        negotiate_strings(session)
       end
 
       session.seed = session.wire.read_int
@@ -290,20 +326,76 @@ module OpenRsyncCrystalCore
 
     # What a server of this port announces at protocol 30: the seed order it
     # computes and the safe end-of-list marker it writes, since either side may
-    # be the one sending a file list.
+    # be the one sending a file list. It never announces the varint flag word,
+    # because it does not negotiate a compression method with anybody.
     private def server_flags : UInt32
       CompatFlags::CHKSUM_SEED_FIX | CompatFlags::SAFE_FLIST
     end
 
-    # The negotiated checksum and compression strings only travel when the
-    # server announced the byte-reduced file-list flags, which it does only if
-    # the client advertised `v`. This port never does, so seeing the flag would
-    # mean the peer is about to send a string this side cannot parse.
-    private def refuse_negotiated_strings(session : Session) : Nil
-      return unless session.varint_flist_flags?
+    # The checksum names this side offers, strongest first. Every protocol-30
+    # rsync knows md5, so the pick is md5; md4 stays in the list so a peer with
+    # an unusual build still has one name in common, and the digest a transfer
+    # uses stays what the protocol version already dictates.
+    CHECKSUM_MENU = "md5 md4"
+
+    # The compression names this side offers. Only zlibx: the legacy zlib
+    # stream needs the modified zlib whose `Z_INSERT_ONLY` mode a stock one
+    # lacks, so offering it would promise a stream this port cannot write.
+    COMPRESSION_MENU = "zlibx"
+
+    # Compression only works over the negotiated strings, which the `v`
+    # capability asks for and the peer answers by announcing the byte-reduced
+    # file-list flag word. A peer that does not is an older rsync, which would
+    # fall back to the legacy zlib stream: refuse before a byte of file data is
+    # written rather than compress into a stream it cannot read.
+    private def refuse_unnegotiable_compression(session : Session) : Nil
+      return unless session.wants_compression?
+      return if session.varint_flist_flags?
 
       raise ProtocolError.new(
-        "peer opened checksum negotiation this port did not ask for")
+        "peer cannot negotiate a compression method; only zlibx over the " \
+        "negotiated strings of protocol 30 and above is implemented")
+    end
+
+    # The checksum and compression names, ported from `negotiate_the_strings()`:
+    # each side writes its own list first and then reads the peer's, so neither
+    # waits on the other's write. The lists only travel when the peer announced
+    # the varint flag word, which is what the `v` capability turns on.
+    private def negotiate_strings(session : Session) : Nil
+      return unless session.varint_flist_flags?
+
+      wire = session.wire
+      wire.write_vstring(CHECKSUM_MENU)
+      wire.write_vstring(COMPRESSION_MENU) if session.wants_compression?
+
+      checksums = offered(wire, "checksum")
+      unless names?(checksums, "md5")
+        raise ProtocolError.new(
+          "peer and this port share no checksum (peer offered #{checksums.inspect})")
+      end
+
+      return unless session.wants_compression?
+
+      compressions = offered(wire, "compression")
+      unless names?(compressions, "zlibx")
+        raise ProtocolError.new(
+          "peer does not offer zlibx compression (it offered #{compressions.inspect})")
+      end
+
+      session.compression = Compression::Zlibx
+    end
+
+    # The peer's list of names, as text. A list longer than the format carries
+    # is refused by `Wire`, so this cannot grow without bound.
+    private def offered(wire : Wire, what : String) : String
+      menu = String.new(wire.read_vstring)
+      raise ProtocolError.new("peer offered an empty #{what} list") if menu.empty?
+
+      menu
+    end
+
+    private def names?(menu : String, name : String) : Bool
+      menu.split(/\s+/).includes?(name)
     end
   end
 end

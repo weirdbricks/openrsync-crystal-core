@@ -205,7 +205,6 @@ class Protocol30SessionTest < Minitest::Test
   def test_flags_this_port_cannot_honour_are_refused
     [
       OpenRsyncCrystalCore::CompatFlags::INC_RECURSE,
-      OpenRsyncCrystalCore::CompatFlags::VARINT_FLIST_FLAGS,
       OpenRsyncCrystalCore::CompatFlags::ID0_NAMES,
       OpenRsyncCrystalCore::CompatFlags::INPLACE_PARTIAL_DIR,
     ].each do |flag|
@@ -221,6 +220,13 @@ class Protocol30SessionTest < Minitest::Test
   def test_the_capability_string_appears_only_from_protocol_30
     assert_equal "e.fxC", OpenRsyncCrystalCore::Session.capability_string(30)
     assert_nil OpenRsyncCrystalCore::Session.capability_string(29)
+  end
+
+  # `v` is what opens the checksum and compression name lists, so it only
+  # travels when this side has a method to negotiate.
+  def test_the_capability_string_asks_for_the_name_lists_when_compressing
+    assert_equal "e.fxCv", OpenRsyncCrystalCore::Session.capability_string(30, compress: true)
+    assert_nil OpenRsyncCrystalCore::Session.capability_string(29, compress: true)
   end
 end
 

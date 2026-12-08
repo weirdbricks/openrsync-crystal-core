@@ -237,6 +237,20 @@ used for everything else.
   prints `>f?????????` for all of them, which is the one thing this port
   deliberately does not copy.
 
+- **Compression is zlibx only, and rides on the name lists.** `-z` gated on
+  `Compression::Zlibx`, negotiated over the protocol-30 strings that the `v`
+  capability opens (src/openrsync_crystal_core/compress.cr). The legacy `zlib`
+  stream is refused even when a peer offers only it: it needs the modified
+  zlib whose `Z_INSERT_ONLY` mode feeds matched data into the dictionary
+  without emitting it, which a stock zlib cannot do, and offering it would
+  promise a stream this port cannot write. Because `v` also turns on
+  `CF_VARINT_FLIST_FLAGS`, asking for compression changes the file list too
+  (`FileList::Options#varint_flags`), and a flag word is then one varint with
+  no marker bit. The codec uses the stdlib's `lib LibZ` directly rather than
+  the `Compress::Deflate` IO wrappers: the stream is raw deflate, sync-flushed
+  per literal run, with the four marker bytes trimmed from the wire and
+  supplied by the receiving side.
+
 - **Stats and progress are pulled, not pushed.** `TransferStats` and
   `Progress` hold and print the numbers openrsync keeps in `struct sess`, but
   nothing prints unless a caller hands them an `IO` (`Sender#progress`,

@@ -1374,6 +1374,65 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # Compression is the one feature whose negotiation changes the file list as
+  # well as the token stream: asking for it advertises `v`, which also turns on
+  # the byte-reduced flag word. Both directions at 30 and 31 cover the two name
+  # lists and the token codec against the reference peer.
+  def test_a_compressed_push_reaches_stock_rsync_at_protocol_30
+    with_trees do |source, dest|
+      push_tree(options(compress: true), source, dest, protocol: 30)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_a_compressed_pull_reaches_stock_rsync_at_protocol_30
+    with_trees do |source, dest|
+      pull_tree(options(compress: true), source, dest, protocol: 30)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_a_compressed_push_reaches_stock_rsync_at_protocol_31
+    with_trees do |source, dest|
+      push_tree(options(compress: true), source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  # A compressed delta is the case the codec is really for: the literal runs
+  # and the reference runs interleave, and the receiver rebuilds the file from
+  # its own copy plus the compressed stream.
+  def test_a_compressed_delta_pull_reuses_the_local_copy
+    with_trees do |source, dest|
+      target = File.join(dest, "sub", "nested.txt")
+      Dir.mkdir_p(File.dirname(target))
+      File.write(target, NESTED_TEXT.sub("nested line", "changed line"))
+      old = Time.unix(1_600_000_000)
+      File.utime(old, old, target)
+
+      pull_tree(options(compress: true), source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_a_compressed_delta_push_reuses_the_remote_copy
+    with_trees do |source, dest|
+      target = File.join(dest, "sub", "nested.txt")
+      Dir.mkdir_p(File.dirname(target))
+      File.write(target, NESTED_TEXT.sub("nested line", "changed line"))
+      old = Time.unix(1_600_000_000)
+      File.utime(old, old, target)
+
+      push_tree(options(compress: true), source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
   def test_push_with_checksums_at_protocol_31
     with_trees do |source, dest|
       push_tree(options(checksum: true), source, dest, protocol: 31)
@@ -1528,7 +1587,8 @@ class InteropTest < Minitest::Test
                       del : OpenRsyncCrystalCore::DeleteMode = OpenRsyncCrystalCore::DeleteMode::None,
                       del_excl : Bool = false,
                       max_delete : Int64 = 0_i64,
-                      dry_run : OpenRsyncCrystalCore::DryRun = OpenRsyncCrystalCore::DryRun::Disabled)
+                      dry_run : OpenRsyncCrystalCore::DryRun = OpenRsyncCrystalCore::DryRun::Disabled,
+                      compress : Bool = false)
     OpenRsyncCrystalCore::Options.new(
       recursive: true,
       preserve_times: true,
@@ -1557,6 +1617,7 @@ class InteropTest < Minitest::Test
       del_excl: del_excl,
       max_delete: max_delete,
       dry_run: dry_run,
+      compress: compress,
     )
   end
 
@@ -1567,7 +1628,9 @@ class InteropTest < Minitest::Test
   private def push_tree(options : OpenRsyncCrystalCore::Options, source : String,
                         dest : String,
                         protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL) : Nil
-    run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: dest, protocol: protocol), protocol) do |session|
+    argv = OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: dest,
+      protocol: protocol)
+    run_client(argv, protocol, compress: options.compress) do |session|
       OpenRsyncCrystalCore::Sender.new(session, options, ["#{source}/"]).run
     end
   end
@@ -1575,17 +1638,20 @@ class InteropTest < Minitest::Test
   private def pull_tree(options : OpenRsyncCrystalCore::Options, source : String,
                         dest : String,
                         protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL) : Nil
-    run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :receiver, sources: ["#{source}/"], protocol: protocol), protocol) do |session|
+    argv = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
+      sources: ["#{source}/"], protocol: protocol)
+    run_client(argv, protocol, compress: options.compress) do |session|
       OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
     end
   end
 
   private def run_client(argv : Array(String),
                          protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL,
+                         compress : Bool = false,
                          &) : Nil
     child = OpenRsyncCrystalCore::Transport::Child.new(argv)
     session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
-      local_version: protocol)
+      local_version: protocol, wants_compression: compress)
     OpenRsyncCrystalCore::Handshake.client(session)
     yield session
     child.close_write

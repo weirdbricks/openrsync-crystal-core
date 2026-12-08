@@ -113,7 +113,8 @@ module OpenRsyncCrystalCore
       # The peer indexes files by their sorted position, so the order has to
       # match the sender's before any request goes out.
       list.sort_by_name!(@session.protocol)
-      list.assign_idents(@options.flist_options(@session.protocol))
+      list.assign_idents(@options.flist_options(@session.protocol,
+        @session.safe_flist?, @session.varint_flist_flags?))
 
       # With -H the list says which names are one file: neither copy of the
       # bytes crosses the wire, and the rest of the group is linked to the
@@ -879,9 +880,11 @@ module OpenRsyncCrystalCore
     end
 
     # What shapes the list this side reads: the negotiated protocol plus the
-    # `f` capability for the closing marker.
+    # `f` capability for the closing marker and the varint flag word when it
+    # was negotiated.
     private def flist_options : FileList::Options
-      @options.flist_options(@session.protocol, @session.safe_flist?)
+      @options.flist_options(@session.protocol, @session.safe_flist?,
+        @session.varint_flist_flags?)
     end
 
     # Rebuilds one file from the sender's token stream and reports whether it

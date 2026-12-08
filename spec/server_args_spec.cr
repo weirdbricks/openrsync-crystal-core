@@ -348,14 +348,26 @@ class ServerArgsTest < Minitest::Test
     end
   end
 
-  # -z is advertised to the peer only when this side actually deflates, which
-  # nothing here does yet, so asking for compression is a refusal.
-  def test_compression_is_refused_until_implemented
+  # Compression only exists as the `zlibx` method negotiated over the protocol
+  # 30 name lists, so a run below that is refused rather than told to compress
+  # into a stream this side cannot agree on.
+  def test_compression_below_protocol_30_is_refused
     error = assert_raises(OpenRsyncCrystalCore::Error) do
-      ServerArgs.build(Options.new(compress: true), :receiver, host: REMOTE)
+      ServerArgs.build(Options.new(compress: true), :receiver, host: REMOTE,
+        protocol: 29)
     end
 
-    assert_match(/compression is not implemented/, error.message)
+    assert_match(/needs protocol 30 or higher/, error.message)
+  end
+
+  # `-z` asks the peer to compress and leaves the method to the name lists,
+  # while the capability string grows the `v` that opens those lists.
+  def test_compression_asks_the_peer_with_z_and_the_v_capability
+    argv = ServerArgs.build(Options.new(compress: true), :receiver, host: REMOTE,
+      protocol: 30)
+
+    assert_includes argv, "-z"
+    assert_includes argv, "-e.#{OpenRsyncCrystalCore::CompatFlags::CAPABILITIES}v"
   end
 
   # `-4` and `-6` are the only address families the remote command line can

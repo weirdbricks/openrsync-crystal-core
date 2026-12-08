@@ -7,9 +7,10 @@ module OpenRsyncCrystalCore
     # rather than the options: it is what the handshake settled on, and every
     # layout difference between 27 and 30 hangs off it. `safe_flist` is the
     # negotiated capability for the closing word that can carry an I/O error
-    # count.
+    # count, and `varint_flags` the negotiated shape of the flag word itself.
     def flist_options(protocol : Int32 = Session::DEFAULT_PROTOCOL,
-                      safe_flist : Bool = false) : FileList::Options
+                      safe_flist : Bool = false,
+                      varint_flags : Bool = false) : FileList::Options
       FileList::Options.new(
         preserve_uids: preserve_uids,
         preserve_gids: preserve_gids,
@@ -22,6 +23,7 @@ module OpenRsyncCrystalCore
         numeric_ids: nids_mode,
         protocol: protocol,
         safe_flist: safe_flist,
+        varint_flags: varint_flags,
       )
     end
 

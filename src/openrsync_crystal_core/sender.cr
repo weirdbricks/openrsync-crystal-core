@@ -184,9 +184,10 @@ module OpenRsyncCrystalCore
     end
 
     # What shapes the list: the negotiated protocol plus the `f` capability
-    # for the closing marker.
+    # for the closing marker and the varint flag word when it was negotiated.
     private def flist_options : FileList::Options
-      @options.flist_options(@session.protocol, @session.safe_flist?)
+      @options.flist_options(@session.protocol, @session.safe_flist?,
+        @session.varint_flist_flags?)
     end
 
     private def serve_requests(nodes : Array(LocalTree::Node)) : Nil
@@ -411,35 +412,73 @@ module OpenRsyncCrystalCore
     # source was read to the end it was listed with.
     private def send_tokens(blocks : BlkSet, reader : Chunks::Reader, path : String) : Bool
       # One piece of the file at a time: the only image a sender holds is the
-      # run it is writing right now, whatever the file's size.
+      # run it is writing right now, whatever the file's size. A compressed
+      # transfer writes through an encoder, which sees the same runs and names
+      # the same blocks.
       buffer = Bytes.new(MAX_LITERAL)
+      writer = compressed_writer
 
-      if blocks.blksz.zero?
-        # Nothing to match against: the whole file goes as one literal run.
-        @stats.unmatched += reader.size
-        write_literals(reader, 0_i64, reader.size, buffer)
+      begin
+        if blocks.blksz.zero?
+          # Nothing to match against: the whole file goes as one literal run.
+          @stats.unmatched += reader.size
+          write_literals(reader, 0_i64, reader.size, buffer, writer)
+          end_stream(writer)
+          return true
+        end
+
+        matcher = BlkMatcher.new(blocks, BlkSource::FromFile.new(reader, blocks.len),
+          @session.block_seed, path, checksum_algorithm, @session.block_seed_first?)
+        loop do
+          step = matcher.next_step
+          write_literals(reader, step.literal_offset, step.literal_size, buffer, writer)
+          break if step.terminator?
+
+          # The step's token is `-(index + 1)`, and the terminator, whose token
+          # is zero, has already left the loop.
+          token(-(step.token + 1), writer)
+        end
+
+        @stats.matched += matcher.matched
+        @stats.unmatched += matcher.dirty
+        end_stream(writer)
+        true
+      rescue SourceShrank
+        # The peer is waiting for the token that ends this file's stream before
+        # the digest; sending it keeps the answer readable, and the digest that
+        # follows is what tells the peer the file did not arrive.
+        end_stream(writer)
+        false
+      ensure
+        writer.try(&.close)
+      end
+    end
+
+    # The encoder a compressed transfer writes through, or nil for a plain one.
+    private def compressed_writer : TokenWriter?
+      return unless @session.compress?
+
+      TokenWriter.new(@session.wire)
+    end
+
+    # Ends a file's token stream: a zero token on the plain wire, the end flag
+    # on a compressed one.
+    private def end_stream(writer : TokenWriter?) : Nil
+      if writer
+        writer.end_file
+      else
         @session.wire.write_int(0)
-        return true
       end
+    end
 
-      matcher = BlkMatcher.new(blocks, BlkSource::FromFile.new(reader, blocks.len),
-        @session.block_seed, path, checksum_algorithm, @session.block_seed_first?)
-      loop do
-        step = matcher.next_step
-        write_literals(reader, step.literal_offset, step.literal_size, buffer)
-        @session.wire.write_int(step.token)
-        break if step.terminator?
+    # Names one matched block, either as the plain token or through the
+    # encoder.
+    private def token(index : Int32, writer : TokenWriter?) : Nil
+      if writer
+        writer.token(index)
+      else
+        @session.wire.write_int(-(index + 1))
       end
-
-      @stats.matched += matcher.matched
-      @stats.unmatched += matcher.dirty
-      true
-    rescue SourceShrank
-      # The peer is waiting for the token that ends this file's stream before
-      # the digest; sending it keeps the answer readable, and the digest that
-      # follows is what tells the peer the file did not arrive.
-      @session.wire.write_int(0)
-      false
     end
 
     # Sends `size` bytes of the file from `offset` as literal runs, none
@@ -448,8 +487,11 @@ module OpenRsyncCrystalCore
     # longer than memory; the buffer is the caller's and is reused for every
     # run. A file that ends before the run does stops the stream here, with
     # nothing half-written: the read comes before the token that describes it.
+    #
+    # A compressed transfer hands the same runs to the encoder, which frames
+    # them itself, so nothing about the chunking changes.
     private def write_literals(reader : Chunks::Reader, offset : Int64, size : Int64,
-                               buffer : Bytes) : Nil
+                               buffer : Bytes, writer : TokenWriter?) : Nil
       written = 0_i64
       while written < size
         count = Math.min(buffer.size.to_i64, size - written).to_i32
@@ -458,8 +500,12 @@ module OpenRsyncCrystalCore
           raise SourceShrank.new("#{reader.path}: file ended before its data was sent")
         end
 
-        @session.wire.write_int(count)
-        @session.wire.write_bytes(buffer[0, count])
+        if writer
+          writer.literal(buffer[0, count])
+        else
+          @session.wire.write_int(count)
+          @session.wire.write_bytes(buffer[0, count])
+        end
         written += count
       end
     end

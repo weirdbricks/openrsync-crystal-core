@@ -165,6 +165,104 @@ class SessionTest < Minitest::Test
     end
   end
 
+  # The exchange belongs to the flag word, not to compression: a peer that
+  # announced it gets the checksum list and nothing else when this side did not
+  # ask to compress, which is what rsync does for a plain `v` client.
+  def test_a_peer_that_announced_the_flag_word_without_compression_gets_one_list
+    peer = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(peer)
+    wire.write_int(31)
+    wire.write_varint((OpenRsyncCrystalCore::CompatFlags::SAFE_FLIST |
+                       OpenRsyncCrystalCore::CompatFlags::VARINT_FLIST_FLAGS).to_i32)
+    wire.write_vstring("md5 md4")
+    wire.write_int(7)
+    peer.rewind
+
+    output = IO::Memory.new
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, output)), local_version: 31)
+    OpenRsyncCrystalCore::Handshake.client(session)
+
+    refute session.wants_compression?
+    assert_equal OpenRsyncCrystalCore::Compression::None, session.compression
+    assert session.varint_flist_flags?
+    # The version, then the checksum list alone.
+    assert_equal 4 + 1 + 7, output.to_slice.size
+    assert_equal "md5 md4", String.new(output.to_slice[5, 7])
+    peer.close
+  end
+
+  # A peer that announced the varint flag word expects the name lists, and a
+  # client that asked for compression sends its own before reading the peer's.
+  # What travels is a short string per list, strongest name first.
+  def test_a_compressing_client_negotiates_the_name_lists
+    peer, session, output = compression_handshake("xxh128 md5 md4", "zstd zlibx zlib")
+    OpenRsyncCrystalCore::Handshake.client(session)
+
+    assert_equal OpenRsyncCrystalCore::Compression::Zlibx, session.compression
+    assert session.wants_compression?
+    assert session.varint_flist_flags?
+    assert_equal 0x1234, session.seed
+
+    # The client announced its version and then both lists, and nothing else
+    # has been written yet.
+    bytes = output.to_slice
+    assert_equal 31, IO::ByteFormat::LittleEndian.decode(Int32, bytes[0, 4])
+    assert_equal 7, bytes[4]
+    assert_equal "md5 md4", String.new(bytes[5, 7])
+    assert_equal 5, bytes[12]
+    assert_equal "zlibx", String.new(bytes[13, 5])
+    assert_equal 18, bytes.size
+    assert session.wire.peer_messages.empty?
+    peer.close
+  end
+
+  # The peer may pick a method this port did not offer, but it can only pick
+  # from the list that arrived; a peer that shares none of the names is a
+  # transfer that cannot be compressed.
+  def test_a_peer_without_zlibx_is_refused
+    _peer, session, _output = compression_handshake("md5 md4", "zstd zlib")
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::Handshake.client(session)
+    end
+
+    assert_includes error.message.to_s, "zlibx"
+  end
+
+  # Compression needs the negotiated strings, and a peer below 3.2 never sends
+  # them: the refusal has to come before any file data is written.
+  def test_a_peer_that_cannot_negotiate_is_refused_before_any_data
+    _peer, session, _output = compression_handshake(nil, nil)
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::Handshake.client(session)
+    end
+
+    assert_includes error.message.to_s, "cannot negotiate a compression method"
+  end
+
+  # A handshake where the peer is a scripted protocol-30 server. Passing nil
+  # name lists writes none, which is what a server without `v` does.
+  private def compression_handshake(checksums : String?, compressions : String?)
+    peer = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(peer)
+    wire.write_int(31)
+    flags = OpenRsyncCrystalCore::CompatFlags::SAFE_FLIST
+    flags |= OpenRsyncCrystalCore::CompatFlags::VARINT_FLIST_FLAGS unless checksums.nil?
+    wire.write_varint(flags.to_i32)
+    if checksums && compressions
+      wire.write_vstring(checksums)
+      wire.write_vstring(compressions)
+    end
+    wire.write_int(0x1234)
+    peer.rewind
+
+    output = IO::Memory.new
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, output)),
+      local_version: 31, wants_compression: true)
+    {peer, session, output}
+  end
+
   def test_a_non_rsync_banner_is_refused_at_negotiation
     # An ASCII banner decodes as a huge little-endian int; a negotiation that
     # only checked the floor would let it through and fail later in framing.

@@ -95,8 +95,8 @@ module OpenRsyncCrystalCore
     end
 
     # Reads the token stream into `writer`, capitalising on the blocks the
-    # receiver already has. A token above zero is a literal run, below zero it
-    # points at one of the blocks just echoed.
+    # receiver already has. A literal is so many bytes of the file, a block
+    # reference points at one of the blocks just echoed.
     #
     # A literal run is bounded by what a sender may write, so a token of its
     # own choosing cannot make this side allocate a buffer before a byte of
@@ -105,37 +105,43 @@ module OpenRsyncCrystalCore
     # computing the index from it would raise an overflow where the token
     # deserves the protocol error. A block token is copied out of the basis one
     # block at a time, so the memory it costs is the block the prologue named.
+    #
+    # A compressed transfer reads the same tokens through `TokenReader`, which
+    # inflates the literal runs and decodes the reference flags; the sequence
+    # of items and what each one costs is the same either way.
     private def write_tokens(writer : SparseWriter | Discard, blocks : BlkSet, basis : Basis,
                              digest : Checksum::Stream, name : String) : Nil
-      loop do
-        token = @session.wire.read_int
-        break if token.zero?
+      tokens = TokenReader.build(@session, @session.wire)
 
-        chunk =
-          if token > 0
-            if token > MAX_LITERAL
-              raise ProtocolError.new("#{name}: literal run of #{token} bytes, longer than the #{MAX_LITERAL} a sender writes")
+      begin
+        loop do
+          item = tokens.read
+          break if item.end?
+
+          chunk =
+            if item.literal?
+              # The plain reader has already refused a declared run longer
+              # than a sender writes; a compressed one is bounded by what the
+              # inflater produced rather than by anything the peer declared.
+              bytes = item.bytes
+              @stats.unmatched += bytes.size
+              bytes
+            else
+              index = item.index
+              unless index < blocks.blksz
+                raise ProtocolError.new("#{name}: token refers to a block that was never offered")
+              end
+
+              block = basis.block(blocks, index, name)
+              @stats.matched += block.size
+              block
             end
 
-            @stats.unmatched += token
-            @session.wire.read_bytes(token)
-          else
-            if token == Int32::MIN
-              raise ProtocolError.new("#{name}: token #{token} names no block")
-            end
-
-            index = -token - 1
-            unless index >= 0 && index < blocks.blksz
-              raise ProtocolError.new("#{name}: token refers to a block that was never offered")
-            end
-
-            block = basis.block(blocks, index, name)
-            @stats.matched += block.size
-            block
-          end
-
-        digest.update(chunk)
-        Chunks.each_piece(chunk) { |piece| writer.write(piece) }
+          digest.update(chunk)
+          Chunks.each_piece(chunk) { |piece| writer.write(piece) }
+        end
+      ensure
+        tokens.close
       end
     end
   end

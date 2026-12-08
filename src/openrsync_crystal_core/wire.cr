@@ -336,6 +336,24 @@ module OpenRsyncCrystalCore
       write_bytes(varint_bytes(value), tag)
     end
 
+    # Writes a short string the way `write_vstring()` does: the length in one
+    # byte, or in two when its high bit says a second follows. The format caps
+    # the length at 32767, which is where the second byte's seven payload bits
+    # end, so a longer string is refused rather than truncated.
+    def write_vstring(text : String, tag : IOTag = IOTag::Data) : Nil
+      bytes = text.to_slice
+      if bytes.size > 0x7fff
+        raise Error.new("string of #{bytes.size} bytes is longer than the format carries")
+      end
+
+      if bytes.size > 0x7f
+        write_bytes(Bytes[((bytes.size >> 8).to_u8 | 0x80), (bytes.size & 0xff).to_u8], tag)
+      else
+        write_bytes(Bytes[bytes.size.to_u8], tag)
+      end
+      write_bytes(bytes, tag) unless bytes.empty?
+    end
+
     # A protocol-30 value that was an `int` before: `write_varint30()`.
     def write_varint30(value : Int32, protocol : Int32, tag : IOTag = IOTag::Data) : Nil
       if protocol >= 30

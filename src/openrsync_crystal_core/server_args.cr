@@ -256,10 +256,13 @@ module OpenRsyncCrystalCore
               host : String? = nil,
               verbose : Int32 = 0,
               protocol : Int32 = Session::DEFAULT_PROTOCOL) : Array(String)
-      # `-z` asks for a feature this core does not implement yet, and a peer
-      # told `-z` would expect compressed bytes on the wire. Refuse the run
-      # rather than advertise what cannot be honoured.
-      raise Error.new("compression is not implemented") if options.compress
+      # Compression only exists as the `zlibx` method negotiated over the
+      # protocol-30 name lists, so a run below 30 would tell the peer `-z` and
+      # then have no way to agree on a stream both ends can write.
+      if options.compress && protocol < 30
+        raise Error.new(
+          "compression needs protocol 30 or higher, and this run announces #{protocol}")
+      end
 
       # `Options#ipf` holds only 0 (unspecified), 4 (`-4`) or 6 (`-6`); another
       # value would put a nonsense `-N` on the remote command line. Checked
@@ -281,7 +284,7 @@ module OpenRsyncCrystalCore
       append_update_flags(args, options)
       append_size_flags(args, options)
       append_wire_flags(args, options, receiver, verbose)
-      append_capabilities(args, protocol)
+      append_capabilities(args, protocol, options.compress)
       append_direction_flags(args, options, receiver)
       append_list_flags(args, options, receiver)
 
@@ -538,7 +541,9 @@ module OpenRsyncCrystalCore
       args << "-x" if options.one_file_system > 1
       args << "-x" if options.one_file_system > 0
 
-      # `-z` is not sent: #build refuses it, because nothing here compresses.
+      # `-z` alone asks the peer to compress and lets the name lists pick the
+      # method, which is exactly what this side does with it.
+      args << "-z" if options.compress
       args << "--specials" if options.specials && !options.devices
       # --devices is sent as -D --no-specials.
       args << "--no-specials" if !options.specials && options.devices
@@ -585,8 +590,9 @@ module OpenRsyncCrystalCore
     # server reads to decide which protocol-30 features it may announce, so
     # leaving it off would silently downgrade every transfer to the plain
     # byte-oriented forms.
-    private def append_capabilities(args : Array(String), protocol : Int32) : Nil
-      return unless capabilities = Session.capability_string(protocol)
+    private def append_capabilities(args : Array(String), protocol : Int32,
+                                    compress : Bool) : Nil
+      return unless capabilities = Session.capability_string(protocol, compress)
 
       args << "-#{capabilities}"
     end

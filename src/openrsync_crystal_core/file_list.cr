@@ -240,7 +240,13 @@ module OpenRsyncCrystalCore
       # Whether the list may close with the end-of-list marker that carries an
       # I/O error count (`CF_SAFE_FLIST`). It is a capability, not a version:
       # both sides must agree or the reader sees a closing word it cannot parse.
-      safe_flist : Bool = false
+      safe_flist : Bool = false,
+      # Whether the flag word is a byte-reduced integer (`CF_VARINT_FLIST_FLAGS`)
+      # rather than one or two bytes. A side only sees this set when the other
+      # asked for the negotiated strings with the `v` capability, and then every
+      # flag in the list is written the varint way, including the zero that ends
+      # it and the I/O error count that follows.
+      varint_flags : Bool = false
 
     # What one direction of a list repeats from the entry before it: the
     # previous name, the previous entry, and the device numbers this side or
@@ -348,10 +354,14 @@ module OpenRsyncCrystalCore
 
     # The word that ends the list: a bare zero, or the marker that carries the
     # sending walk's I/O error count. The marker needs the `f` capability below
-    # protocol 31 and is a rule from it.
+    # protocol 31 and is a rule from it. With the byte-reduced flag word the
+    # list always ends with a zero followed by the count, whichever way it came.
     protected def self.write_close(wire : Wire, options : Options, io_error : Int32) : Nil
-      if !io_error.zero? && options.protocol >= 30 &&
-         (options.safe_flist || options.protocol >= 31)
+      if options.varint_flags
+        wire.write_varint(0)
+        wire.write_varint(io_error)
+      elsif !io_error.zero? && options.protocol >= 30 &&
+            (options.safe_flist || options.protocol >= 31)
         wire.write_short((EXTENDED_FLAGS | IO_ERROR_ENDLIST).to_u16!)
         wire.write_varint(io_error)
       else
@@ -450,9 +460,16 @@ module OpenRsyncCrystalCore
 
       loop do
         flag = read_flag(wire, options)
-        # From protocol 30 the closing word can name an I/O error count
-        # instead of being a lone zero, and the list ends either way.
-        if options.protocol >= 30 && flag == (EXTENDED_FLAGS | IO_ERROR_ENDLIST)
+        # With the byte-reduced flag word the list ends with a zero and always
+        # names its I/O error count after it; there is no marker bit to spend.
+        if options.varint_flags
+          if flag.zero?
+            list.io_error = wire.read_varint
+            break
+          end
+        elsif options.protocol >= 30 && flag == (EXTENDED_FLAGS | IO_ERROR_ENDLIST)
+          # From protocol 30 the closing word can name an I/O error count
+          # instead of being a lone zero, and the list ends either way.
           list.io_error = wire.read_varint
           break
         end
@@ -475,8 +492,12 @@ module OpenRsyncCrystalCore
     # The flag word of one entry, or the byte that ends the list. From protocol
     # 28 a low byte with the marker set is followed by the entry's real high
     # byte, which arrives after the terminator has been ruled out. Protocol 30
-    # keeps that shape; only the meaning of the high bits changed.
+    # keeps that shape; only the meaning of the high bits changed. With
+    # `CF_VARINT_FLIST_FLAGS` the whole word is a byte-reduced integer and no
+    # marker bit exists at all.
     private def self.read_flag(wire : Wire, options : Options) : UInt32
+      return wire.read_varint.to_u32 if options.varint_flags
+
       flag = wire.read_byte.to_u32
       return flag if flag.zero? || options.protocol < 28 || (flag & EXTENDED_FLAGS).zero?
 
@@ -843,8 +864,15 @@ module OpenRsyncCrystalCore
     # byte says whether that byte follows. A zero flag would end the list
     # instead, so the two zero cases are spelled out: TOP_DIR is meaningless on
     # anything but a directory and a harmless way to spend a bit, while a
-    # directory takes the two-byte form.
+    # directory takes the two-byte form. With the byte-reduced flag word there
+    # is no marker bit and no second byte: the whole word is one varint, and a
+    # zero is still unrepresentable for the same reason.
     private def write_flag(wire : Wire, flag : UInt32, entry : FileEntry, options : Options) : Nil
+      if options.varint_flags
+        wire.write_varint((flag.zero? ? EXTENDED_FLAGS : flag).to_i32)
+        return
+      end
+
       if options.protocol >= 28
         flag |= TOP_LEVEL if flag.zero? && !entry.directory?
         flag |= EXTENDED_FLAGS if (flag & 0xFF00) != 0 || flag.zero?
