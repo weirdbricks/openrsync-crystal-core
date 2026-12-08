@@ -340,9 +340,7 @@ module OpenRsyncCrystalCore
       while index < a.size && index < b.size
         left = a[index]
         right = b[index]
-        if left.kind != right.kind
-          return left.kind.value <=> right.kind.value
-        end
+        return left.kind.value <=> right.kind.value if left.kind != right.kind
 
         diff = compare_names(left.text, right.text)
         return diff unless diff.zero?
