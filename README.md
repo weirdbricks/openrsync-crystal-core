@@ -21,7 +21,10 @@ The shard deliberately ships **no transport and no CLI**:
 
 The one exception is `Transport::Child`: it spawns exactly the argv it is handed
 over plain pipes, with no shell and no knowledge of ssh, so the specs drive a
-stock `rsync --server` through the same seam a transport shard uses.
+stock `rsync --server` through the same seam a transport shard uses. It remembers
+the peer's status whole: `#exit_code` keeps a normal exit's code (a signal death
+reads as `-1`), `#signaled?` says whether the peer died on its own signal, and a
+kill this side sent is marked, so a deadlined teardown is never read as a crash.
 
 ## Status
 
@@ -86,14 +89,18 @@ never entered.
 
 `--relative` keeps the whole named path on the wire and sends the directories
 it hangs off, attributes included; `--no-implied-dirs` leaves them out, and the
-receiving side makes them with default permissions. `-o`/`-g` name every owner
-in the lists that follow the file list, the receiving side looks those names up
-and uses its own numbers, and the file is handed over with `lchown` (`--numeric-ids`
-sends no list at all). A file whose bytes fail their checksum is dropped and
-asked for again in the redo phase, with the full-length strong checksums the
-second look needs. `-S` leaves a run of zeros at least a filesystem block long
-as a hole, `--bwlimit` paces the write side, and `-i`, `--stats` and
-`--progress` report what moved once a caller hands them somewhere to say it.
+receiving side makes them with default permissions. The interop suite pins that
+receiving side only: a stock protocol 27 receiver insists every entry's parent is
+in the file list, so it refuses a list whose implied directories were left out,
+while our own receiver makes them; the sending walk honours the option for that
+receiver and a later server role. `-o`/`-g` name every owner in the lists that
+follow the file list, the receiving side looks those names up and uses its own
+numbers, and the file is handed over with `lchown` (`--numeric-ids` sends no
+list at all). A file whose bytes fail their checksum is dropped and asked for
+again in the redo phase, with the full-length strong checksums the second look
+needs. `-S` leaves a run of zeros at least a filesystem block long as a hole,
+`--bwlimit` paces the write side, and `-i`, `--stats` and `--progress` report
+what moved once a caller hands them somewhere to say it.
 
 A push reports what it could not send the way a pull does: `Sender#errors`
 counts the sources the walk could not read, the ones that changed size before
@@ -132,8 +139,10 @@ protocol core rather than an optional hardening pass:
   allocation.
 - **A name that would change the remote command line is refused.** The argv
   builder rejects control bytes everywhere, an option-shaped path or option
-  value, and a host that starts with `-`, and it shell-quotes the words ssh
-  space-joins for the remote login shell so a name with a space stays one name.
+  value, and a host that starts with `-`, refuses an address family other than
+  unspecified, `4` or `6` before it can be spelled as a nonsense `-N`, and it
+  shell-quotes the words ssh space-joins for the remote login shell so a name
+  with a space stays one name.
 - **A rule the peer sends cannot read a local file of its choosing.** A plain
   `merge` directive from the wire is refused outright, since the peer's rule
   file is not ours; a `dir-merge` is still honoured, but only for a relative
@@ -144,9 +153,10 @@ protocol core rather than an optional hardening pass:
   directory the sender named, a symlink is a leaf rather than a subtree, and an
   unreadable directory is kept instead of emptied.
 - **A stalled peer cannot wedge the transfer.** `Wire#timeout` applies a read
-  deadline where the stream supports one, `Wire` keeps at most a fixed number of
-  peer messages, and a failure in the reader fiber surfaces as its own error
-  rather than as a clean end of stream.
+  deadline where the stream supports one, the retained peer messages are bounded
+  twice (64 frames and a megabyte of payload, each frame cut at 4 KiB), and a
+  failure in the reader fiber surfaces as its own error rather than as a clean
+  end of stream.
 
 Both sides of a delta read the file by offset through one bounded window, so a
 source or a basis at or above 2 GiB transfers like any other; a peer's block
@@ -157,14 +167,22 @@ calls it any more.
 Not ported yet: the alternate basis directories (`--compare-dest`,
 `--copy-dest`, `--link-dest`), `--temp-dir` on the receiving side (the rename
 into place has to stay on one filesystem), and the `fmap`/`copy`/`mkpath`
-helpers, for which stdlib file operations stand in.
+helpers, for which stdlib file operations stand in. Some switches only reach the
+peer's command line and change nothing on this side, the way openrsync's
+`fargs.c` passes them through: `--partial`, `--backup` with `--backup-dir` and
+`--suffix`, `--max-size`, `--min-size`, `--ignore-errors`, `--force` and `-J`.
+`--out-format` is forwarded the same way; the itemize report a caller wants is
+`Itemized` through `Receiver#itemize_io`, not a format string.
 
 The phased plan lives in the workspace at `../OPENRSYNC_PLAN.md`.
 
 ## Requirements
 
-Crystal >= 1.20.0. Syscalls the stdlib lacks (the `*at` family, xattrs, ACLs)
-are declared through `lib LibC`, as the stdlib does itself.
+Crystal >= 1.20.0. Metadata comes from the stdlib's own `LibC` bindings
+(`lstat`, `fstat`, `mkfifo`, `mknod`, `lchown`, an `open` with `O_EXCL`, and
+`ftruncate`), and offset reads from `IO::FileDescriptor#system_pread`. The one
+declaration this shard adds is `geteuid`, which the stdlib does not expose.
+xattrs and ACLs are not ported.
 
 The test suite spawns stock `rsync` (3.x, protocol 27 or newer) as the
 reference peer, so it must be on `PATH`. The paths a cooperative peer never
