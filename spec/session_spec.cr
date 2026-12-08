@@ -194,12 +194,12 @@ class SessionTest < Minitest::Test
 
   # A peer that announced the varint flag word expects the name lists, and a
   # client that asked for compression sends its own before reading the peer's.
-  # What travels is a short string per list, strongest name first.
+  # What travels is a short string per list, most preferred name first.
   def test_a_compressing_client_negotiates_the_name_lists
     peer, session, output = compression_handshake("xxh128 md5 md4", "zstd zlibx zlib")
     OpenRsyncCrystalCore::Handshake.client(session)
 
-    assert_equal OpenRsyncCrystalCore::Compression::Zlibx, session.compression
+    assert_equal OpenRsyncCrystalCore::Compression::Zstd, session.compression
     assert session.wants_compression?
     assert session.varint_flist_flags?
     assert_equal 0x1234, session.seed
@@ -210,23 +210,58 @@ class SessionTest < Minitest::Test
     assert_equal 31, IO::ByteFormat::LittleEndian.decode(Int32, bytes[0, 4])
     assert_equal 7, bytes[4]
     assert_equal "md5 md4", String.new(bytes[5, 7])
-    assert_equal 5, bytes[12]
-    assert_equal "zlibx", String.new(bytes[13, 5])
-    assert_equal 18, bytes.size
+    assert_equal 10, bytes[12]
+    assert_equal "zstd zlibx", String.new(bytes[13, 10])
+    assert_equal 23, bytes.size
     assert session.wire.peer_messages.empty?
     peer.close
   end
 
-  # The peer may pick a method this port did not offer, but it can only pick
-  # from the list that arrived; a peer that shares none of the names is a
-  # transfer that cannot be compressed.
-  def test_a_peer_without_zlibx_is_refused
-    _peer, session, _output = compression_handshake("md5 md4", "zstd zlib")
+  # The pick is the first name in this port's list that the peer also offered,
+  # so a peer without zstd gets zlibx.
+  def test_a_peer_without_zstd_negotiates_zlibx
+    peer, session, _output = compression_handshake("md5 md4", "lz4 zlibx zlib")
+    OpenRsyncCrystalCore::Handshake.client(session)
+
+    assert_equal OpenRsyncCrystalCore::Compression::Zlibx, session.compression
+    peer.close
+  end
+
+  # A peer that shares none of the names this port writes is a transfer that
+  # cannot be compressed, and the refusal has to name what it offered.
+  def test_a_peer_without_a_method_this_port_writes_is_refused
+    _peer, session, _output = compression_handshake("md5 md4", "lz4 zlib")
     error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
       OpenRsyncCrystalCore::Handshake.client(session)
     end
 
-    assert_includes error.message.to_s, "zlibx"
+    assert_includes error.message.to_s, "lz4 zlib"
+  end
+
+  # An explicit `--compress-choice` travels to the peer on its command line, so
+  # both sides use it without exchanging a compression list.
+  def test_an_explicit_compression_choice_skips_the_compression_list
+    peer = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(peer)
+    wire.write_int(31)
+    wire.write_varint((OpenRsyncCrystalCore::CompatFlags::SAFE_FLIST |
+                       OpenRsyncCrystalCore::CompatFlags::VARINT_FLIST_FLAGS).to_i32)
+    wire.write_vstring("md5 md4")
+    wire.write_int(0x1234)
+    peer.rewind
+
+    output = IO::Memory.new
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, output)),
+      local_version: 31, compression_choice: OpenRsyncCrystalCore::Compression::Zstd)
+    OpenRsyncCrystalCore::Handshake.client(session)
+
+    assert_equal OpenRsyncCrystalCore::Compression::Zstd, session.compression
+    assert session.wants_compression?
+    # The version and the checksum list alone: no compression list was sent.
+    assert_equal "md5 md4", String.new(output.to_slice[5, 7])
+    assert_equal 12, output.to_slice.size
+    peer.close
   end
 
   # Compression needs the negotiated strings, and a peer below 3.2 never sends

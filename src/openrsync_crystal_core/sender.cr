@@ -455,15 +455,21 @@ module OpenRsyncCrystalCore
     end
 
     # The encoder a compressed transfer writes through, or nil for a plain one.
-    private def compressed_writer : TokenWriter?
+    # A compressing session has always settled on a method, so the zlibx branch
+    # is what remains.
+    private def compressed_writer : TokenSink?
       return unless @session.compress?
 
-      TokenWriter.new(@session.wire)
+      if @session.compression.zstd?
+        ZstdTokenWriter.new(@session.zstd_encoder)
+      else
+        TokenWriter.new(@session.wire)
+      end
     end
 
     # Ends a file's token stream: a zero token on the plain wire, the end flag
     # on a compressed one.
-    private def end_stream(writer : TokenWriter?) : Nil
+    private def end_stream(writer : TokenSink?) : Nil
       if writer
         writer.end_file
       else
@@ -473,7 +479,7 @@ module OpenRsyncCrystalCore
 
     # Names one matched block, either as the plain token or through the
     # encoder.
-    private def token(index : Int32, writer : TokenWriter?) : Nil
+    private def token(index : Int32, writer : TokenSink?) : Nil
       if writer
         writer.token(index)
       else
@@ -491,7 +497,7 @@ module OpenRsyncCrystalCore
     # A compressed transfer hands the same runs to the encoder, which frames
     # them itself, so nothing about the chunking changes.
     private def write_literals(reader : Chunks::Reader, offset : Int64, size : Int64,
-                               buffer : Bytes, writer : TokenWriter?) : Nil
+                               buffer : Bytes, writer : TokenSink?) : Nil
       written = 0_i64
       while written < size
         count = Math.min(buffer.size.to_i64, size - written).to_i32

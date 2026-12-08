@@ -1419,6 +1419,45 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # A named method travels to the peer on its command line and skips both name
+  # lists, so these are the explicit-choice forms stock rsync has always used
+  # (`--new-compress` for zlibx and `--compress-choice=zstd` for zstd).
+  def test_a_zlibx_choice_push_reaches_stock_rsync_without_negotiating
+    with_trees do |source, dest|
+      push_tree(options(compress: true, compress_choice: OpenRsyncCrystalCore::Compression::Zlibx),
+        source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_a_zlibx_choice_pull_reaches_stock_rsync_without_negotiating
+    with_trees do |source, dest|
+      pull_tree(options(compress: true, compress_choice: OpenRsyncCrystalCore::Compression::Zlibx),
+        source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_a_zstd_choice_push_reaches_stock_rsync_without_negotiating
+    with_trees do |source, dest|
+      push_tree(options(compress: true, compress_choice: OpenRsyncCrystalCore::Compression::Zstd),
+        source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_a_zstd_choice_pull_reaches_stock_rsync_without_negotiating
+    with_trees do |source, dest|
+      pull_tree(options(compress: true, compress_choice: OpenRsyncCrystalCore::Compression::Zstd),
+        source, dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
   def test_a_compressed_delta_push_reuses_the_remote_copy
     with_trees do |source, dest|
       target = File.join(dest, "sub", "nested.txt")
@@ -1588,7 +1627,8 @@ class InteropTest < Minitest::Test
                       del_excl : Bool = false,
                       max_delete : Int64 = 0_i64,
                       dry_run : OpenRsyncCrystalCore::DryRun = OpenRsyncCrystalCore::DryRun::Disabled,
-                      compress : Bool = false)
+                      compress : Bool = false,
+                      compress_choice : OpenRsyncCrystalCore::Compression? = nil)
     OpenRsyncCrystalCore::Options.new(
       recursive: true,
       preserve_times: true,
@@ -1618,6 +1658,7 @@ class InteropTest < Minitest::Test
       max_delete: max_delete,
       dry_run: dry_run,
       compress: compress,
+      compress_choice: compress_choice,
     )
   end
 
@@ -1630,7 +1671,8 @@ class InteropTest < Minitest::Test
                         protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL) : Nil
     argv = OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: dest,
       protocol: protocol)
-    run_client(argv, protocol, compress: options.compress) do |session|
+    run_client(argv, protocol, compress: options.compress,
+      compress_choice: options.compress_choice) do |session|
       OpenRsyncCrystalCore::Sender.new(session, options, ["#{source}/"]).run
     end
   end
@@ -1640,7 +1682,8 @@ class InteropTest < Minitest::Test
                         protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL) : Nil
     argv = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
       sources: ["#{source}/"], protocol: protocol)
-    run_client(argv, protocol, compress: options.compress) do |session|
+    run_client(argv, protocol, compress: options.compress,
+      compress_choice: options.compress_choice) do |session|
       OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
     end
   end
@@ -1648,10 +1691,12 @@ class InteropTest < Minitest::Test
   private def run_client(argv : Array(String),
                          protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL,
                          compress : Bool = false,
+                         compress_choice : OpenRsyncCrystalCore::Compression? = nil,
                          &) : Nil
     child = OpenRsyncCrystalCore::Transport::Child.new(argv)
     session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
-      local_version: protocol, wants_compression: compress)
+      local_version: protocol, wants_compression: compress,
+      compression_choice: compress_choice)
     OpenRsyncCrystalCore::Handshake.client(session)
     yield session
     child.close_write

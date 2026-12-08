@@ -8,15 +8,59 @@ lib LibZ
   fun inflateReset(stream : ZStream*) : Error
 end
 
+# The zstd calls rsync's `token.c` makes through libzstd. Only the streaming
+# entries are needed: the framing (flag bytes, `END_FLAG`) is rsync's, not
+# zstd's, and a frame is never ended by this port because rsync keeps one frame
+# open across every file of a transfer.
+@[Link("zstd")]
+lib LibZstd
+  type CCtx = Void*
+  type DCtx = Void*
+
+  # `ZSTD_c_compressionLevel`, from zstd.h's `ZSTD_cParameter`.
+  C_COMPRESSION_LEVEL = 100
+
+  struct InBuffer
+    src : UInt8*
+    size : LibC::SizeT
+    pos : LibC::SizeT
+  end
+
+  struct OutBuffer
+    dst : UInt8*
+    size : LibC::SizeT
+    pos : LibC::SizeT
+  end
+
+  enum EndDirective
+    Continue = 0
+    Flush    = 1
+    End      = 2
+  end
+
+  fun ZSTD_createCCtx : CCtx
+  fun ZSTD_freeCCtx(cctx : CCtx) : LibC::SizeT
+  fun ZSTD_createDCtx : DCtx
+  fun ZSTD_freeDCtx(dctx : DCtx) : LibC::SizeT
+  fun ZSTD_CCtx_setParameter(cctx : CCtx, param : Int32, value : Int32) : LibC::SizeT
+  fun ZSTD_compressStream2(cctx : CCtx, output : OutBuffer*, input : InBuffer*,
+                           end_op : EndDirective) : LibC::SizeT
+  fun ZSTD_decompressStream(dctx : DCtx, output : OutBuffer*, input : InBuffer*) : LibC::SizeT
+  fun ZSTD_DStreamOutSize : LibC::SizeT
+  fun ZSTD_isError(code : LibC::SizeT) : UInt32
+  fun ZSTD_getErrorName(code : LibC::SizeT) : LibC::Char*
+end
+
 module OpenRsyncCrystalCore
-  # The compression method one transfer settled on. Only `zlibx` exists here:
-  # the legacy `zlib` stream needs a modified zlib (rsync's `Z_INSERT_ONLY`
-  # trick, which feeds matched data into the dictionary without emitting it),
-  # so a peer that picks it cannot be served and the negotiation refuses
-  # rather than writing a stream it cannot produce.
+  # The compression method one transfer settled on. `zlibx` and `zstd` are the
+  # two this port writes; the legacy `zlib` stream needs a modified zlib
+  # (rsync's `Z_INSERT_ONLY` trick, which feeds matched data into the
+  # dictionary without emitting it), so a peer that picks it cannot be served
+  # and the negotiation refuses rather than writing a stream it cannot produce.
   enum Compression
     None
     Zlibx
+    Zstd
   end
 
   # The compressed token stream of rsync's `token.c`, in both directions.
@@ -33,6 +77,10 @@ module OpenRsyncCrystalCore
   # every literal run is closed with a sync flush whose four marker bytes
   # (`00 00 ff ff`) are trimmed from the wire because the receiving side
   # supplies them itself. That is what lets a stock zlib produce the stream.
+  #
+  # The `zstd` method uses the same flags and the same file boundaries, but its
+  # payload is raw zstd output with nothing trimmed, and one zstd frame spans
+  # the whole transfer, flushed at each boundary rather than reset.
   module Compressed
     # The flag byte that ends a file's stream.
     END_FLAG = 0x00_u8
@@ -58,9 +106,38 @@ module OpenRsyncCrystalCore
     # rsync's default level for both zlib methods.
     DEFAULT_LEVEL = 6
 
+    # zstd's default level, `ZSTD_CLEVEL_DEFAULT`.
+    ZSTD_DEFAULT_LEVEL = 3
+
     # The four bytes a sync flush leaves at the end of its output, which the
     # sender trims and the receiver supplies.
     SYNC_MARKER = Bytes[0_u8, 0x00, 0xff_u8, 0xff_u8]
+
+    # Writes compressed payload as frames, none longer than one flag byte pair
+    # can describe. Both methods share this framing; only the payload differs.
+    def self.write_frame(wire : Wire, data : Bytes) : Nil
+      offset = 0
+      while offset < data.size
+        count = Math.min(MAX_DATA_COUNT, data.size - offset)
+        wire.write_byte(DEFLATED_DATA | ((count >> 8) & 0x3f).to_u8)
+        wire.write_byte((count & 0xff).to_u8)
+        wire.write_bytes(data[offset, count])
+        offset += count
+      end
+    end
+  end
+
+  # What the sender drives: one file's token stream in whichever compressed
+  # form the session settled on. The bookkeeping of runs and file boundaries is
+  # rsync's and identical for both methods; only the literal payload differs.
+  abstract class TokenSink
+    abstract def literal(bytes : Bytes) : Nil
+    abstract def token(index : Int32) : Nil
+    abstract def end_file : Nil
+
+    # Releases whatever the sink owns. A caller that owns the sink has to call
+    # this on every path.
+    abstract def close : Nil
   end
 
   # Writes one file's token stream in the compressed form, ported from
@@ -69,7 +146,7 @@ module OpenRsyncCrystalCore
   # The caller feeds literal data as it reads the file and names each matched
   # block as it goes; the encoder decides when a run of references ends and
   # when the pending literal data has to be flushed.
-  class TokenWriter
+  class TokenWriter < TokenSink
     # rsync's marker for "literal data, no token yet", kept as the encoder's
     # own state rather than a value a caller passes.
     private DATA_ONLY = -2
@@ -260,19 +337,217 @@ module OpenRsyncCrystalCore
     # Writes deflate output as frames, none longer than one flag byte pair can
     # describe.
     private def emit_frame(data : Bytes) : Nil
-      offset = 0
-      while offset < data.size
-        count = Math.min(Compressed::MAX_DATA_COUNT, data.size - offset)
-        @wire.write_byte(Compressed::DEFLATED_DATA | ((count >> 8) & 0x3f).to_u8)
-        @wire.write_byte((count & 0xff).to_u8)
-        @wire.write_bytes(data[offset, count])
-        offset += count
-      end
+      Compressed.write_frame(@wire, data)
     end
 
     private def check(result : LibZ::Error) : Nil
       return if result.ok?
       raise Error.new("compressor failed: #{String.new(LibZ.zError(result))}")
+    end
+  end
+
+  # The zstd compressor behind a `zstd` transfer, ported from
+  # `send_zstd_token()`'s `ZSTD_compressStream2` loops.
+  #
+  # It lives for the whole transfer, not one file: rsync never resets its
+  # `ZSTD_CCtx` between files (only the zlib path calls `deflateReset`), so one
+  # frame stays open across every file and a fresh context would start a frame
+  # the peer's decompressor is not expecting. Literal runs are fed with
+  # `ZSTD_e_continue` and closed with `ZSTD_e_flush`, which is the signal that
+  # lets the receiver finish the file; nothing is trimmed, unlike `zlibx`.
+  class ZstdEncoder
+    getter wire : Wire
+
+    @cctx : LibZstd::CCtx
+    @framed : Bytes
+    @out : LibZstd::OutBuffer
+    @in : LibZstd::InBuffer
+    @closed : Bool
+
+    def initialize(@wire : Wire, level : Int32 = Compressed::ZSTD_DEFAULT_LEVEL)
+      @cctx = LibZstd.ZSTD_createCCtx
+      raise Error.new("zstd compressor could not be created") if @cctx.null?
+
+      @framed = Bytes.new(Compressed::MAX_DATA_COUNT)
+      @out = LibZstd::OutBuffer.new
+      @out.dst = @framed.to_unsafe
+      @out.size = 0_u64
+      @out.pos = 0_u64
+      @in = LibZstd::InBuffer.new
+      @in.src = Pointer(UInt8).null
+      @in.size = 0_u64
+      @in.pos = 0_u64
+      check(LibZstd.ZSTD_CCtx_setParameter(@cctx, LibZstd::C_COMPRESSION_LEVEL, level))
+      @closed = false
+    end
+
+    # Compresses one literal chunk, emitting every frame that fills up. Output
+    # that does not fill a frame stays in the context for the next call, the
+    # way rsync keeps its own output buffer between calls.
+    def feed(bytes : Bytes) : Nil
+      return if bytes.empty?
+
+      @in.src = bytes.to_unsafe
+      @in.size = bytes.size.to_u64
+      @in.pos = 0_u64
+      while @in.pos < @in.size
+        fresh_output if @out.size.zero?
+        check(LibZstd.ZSTD_compressStream2(@cctx, pointerof(@out), pointerof(@in),
+          LibZstd::EndDirective::Continue))
+        emit_full_frame
+      end
+    end
+
+    # Ends the current literal run: flushes the context's state and sends
+    # whatever it produced, then keeps going while the context still has output
+    # owed to the peer.
+    def flush : Nil
+      loop do
+        fresh_output if @out.size.zero?
+        @in.src = Pointer(UInt8).null
+        @in.size = 0_u64
+        @in.pos = 0_u64
+        rest = LibZstd.ZSTD_compressStream2(@cctx, pointerof(@out), pointerof(@in),
+          LibZstd::EndDirective::Flush)
+        check(rest)
+        if @out.pos > 0
+          Compressed.write_frame(@wire, @framed[0, @out.pos.to_i32])
+          @out.size = 0_u64
+        end
+        break if rest.zero?
+
+        @out.size = 0_u64
+      end
+    end
+
+    def close : Nil
+      return if @closed
+
+      @closed = true
+      LibZstd.ZSTD_freeCCtx(@cctx)
+    end
+
+    private def fresh_output : Nil
+      @out.dst = @framed.to_unsafe
+      @out.size = Compressed::MAX_DATA_COUNT.to_u64
+      @out.pos = 0_u64
+    end
+
+    private def emit_full_frame : Nil
+      return unless @out.pos == @out.size
+
+      Compressed.write_frame(@wire, @framed[0, @out.pos.to_i32])
+      @out.size = 0_u64
+    end
+
+    private def check(code : LibC::SizeT) : Nil
+      return if LibZstd.ZSTD_isError(code).zero?
+      raise Error.new("zstd compressor failed: #{String.new(LibZstd.ZSTD_getErrorName(code))}")
+    end
+  end
+
+  # Writes one file's token stream in the zstd form, ported from
+  # `send_zstd_token()`. The run and boundary bookkeeping is `TokenWriter`'s;
+  # only what happens to the literal bytes differs.
+  class ZstdTokenWriter < TokenSink
+    private DATA_ONLY = -2
+
+    @encoder : ZstdEncoder
+    @last_token : Int32
+    @run_start : Int32
+    @last_run_end : Int32
+    @flush_pending : Bool
+
+    # The encoder is the session's, not this writer's: it spans every file of
+    # the transfer, so closing the writer must not release it.
+    def initialize(@encoder : ZstdEncoder)
+      @last_token = -1
+      @run_start = 0
+      @last_run_end = 0
+      @flush_pending = false
+    end
+
+    def literal(bytes : Bytes) : Nil
+      if @last_token == -1
+        start_file(DATA_ONLY)
+      elsif @last_token != DATA_ONLY
+        emit_run
+        @run_start = DATA_ONLY
+      end
+
+      @last_token = DATA_ONLY
+      @encoder.feed(bytes)
+      @flush_pending = true
+    end
+
+    def token(index : Int32) : Nil
+      raise ProtocolError.new("compressed token #{index} is negative") if index.negative?
+
+      if @last_token == -1
+        start_file(index)
+      elsif @last_token == DATA_ONLY
+        @run_start = index
+      elsif index != @last_token + 1 || index >= @run_start + Compressed::MAX_RUN
+        emit_run
+        @run_start = index
+      end
+
+      @last_token = index
+      flush_literals if @flush_pending
+    end
+
+    def end_file : Nil
+      if @last_token == -1
+        # A file with no data and no references: the end flag is the stream.
+      elsif @last_token == DATA_ONLY
+        @run_start = -1
+      else
+        emit_run
+      end
+
+      flush_literals if @flush_pending
+      @last_token = -1
+      @flush_pending = false
+      wire.write_byte(Compressed::END_FLAG)
+    end
+
+    def close : Nil
+      # The encoder belongs to the session.
+    end
+
+    private def start_file(run_start : Int32) : Nil
+      @last_run_end = 0
+      @run_start = run_start
+      @flush_pending = false
+    end
+
+    private def emit_run : Nil
+      relative = @run_start - @last_run_end
+      count = @last_token - @run_start
+
+      if relative >= 0 && relative <= 63
+        wire.write_byte((count.zero? ? Compressed::TOKEN_REL : Compressed::TOKENRUN_REL) +
+                        relative.to_u8)
+      else
+        wire.write_byte(count.zero? ? Compressed::TOKEN_LONG : Compressed::TOKENRUN_LONG)
+        wire.write_int(@run_start)
+      end
+
+      unless count.zero?
+        wire.write_byte(count.to_u8)
+        wire.write_byte((count >> 8).to_u8)
+      end
+
+      @last_run_end = @last_token
+    end
+
+    private def flush_literals : Nil
+      @encoder.flush
+      @flush_pending = false
+    end
+
+    private def wire : Wire
+      @encoder.wire
     end
   end
 
@@ -317,15 +592,82 @@ module OpenRsyncCrystalCore
     end
   end
 
+  # The zstd decompressor behind a `zstd` transfer, ported from
+  # `recv_zstd_token()`. Its output buffer is twice zstd's recommended stream
+  # size, which is what tells rsync (and this port) whether a frame was fully
+  # consumed by one call: input drained and output short of full.
+  class ZstdDecoder
+    # The decompressed bytes one `decode` call produced, from the start.
+    getter output : Bytes
+
+    @dctx : LibZstd::DCtx
+    @in : LibZstd::InBuffer
+    @out : LibZstd::OutBuffer
+    @closed : Bool
+
+    def initialize
+      @dctx = LibZstd.ZSTD_createDCtx
+      raise Error.new("zstd decompressor could not be created") if @dctx.null?
+
+      @output = Bytes.new((LibZstd.ZSTD_DStreamOutSize * 2).to_i32)
+      @in = LibZstd::InBuffer.new
+      @in.src = Pointer(UInt8).null
+      @in.size = 0_u64
+      @in.pos = 0_u64
+      @out = LibZstd::OutBuffer.new
+      @out.dst = @output.to_unsafe
+      @out.size = @output.size.to_u64
+      @out.pos = 0_u64
+      @closed = false
+    end
+
+    # Hands the decoder one frame of compressed payload.
+    def start(frame : Bytes) : Nil
+      @in.src = frame.to_unsafe
+      @in.size = frame.size.to_u64
+      @in.pos = 0_u64
+    end
+
+    # One decompression call, returning how many bytes it wrote to `output`.
+    def decode : Int32
+      @out.dst = @output.to_unsafe
+      @out.size = @output.size.to_u64
+      @out.pos = 0_u64
+      code = LibZstd.ZSTD_decompressStream(@dctx, pointerof(@out), pointerof(@in))
+      check(code)
+      @out.pos.to_i32
+    end
+
+    # Whether the call drained its input without filling the output, which is
+    # where rsync goes back to reading flag bytes.
+    def drained?(produced : Int32) : Bool
+      @in.pos == @in.size && produced < @output.size
+    end
+
+    def close : Nil
+      return if @closed
+
+      @closed = true
+      LibZstd.ZSTD_freeDCtx(@dctx)
+    end
+
+    private def check(code : LibC::SizeT) : Nil
+      return if LibZstd.ZSTD_isError(code).zero?
+      raise ProtocolError.new("zstd decompressor failed: #{String.new(LibZstd.ZSTD_getErrorName(code))}")
+    end
+  end
+
   # Reads a token stream, plain or compressed, as one sequence of items. The
-  # plain stream is `simple_recv_token()`; the compressed one is
-  # `recv_deflated_token()` for `CPRES_ZLIBX`, which never rebuilds a
-  # dictionary from matched data because the sending side never fed it one.
+  # plain stream is `simple_recv_token()`; the compressed ones are
+  # `recv_deflated_token()` for `CPRES_ZLIBX` and `recv_zstd_token()` for
+  # `CPRES_ZSTD`, neither of which rebuilds a dictionary from matched data
+  # because the sending side never feeds one.
   class TokenReader
     # How the stream is encoded.
     enum Encoding
       Plain
       Zlibx
+      Zstd
     end
 
     # Where the decoder is in the compressed stream, mirroring rsync's
@@ -353,7 +695,13 @@ module OpenRsyncCrystalCore
     @rx_run : Int32
     @reset_done : Bool
 
-    def initialize(@wire : Wire, @encoding : Encoding = Encoding::Plain)
+    # The zstd side: a decompressor shared across files when a session supplies
+    # it, and owned here when a spec builds its own.
+    @zstd : ZstdDecoder?
+    @owns_zstd : Bool
+
+    def initialize(@wire : Wire, @encoding : Encoding = Encoding::Plain,
+                   @zstd : ZstdDecoder? = nil)
       @stream = LibZ::ZStream.new
       @stream.zalloc = LibZ::AllocFunc.new { |_, items, size| GC.malloc(items * size) }
       @stream.zfree = LibZ::FreeFunc.new { |_, address| GC.free(address) }
@@ -363,24 +711,40 @@ module OpenRsyncCrystalCore
       @rx_token = 0
       @rx_run = 0
       @reset_done = false
+      @owns_zstd = @encoding.zstd? && @zstd.nil?
+      @zstd = ZstdDecoder.new if @owns_zstd
     end
 
     # The reader for the method a session settled on.
     def self.build(session : Session, wire : Wire) : TokenReader
-      new(wire, session.compression.zlibx? ? Encoding::Zlibx : Encoding::Plain)
+      case session.compression
+      when .zstd?
+        new(wire, Encoding::Zstd, session.zstd_decoder)
+      when .zlibx?
+        new(wire, Encoding::Zlibx)
+      else
+        new(wire, Encoding::Plain)
+      end
     end
 
     # Releases the decompressor. A caller that owns the reader has to call
     # this on every path.
     def close : Nil
-      return unless @reset_done
+      if @owns_zstd
+        @zstd.try(&.close)
+      elsif @reset_done
+        LibZ.inflateEnd(pointerof(@stream))
+      end
 
-      LibZ.inflateEnd(pointerof(@stream))
       @reset_done = false
     end
 
     def read : TokenItem
-      @encoding.plain? ? read_plain : read_compressed
+      case @encoding
+      when .plain? then read_plain
+      when .zstd?  then read_zstd
+      else              read_compressed
+      end
     end
 
     private def read_plain : TokenItem
@@ -418,6 +782,54 @@ module OpenRsyncCrystalCore
           return read_run
         end
       end
+    end
+
+    # One zstd flag: the same flag bytes as `zlibx`, but the payload is raw zstd
+    # output and a frame boundary needs no completion step. The decompressor is
+    # never reset between files: one frame spans the whole transfer, so only the
+    # token run state starts over.
+    private def read_zstd : TokenItem
+      loop do
+        case @state
+        when .init?
+          @state = State::Idle
+          @rx_token = 0
+          @rx_run = 0
+        when .idle?
+          flag = @wire.read_byte
+
+          if (flag & 0xc0) == Compressed::DEFLATED_DATA
+            length = ((flag & 0x3f).to_i32 << 8) + @wire.read_byte
+            unless length <= Compressed::MAX_DATA_COUNT
+              raise ProtocolError.new("zstd frame of #{length} bytes")
+            end
+
+            decoder.start(@wire.read_bytes(length))
+            @state = State::Inflating
+            next
+          end
+
+          if flag == Compressed::END_FLAG
+            @state = State::Init
+            return TokenItem.finished
+          end
+
+          return token_item(flag)
+        when .inflating?
+          produced = decoder.decode
+          @state = State::Idle if decoder.drained?(produced)
+          return TokenItem.literal(decoder.output[0, produced]) if produced > 0
+        when .running?
+          return read_run
+        else
+          raise ProtocolError.new("zstd reader in an unexpected state")
+        end
+      end
+    end
+
+    # The zstd stream's decompressor, which a transfer shares across files.
+    private def decoder : ZstdDecoder
+      @zstd || raise ProtocolError.new("zstd stream without a decompressor")
     end
 
     # One flag byte: a frame of deflate output, a block reference, or the end.

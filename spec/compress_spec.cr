@@ -182,3 +182,134 @@ class CompressTest < Minitest::Test
     assert_equal [0, :end], decode(io)
   end
 end
+
+# The same stream over the zstd method. The framing is the zlibx one, so these
+# specs are about the parts that differ: the payload is raw zstd output, nothing
+# is trimmed, and one frame spans every file of a transfer.
+class ZstdCompressTest < Minitest::Test
+  alias Item = String | Int32 | Symbol
+
+  # One encoder for the whole test transfer, the way a session owns one, and a
+  # writer per file that only carries the run bookkeeping.
+  private def encode(&) : IO::Memory
+    io = IO::Memory.new
+    encoder = OpenRsyncCrystalCore::ZstdEncoder.new(OpenRsyncCrystalCore::Wire.new(io))
+    writer = OpenRsyncCrystalCore::ZstdTokenWriter.new(encoder)
+    begin
+      yield writer
+    ensure
+      encoder.close
+    end
+    io
+  end
+
+  private def decode(io : IO, files : Int32 = 1) : Array(Item)
+    io.rewind
+    reader = OpenRsyncCrystalCore::TokenReader.new(
+      OpenRsyncCrystalCore::Wire.new(io),
+      OpenRsyncCrystalCore::TokenReader::Encoding::Zstd)
+    items = [] of Item
+    ends = 0
+    begin
+      loop do
+        item = reader.read
+        if item.end?
+          items << :end
+          ends += 1
+          break if ends == files
+          next
+        end
+
+        if item.literal?
+          text = String.new(item.bytes)
+          if !items.empty? && items.last.is_a?(String)
+            items[items.size - 1] = items.last.as(String) + text
+          else
+            items << text
+          end
+        else
+          items << item.index
+        end
+      end
+    ensure
+      reader.close
+    end
+    items
+  end
+
+  def test_literal_data_and_references_round_trip_in_order
+    io = encode do |writer|
+      writer.literal("hello ".to_slice)
+      writer.token(0)
+      writer.literal("world".to_slice)
+      writer.token(3)
+      writer.token(4)
+      writer.end_file
+    end
+
+    assert_equal ["hello ", 0, "world", 3, 4, :end], decode(io)
+  end
+
+  # An empty file is the end flag alone, exactly as the zlibx method writes it.
+  def test_an_empty_file_is_just_the_end_flag
+    io = encode(&.end_file)
+
+    assert_equal "00", io.to_slice.hexstring
+    assert_equal [:end], decode(io)
+  end
+
+  # A literal larger than one frame arrives in as many reads as the codec
+  # produced; the concatenation is the original bytes.
+  def test_a_literal_larger_than_a_frame_round_trips
+    text = ("abc123" * 20000)
+    io = encode do |writer|
+      writer.literal(text.to_slice)
+      writer.end_file
+    end
+
+    assert_equal [text, :end], decode(io)
+  end
+
+  # Incompressible data still travels: the codec frames it in MAX_DATA_COUNT
+  # pieces, which is where a wrong length would show.
+  def test_incompressible_data_round_trips
+    random = Random.new(1234).random_bytes(64 * 1024)
+    io = encode do |writer|
+      writer.literal(random)
+      writer.end_file
+    end
+
+    assert_equal [String.new(random), :end], decode(io)
+  end
+
+  # One frame spans the whole transfer, so the second file reuses the first
+  # one's decoder state and the compressed bytes are not a new frame.
+  def test_files_share_one_frame
+    first = ("line one\n" * 500)
+    second = ("line two\n" * 500)
+    io = IO::Memory.new
+    encoder = OpenRsyncCrystalCore::ZstdEncoder.new(OpenRsyncCrystalCore::Wire.new(io))
+    begin
+      2.times do |index|
+        writer = OpenRsyncCrystalCore::ZstdTokenWriter.new(encoder)
+        writer.literal(index.zero? ? first.to_slice : second.to_slice)
+        writer.end_file
+      end
+    ensure
+      encoder.close
+    end
+
+    assert_equal [first, :end, second, :end], decode(io, files: 2)
+  end
+
+  # A reference-only file is two flag bytes, the same shape as zlibx.
+  def test_a_reference_only_file_is_two_flag_bytes
+    io = encode do |writer|
+      writer.token(0)
+      writer.end_file
+    end
+
+    assert_equal "8000", io.to_slice.hexstring
+    assert_equal [0, :end], decode(io)
+  end
+end

@@ -156,6 +156,10 @@ module OpenRsyncCrystalCore
     bit8 : Bool = false,
     checksum : Bool = false,
     compress : Bool = false,
+
+    # `--compress-choice`, when the caller named a method instead of letting
+    # the protocol-30 name lists pick one.
+    compress_choice : Compression? = nil,
     copy_dirlinks : Bool = false,
     copy_links : Bool = false,
     copy_unsafe_links : Bool = false,
@@ -256,10 +260,11 @@ module OpenRsyncCrystalCore
               host : String? = nil,
               verbose : Int32 = 0,
               protocol : Int32 = Session::DEFAULT_PROTOCOL) : Array(String)
-      # Compression only exists as the `zlibx` method negotiated over the
-      # protocol-30 name lists, so a run below 30 would tell the peer `-z` and
-      # then have no way to agree on a stream both ends can write.
-      if options.compress && protocol < 30
+      # Compression only exists over the protocol-30 negotiation (or a named
+      # method only a protocol-30 rsync knows), so a run below 30 would tell the
+      # peer to compress and then have no way to agree on a stream both ends
+      # can write.
+      if (options.compress || options.compress_choice) && protocol < 30
         raise Error.new(
           "compression needs protocol 30 or higher, and this run announces #{protocol}")
       end
@@ -542,8 +547,10 @@ module OpenRsyncCrystalCore
       args << "-x" if options.one_file_system > 0
 
       # `-z` alone asks the peer to compress and lets the name lists pick the
-      # method, which is exactly what this side does with it.
-      args << "-z" if options.compress
+      # method, which is exactly what this side does with it. A named method
+      # travels instead, the way rsync spells it: `--new-compress` for zlibx
+      # and `--compress-choice=zstd` for zstd, so neither side has to negotiate.
+      append_compression(args, options)
       args << "--specials" if options.specials && !options.devices
       # --devices is sent as -D --no-specials.
       args << "--no-specials" if !options.specials && options.devices
@@ -595,6 +602,18 @@ module OpenRsyncCrystalCore
       return unless capabilities = Session.capability_string(protocol, compress)
 
       args << "-#{capabilities}"
+    end
+
+    # The compression request, in the form that tells the peer which stream to
+    # expect. A named method skips the name lists entirely, which is why it
+    # must be named here rather than negotiated.
+    private def append_compression(args : Array(String), options : Options) : Nil
+      case options.compress_choice
+      when Compression::Zlibx then args << "--new-compress"
+      when Compression::Zstd  then args << "--compress-choice=zstd"
+      else
+        args << "-z" if options.compress
+      end
     end
 
     # `-T`, which only the sender sends.
