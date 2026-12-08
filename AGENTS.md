@@ -38,6 +38,32 @@ for phases, gates, and scope. Read it before starting work.
 - **Protocol 27 first.** Newer-protocol features are gated on negotiation; do
   not send flags the peer did not advertise.
 
+## Protocol versions
+
+`Session` speaks 27, 28 and 29 and settles on the lower of the two
+announcements, as rsync does. The default is still 27, so speaking a newer
+version is a caller's choice rather than a surprise. Everything that differs
+between the three hangs off `Session#protocol`; nothing else may assume a
+version.
+
+What 28 changes: the file-list flag word gains a second byte (so 0x04 turns
+from "same rdev" into "extended flags"), a device sends its major and minor
+halves apart with `SAME_RDEV_MAJOR` and a one-byte minor when it fits, only an
+entry whose inode is really shared sets `HARDLINKED` and carries an identity,
+and only a regular file carries a list digest. What 29 adds: filter rules may
+use the modern grammar (modifiers, the four sided types, a merge directive),
+every request carries a change-flag word, one more end-of-phase round is
+exchanged for rsync's delay-updates phase, and the closing statistics carry the
+two file-list times.
+
+Two things to know before touching the request channel. The change-flag word
+after an index has to be consumed even when it asks for nothing, or the next
+index is read out of its middle; and a 29 peer keeps the pipe alive by naming
+the index just past the list with `ITEM_IS_NEW` alone, which is not a request
+and has no answer. `Sender#read_request_attrs` reads the two fields those flags
+can promise (a basis byte and a basis name) for the same reason, even though
+neither changes what this side sends.
+
 ## Commands
 
 The suite spawns stock `rsync` as the reference peer, so it must be on
