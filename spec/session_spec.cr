@@ -103,6 +103,68 @@ class SessionTest < Minitest::Test
     assert_includes error.message.to_s, "not an rsync protocol"
   end
 
+  def test_a_newer_peer_loses_nothing_above_our_own_version
+    peer = IO::Memory.new
+    peer.write_bytes(32_i32, IO::ByteFormat::LittleEndian)
+    peer.write_bytes(0_i32, IO::ByteFormat::LittleEndian)
+    peer.rewind
+
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, IO::Memory.new)),
+      local_version: 29)
+    OpenRsyncCrystalCore::Handshake.client(session)
+
+    assert_equal 32, session.remote_version
+    assert_equal 29, session.protocol
+    assert_equal 29, session.local_version
+  end
+
+  def test_a_peer_below_our_own_version_is_met_where_it_speaks
+    peer = IO::Memory.new
+    peer.write_bytes(27_i32, IO::ByteFormat::LittleEndian)
+    peer.write_bytes(0_i32, IO::ByteFormat::LittleEndian)
+    peer.rewind
+
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, IO::Memory.new)),
+      local_version: 29)
+    OpenRsyncCrystalCore::Handshake.client(session)
+
+    assert_equal 27, session.remote_version
+    assert_equal 27, session.protocol
+  end
+
+  def test_a_peer_below_the_oldest_protocol_we_speak_is_refused
+    peer = IO::Memory.new
+    peer.write_bytes(26_i32, IO::ByteFormat::LittleEndian)
+    peer.write_bytes(0_i32, IO::ByteFormat::LittleEndian)
+    peer.rewind
+
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, IO::Memory.new)),
+      local_version: 29)
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::Handshake.client(session)
+    end
+    refute session.wire.multiplex_reads?
+    assert_includes error.message.to_s, "older than the oldest"
+  end
+
+  def test_a_local_version_outside_the_supported_range_is_refused
+    # Asking for a protocol the encoder does not implement would put a layout
+    # on the wire that nothing here can produce, so it fails at construction.
+    assert_raises(ArgumentError) do
+      OpenRsyncCrystalCore::Session.new(
+        OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(IO::Memory.new, IO::Memory.new)),
+        local_version: 30)
+    end
+    assert_raises(ArgumentError) do
+      OpenRsyncCrystalCore::Session.new(
+        OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(IO::Memory.new, IO::Memory.new)),
+        local_version: 26)
+    end
+  end
+
   def test_a_non_rsync_banner_is_refused_at_negotiation
     # An ASCII banner decodes as a huge little-endian int; a negotiation that
     # only checked the floor would let it through and fail later in framing.

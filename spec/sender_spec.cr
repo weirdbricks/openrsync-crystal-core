@@ -160,7 +160,7 @@ class SenderTest < Minitest::Test
       names = OpenRsyncCrystalCore::FilesFrom.parse_all("big.bin\n")
       session = OpenRsyncCrystalCore::Session.new(
         OpenRsyncCrystalCore::Wire.new(IO::Memory.new))
-      session.negotiate(OpenRsyncCrystalCore::Session::PROTOCOL, 0x1234)
+      session.negotiate(OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL, 0x1234)
 
       owner = OpenRsyncCrystalCore::Sender.new(session,
         OpenRsyncCrystalCore::Options.new(recursive: true), [root, root], names: names)
@@ -333,7 +333,7 @@ class SenderTest < Minitest::Test
     peer_in, ours_out = IO.pipe
     session = OpenRsyncCrystalCore::Session.new(
       OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(ours_in, ours_out)))
-    session.negotiate(OpenRsyncCrystalCore::Session::PROTOCOL, 0x1234)
+    session.negotiate(OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL, 0x1234)
 
     owner = OpenRsyncCrystalCore::Sender.new(session, options,
       sources || ["#{root}/"], rules)

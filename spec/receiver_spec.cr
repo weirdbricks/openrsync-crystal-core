@@ -789,7 +789,7 @@ class ReceiverTest < Minitest::Test
     peer_in, ours_out = IO.pipe
     session = OpenRsyncCrystalCore::Session.new(
       OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(ours_in, ours_out)))
-    session.negotiate(OpenRsyncCrystalCore::Session::PROTOCOL, seed)
+    session.negotiate(OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL, seed)
 
     {OpenRsyncCrystalCore::Receiver.new(session, options, dest),
      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer_in, peer_out)), peer_out}

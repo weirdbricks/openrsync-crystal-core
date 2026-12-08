@@ -259,6 +259,12 @@ module OpenRsyncCrystalCore
       sleep(owed.seconds) if owed > 0
     end
 
+    # Writes a 16-bit unsigned integer. The extended file-list flag word of
+    # protocol 28 and above goes out this way.
+    def write_short(value : UInt16, tag : IOTag = IOTag::Data) : Nil
+      write_bytes(short_bytes(value), tag)
+    end
+
     # Writes a 32-bit integer.
     def write_int(value : Int32, tag : IOTag = IOTag::Data) : Nil
       write_bytes(int_bytes(value.unsafe_as(UInt32)), tag)
@@ -404,6 +410,11 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # Reads a 16-bit unsigned integer.
+    def read_short : UInt16
+      IO::ByteFormat::LittleEndian.decode(UInt16, read_bytes(2))
+    end
+
     # Reads a 32-bit integer.
     def read_int : Int32
       read_uint.unsafe_as(Int32)
@@ -445,6 +456,10 @@ module OpenRsyncCrystalCore
 
     private def int_bytes(value : UInt32) : Bytes
       Bytes.new(4) { |i| ((value >> (8 * i)) & 0xff).to_u8 }
+    end
+
+    private def short_bytes(value : UInt16) : Bytes
+      Bytes.new(2) { |i| ((value >> (8 * i)) & 0xff).to_u8 }
     end
 
     private def long_bytes(value : UInt64) : Bytes

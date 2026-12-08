@@ -18,10 +18,17 @@ module OpenRsyncCrystalCore
   # what the handshake settled on, ported from the preamble of openrsync
   # `client.c` and `server.c`.
   class Session
-    # Protocol version this port speaks. The reference rsync negotiates down
-    # to the older side; this port does not: #negotiate refuses a peer older
-    # than itself, so every transfer speaks this version.
-    PROTOCOL = 27
+    # Protocol version a caller gets when it does not pick one. Newer protocols
+    # are opt-in: every feature they add is gated on what #negotiate settled
+    # on, and the default stays the version this port was written for.
+    DEFAULT_PROTOCOL = 27
+
+    # The oldest and newest protocol this port can speak, and so the range a
+    # caller may ask for. The floor is the version every code path here was
+    # written against; the ceiling is where the next phases begin, not where
+    # the wire format is understood.
+    SUPPORTED_MIN = 27
+    SUPPORTED_MAX = 29
 
     # Bounds a peer's announced version must land in. The floor is the oldest
     # protocol rsync itself accepts. The ceiling exists because the handshake
@@ -37,38 +44,49 @@ module OpenRsyncCrystalCore
     # Protocol version we announced.
     getter local_version : Int32
 
+    # The version both sides settled on: the lower of the two announcements,
+    # as rsync itself negotiates. Every wire difference between 27, 28 and 29
+    # is gated on this.
+    getter protocol : Int32
+
     # Protocol version the peer announced.
     getter remote_version : Int32
 
     # Checksum seed chosen by the server, mixed into every strong checksum.
     getter seed : Int32
 
-    def initialize(@wire : Wire, @local_version : Int32 = PROTOCOL)
+    def initialize(@wire : Wire, @local_version : Int32 = DEFAULT_PROTOCOL)
+      unless SUPPORTED_MIN <= @local_version <= SUPPORTED_MAX
+        raise ArgumentError.new(
+          "protocol #{@local_version} is not one this port speaks " \
+          "(#{SUPPORTED_MIN}..#{SUPPORTED_MAX})")
+      end
+
+      @protocol = @local_version
       @remote_version = 0
       @seed = 0
     end
 
-    # The version both sides will speak, once the handshake is done: negotiate
-    # refuses a peer older than us, so this is always the version we
-    # announced, whatever newer one the peer offered.
-    def protocol : Int32
-      @local_version
-    end
-
-    # Records what the peer announced. A peer older than us cannot be talked
-    # to: every frame we send assumes our own version's layout.
+    # Records what the peer announced and settles on the version both sides
+    # will speak. A peer newer than us only loses the features above our own
+    # version; one older than the oldest this port speaks cannot be talked to
+    # at all, since nothing here knows that layout.
     def negotiate(remote_version : Int32, seed : Int32) : Nil
       if remote_version < MIN_PROTOCOL || remote_version > MAX_PROTOCOL
         raise ProtocolError.new(
           "remote protocol #{remote_version} is not an rsync protocol " \
           "(expected #{MIN_PROTOCOL}..#{MAX_PROTOCOL})")
       end
-      if remote_version < @local_version
+
+      negotiated = Math.min(@local_version, remote_version)
+      if negotiated < SUPPORTED_MIN
         raise ProtocolError.new(
-          "remote protocol #{remote_version} is older than our own #{@local_version}")
+          "remote protocol #{remote_version} is older than the oldest this " \
+          "port speaks (#{SUPPORTED_MIN})")
       end
 
       @remote_version = remote_version
+      @protocol = negotiated
       @seed = seed
     end
   end
