@@ -30,6 +30,58 @@ class TransportTest < Minitest::Test
     assert elapsed < 5.seconds
   end
 
+  # `sleep` ignores its closed stdin, so the deadline is what ends the child and
+  # the kill is this side's. A bare -1 would read as a crash, which is why the
+  # class has to remember that it sent the signal itself.
+  def test_a_child_killed_on_the_deadline_is_not_reported_as_a_crash
+    child = OpenRsyncCrystalCore::Transport::Child.new(["sleep", "30"])
+
+    assert_equal(-1, child.wait(100.milliseconds))
+    assert child.exit_code == -1
+    refute child.signaled?, "the deadline kill reads as the peer's own crash"
+  end
+
+  # A peer that dies from a signal of its own is what #signaled? is for: the
+  # status is -1 like a kill, and only the remembered signal tells them apart.
+  def test_a_child_that_dies_on_its_own_signal_is_reported_as_signaled
+    child = OpenRsyncCrystalCore::Transport::Child.new(["sh", "-c", "kill -TERM $$"])
+    child.close_write
+
+    assert_equal(-1, child.wait(5.seconds))
+    assert child.signaled?, "a peer killed by its own signal was read as a clean exit"
+  end
+
+  # No deadline and no signal: an ordinary exit is neither a crash nor a kill.
+  def test_a_child_that_exits_normally_is_not_signaled
+    child = OpenRsyncCrystalCore::Transport::Child.new(["sh", "-c", "exit 3"])
+    child.close_write
+
+    assert_equal(3, child.wait(5.seconds))
+    refute child.signaled?
+  end
+
+  # A terminate this side sends is a controlled teardown, so the SIGTERM death
+  # it causes must not come back as the peer having crashed.
+  def test_a_terminated_child_is_not_reported_as_a_crash
+    child = OpenRsyncCrystalCore::Transport::Child.new(["sleep", "30"])
+    child.terminate
+
+    assert_equal(-1, child.wait(5.seconds))
+    refute child.signaled?, "our own term read as the peer's crash"
+  end
+
+  # A peer that already exited has nothing left to signal, and asking for a
+  # terminate after that must not raise.
+  def test_terminate_after_the_child_exited_is_harmless
+    child = OpenRsyncCrystalCore::Transport::Child.new(["sh", "-c", "exit 0"])
+    child.close_write
+    assert_equal 0, child.wait(5.seconds)
+
+    child.terminate
+    assert_equal 0, child.wait(5.seconds)
+    refute child.signaled?
+  end
+
   def test_rejects_an_empty_command
     assert_raises(ArgumentError) { OpenRsyncCrystalCore::Transport::Child.new([] of String) }
   end

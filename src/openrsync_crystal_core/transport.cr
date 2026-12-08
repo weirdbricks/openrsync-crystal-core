@@ -27,7 +27,20 @@ module OpenRsyncCrystalCore
       @process : ::Process
       @closed : Bool
       @reaped : Bool
-      @exit_code : Int32?
+
+      # The peer's remembered exit code, nil until a #wait or #close collects
+      # it. A peer that died on a signal reads as -1 here, so use #signaled?
+      # to tell that apart from a peer we killed ourselves.
+      getter exit_code : Int32?
+
+      # The signal the peer itself died from, recorded when its status is not
+      # a normal exit and nil otherwise.
+      @exit_signal : Signal?
+
+      # Set once this process sends a kill (the SIGKILL after a deadline, or
+      # #terminate), so a signal death we caused is never read as the peer
+      # dying on its own.
+      @killed_by_us : Bool
 
       def initialize(command : Array(String))
         raise ArgumentError.new("empty command") if command.empty?
@@ -41,6 +54,8 @@ module OpenRsyncCrystalCore
         @closed = false
         @reaped = false
         @exit_code = nil
+        @exit_signal = nil
+        @killed_by_us = false
       end
 
       # The peer's process id, for callers that need to signal or watch it.
@@ -95,12 +110,14 @@ module OpenRsyncCrystalCore
       # Waits for the peer to exit and returns its status. A peer a previous
       # #wait or #close already collected does not wait again: the code that
       # was seen comes back, so no wait ever reaps twice.
+      #
+      # A peer that died on a signal reads as -1; #signaled? tells that apart
+      # from a death this process caused.
       def wait : Int32
         code = @exit_code
         return code unless code.nil?
 
-        status = @process.wait
-        remember(status.normal_exit? ? status.exit_code : -1)
+        remember(@process.wait)
       end
 
       # Waits with a deadline, then kills the peer and returns -1. The peer is
@@ -108,6 +125,9 @@ module OpenRsyncCrystalCore
       # the call as a zombie. A peer a previous #wait or #close already
       # collected is not waited on again: #wait would fail with "no such
       # process", so the code that was seen comes back instead.
+      #
+      # A peer that died on a signal reads as -1; a peer killed because the
+      # deadline ran out has #signaled? false, so the two are distinguishable.
       def wait(timeout : Time::Span) : Int32
         code = @exit_code
         return code unless code.nil?
@@ -115,9 +135,21 @@ module OpenRsyncCrystalCore
         reap(timeout)
       end
 
-      # Terminates the peer without waiting for it.
+      # Whether the peer itself terminated from a signal. False when the peer
+      # exited normally, when this process sent the kill (#terminate or the
+      # SIGKILL after a #wait deadline), or when the peer was reaped under us
+      # and reads as -1. Use it to tell a crash from a controlled teardown.
+      def signaled? : Bool
+        !@killed_by_us && !@exit_signal.nil?
+      end
+
+      # Terminates the peer without waiting for it. A peer that already exited
+      # has nothing left to signal, so a late terminate is not an error.
       def terminate : Nil
+        @killed_by_us = true
         @process.terminate
+      rescue RuntimeError
+        # Nothing to signal: the peer exited before the terminate reached it.
       end
 
       # Waits up to `timeout` for the peer, then sends it SIGKILL and waits
@@ -126,10 +158,9 @@ module OpenRsyncCrystalCore
       # that fails (a peer reaped under us) closes the channel and reads as
       # -1, rather than escaping this method as an exception.
       private def reap(timeout : Time::Span) : Int32
-        channel = Channel(Int32).new(1)
+        channel = Channel(::Process::Status).new(1)
         spawn do
-          status = @process.wait
-          channel.send(status.normal_exit? ? status.exit_code : -1)
+          channel.send(@process.wait)
         rescue
           # A peer reaped under us cannot report a status; the caller reads
           # the closed channel as -1.
@@ -137,20 +168,34 @@ module OpenRsyncCrystalCore
         end
 
         select
-        when code = channel.receive?
-          remember(code || -1)
+        when status = channel.receive?
+          status ? remember(status) : remember(-1)
         when timeout(timeout)
           kill
-          remember(channel.receive? || -1)
+          status = channel.receive?
+          status ? remember(status) : remember(-1)
         end
       end
 
       # Sends SIGKILL, ignoring a peer that already exited while the deadline
-      # ran out and has nothing left to signal.
+      # ran out and has nothing left to signal. The kill is recorded first:
+      # even if the peer had already died on its own signal, a death after our
+      # deadline is treated as ours, so #signaled? stays false.
       private def kill : Nil
+        @killed_by_us = true
         @process.terminate(graceful: false)
       rescue RuntimeError
         # Nothing to signal: the peer exited while the deadline ran out.
+      end
+
+      # Remembers a status. A peer that exited normally records its code; one
+      # that died on a signal records -1 and the signal, unless the death came
+      # from a kill this process sent. A bare -1 (a peer reaped under us) has
+      # no status, so only the code is recalled.
+      private def remember(status : ::Process::Status) : Int32
+        @reaped = true
+        @exit_signal = status.normal_exit? ? nil : status.exit_signal?
+        @exit_code = status.normal_exit? ? status.exit_code : -1
       end
 
       private def remember(code : Int32) : Int32
