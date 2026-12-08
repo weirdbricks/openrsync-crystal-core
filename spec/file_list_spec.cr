@@ -376,8 +376,15 @@ class FileListTest < Minitest::Test
     wire.write_uint(0_u32) # gid
   end
 
-  private def options_numeric(relative : Bool = false) : OpenRsyncCrystalCore::FileList::Options
-    OpenRsyncCrystalCore::FileList::Options.new(relative: relative, numeric_ids: OpenRsyncCrystalCore::NidsMode::Full)
+  private def options_numeric(
+    relative : Bool = false,
+    protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL,
+  ) : OpenRsyncCrystalCore::FileList::Options
+    OpenRsyncCrystalCore::FileList::Options.new(
+      relative: relative,
+      numeric_ids: OpenRsyncCrystalCore::NidsMode::Full,
+      protocol: protocol,
+    )
   end
 
   private def options_with_hardlinks_and_checksum : OpenRsyncCrystalCore::FileList::Options
@@ -406,6 +413,35 @@ class FileListTest < Minitest::Test
       specials: false,
       numeric_ids: OpenRsyncCrystalCore::NidsMode::Stealth,
     )
+  end
+
+  # From protocol 28 the flag byte is a flag word: the low byte's extended
+  # marker says a second byte belongs to it. Reading only one byte would leave
+  # that byte where the name length is, so the entry that comes back says
+  # which happened.
+  def test_a_high_flag_bit_travels_in_a_second_byte
+    io = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    flag = OpenRsyncCrystalCore::FileList::NAME_LONG |
+           OpenRsyncCrystalCore::FileList::EXTENDED_FLAGS |
+           (1_u32 << 8) # a high bit this entry has nothing to read for
+    wire.write_short(flag.to_u16!)
+    wire.write_int(1)
+    wire.write_bytes("a".to_slice)
+    wire.write_long(0_i64)
+    wire.write_uint(1700000000_u32)
+    wire.write_uint(0o040755_u32)
+    wire.write_uint(1000_u32)
+    wire.write_uint(1000_u32)
+    wire.write_byte(0_u8)
+    io.rewind
+
+    reader = OpenRsyncCrystalCore::Wire.new(io)
+    list = OpenRsyncCrystalCore::FileList.read(reader, options_numeric(protocol: 28))
+    assert_equal %w[a], list.entries.map(&.name)
+    assert list.entries[0].directory?
+    assert_equal 0o040755_u32, list.entries[0].mode
+    assert_equal io.size, reader.total_read
   end
 
   private def encode(

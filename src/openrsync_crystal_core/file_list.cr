@@ -143,21 +143,24 @@ module OpenRsyncCrystalCore
   # The file list one side hands the other before any data moves, ported from
   # openrsync `flist_send()` and `flist_recv()`.
   #
-  # Entries are sent one at a time, each prefixed by a flag byte whose zero
+  # Entries are sent one at a time, each prefixed by a flag word whose zero
   # value ends the list. The receiver validates every name as it arrives: the
   # peer is assumed hostile, so empty, absolute and backtracking paths are all
   # rejected.
   class FileList
     # Wire flags, part of the rsync protocol.
-    TOP_LEVEL  = 0x0001_u32
-    MODE_SAME  = 0x0002_u32
-    RDEV_SAME  = 0x0004_u32
-    UID_SAME   = 0x0008_u32
-    GID_SAME   = 0x0010_u32
-    NAME_SAME  = 0x0020_u32
-    NAME_LONG  = 0x0040_u32
-    TIME_SAME  = 0x0080_u32
-    HARDLINKED = 0x0200_u32
+    TOP_LEVEL = 0x0001_u32
+    MODE_SAME = 0x0002_u32
+    # 0x04 says "the previous entry's device number" at protocol 27, where the
+    # flag word is one byte, and "a second flag byte follows" from 28 on.
+    RDEV_SAME      = 0x0004_u32
+    EXTENDED_FLAGS = 0x0004_u32
+    UID_SAME       = 0x0008_u32
+    GID_SAME       = 0x0010_u32
+    NAME_SAME      = 0x0020_u32
+    NAME_LONG      = 0x0040_u32
+    TIME_SAME      = 0x0080_u32
+    HARDLINKED     = 0x0200_u32
 
     # Longest path the receiver accepts.
     MAX_PATH = 4096
@@ -236,9 +239,7 @@ module OpenRsyncCrystalCore
     # Writes every entry, the terminating zero byte, and the id lists.
     def write(wire : Wire, options : Options = Options.new) : Nil
       @entries.each do |entry|
-        # The hardlink bit (0x200) does not fit the flag byte; both sides
-        # derive it from the options and the mode instead, so it is not set.
-        wire.write_byte(entry_flag(entry).to_u8)
+        write_flag(wire, entry_flag(entry), entry, options)
         wire.write_int(entry.name.bytesize)
         wire.write_bytes(entry.name.to_slice)
         wire.write_long(entry.size)
@@ -286,7 +287,7 @@ module OpenRsyncCrystalCore
       name_bytes = 0
 
       loop do
-        flag = wire.read_byte.to_u32
+        flag = read_flag(wire, options)
         break if flag.zero?
 
         entry = read_entry(wire, flag, last_name, previous, options)
@@ -301,6 +302,16 @@ module OpenRsyncCrystalCore
 
       list.read_idents(wire, options)
       list
+    end
+
+    # The flag word of one entry, or the zero byte that ends the list. From
+    # protocol 28 a low byte with the marker set is followed by the entry's
+    # real high byte, which arrives after the terminator has been ruled out.
+    private def self.read_flag(wire : Wire, options : Options) : UInt32
+      flag = wire.read_byte.to_u32
+      return flag if flag.zero? || options.protocol < 28 || (flag & EXTENDED_FLAGS).zero?
+
+      flag | (wire.read_byte.to_u32 << 8)
     end
 
     private def self.read_entry(
@@ -481,6 +492,24 @@ module OpenRsyncCrystalCore
       flag = NAME_LONG
       flag |= TOP_LEVEL if entry.top_level?
       flag
+    end
+
+    # The flag word of one entry. From protocol 28 it grows a second byte, and
+    # the low byte says whether that byte follows. A zero flag would end the
+    # list instead, so the two zero cases are spelled out: TOP_DIR is
+    # meaningless on anything but a directory and a harmless way to spend a
+    # bit, while a directory takes the two-byte form.
+    private def write_flag(wire : Wire, flag : UInt32, entry : FileEntry, options : Options) : Nil
+      if options.protocol >= 28
+        flag |= TOP_LEVEL if flag.zero? && !entry.directory?
+        flag |= EXTENDED_FLAGS if (flag & 0xFF00) != 0 || flag.zero?
+        unless (flag & EXTENDED_FLAGS).zero?
+          wire.write_short((flag & 0xFFFF_u32).to_u16!)
+          return
+        end
+      end
+
+      wire.write_byte(flag.to_u8)
     end
 
     private def write_link(wire : Wire, entry : FileEntry) : Nil
