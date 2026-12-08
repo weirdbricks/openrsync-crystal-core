@@ -358,6 +358,19 @@ class ServerArgsTest < Minitest::Test
     assert_match(/compression is not implemented/, error.message)
   end
 
+  # `-4` and `-6` are the only address families the remote command line can
+  # spell, and the field is an `Int32` a caller fills in directly. Anything
+  # else would reach the peer as a nonsense `-N`, so it is refused here.
+  def test_an_address_family_other_than_4_or_6_is_refused
+    [5, -4, 46].each do |ipf|
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        ServerArgs.build(Options.new(ipf: ipf), :receiver, host: REMOTE)
+      end
+
+      assert_match(/ipf must be 0, 4 or 6, got #{ipf}/, error.message)
+    end
+  end
+
   # rsync parses this argv itself, so anything it calls an unknown option or
   # a syntax error means the command line is wrong. A complete run gets as
   # far as the protocol handshake and dies on the empty stdin instead.

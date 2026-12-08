@@ -254,6 +254,11 @@ module OpenRsyncCrystalCore
       # rather than advertise what cannot be honoured.
       raise Error.new("compression is not implemented") if options.compress
 
+      # `Options#ipf` holds only 0 (unspecified), 4 (`-4`) or 6 (`-6`); another
+      # value would put a nonsense `-N` on the remote command line. Checked
+      # here so no caller reaches argv with an out-of-range field.
+      validate_ipf!(options)
+
       receiver = receiver?(mode)
       args = [] of String
 
@@ -396,6 +401,15 @@ module OpenRsyncCrystalCore
       raise Error.new("remote host is empty") if host.empty?
 
       validate_word!("remote host", host)
+    end
+
+    # `Options#ipf` promises 0 (unspecified), 4 (`-4`) or 6 (`-6`). Any other
+    # value would land on the remote command line as a nonsense `-N`, so it is
+    # refused before argv is assembled.
+    private def validate_ipf!(options : Options) : Nil
+      return if options.ipf == 0 || options.ipf == 4 || options.ipf == 6
+
+      raise Error.new("ipf must be 0, 4 or 6, got #{options.ipf}")
     end
 
     # Quotes the words from the remote program onwards for the remote login
