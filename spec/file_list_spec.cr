@@ -555,7 +555,7 @@ class FileListTest < Minitest::Test
 
   # Stock rsync 3.5's own file list, captured with the multiplex header
   # stripped, for a tree of `hard.txt` (hard-linked to `a.txt`), `link`,
-  # `a.txt`, `sub` and `sub/b.txt` under `-carogptH` and `--checksum`.
+  # `a.txt`, `sub` and `sub/b.txt` under `-c -g -l -o -p -r -t -H`.
   def test_capture_a_decodes_at_protocol_29
     bytes = capture_a
     wire = OpenRsyncCrystalCore::Wire.new(IO::Memory.new(bytes))
