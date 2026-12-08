@@ -143,21 +143,29 @@ module OpenRsyncCrystalCore
   # The file list one side hands the other before any data moves, ported from
   # openrsync `flist_send()` and `flist_recv()`.
   #
-  # Entries are sent one at a time, each prefixed by a flag byte whose zero
+  # Entries are sent one at a time, each prefixed by a flag word whose zero
   # value ends the list. The receiver validates every name as it arrives: the
   # peer is assumed hostile, so empty, absolute and backtracking paths are all
   # rejected.
   class FileList
     # Wire flags, part of the rsync protocol.
-    TOP_LEVEL  = 0x0001_u32
-    MODE_SAME  = 0x0002_u32
-    RDEV_SAME  = 0x0004_u32
-    UID_SAME   = 0x0008_u32
-    GID_SAME   = 0x0010_u32
-    NAME_SAME  = 0x0020_u32
-    NAME_LONG  = 0x0040_u32
-    TIME_SAME  = 0x0080_u32
-    HARDLINKED = 0x0200_u32
+    TOP_LEVEL = 0x0001_u32
+    MODE_SAME = 0x0002_u32
+    # 0x04 says "the previous entry's device number" at protocol 27, where the
+    # flag word is one byte, and "a second flag byte follows" from 28 on.
+    RDEV_SAME      = 0x0004_u32
+    EXTENDED_FLAGS = 0x0004_u32
+    UID_SAME       = 0x0008_u32
+    GID_SAME       = 0x0010_u32
+    NAME_SAME      = 0x0020_u32
+    NAME_LONG      = 0x0040_u32
+    TIME_SAME      = 0x0080_u32
+    # The high bits of the two-byte flag word: from protocol 28 a device's
+    # major travels once per list, and a minor that fits a byte travels as one.
+    RDEV_MAJOR_SAME = 0x0100_u32
+    HARDLINKED      = 0x0200_u32
+    DEV_SAME        = 0x0400_u32
+    RDEV_MINOR_8    = 0x0800_u32
 
     # Longest path the receiver accepts.
     MAX_PATH = 4096
@@ -195,6 +203,21 @@ module OpenRsyncCrystalCore
       relative : Bool = false,
       numeric_ids : NidsMode = NidsMode::Off,
       protocol : Int32 = Session::DEFAULT_PROTOCOL
+
+    # What one direction of a list repeats from the entry before it: the
+    # previous name, the previous entry, and the device numbers this side or
+    # the peer has already been told. One lives for the length of a single
+    # #write or .read.
+    class ListState
+      property last_name : String
+      property previous : FileEntry?
+      property last_major : Int32
+      property last_dev : Int64
+
+      def initialize(@last_name = "", @previous = nil, @last_major = 0,
+                     @last_dev = 0_i64)
+      end
+    end
 
     # Entries in the order they are sent.
     getter entries : Array(FileEntry)
@@ -235,10 +258,11 @@ module OpenRsyncCrystalCore
 
     # Writes every entry, the terminating zero byte, and the id lists.
     def write(wire : Wire, options : Options = Options.new) : Nil
+      state = ListState.new
+
       @entries.each do |entry|
-        # The hardlink bit (0x200) does not fit the flag byte; both sides
-        # derive it from the options and the mode instead, so it is not set.
-        wire.write_byte(entry_flag(entry).to_u8)
+        flag = entry_flag(entry, state, options)
+        write_flag(wire, flag, entry, options)
         wire.write_int(entry.name.bytesize)
         wire.write_bytes(entry.name.to_slice)
         wire.write_long(entry.size)
@@ -246,13 +270,10 @@ module OpenRsyncCrystalCore
         wire.write_uint(entry.mode)
         wire.write_uint(entry.uid) if options.preserve_uids
         wire.write_uint(entry.gid) if options.preserve_gids
-        wire.write_int(entry.rdev) if FileList.sends_device_number?(entry, options)
+        write_rdev(wire, entry, flag, options)
         write_link(wire, entry) if entry.symlink? && options.preserve_links
-        if options.hard_links && entry.regular?
-          wire.write_long(entry.device)
-          wire.write_long(entry.inode)
-        end
-        wire.write_bytes(entry.digest) if options.checksum
+        write_identity(wire, entry, flag, options)
+        wire.write_bytes(entry.digest) if FileList.sends_digest?(entry, options)
       end
 
       wire.write_byte(0_u8)
@@ -280,45 +301,54 @@ module OpenRsyncCrystalCore
     # described twice.
     def self.read(wire : Wire, options : Options = Options.new) : FileList
       list = new
-      last_name = ""
-      previous : FileEntry? = nil
+      state = ListState.new
       names = Set(String).new
       name_bytes = 0
 
       loop do
-        flag = wire.read_byte.to_u32
+        flag = read_flag(wire, options)
         break if flag.zero?
 
-        entry = read_entry(wire, flag, last_name, previous, options)
-        last_name = entry.name
+        entry = read_entry(wire, flag, state, options)
+        state.last_name = entry.name
         name_bytes += entry.name.bytesize
         check_size!(list.entries.size + 1, name_bytes)
         raise ProtocolError.new("duplicate pathname #{entry.name}") unless names.add?(entry.name)
 
         list.entries << entry
-        previous = entry
+        state.previous = entry
       end
 
       list.read_idents(wire, options)
       list
     end
 
+    # The flag word of one entry, or the zero byte that ends the list. From
+    # protocol 28 a low byte with the marker set is followed by the entry's
+    # real high byte, which arrives after the terminator has been ruled out.
+    private def self.read_flag(wire : Wire, options : Options) : UInt32
+      flag = wire.read_byte.to_u32
+      return flag if flag.zero? || options.protocol < 28 || (flag & EXTENDED_FLAGS).zero?
+
+      flag | (wire.read_byte.to_u32 << 8)
+    end
+
     private def self.read_entry(
       wire : Wire,
       flag : UInt32,
-      last_name : String,
-      previous : FileEntry?,
+      state : ListState,
       options : Options,
     ) : FileEntry
-      entry = FileEntry.new(read_name(wire, flag, last_name, options))
+      previous = state.previous
+      entry = FileEntry.new(read_name(wire, flag, state.last_name, options))
       entry.size = wire.read_long
       entry.mtime = flag?(flag, TIME_SAME) ? previous.try(&.mtime) || 0_u32 : wire.read_uint
       entry.mode = flag?(flag, MODE_SAME) ? previous.try(&.mode) || 0_u32 : wire.read_uint
       check_name_shape!(entry)
       entry.top_level = entry.directory? && flag?(flag, TOP_LEVEL)
       read_ownership(wire, flag, previous, options, entry)
-      read_linkage(wire, flag, previous, options, entry)
-      entry.digest = wire.read_bytes(FileEntry::DIGEST_SIZE) if options.checksum
+      read_linkage(wire, flag, state, options, entry)
+      entry.digest = wire.read_bytes(FileEntry::DIGEST_SIZE) if sends_digest?(entry, options)
       entry
     end
 
@@ -344,18 +374,64 @@ module OpenRsyncCrystalCore
     private def self.read_linkage(
       wire : Wire,
       flag : UInt32,
-      previous : FileEntry?,
+      state : ListState,
       options : Options,
       entry : FileEntry,
     ) : Nil
-      if sends_device_number?(entry, options)
-        entry.rdev = flag?(flag, RDEV_SAME) ? previous.try(&.rdev) || 0 : wire.read_int
-      end
+      read_rdev(wire, flag, state, options, entry) if sends_device_number?(entry, options)
       entry.link = read_link(wire) if entry.symlink? && options.preserve_links
-      return unless options.hard_links && entry.regular?
+      read_identity(wire, flag, state, options, entry)
+    end
 
-      entry.device = wire.read_long
+    # The device and inode pair. Protocol 27 sends it for every regular file
+    # and puts the whole device on the wire. From 28 a flagged entry carries
+    # it, the device is left out when the peer already has it, and the value
+    # read is kept as the sending side chose it (1-incremented, never zero).
+    private def self.read_identity(
+      wire : Wire,
+      flag : UInt32,
+      state : ListState,
+      options : Options,
+      entry : FileEntry,
+    ) : Nil
+      if options.protocol < 28
+        return unless options.hard_links && entry.regular?
+
+        entry.device = wire.read_long
+        entry.inode = wire.read_long
+        return
+      end
+
+      # The pair follows the flag whatever the mode says, which is what rsync
+      # reads: gating on the mode here would leave the pair in the stream as
+      # the next entry's flags.
+      return unless options.hard_links && (flag & HARDLINKED) != 0
+
+      entry.device = (flag & DEV_SAME) != 0 ? state.last_dev : (state.last_dev = wire.read_long)
       entry.inode = wire.read_long
+      entry.hard_linked = entry.regular?
+    end
+
+    # The device number. Protocol 27 sends it as one int, or repeats the
+    # previous entry's when the flag says so. From 28 the two halves travel
+    # separately, in the layout the writer chose: the major once per list, the
+    # minor as a byte when it fits, and a special file's zero minor with no
+    # major at all.
+    private def self.read_rdev(
+      wire : Wire,
+      flag : UInt32,
+      state : ListState,
+      options : Options,
+      entry : FileEntry,
+    ) : Nil
+      if options.protocol < 28
+        entry.rdev = flag?(flag, RDEV_SAME) ? state.previous.try(&.rdev) || 0 : wire.read_int
+        return
+      end
+
+      major = flag?(flag, RDEV_MAJOR_SAME) ? state.last_major : (state.last_major = wire.read_int)
+      minor = flag?(flag, RDEV_MINOR_8) ? wire.read_byte.to_i32 : wire.read_int
+      entry.rdev = (major << 8) | minor
     end
 
     private def self.read_name(
@@ -447,6 +523,13 @@ module OpenRsyncCrystalCore
       String.new(target)
     end
 
+    # Whether this entry's digest travels. Below protocol 28 every entry
+    # carries the field, zeros for anything but a regular file, because that is
+    # the shape a peer there reads; from 28 only a regular file carries one.
+    def self.sends_digest?(entry : FileEntry, options : Options) : Bool
+      options.checksum && (entry.regular? || options.protocol < 28)
+    end
+
     def self.sends_device_number?(entry : FileEntry, options : Options) : Bool
       if entry.block_device? || entry.char_device?
         options.devices
@@ -474,13 +557,121 @@ module OpenRsyncCrystalCore
       raise ProtocolError.new("#{name_bytes} bytes of pathnames is more than the #{MAX_NAME_BYTES} a file list may carry")
     end
 
-    # The flag byte of one entry. The hardlink bit (0x200) is part of the
-    # protocol but not of this byte, and both sides derive the bit from the
-    # options and the mode, so setting it here would only discard it again.
-    private def entry_flag(entry : FileEntry) : UInt32
+    # The flag word of one entry. Below protocol 28 the hardlink bit (0x200)
+    # has no room in the flag byte and both sides derive it from the options
+    # and the mode, so setting it here would only discard it again.
+    private def entry_flag(entry : FileEntry, state : ListState,
+                           options : Options) : UInt32
       flag = NAME_LONG
       flag |= TOP_LEVEL if entry.top_level?
+      return flag if options.protocol < 28
+
+      flag | rdev_flag(entry, state, options) | identity_flag(entry, state, options)
+    end
+
+    # Writes that word. From protocol 28 it grows a second byte, and the low
+    # byte says whether that byte follows. A zero flag would end the list
+    # instead, so the two zero cases are spelled out: TOP_DIR is meaningless on
+    # anything but a directory and a harmless way to spend a bit, while a
+    # directory takes the two-byte form.
+    private def write_flag(wire : Wire, flag : UInt32, entry : FileEntry, options : Options) : Nil
+      if options.protocol >= 28
+        flag |= TOP_LEVEL if flag.zero? && !entry.directory?
+        flag |= EXTENDED_FLAGS if (flag & 0xFF00) != 0 || flag.zero?
+        unless (flag & EXTENDED_FLAGS).zero?
+          wire.write_short((flag & 0xFFFF_u32).to_u16!)
+          return
+        end
+      end
+
+      wire.write_byte(flag.to_u8)
+    end
+
+    # Only a regular file the sending walk called hard-linked carries its
+    # identity from protocol 28, and the device is left out when the peer
+    # already has it. The inode always travels.
+    private def identity_flag(entry : FileEntry, state : ListState,
+                              options : Options) : UInt32
+      return 0_u32 unless options.hard_links && entry.regular? && entry.hard_linked?
+      return HARDLINKED | DEV_SAME if entry.device == state.last_dev
+
+      state.last_dev = entry.device
+      HARDLINKED
+    end
+
+    # The device and inode pair, which protocol 27 sends for every regular
+    # file because that is the only grouping a peer there can read. From 28
+    # only a flagged entry carries it, and the device goes out 1-incremented
+    # so that a zero never travels.
+    private def write_identity(wire : Wire, entry : FileEntry, flag : UInt32,
+                               options : Options) : Nil
+      if options.protocol < 28
+        return unless options.hard_links && entry.regular?
+
+        wire.write_long(entry.device)
+        wire.write_long(entry.inode)
+        return
+      end
+
+      return if (flag & HARDLINKED).zero?
+
+      wire.write_long(entry.device + 1) if (flag & DEV_SAME).zero?
+      wire.write_long(entry.inode)
+    end
+
+    # Where a device's number goes from protocol 28: its major travels once
+    # and is then shared by every later device, and its minor travels as one
+    # byte when it fits in one.
+    private def rdev_flag(entry : FileEntry, state : ListState,
+                          options : Options) : UInt32
+      return 0_u32 unless FileList.sends_device_number?(entry, options)
+      # A fifo or a socket has no number the peer could use, so rsync shares
+      # the last major and reports a zero minor rather than a number that
+      # means nothing.
+      return RDEV_MAJOR_SAME | RDEV_MINOR_8 if entry.fifo? || entry.socket?
+
+      flag = 0_u32
+      major = rdev_major(entry.rdev)
+      if major == state.last_major
+        flag |= RDEV_MAJOR_SAME
+      else
+        state.last_major = major
+      end
+      flag |= RDEV_MINOR_8 if rdev_minor(entry) <= 0xFF
       flag
+    end
+
+    # The device number itself, in the layout #rdev_flag described. Protocol
+    # 27 sends the whole number as one int, which is the layout a peer at that
+    # version reads.
+    private def write_rdev(wire : Wire, entry : FileEntry, flag : UInt32,
+                           options : Options) : Nil
+      return unless FileList.sends_device_number?(entry, options)
+      if options.protocol < 28
+        wire.write_int(entry.rdev)
+        return
+      end
+
+      wire.write_int(rdev_major(entry.rdev)) if (flag & RDEV_MAJOR_SAME).zero?
+      if (flag & RDEV_MINOR_8).zero?
+        wire.write_int(rdev_minor(entry))
+      else
+        wire.write_byte(rdev_minor(entry).to_u8)
+      end
+    end
+
+    # The two halves of a device number, in the layout protocol 27's single
+    # int uses for a number that fits.
+    private def rdev_major(rdev : Int32) : Int32
+      rdev >> 8
+    end
+
+    # A special file has no device number the peer can use, so rsync reports a
+    # zero minor for it rather than a number that means nothing.
+    private def rdev_minor(entry : FileEntry) : Int32
+      return 0 if entry.fifo? || entry.socket?
+
+      entry.rdev & 0xFF
     end
 
     private def write_link(wire : Wire, entry : FileEntry) : Nil
