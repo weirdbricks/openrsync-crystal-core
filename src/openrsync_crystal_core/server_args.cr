@@ -285,6 +285,17 @@ module OpenRsyncCrystalCore
     preserve_times : Bool = false,
     preserve_uids : Bool = false,
 
+    # `--modify-window` / `-@`: how many seconds two stamps may differ by and
+    # still count as the same file. nil when the caller named none, which is a
+    # different thing from naming zero — a named number travels on the peer's
+    # command line and the default does not — and `stamp_window` is the value
+    # every comparison reads.
+    #
+    # A negative window is not a smaller window but the opposite extreme: it
+    # asks for the nanoseconds to be equal as well, which is how a file system
+    # with sub-second stamps is compared at that accuracy.
+    modify_window : Int32? = nil,
+
     # `-E`: with `-p` off, let a regular file's execute bits follow the sender
     # while every other permission bit stays the sink's. It is the receiving
     # side's option, so stock rsync 3.5.0 writes the letter only when the side
@@ -364,6 +375,12 @@ module OpenRsyncCrystalCore
     # `if (preserve_perms)`).
     def executability? : Bool
       executability && !preserve_perms?
+    end
+
+    # The stamp window every comparison of two times reads, 0 when the caller
+    # named none: equal seconds, and nothing said about the nanoseconds.
+    def stamp_window : Int32
+      modify_window || 0
     end
 
     # Whether access times are carried and preserved (`-U`), which is one
@@ -935,6 +952,7 @@ module OpenRsyncCrystalCore
       # named compression method skips its own: the peer is told which one to
       # use instead of the two ends trading lists.
       append_checksum(args, options)
+      append_modify_window(args, options, receiver)
 
       # `-z` alone asks the peer to compress and lets the name lists pick the
       # method, which is exactly what this side does with it. A named method
@@ -1007,6 +1025,21 @@ module OpenRsyncCrystalCore
 
       args << "--checksum-choice"
       args << algorithm.name
+    end
+
+    # `--modify-window`, in the two spellings rsync's own `server_options()`
+    # writes and in its own direction: a *receiving* peer is the side that has
+    # to compare stamps, so a push writes the number and a pull keeps it.
+    # Measured with a logging stand-in for ssh: `--modify-window=5` for a
+    # positive number and `-@-3` for a negative one, and nothing at all for a
+    # pull. A named zero travels, because the peer's own default is not this
+    # side's answer.
+    private def append_modify_window(args : Array(String), options : Options,
+                                     receiver : Bool) : Nil
+      window = options.modify_window
+      return if receiver || window.nil?
+
+      args << (window.negative? ? "-@#{window}" : "--modify-window=#{window}")
     end
 
     # The compression request, in the form that tells the peer which stream to

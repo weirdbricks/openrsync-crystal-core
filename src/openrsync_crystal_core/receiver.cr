@@ -1831,7 +1831,7 @@ module OpenRsyncCrystalCore
       # `-c --compare-dest` run copies such a file into the destination), and
       # transfers the other way round - same stamp, different content - rather
       # than calling it up to date.
-      return false unless mtime_of(stat) == entry.mtime
+      return false unless same_stamp?(entry, stat)
       return true unless @options.checksum
 
       digest_at?(entry, candidate)
@@ -1892,10 +1892,13 @@ module OpenRsyncCrystalCore
       end
       return true unless @options.preserve_times
 
-      return false unless mtime_of(stat) == entry.mtime
-      return true unless @session.protocol >= 31
-
-      stat.modification_time.nanosecond.to_u32 == entry.mtime_nsec
+      # The stamp is compared with the window the caller asked for, because a
+      # linked name keeps the copy's own stamp and there is no way to give it
+      # the sender's without writing to the copy: a copy whose stamp is inside
+      # the window is the file the sender described, which is what stock rsync
+      # 3.5.0 measures too (a basis two seconds off is linked under
+      # `--modify-window=5` and left to the delta without it).
+      same_stamp?(entry, stat)
     end
 
     # What a copy that agrees is worth, by the family the caller named.
@@ -1994,7 +1997,7 @@ module OpenRsyncCrystalCore
 
       @stats.files_transferred += 1
       @stats.transferred_size += entry.size
-      apply_metadata(entry, path, acls: false)
+      apply_metadata(entry, path, acls: false, accurate_time: true)
     end
 
     # Links the destination to a copy in a basis directory, and reports whether
@@ -2197,7 +2200,22 @@ module OpenRsyncCrystalCore
       end
       return false if @options.ignore_times
 
-      mtime_of(stat) == entry.mtime
+      same_stamp?(entry, stat)
+    end
+
+    # Whether the sink's stamp is the sender's, as far as `--modify-window`
+    # allows: a window of zero asks for equal seconds and nothing else, which is
+    # the default, and a window is the number of seconds two stamps may differ
+    # by and still count as the same file.
+    private def same_stamp?(entry : FileEntry, stat : File::Info) : Bool
+      Timestamps.same?(mtime_of(stat).to_i64, nsec_of(stat), entry.mtime.to_i64,
+        entry.mtime_nsec, @options.stamp_window)
+    end
+
+    # The sub-second half of the sink's stamp, which only a negative window
+    # looks at and which no protocol below 31 has on the wire.
+    private def nsec_of(stat : File::Info) : UInt32
+      stat.modification_time.nanosecond.to_u32
     end
 
     # The sink's modification time in the 32 bits the file list carries.
@@ -2293,8 +2311,9 @@ module OpenRsyncCrystalCore
       @stats.transferred_size += entry.size
       # The ACL and the attribute set already went on through the file's own
       # descriptor (the temporary one, or the destination's under `--inplace`),
-      # so this pass is the owner, the mode and the stamp alone.
-      apply_metadata(entry, path, acls: false)
+      # so this pass is the owner, the mode and the stamp alone — and the stamp
+      # is the sender's exact one, because the file has just been built from it.
+      apply_metadata(entry, path, acls: false, accurate_time: true)
       # A partial copy that has served its purpose goes now the file is in
       # place, which is what rsync's `handle_partial_dir(PDIR_DELETE)` does
       # once a transfer finishes.
@@ -2647,8 +2666,14 @@ module OpenRsyncCrystalCore
       digest.final
     end
 
+    # *accurate_time* is rsync's `ATTRS_ACCURATE_TIME`: set by the paths that
+    # have just written the file, where the sender's stamp is written exactly
+    # whatever `--modify-window` says, and left off by the generator's own
+    # attribute-only updates, where a stamp the window already calls the same is
+    # not a change and must not be written.
     private def apply_metadata(entry : FileEntry, path : String,
-                               acls : Bool = true) : Nil
+                               acls : Bool = true,
+                               accurate_time : Bool = false) : Nil
       return unless @options.dry_run.disabled?
 
       apply_owner(entry, path)
@@ -2659,7 +2684,7 @@ module OpenRsyncCrystalCore
       apply_acls(entry, path) if acls
       apply_mode(entry, path)
       apply_fake_stat(entry, path)
-      stamp_entry(entry, path)
+      stamp_entry(entry, path, accurate: accurate_time)
     end
 
     # The two stamps a landed entry carries, written with one `utimensat` so the
@@ -2676,8 +2701,8 @@ module OpenRsyncCrystalCore
     # sets its access time to the moment of the read. A stamp written before a
     # read would be the value the run itself had just destroyed.
     private def stamp_entry(entry : FileEntry, path : String,
-                            link : Bool = false) : Nil
-      times = entry_times(entry)
+                            link : Bool = false, accurate : Bool = false) : Nil
+      times = entry_times(entry, path, accurate)
       return unless times
 
       flags = link ? LibC::AT_SYMLINK_NOFOLLOW : 0
@@ -2686,13 +2711,31 @@ module OpenRsyncCrystalCore
       LibC.utimensat(LibC::AT_FDCWD, path, times, flags)
     end
 
+    # Whether the modification time this run would write is a change at all.
+    #
+    # After a transfer it always is: rsync writes the sender's stamp exactly,
+    # window or no window (`ATTRS_ACCURATE_TIME`, set by `finish_transfer()` and
+    # by `--checksum`'s "made this exact" case). An attribute-only update is the
+    # other way round, and that is where the window decides: a sink copy whose
+    # stamp is inside it is left with the stamp it had, which is why a run with
+    # `--modify-window` does not rewrite times that "differ" by a second.
+    private def mtime_moves?(entry : FileEntry, path : String, accurate : Bool) : Bool
+      return true if accurate
+
+      stat = File.info?(path, follow_symlinks: false)
+      return true unless stat
+
+      !same_stamp?(entry, stat)
+    end
+
     # The pair of timestamps `stamp_entry` writes, or nil when the caller keeps
     # neither. A directory's access time is never one of them: the sender has no
     # field for it and writing a child puts it back anyway, which is why the
     # reference carries none either.
-    private def entry_times(entry : FileEntry) : LibC::Timespec[2]?
+    private def entry_times(entry : FileEntry, path : String,
+                            accurate : Bool) : LibC::Timespec[2]?
       atime = @options.preserve_atimes? && !entry.directory?
-      mtime = @options.preserve_times
+      mtime = @options.preserve_times && mtime_moves?(entry, path, accurate)
       return unless atime || mtime
 
       times = uninitialized LibC::Timespec[2]

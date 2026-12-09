@@ -110,7 +110,7 @@ module OpenRsyncCrystalCore
         transfer: moved,
         checksum: moved && @options.checksum,
         size: entry.regular? && stat.size != entry.size,
-        time: mtime_of(stat) != entry.mtime,
+        time: !same_stamp?(entry, stat),
         perms: perms_moved?(entry, stat),
         owner: @options.preserve_uids && stat.owner_id.to_u32 != entry.uid,
         group: @options.preserve_gids && stat.group_id.to_u32 != entry.gid,

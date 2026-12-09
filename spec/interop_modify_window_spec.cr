@@ -1,0 +1,332 @@
+require "./spec_helper"
+require "file_utils"
+
+# `--modify-window` against a *stock rsync 3.5.0*, in both roles.
+#
+# The option changes one comparison — two stamps are the same if they differ by
+# no more than the window — and that comparison is asked in four places: whether
+# a file has to travel, what `-i` says about its time, whether a `--link-dest`
+# copy is the file the sender described, and, on the far side of a push, the
+# same first question. Every fixture here is run through this side and through
+# stock rsync on an identical copy, and the two sinks are compared name by name.
+class InteropModifyWindowTest < Minitest::Test
+  include OpenRsyncCrystalCore
+
+  STAND_IN = "#!/bin/sh\nhost=\"$1\"; shift\nexec /bin/sh -c \"$*\"\n"
+
+  # The sender's stamp, and a sink copy that is two seconds off from it — inside
+  # a window of 5 and outside a window of 1 or none at all.
+  SENDER_STAMP = 1_640_000_000
+  NEAR_STAMP   = 1_640_000_002
+  FAR_STAMP    = 1_640_000_010
+
+  PROTOCOLS = [27, 30, 31]
+
+  @@server : String?
+  @@stand_in : String?
+
+  # A sink copy two seconds off the sender's stamp does not travel at all under
+  # a window of 5, and keeps its own stamp: nothing is rewritten, so the stamp
+  # the sink had is the one it keeps.
+  def test_a_stamp_inside_the_window_does_not_travel
+    PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, reference|
+        before = inode(File.join(dest, "near.txt"))
+
+        pull(options(window: 5), source, dest, protocol)
+        stock(reference, ["--modify-window=5"])
+
+        assert_equal before, inode(File.join(dest, "near.txt")),
+          "a file inside the window was rewritten at protocol #{protocol}"
+        assert_equal NEAR_STAMP, mtime(File.join(dest, "near.txt"))
+        assert_equal stamps(reference), stamps(dest), "at protocol #{protocol}"
+      end
+    end
+  end
+
+  # The contrast: the same sink copy is outside a window of 1, so it travels and
+  # lands with the sender's exact stamp.
+  def test_a_stamp_outside_the_window_travels
+    with_pair do |source, dest, reference|
+      pull(options(window: 1), source, dest, 30)
+      stock(reference, ["--modify-window=1"])
+
+      assert_equal SENDER_STAMP, mtime(File.join(dest, "near.txt"))
+      assert_equal stamps(reference), stamps(dest)
+    end
+  end
+
+  # Far enough outside any window that even the widest run in this spec has to
+  # transfer it, so the window is shown to be a bound and not a licence.
+  def test_a_stamp_far_outside_the_window_travels
+    with_pair do |source, dest, reference|
+      pull(options(window: 5), source, dest, 30)
+      stock(reference, ["--modify-window=5"])
+
+      assert_equal SENDER_STAMP, mtime(File.join(dest, "far.txt"))
+      assert_equal stamps(reference), stamps(dest)
+    end
+  end
+
+  # `-i` says nothing about a stamp the window already calls the same, which is
+  # what makes the option invisible in a report of a settled sink.
+  def test_the_report_says_nothing_about_a_stamp_inside_the_window
+    with_pair do |source, dest, _reference|
+      report = IO::Memory.new
+      pull(options(window: 5), source, dest, 30, report: report)
+
+      refute_includes report.to_s, "near.txt"
+      refute_includes report.to_s, "exact.txt"
+    end
+  end
+
+  # A `--link-dest` copy whose stamp is inside the window is the file the sender
+  # described, so it is linked rather than left to the delta — measured against
+  # stock, which links the same copy and leaves the sink with the basis's own
+  # stamp because a hard link cannot be given another one.
+  # `basis_only.txt` is a name the sink does not hold, so the run has to ask the
+  # basis directory about it.
+  def test_a_basis_copy_inside_the_window_is_linked
+    with_pair do |source, dest, _reference|
+      basis = seed_basis(source, dest, "basis_only.txt", NEAR_STAMP)
+
+      link_options = options(window: 5, basedir: [basis],
+        alt_base_mode: BaseMode::Link)
+      pull(link_options, source, dest, 30)
+
+      assert_equal FileIdentity.of(File.join(basis, "basis_only.txt")),
+        FileIdentity.of(File.join(dest, "basis_only.txt")),
+        "a basis copy inside the window was not linked"
+      assert_equal NEAR_STAMP, mtime(File.join(dest, "basis_only.txt"))
+    end
+  end
+
+  # The other half: without a window the same copy is not the sender's file, so
+  # the delta is built instead and the sink gets the sender's stamp.
+  def test_a_basis_copy_outside_the_window_is_not_linked
+    with_pair do |source, dest, _reference|
+      basis = seed_basis(source, dest, "basis_only.txt", NEAR_STAMP)
+
+      link_options = options(basedir: [basis], alt_base_mode: BaseMode::Link)
+      pull(link_options, source, dest, 30)
+
+      refute_equal FileIdentity.of(File.join(basis, "basis_only.txt")),
+        FileIdentity.of(File.join(dest, "basis_only.txt")),
+        "a basis copy outside the window was linked"
+      assert_equal SENDER_STAMP, mtime(File.join(dest, "basis_only.txt"))
+    end
+  end
+
+  # The far side of a push is the side that compares stamps, so the number has
+  # to travel: a stock client pushing with the option must reach this side's
+  # receiver with it, and leave the same sink stock's own run does.
+  def test_a_push_carries_the_window_to_this_sides_receiver
+    PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, reference|
+        before = inode(File.join(dest, "near.txt"))
+
+        push(source, dest, protocol, 5)
+        stock(reference, ["--modify-window=5"])
+
+        assert_equal before, inode(File.join(dest, "near.txt")),
+          "a file inside the window was rewritten at protocol #{protocol}"
+        assert_equal stamps(reference), stamps(dest), "at protocol #{protocol}"
+      end
+    end
+  end
+
+  private def options(window : Int32? = nil,
+                      basedir : Array(String) = [] of String,
+                      alt_base_mode : BaseMode = BaseMode::Off) : Options
+    Options.new(recursive: true, preserve_times: true, preserve_links: true,
+      preserve_perms: true, modify_window: window, basedir: basedir,
+      alt_base_mode: alt_base_mode)
+  end
+
+  private def pull(options : Options, source : String, dest : String,
+                   protocol : Int32, report : IO? = nil) : Receiver
+    argv = ServerArgs.build(options, :receiver, sources: ["#{source}/"],
+      protocol: protocol)
+    child = Transport::Child.new(argv)
+    begin
+      session = Session.new(Wire.new(child), local_version: protocol)
+      Handshake.client(session)
+      receiver = Receiver.new(session, options, dest)
+      receiver.itemize_io = report
+      perform(receiver, child)
+      child.close_write
+      stderr = child.stderr.gets_to_end
+      status = child.wait(30.seconds)
+      assert_equal 0, status, "rsync exited #{status}: #{stderr}"
+      assert_equal "", stderr
+      receiver
+    ensure
+      child.close
+    end
+  end
+
+  private def push(source : String, dest : String, protocol : Int32,
+                   window : Int32) : Nil
+    run_rsync(["-rt", "--modify-window=#{window}", "--protocol=#{protocol}",
+               "-e", stand_in, "--rsync-path=#{server_binary}",
+               "#{source}/", "host:#{dest}/"])
+  end
+
+  private def perform(receiver : Receiver, child : Transport::Child) : Nil
+    finished = Channel(Exception?).new(1)
+    spawn do
+      exception = nil
+      begin
+        receiver.run
+      rescue error
+        exception = error
+      end
+      finished.send(exception)
+    end
+
+    exception = select
+    when result = finished.receive
+      result
+    when timeout(45.seconds)
+      child.terminate
+      raise Error.new("the transfer did not finish within 45 seconds")
+    end
+
+    raise exception if exception
+  end
+
+  # The reference run: stock rsync on both ends over an identical copy of the
+  # source tree, with the same flags.
+  private def stock(dest : String, args : Array(String)) : Nil
+    source = File.join(File.dirname(dest), "source")
+    output = IO::Memory.new
+    status = Process.run("rsync", ["-rt"] + args + ["#{source}/", "#{dest}/"],
+      output: output, error: output)
+    return if status.success?
+
+    raise Error.new("the reference run exited #{status.exit_code}: #{output}")
+  end
+
+  private def run_rsync(argv : Array(String)) : String
+    output = IO::Memory.new
+    diagnostics = IO::Memory.new
+    process = Process.new("rsync", argv, output: output, error: diagnostics)
+    finished = Channel(Process::Status).new(1)
+    spawn { finished.send(process.wait) }
+
+    status = select
+    when result = finished.receive
+      result
+    when timeout(2.minutes)
+      process.terminate(graceful: false)
+      raise Error.new("rsync did not finish: #{argv}")
+    end
+
+    unless status.success?
+      raise Error.new("rsync exited #{status.exit_code}: #{output}\n#{diagnostics}")
+    end
+    output.to_s
+  end
+
+  private def stand_in : String
+    @@stand_in ||= begin
+      root = File.join(Dir.tempdir, "openrsync-window-prog-#{Random::Secure.hex(6)}")
+      Dir.mkdir_p(root)
+      path = File.join(root, "stand-in")
+      File.write(path, STAND_IN)
+      File.chmod(path, 0o755)
+      at_exit { FileUtils.rm_rf(root) }
+      path
+    end
+  end
+
+  private def server_binary : String
+    @@server ||= begin
+      root = File.join(Dir.tempdir, "openrsync-window-server-#{Random::Secure.hex(6)}")
+      Dir.mkdir_p(root)
+      binary = File.join(root, "rsync-server")
+      source = File.expand_path("support/rsync_server.cr", __DIR__)
+      command = ["crystal", "build", "--no-debug", source, "-o", binary]
+      lock = File.join(ENV["HOME"]? || Dir.tempdir, ".cache", "agent-compile.lock")
+      if File.directory?(File.dirname(lock)) && Process.run("flock", ["-n", lock, "true"]).success?
+        command = ["flock", lock] + command
+      end
+      output = IO::Memory.new
+      status = Process.run(command.first, command[1..], output: output, error: output,
+        chdir: File.expand_path("..", __DIR__))
+      raise "could not build #{source}:\n#{output}" unless status.success?
+
+      at_exit { FileUtils.rm_rf(root) }
+      binary
+    end
+  end
+
+  # A source tree and two identical sinks. The source's names all carry the
+  # sender's stamp; the sinks' copies are two seconds off, ten seconds off, or
+  # exactly right, so one of each kind of decision is in play.
+  private def with_pair(&)
+    root = File.join(Dir.tempdir, "openrsync-window-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    reference = File.join(root, "reference")
+    begin
+      Dir.mkdir_p(source)
+      %w[near.txt far.txt exact.txt basis_only.txt].each do |name|
+        path = File.join(source, name)
+        File.write(path, "content of #{name}\n")
+        File.utime(Time.unix(SENDER_STAMP), Time.unix(SENDER_STAMP), path)
+      end
+
+      seed(dest)
+      seed(reference)
+      yield source, dest, reference
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  private def seed(root : String) : Nil
+    Dir.mkdir_p(root)
+    {
+      "near.txt"  => {NEAR_STAMP, "content of near.txt\n"},
+      "far.txt"   => {FAR_STAMP, "content of far.txt\n"},
+      "exact.txt" => {SENDER_STAMP, "content of exact.txt\n"},
+    }.each do |name, (stamp, content)|
+      path = File.join(root, name)
+      File.write(path, content)
+      File.utime(Time.unix(stamp), Time.unix(stamp), path)
+    end
+  end
+
+  # A basis directory holding one of the sender's names at a stamp of its own.
+  private def seed_basis(source : String, dest : String, name : String,
+                         stamp : Int32) : String
+    basis = File.join(File.dirname(dest), "basis")
+    Dir.mkdir_p(basis)
+    path = File.join(basis, name)
+    File.write(path, File.read(File.join(source, name)))
+    File.utime(Time.unix(stamp), Time.unix(stamp), path)
+    basis
+  end
+
+  # Every name's modification time under a tree.
+  private def stamps(root : String) : Hash(String, Int64)
+    entries = {} of String => Int64
+    prefix = root.ends_with?("/") ? root : "#{root}/"
+    Dir.glob("#{prefix}**/*").sort!.each do |path|
+      next if File.directory?(path) && !File.symlink?(path)
+
+      entries[path[prefix.size..]] = mtime(path).to_i64
+    end
+    entries
+  end
+
+  private def mtime(path : String) : Int64
+    File.info(path, follow_symlinks: false).modification_time.to_unix
+  end
+
+  private def inode(path : String) : UInt64
+    FileIdentity.of(path)[1].to_u64!
+  end
+end

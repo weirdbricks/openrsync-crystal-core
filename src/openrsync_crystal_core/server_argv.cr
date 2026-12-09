@@ -111,6 +111,7 @@ module OpenRsyncCrystalCore
     # Long switches that carry their value in `--name=value`.
     ACCEPTED_VALUES = Set{
       "bwlimit",
+      "modify-window",
       "checksum-seed",
       "timeout",
       "max-delete",
@@ -185,7 +186,6 @@ module OpenRsyncCrystalCore
       "list-only"                     => "a listing-only run is not implemented",
       "log-file"                      => "a remote log file is not implemented",
       "max-alloc"                     => "the allocation ceiling is not implemented",
-      "modify-window"                 => "the modification-time window is not implemented",
       "only-write-batch"              => "batch files are not implemented",
       "open-noatime"                  => "opening without atime is not implemented",
       "out-format"                    => "the peer's log format is not ours to honour",
@@ -206,7 +206,7 @@ module OpenRsyncCrystalCore
 
     # Short flags this side can act on, apart from `-e` and `-B`, which take
     # the rest of their cluster as a value and are read on their own.
-    ACCEPTED_LETTERS = "ABDbEUHIJKLORSWXcegklnoprtuxzy"
+    ACCEPTED_LETTERS = "ABDbEUHIJKLORSWXcegklnoprtuxzy@"
 
     # Short flags this port cannot act on, with the reason.
     REFUSED_LETTERS = {
@@ -215,7 +215,6 @@ module OpenRsyncCrystalCore
       'N' => CRTIMES_REFUSAL,
       'C' => "the .cvsignore rules are not implemented",
       's' => "protected arguments arrive over the connection, which this port does not read",
-      '@' => "the modification-time window is not implemented",
     }
 
     # One parsed command line: the role this side was started in, the options
@@ -288,6 +287,9 @@ module OpenRsyncCrystalCore
       # The compression request, kept in rsync's own two pieces: the method a
       # name named, and the level a number asked for, with the `-z` count in
       # `@letters` beside them.
+      # The `--modify-window` number, or nil when the command line named none.
+      @modify_window : Int32?
+
       @compress_choice : Compression?
       @compress_level : Int32?
 
@@ -315,6 +317,7 @@ module OpenRsyncCrystalCore
         @values = Hash(String, String).new
         @capabilities = ""
         @paths = [] of String
+        @modify_window = nil
         @compress_choice = nil
         @compress_level = nil
         @checksum_choice = nil
@@ -517,6 +520,11 @@ module OpenRsyncCrystalCore
           return
         end
 
+        if name == "modify-window"
+          @modify_window = modify_window(value, "--modify-window")
+          return
+        end
+
         @values[name] = value
       end
 
@@ -579,7 +587,7 @@ module OpenRsyncCrystalCore
         while index < cluster.size
           letter = cluster[index]
           case letter
-          when 'e', 'B'
+          when 'e', 'B', '@'
             rest = cluster[(index + 1)..]
             argument = rest.empty? ? next_word : rest
             if argument.nil? || argument.empty?
@@ -587,10 +595,10 @@ module OpenRsyncCrystalCore
             end
 
             reject_control!("-#{letter} value", argument)
-            if letter == 'e'
-              capabilities(argument)
-            else
-              @values["block-size"] = argument
+            case letter
+            when 'e' then capabilities(argument)
+            when '@' then @modify_window = modify_window(argument, "-#{letter}")
+            else          @values["block-size"] = argument
             end
             return rest.empty?
           when 'v', 'q', '8'
@@ -761,6 +769,23 @@ module OpenRsyncCrystalCore
         end
 
         method
+      end
+
+      # The number `--modify-window` or `-@` carries. Any 32-bit value is kept:
+      # a positive one is a window in seconds and a negative one asks for the
+      # nanoseconds to be compared as well, which is why the sign is the whole
+      # of its meaning. A value that is not a number, or one that does not fit,
+      # is refused by name rather than clamped into a window nobody asked for.
+      private def modify_window(value : String, label : String) : Int32
+        parsed = value.to_i64?
+        unless parsed
+          raise Error.new("#{label} is not a number: #{value.inspect}")
+        end
+        unless Int32::MIN <= parsed <= Int32::MAX
+          raise Error.new("#{label} is out of range: #{value.inspect}")
+        end
+
+        parsed.to_i32
       end
 
       # The digest a `--checksum-choice` named, in rsync's own spelling. A name
@@ -968,6 +993,9 @@ module OpenRsyncCrystalCore
           # parser does the same, and a sending end simply finds nothing to do
           # with it.
           executability: letter?('E') || switch?("executability"),
+          # `--modify-window=N` and `-@N` are one number, and only a receiving
+          # peer is ever written one: it is the side that compares stamps.
+          modify_window: @modify_window,
           # `-U` is counted, because a doubled `-UU` is a different request
           # (`--open-noatime`, which this side refuses). A stock client writes
           # the letter in both directions, since the field travels in every

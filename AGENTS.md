@@ -731,6 +731,50 @@ left.
   attributes-only update print `.f.......a.` or `.f........x` instead of
   nothing.
 
+### The modification-time window (`--modify-window` / `-@`)
+
+Two stamps are "the same" as `--modify-window` says, and that one question is
+asked in four places. `Timestamps.same?` is the rule, ported from rsync's
+`same_time()`: no window means equal seconds and nothing said about the
+nanoseconds, a positive window means the two may differ by that many seconds
+(still ignoring the nanoseconds, because a time window is about seconds), and a
+**negative** window is the opposite extreme — both halves must be equal, which
+is how a file system with sub-second stamps is compared at that accuracy.
+
+- **Where it is asked.** Whether a file has to travel
+  (`Receiver#quick_check` → `same_stamp?`), what `-i` says about its time (the
+  same helper, so a stamp the window calls the same earns no `t`), whether a
+  `--link-dest` or `--copy-dest` copy is the file the sender described
+  (`Receiver#basis_agrees?`), and the `same_attributes?` gate a link has to
+  pass. There is no fifth place: this port's sender answers what the receiver
+  asks for, so it never makes an up-to-date decision of its own.
+- **The basis rules follow the window, deliberately.** Measured against stock
+  rsync 3.5.0: a `--link-dest` copy two seconds off the sender's stamp is linked
+  under `--modify-window=5` and left to the delta without it, and
+  `--compare-dest` leaves the name absent in the same case. So a basis copy
+  inside the window counts as agreeing, and the sink keeps the *basis's* stamp
+  because a hard link cannot be given another one. With no window nothing about
+  this changes, which is why the exact-stamp rule the basis section above
+  describes still holds there.
+- **A stamp inside the window is not written back.** An attribute-only update
+  leaves the sink's own stamp alone when the window already calls it the same —
+  measured: a sink copy two seconds off is not touched under
+  `--modify-window=5`, where a window of 1 transfers the file and writes the
+  sender's exact stamp. That is rsync's `ATTRS_ACCURATE_TIME`: the paths that
+  have *just written* the file (a transfer, a `--copy-dest` copy) always write
+  the sender's stamp exactly, window or no window, and the generator's
+  attribute-only updates do not. `Receiver#apply_metadata` takes it as
+  `accurate_time`, and only the two post-write call sites set it.
+- **It travels to a receiving peer only, in rsync's two spellings.** A push
+  writes `--modify-window=5`, a negative number is written `-@-3`, and a pull
+  writes nothing because this side compares its own stamps. A *named* zero
+  travels (`--modify-window=0`), because a peer's own default is not this side's
+  answer; an unnamed one does not, which is why `Options` keeps the number as
+  `Int32?` and `stamp_window` is what every comparison reads. `ServerArgv` reads
+  both spellings, the `-@` cluster taking its number the way `-B` does, and
+  refuses a value that is not a number or does not fit 32 bits rather than
+  clamping it into a window nobody asked for.
+
 ### Executability (`-E`)
 
 `-E` is the only permission rule that moves a bit without `-p`, and the whole of

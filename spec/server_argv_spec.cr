@@ -252,7 +252,6 @@ class ServerArgvTest < Minitest::Test
       "--iconv=UTF-8,UTF-8" => "name conversion",
       "--usermap=*:nobody"  => "id mapping",
       "--super"             => "super-user",
-      "--modify-window=2"   => "modification-time window",
       "--read-batch=x"      => "batch files",
       "--files-from=-"      => "names belong to the side",
       "--protect-args"      => "protected arguments",
