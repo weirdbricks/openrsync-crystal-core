@@ -259,6 +259,152 @@ class LocalTreeTest < Minitest::Test
     assert_equal ["#{prefix}/sub/deep/c.txt"], names(nodes)
   end
 
+  # An argument spelled `./a.txt` names the transfer root as one of its own
+  # parents, so the list carries a directory entry for it. Measured: stock
+  # rsync 3.5.0's `-R ./a.txt` writes two entries, `.` marked
+  # `XMIT_TOP_DIR|XMIT_NO_CONTENT_DIR` and then `a.txt`, and creates only
+  # `a.txt` at the sink.
+  def test_a_dot_slash_argument_implies_the_transfer_root
+    nodes = in_root { LocalTree.scan(["./a.txt"], recursive: false, relative: true) }
+
+    assert_equal [".", "a.txt"], names(nodes)
+    root = nodes.find! { |node| node.entry.name == "." }.entry
+    assert root.directory?, "the implied root is a directory entry"
+    assert root.implied_dir?, "the implied root carries no content of its own"
+    assert root.top_level?, "an implied parent travels as a top dir"
+  end
+
+  # The implied root is described from this process's own directory, which is
+  # what the argument's `.` names, and it is the same entry whatever the path
+  # below it: one `.` for every component `--relative` implies.
+  def test_a_dot_slash_argument_keeps_the_root_first_and_the_parents_below_it
+    nodes = in_root do
+      LocalTree.scan(["./sub/deep/c.txt"], recursive: false, relative: true)
+    end
+
+    assert_equal [".", "sub", "sub/deep", "sub/deep/c.txt"], names(nodes)
+    assert_equal ".", nodes.first.path, "the implied root is this directory"
+    assert_equal "sub", nodes[1].path
+  end
+
+  # `./` is the transfer root itself rather than one of its own parents, so the
+  # argument's entry is the only `.` and it keeps its content: measured, stock
+  # lists six entries for the same tree, one `.` without the implied mark and
+  # the contents below it.
+  def test_a_dot_slash_directory_is_the_root_and_not_an_implied_parent
+    nodes = in_root { LocalTree.scan(["./"], recursive: true, relative: true) }
+
+    assert_equal 1, nodes.count { |node| node.entry.name == "." }
+    root = nodes.find! { |node| node.entry.name == "." }.entry
+    refute root.implied_dir?, "the root a trailing slash asked for holds its contents"
+    assert names(nodes).includes?("a.txt"), "the root's contents travel with it"
+  end
+
+  # An argument's entry wins over an implied description of the same name,
+  # whichever order the two are given in: the caller named the root, so the
+  # root is what the argument asked for.
+  def test_a_named_root_wins_over_an_implied_copy_of_it
+    nodes = in_root do
+      LocalTree.scan(["./a.txt", "./"], recursive: true, relative: true)
+    end
+
+    assert_equal 1, nodes.count { |node| node.entry.name == "." }
+    root = nodes.find! { |node| node.entry.name == "." }.entry
+    refute root.implied_dir?, "the named root is the argument's own entry"
+  end
+
+  # One `.` serves every argument that reaches through it, as one implied
+  # parent serves every path below it.
+  def test_two_dot_slash_arguments_imply_one_root
+    nodes = in_root do
+      LocalTree.scan(["./a.txt", "./sub/b.txt"], recursive: false, relative: true)
+    end
+
+    assert_equal 1, nodes.count { |node| node.entry.name == "." }
+    assert_equal [".", "a.txt", "sub", "sub/b.txt"], names(nodes)
+  end
+
+  # A `.` in front of the whole path is folded away with nothing implied when a
+  # `/./` follows it, which is the reference's relative-root marker: measured,
+  # `-R ././a.txt` writes one entry, `a.txt`. Neither the marker nor this
+  # folding is a name that travels, so no root is implied either.
+  def test_a_relative_root_marker_implies_no_root
+    nodes = in_root do
+      LocalTree.scan(["././a.txt"], recursive: false, relative: true)
+    end
+
+    assert_equal ["a.txt"], names(nodes)
+  end
+
+  # --no-implied-dirs leaves the whole set out of a single list, the transfer
+  # root included: it is what tells the sink to make those directories for
+  # itself, which it cannot do for a name it was not given.
+  def test_no_implied_dirs_leaves_the_implied_root_out
+    nodes = in_root do
+      LocalTree.scan(["./a.txt"], recursive: false, relative: true,
+        no_implied_dirs: true)
+    end
+
+    assert_equal ["a.txt"], names(nodes)
+  end
+
+  # The chunked walk places the same root, in the first chunk: a chunk may hold
+  # only names in the directory it belongs to, and the transfer root is what
+  # that chunk belongs to. Measured: stock's chunked `-R ./a.txt` is one chunk
+  # of two entries.
+  def test_the_walk_puts_the_implied_root_in_the_first_chunk
+    in_root do
+      chunks = walk_chunks(["./a.txt"])
+
+      assert_equal 1, chunks.size
+      assert_equal [".", "a.txt"], chunks.first.entries.map(&.entry.name)
+      root = chunks.first.entries.find! { |node| node.entry.name == "." }.entry
+      assert root.implied_dir?
+      assert root.top_level?
+    end
+  end
+
+  # The root gets no chunk of its own: the first chunk already is its chunk,
+  # and a peer refuses a second one for a directory it has read one for. So
+  # `./sub/b.txt` is the root and `sub` in the first chunk, then one chunk for
+  # `sub` — measured, three entries over two chunks.
+  def test_the_walk_gives_the_implied_root_no_chunk_of_its_own
+    in_root do
+      chunks = walk_chunks(["./sub/b.txt"])
+
+      assert_equal 2, chunks.size
+      assert_equal [".", "sub"], chunks.first.entries.map(&.entry.name)
+      assert_equal "sub", chunks[1].parent.try(&.entry.name)
+      assert_equal ["sub/b.txt"], chunks[1].entries.map(&.entry.name)
+    end
+  end
+
+  # `./` is the root's own chunk, so its contents travel in the first one and
+  # the subdirectories follow in chunks of their own — the same shape stock
+  # sends for a dot directory.
+  def test_the_walk_puts_a_named_root_s_contents_in_the_first_chunk
+    in_root do
+      chunks = walk_chunks(["./"])
+
+      assert_equal [".", "a.txt", "other", "skip.tmp", "sub"],
+        chunk_names(chunks.first)
+      refute chunks.first.entries.first.entry.implied_dir?
+      assert_equal %w[other sub sub/deep],
+        chunks[1..].compact_map { |chunk| chunk.parent.try(&.entry.name) }.sort!
+    end
+  end
+
+  # Two arguments below one root describe it once, and both names travel in the
+  # first chunk.
+  def test_the_walk_places_two_dot_slash_arguments_below_one_root
+    in_root do
+      chunks = walk_chunks(["./a.txt", "./sub/b.txt"])
+
+      assert_equal [".", "a.txt", "sub"], chunks.first.entries.map(&.entry.name)
+      assert_equal 2, chunks.size
+    end
+  end
+
   def test_normalise_strips_the_path_noise
     assert_equal "a/b", LocalTree.normalise("./a//b/")
     assert_equal "b", LocalTree.normalise("a/./../b")
@@ -355,6 +501,34 @@ class LocalTreeTest < Minitest::Test
   private def from_list(*paths : String, recursive : Bool = false, rules : Rules? = nil)
     names = paths.flat_map { |path| FilesFrom.parse_all(path) }
     LocalTree.from_list(@root, names, recursive, rules)
+  end
+
+  # Runs *block* with this process standing in the test tree, which is what an
+  # argument spelled `./name` is relative to.
+  private def in_root(&)
+    Dir.cd(@root) { yield }
+  end
+
+  # One chunk of a walk: the directory whose contents it holds, or nil for the
+  # first chunk, which belongs to no directory the list names before it.
+  record WalkChunk,
+    parent : LocalTree::Node?,
+    entries : Array(LocalTree::Node)
+
+  # Every chunk a walk writes, the first one included: it is what the sending
+  # side hands the chunk writer.
+  private def walk_chunks(sources : Array(String),
+                          protocol : Int32 = 31) : Array(WalkChunk)
+    walk = LocalTree::Walk.new(sources, true, relative: true, protocol: protocol)
+    chunks = [WalkChunk.new(nil, walk.start)]
+    while step = walk.next_chunk
+      chunks << WalkChunk.new(step.parent, step.entries)
+    end
+    chunks
+  end
+
+  private def chunk_names(chunk : WalkChunk) : Array(String)
+    chunk.entries.map(&.entry.name).sort! { |a, b| FileList.compare_names(a, b) }
   end
 
   private def names(nodes : Array(LocalTree::Node)) : Array(String)

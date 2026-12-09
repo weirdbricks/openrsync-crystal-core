@@ -80,6 +80,18 @@ class ServerChunkedTest < Minitest::Test
     assert_inc_recurse flags
   end
 
+  # `--delete-excluded` on its own is a delete transfer with no timing of its
+  # own, so a receiving server settles it by the protocol exactly as it settles
+  # a bare `--delete`: a during-run at 30 and 31, which a chunked list fits.
+  def test_delete_excluded_alone_is_settled_by_the_protocol
+    words = %w[--server -rltp --delete-excluded -e.ifxC . dest/]
+    flags, _status = announced(words)
+    assert_inc_recurse flags
+
+    flags, _status = announced(words, version: 30)
+    assert_inc_recurse flags
+  end
+
   # `-m` and `--delay-updates` are the same shape as the delete timings: the
   # receiving side is the one that prunes and stages, so only it loses the flag.
   def test_the_receiving_sides_own_options_narrow_a_receiving_server

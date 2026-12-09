@@ -1,7 +1,8 @@
 require "./spec_helper"
 require "file_utils"
 
-# A chunked `--relative` push against a stock rsync receiving server.
+# A chunked `--relative` transfer against stock rsync 3.5.0, in both
+# directions.
 #
 # `--relative` keeps the whole named path, so every directory above an argument
 # is *implied* rather than walked, and a chunked list can only put a name in the
@@ -13,6 +14,10 @@ require "file_utils"
 # the argument's first path component and every implied parent below it a chunk
 # of its own — `send_implied_dirs()` with `inc_recurse`, which leaves the rest
 # of the path as a relname of the directory above it.
+#
+# An argument spelled `./name` reaches the transfer root itself that way, so an
+# implied `.` travels in front of it; a `./` argument is the root, and its
+# contents are the first chunk's.
 #
 # The peers are stock rsync 3.5.0 at protocols 30 and 31, which are the
 # protocols a chunked list exists at; every count below was measured against
@@ -282,6 +287,179 @@ class InteropRelativeChunkedTest < Minitest::Test
     end
   end
 
+  # --- a `./`-prefixed argument -------------------------------------------
+  #
+  # The reference names the transfer root as one of a `./`-prefixed argument's
+  # own parents: `-R ./x` writes an implied `.` before `x`, marked
+  # `XMIT_TOP_DIR|XMIT_NO_CONTENT_DIR`. Every count below was measured from
+  # stock rsync 3.5.0's own sender on the same tree, at protocols 30 and 31, in
+  # both directions.
+
+  # A file directly in the transfer root: the implied `.` and the file, in the
+  # root's own chunk. Measured: one chunk of two entries, and one file.
+  def test_a_chunked_push_of_a_dot_slash_file_names_the_root
+    PROTOCOLS.each do |protocol|
+      with_dot_tree do |root, source|
+        dest = prepare(root, "dot-file-#{protocol}")
+        sender = push(source, dest, ["./x.txt"], protocol)
+
+        assert_equal %w[x.txt], tree(dest).keys.to_a.sort!, "at #{protocol}"
+        assert_equal 1, sender.chunks_written,
+          "the root is the first chunk's own directory, not a chunk after it"
+        assert_equal 2, sender.stats.total_files, "the root and the file"
+        assert_equal 1, sender.stats.files_transferred
+      end
+    end
+  end
+
+  # A file one level down: the implied `.` and `sub` in the first chunk, the
+  # file in the chunk of `sub`. Measured: two chunks of three entries.
+  def test_a_chunked_push_of_a_dot_slash_path_names_the_root_and_the_parent
+    PROTOCOLS.each do |protocol|
+      with_dot_tree do |root, source|
+        dest = prepare(root, "dot-deep-#{protocol}")
+        sender = push(source, dest, ["./sub/y.txt"], protocol)
+
+        assert_equal %w[sub sub/y.txt], tree(dest).keys.to_a.sort!
+        assert_equal 2, sender.chunks_written, "at #{protocol}"
+        assert_equal 3, sender.stats.total_files,
+          "the root, the implied parent and the file"
+      end
+    end
+  end
+
+  # `./` is the transfer root itself, so it is one entry that keeps its
+  # contents in the first chunk — not an implied one. Measured: two chunks of
+  # four entries for this tree, the root's contents in the first chunk.
+  def test_a_chunked_push_of_a_dot_slash_directory_keeps_the_root_s_contents
+    PROTOCOLS.each do |protocol|
+      with_dot_tree do |root, source|
+        dest = prepare(root, "dot-root-#{protocol}")
+        sender = push(source, dest, ["./"], protocol)
+
+        assert_equal %w[plain.txt sub sub/y.txt x.txt], tree(dest).keys.to_a.sort!
+        assert_equal 2, sender.chunks_written,
+          "the root's chunk and the one its subdirectory heads"
+        assert_equal 5, sender.stats.total_files,
+          "the root and its contents at #{protocol}"
+      end
+    end
+  end
+
+  # A `./` argument beside a plain one shares the implied root and adds its own
+  # name to the first chunk. Measured: one chunk of three entries.
+  def test_a_chunked_push_mixes_a_dot_slash_argument_with_a_plain_one
+    PROTOCOLS.each do |protocol|
+      with_dot_tree do |root, source|
+        dest = prepare(root, "dot-mixed-#{protocol}")
+        sender = push(source, dest, ["./x.txt", "plain.txt"], protocol)
+
+        assert_equal %w[plain.txt x.txt], tree(dest).keys.to_a.sort!
+        assert_equal 1, sender.chunks_written, "at #{protocol}"
+        assert_equal 3, sender.stats.total_files, "the root and both files"
+        assert_equal 2, sender.stats.files_transferred
+      end
+    end
+  end
+
+  # `--no-implied-dirs` names the root anyway: a chunked list has nowhere else
+  # to put a name below the transfer root, and the reference sends it too
+  # (`send_implied_dirs()` is not gated on the option while `inc_recurse` is
+  # on). The sink keeps its own attributes for it either way.
+  def test_a_chunked_push_of_a_dot_slash_path_under_no_implied_dirs_still_names_the_root
+    PROTOCOLS.each do |protocol|
+      with_dot_tree do |root, source|
+        dest = prepare(root, "dot-noimp-#{protocol}")
+        sender = push(source, dest, ["./sub/y.txt"], protocol,
+          options(noimpdirs: true))
+
+        assert_equal %w[sub sub/y.txt], tree(dest).keys.to_a.sort!
+        assert_equal 2, sender.chunks_written, "at #{protocol}"
+        assert_equal 3, sender.stats.total_files,
+          "the counts do not change with the option"
+      end
+    end
+  end
+
+  # A `./`-prefixed argument this side does not have: the implied root and the
+  # implied parent travel ahead of the typeless entry, which rides in the chunk
+  # of the directory it would have sat in. Measured: three entries, two chunks
+  # when the list is chunked and one when it is not, and the sink's copy really
+  # goes either way.
+  def test_a_dot_slash_missing_argument_deletes_its_copy_in_both_list_shapes
+    PROTOCOLS.each do |protocol|
+      with_dot_tree do |root, source|
+        chunked = prepare(root, "dot-missing-#{protocol}")
+        ghost = File.join(chunked, "sub", "ghost.txt")
+        Dir.mkdir_p(File.dirname(ghost))
+        File.write(ghost, "old\n")
+
+        sender = push(source, chunked, ["./sub/ghost.txt"], protocol,
+          options(delete_missing_args: true))
+
+        refute File.exists?(ghost), "the chunked push left the name at #{protocol}"
+        assert_equal 2, sender.chunks_written
+        assert_equal 3, sender.stats.total_files,
+          "the implied root, the implied parent and the deletion"
+
+        single = prepare(root, "dot-missing-single-#{protocol}")
+        ghost = File.join(single, "sub", "ghost.txt")
+        Dir.mkdir_p(File.dirname(ghost))
+        File.write(ghost, "old\n")
+
+        sender = push(source, single, ["./sub/ghost.txt"], protocol,
+          options(delete_missing_args: true), chunked: false)
+
+        refute File.exists?(ghost), "the single-list push left the name at #{protocol}"
+        assert_equal 1, sender.chunks_written
+        assert_equal 3, sender.stats.total_files, "the same entries in one list"
+      end
+    end
+  end
+
+  # The same list read the other way: stock rsync's sender against this side's
+  # receiver. What arrives is the same entry, marked the same way, and the sink
+  # ends up the same tree.
+  def test_a_chunked_pull_of_a_dot_slash_argument_carries_the_implied_root
+    PROTOCOLS.each do |protocol|
+      with_dot_tree do |root, source|
+        dest = prepare(root, "dot-pull-#{protocol}")
+        receiver = pull(source, dest, ["./sub/y.txt"], protocol)
+
+        assert_equal %w[sub sub/y.txt], tree(dest).keys.to_a.sort!
+        assert_equal 2, receiver.chunks_received, "at #{protocol}"
+        assert_equal 3, receiver.stats.total_files
+
+        list = receiver.file_list || raise "the pull never read a list"
+        entries = list.entries
+        assert_equal %w[. sub sub/y.txt], entries.map(&.name).sort!
+        root_entry = entries.find! { |entry| entry.name == "." }
+        assert root_entry.implied_dir?,
+          "the transfer root arrived without its implied mark"
+        assert root_entry.top_level?, "an implied parent is a top dir"
+        assert root_entry.directory?
+      end
+    end
+  end
+
+  # A `./` argument pulled from stock is the root's own entry, so it holds its
+  # contents: two chunks of four entries, and the sink gets the whole tree.
+  def test_a_chunked_pull_of_a_dot_slash_directory_keeps_the_root_s_contents
+    PROTOCOLS.each do |protocol|
+      with_dot_tree do |root, source|
+        dest = prepare(root, "dot-pull-root-#{protocol}")
+        receiver = pull(source, dest, ["./"], protocol)
+
+        assert_equal %w[plain.txt sub sub/y.txt x.txt], tree(dest).keys.to_a.sort!
+        assert_equal 2, receiver.chunks_received, "at #{protocol}"
+        assert_equal 5, receiver.stats.total_files
+        list = receiver.file_list || raise "the pull never read a list"
+        root_entry = list.entries.find! { |entry| entry.name == "." }
+        refute root_entry.implied_dir?, "the root holds its contents"
+      end
+    end
+  end
+
   # --- the harness ---------------------------------------------------------
 
   private def options(del : DeleteMode = DeleteMode::None,
@@ -323,10 +501,60 @@ class InteropRelativeChunkedTest < Minitest::Test
     sender || raise "the push never built a sender"
   end
 
+  # The other direction: a pull into *dest* from a stock rsync sending server,
+  # run in *cwd* so an argument can be spelled `./name`. The receiving side is
+  # this port's own, so the list the reference wrote is read by the reader that
+  # has to accept it.
+  private def pull(cwd : String, dest : String, sources : Array(String),
+                   protocol : Int32,
+                   transfer : Options = options,
+                   chunked : Bool = true) : Receiver
+    asks = chunked && ServerArgs.asks_for_inc_recurse?(transfer, protocol,
+      TransferRole::Receiver)
+    receiver : Receiver? = nil
+    Dir.cd(cwd) do
+      argv = ServerArgs.build(transfer, :receiver, sources: sources,
+        protocol: protocol, inc_recurse: asks)
+      child = Transport::Child.new(argv)
+      session = Session.new(Wire.new(child), local_version: protocol,
+        inc_recurse_requested: asks)
+      Handshake.client(session)
+      receiver = Receiver.new(session, transfer, dest)
+      begin
+        receiver.run
+      ensure
+        child.close_write
+        stderr = child.stderr.gets_to_end
+        status = child.wait(60.seconds)
+        assert_equal 0, status, "rsync exited #{status}: #{stderr}"
+        assert_equal "", stderr
+      end
+    end
+    receiver || raise "the pull never built a receiver"
+  end
+
   private def temp_root(name : String) : String
     root = File.join(Dir.tempdir, "openrsync-relchunk-#{name.gsub(' ', '-')}-#{Random::Secure.hex(4)}")
     Dir.mkdir_p(root)
     root
+  end
+
+  # A tree whose argument can be spelled `./`: two files in the transfer root
+  # and one below a directory of it, with *source* being the directory the
+  # command line runs in.
+  private def with_dot_tree(&)
+    root = temp_root("dot")
+    begin
+      source = File.join(root, "source")
+      Dir.mkdir_p(File.join(source, "sub"))
+      File.write(File.join(source, "x.txt"), "x\n")
+      File.write(File.join(source, "plain.txt"), "plain\n")
+      File.write(File.join(source, "sub", "y.txt"), "y\n")
+      stamp(root)
+      yield root, source
+    ensure
+      FileUtils.rm_rf(root)
+    end
   end
 
   # The transfer root of one case, empty and ready for the push.

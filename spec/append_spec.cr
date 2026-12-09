@@ -128,17 +128,19 @@ class AppendSpecTest < Minitest::Test
     options(AppendMode::Append, inplace: true).refuse_inplace_conflicts!
   end
 
-  # A verifying append never asks for a chunked list, in either role: its redo
-  # has to name an index the peer still holds, and a chunked transfer retires
-  # the list that index belongs to. Unlike the delete timings this narrows a
-  # sending side too — `Options#inc_recurse?` records the two measurements, a
-  # stock sender refusing the redo index and a chunked push parking on both
-  # ends — so the letter is withheld both ways.
-  def test_a_verifying_append_does_not_chunk
-    refute options(AppendMode::Verify).inc_recurse?(31, TransferRole::Receiver)
-    refute options(AppendMode::Verify).inc_recurse?(31, TransferRole::Sender)
+  # A verifying append asks for a chunked list like any other run, in both roles.
+  # Its redo used to be the reason it could not: it was asked after the last
+  # chunk had retired, where the peer no longer holds the index. It is now asked
+  # inside the round of the chunk the file belongs to, while that chunk is still
+  # the one the peer is serving (`Receiver#close_chunk_round`), which is what
+  # stock rsync's own generator does.
+  def test_a_verifying_append_chunks_like_any_other_run
+    assert options(AppendMode::Verify).inc_recurse?(31, TransferRole::Receiver)
+    assert options(AppendMode::Verify).inc_recurse?(31, TransferRole::Sender)
     assert options(AppendMode::Append).inc_recurse?(31, TransferRole::Receiver)
     assert options(AppendMode::Off).inc_recurse?(31, TransferRole::Receiver)
+    # Below protocol 30 there are no chunks to ask for at all.
+    refute options(AppendMode::Verify).inc_recurse?(27, TransferRole::Receiver)
   end
 
   private def options(mode : AppendMode, partial_dir : String? = nil,

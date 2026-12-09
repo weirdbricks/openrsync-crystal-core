@@ -38,6 +38,12 @@ module OpenRsyncCrystalCore
   #   device halves, the ACL and attribute caches — live for the whole session
   #   rather than for one chunk: rsync keeps them in statics that nothing
   #   resets between chunks.
+  #
+  # A name a chunk writes twice is one entry named twice, and the reference
+  # folds the repeat away (`flist.c`, `flist_sort_and_clean()`): the copy that
+  # arrived first keeps the name and the other is emptied. #fold does the same,
+  # and the emptied copy keeps its place in the index space, because that is
+  # what a request and a hard-link reference are numbered by.
   class FileChunks
     include LeaderLookup
 
@@ -65,17 +71,40 @@ module OpenRsyncCrystalCore
       # The position of the chunk's first entry in the accumulated list.
       getter first : Int32
 
-      # How many entries the chunk holds.
+      # How many entries the chunk holds, a copy a fold emptied included: this
+      # is the count the peer numbered the chunk by, so the chunk after it
+      # starts where the peer said it does.
       property count : Int32
 
       # The chunk's entries in the order they arrived, which is the order their
       # hard-link references number them in. #sort_chunk reorders the chunk in
-      # the accumulated list, so this is the only record of that order left.
+      # the accumulated list, so this is the only record of that order left. A
+      # slot a fold emptied names the entry that survived in its place, since a
+      # reference numbered there means the copy that kept the name.
       getter arrival : Array(FileEntry)
+
+      # The wire index of a copy a fold emptied, and the entry that answers for
+      # it: a peer that names the emptied index — a request for it, or a
+      # hard-link group whose first entry was the repeat — means the copy that
+      # survived.
+      getter folded : Hash(Int32, FileEntry)
+
+      # Every drop a fold made, as the copy that was emptied and the entry it
+      # left holding the name. #sort_chunk resolves these into #folded, since a
+      # wire index only exists once the chunk has been sorted.
+      getter drops : Array(Tuple(FileEntry, FileEntry))
 
       def initialize(@parent : Int32?, @ndx_start : Int32, @first : Int32,
                      @count : Int32 = 0)
         @arrival = [] of FileEntry
+        @folded = Hash(Int32, FileEntry).new
+        @drops = [] of Tuple(FileEntry, FileEntry)
+      end
+
+      # The entry that answers for a wire index a fold emptied, or nil when the
+      # index names a copy that is still in the list.
+      def folded_at(index : Int32) : FileEntry?
+        @folded[index]?
       end
 
       # The entry a hard-link reference to this chunk names, or nil when the
@@ -129,7 +158,11 @@ module OpenRsyncCrystalCore
     @xattrs : Array(Array(Xattr))
     @acls : FileList::AclCaches
 
-    @names : Set(String)
+    # The entry that holds each name read so far, which is the copy that
+    # survived when a chunk wrote the name twice. One map rather than a set and
+    # a lookup beside it: the strings are shared with the entries, so this is
+    # the table a membership set would need anyway.
+    @names : Hash(String, FileEntry)
     @name_bytes : Int32
     @chunked_dirs : Set(Int32)
     @next_ndx : Int32
@@ -152,7 +185,7 @@ module OpenRsyncCrystalCore
       @state = FileList::ListState.new
       @xattrs = [] of Array(Xattr)
       @acls = FileList::AclCaches.new
-      @names = Set(String).new
+      @names = Hash(String, FileEntry).new
       @name_bytes = 0
       @chunked_dirs = Set(Int32).new
       @next_ndx = 1
@@ -209,6 +242,9 @@ module OpenRsyncCrystalCore
         entry.wire_index = chunk.ndx_start + offset
         @entries[chunk.first + offset] = entry
       end
+      chunk.drops.each do |emptied, survivor|
+        chunk.folded[emptied.wire_index] = survivor
+      end
       sort_directories(dirs_from)
     end
 
@@ -225,8 +261,9 @@ module OpenRsyncCrystalCore
 
     # Reads the chunk a marker named, after checking that the marker names a
     # directory this side has read and that the directory has not already had
-    # its one chunk. A marker naming nothing, or a second chunk for the same
-    # directory, is a peer rewriting history rather than walking a tree.
+    # its one chunk. A marker naming nothing, a marker naming a directory a fold
+    # emptied, or a second chunk for the same directory, is a peer rewriting
+    # history rather than walking a tree.
     def read_marked_chunk(wire : Wire, index : Int32) : Chunk
       unless Wire.flist_chunk?(index)
         raise ProtocolError.new(
@@ -238,6 +275,11 @@ module OpenRsyncCrystalCore
         raise ProtocolError.new(
           "file-list chunk names directory #{dir}, but this side has read " \
           "#{@directories.size}")
+      end
+      if (directory = @directories[dir]).folded?
+        raise ProtocolError.new(
+          "file-list chunk names the directory #{directory.name}, which is a " \
+          "repeat of one this side already holds")
       end
       unless @chunked_dirs.add?(dir)
         raise ProtocolError.new("second file-list chunk for directory #{dir}")
@@ -292,7 +334,7 @@ module OpenRsyncCrystalCore
     end
 
     # Reads one entry into the list, holding it to the ceilings the whole
-    # transfer shares and to the rule that no name arrives twice.
+    # transfer shares and folding it away when the chunk already names it.
     private def read_one(wire : Wire, flag : UInt32, chunk : Chunk) : Nil
       entry = FileList.read_entry(wire, flag, @state, @options, self, @xattrs, @acls)
       entry.wire_index = chunk.ndx_start + chunk.count
@@ -301,16 +343,68 @@ module OpenRsyncCrystalCore
       @name_bytes += entry.name.bytesize
       check_limits!
 
-      unless @names.add?(entry.name)
-        raise ProtocolError.new("duplicate pathname #{entry.name}")
-      end
-
       @entries << entry
       chunk.arrival << entry
       chunk.count += 1
       @last_index = entry.wire_index
       @directories << entry if entry.directory?
+
+      if @names.has_key?(entry.name)
+        fold(chunk, entry)
+      else
+        @names[entry.name] = entry
+      end
       @state.previous = entry
+    end
+
+    # Folds a second copy of a name the chunk already holds into the copy that
+    # is already there, which is what stock rsync's `flist_sort_and_clean()`
+    # does with one name written twice: one of the two keeps the name and the
+    # other is emptied, so the sink is told about one entry and not two.
+    #
+    # The copy that arrived first keeps the name, because that is the one rsync's
+    # sort leaves where it was. Two directories fold with the marks of both: a
+    # name the command line gave is one the transfer has content for, whichever
+    # order the two copies were written in. The emptied copy keeps its place in
+    # the chunk — the index space is the one the peer numbered, and
+    # `FileEntry#folded?` is what keeps every step that writes, dresses or
+    # deletes a name away from it.
+    #
+    # Two shapes stay refusals. A repeat of an entry of an *earlier* chunk names
+    # a walk this side has already written, and no stock sender splits one name
+    # over two chunks. A repeat that changes what the name is — a directory
+    # where the first copy is a file, or the other way round — would let a peer
+    # change what a name holds while naming it twice; stock keeps the directory
+    # there (measured: `rsync -a -R link link/sub/f`, where `link` is a symlink
+    # named outright and implied as a parent, leaves a directory), and this side
+    # refuses instead.
+    private def fold(chunk : Chunk, entry : FileEntry) : Nil
+      survivor = @names[entry.name]?
+      # A chunk's indexes all sit above the ones before it, so an entry whose
+      # index is below this chunk's first is one an earlier chunk named: that
+      # walk has already been written and cannot be taken back.
+      if survivor.nil? || survivor.wire_index < chunk.ndx_start
+        raise ProtocolError.new("duplicate pathname #{entry.name}")
+      end
+
+      if survivor.directory? != entry.directory?
+        raise ProtocolError.new(
+          "#{entry.name}: the peer named one path twice, once as a directory " \
+          "and once as something else")
+      end
+
+      entry.folded = true
+      survivor.top_level = true if entry.top_level?
+      # A name the command line gave is one the transfer has content for, so
+      # the merged copy is never left implied: measured, stock gives the sink
+      # the source's mode and stamp for `-aR dir/file dir/` as well as for the
+      # other order, and keeping the first copy's implied mark leaves the
+      # reversed order's directory holding the sink's own attributes.
+      survivor.implied_dir = false unless entry.implied_dir?
+      # A hard-link reference numbered at the repeat's arrival position means
+      # the copy that kept the name.
+      chunk.arrival[chunk.count - 1] = survivor
+      chunk.drops << {entry, survivor}
     end
 
     # Adds an I/O error count that closed a chunk to the transfer's own, which
@@ -338,16 +432,21 @@ module OpenRsyncCrystalCore
 
     # The entry a wire index names, or nil when nothing sits there. The chunk
     # being read is asked first, since it only joins #chunks once it ends.
+    #
+    # An index a fold emptied names the copy that kept the name: the entry that
+    # sat there is one the peer wrote twice, and the copy it repeats is the one
+    # the transfer is about.
     def entry_at(index : Int32) : FileEntry?
       return if index < 0 || index > @last_index
 
-      current = @current
-      if current && index >= current.ndx_start
-        return current.covers?(index) ? @entries[current.position(index)] : nil
-      end
+      found = if (current = @current) && index >= current.ndx_start
+                current.covers?(index) ? current : nil
+              else
+                find_chunk(index)
+              end
+      return unless found
 
-      found = find_chunk(index)
-      found ? @entries[found.position(index)] : nil
+      found.folded_at(index) || @entries[found.position(index)]
     end
 
     # The entry a hard-link reference names, or nil when nothing sits there.
@@ -357,7 +456,8 @@ module OpenRsyncCrystalCore
     # stock rsync sends the index its own writer remembered, and both sides
     # remember the position they read and wrote the entry at. A chunk's arrival
     # positions and its wire indexes cover the same range, so the chunk that
-    # holds the index is the one that holds the reference.
+    # holds the index is the one that holds the reference, and a slot a fold
+    # emptied already names the copy that kept the name.
     def leader_at(index : Int32) : FileEntry?
       return if index < 0 || index > @last_index
 

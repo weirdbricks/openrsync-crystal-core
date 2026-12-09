@@ -392,4 +392,34 @@ class FlistWriterTest < Minitest::Test
     assert_equal 0, chunks.chunks[1].count
     assert_equal 2, chunks.entries.size, "the empty chunk added nothing"
   end
+
+  # The transfer root a `./`-prefixed argument implies is an entry of the first
+  # chunk like any other, and the first chunk is *its* chunk: the writer names
+  # it as that chunk's parent (the index below the chunk's first, which is how
+  # a receiving side asks about a directory) rather than writing a second chunk
+  # for it, which a peer refuses.
+  def test_the_implied_transfer_root_heads_the_first_chunk
+    writer, io = writer_for
+    root = directory(".")
+    root.entry.implied_dir = true
+    root.entry.top_level = true
+    writer.write([root, node("a.txt"), directory("sub")], root)
+    writer.write([node("sub/b.txt")], writer.directories[1])
+    writer.eof!
+
+    assert_equal %w[. sub], writer.directories.map(&.entry.name)
+    assert_equal ".", writer.node_at(0).try(&.entry.name),
+      "the first chunk's parent slot holds the implied root"
+    assert_equal 2, writer.count, "one chunk for `sub` and none for the root"
+
+    chunks = read_walk(io)
+    assert_equal 2, chunks.chunks.size
+    held = chunks.entries.find! { |entry| entry.name == "." }
+    assert held.implied_dir?, "the implied root lost its mark"
+    assert held.top_level?, "an implied parent travels as a top dir"
+    parents = chunks.chunks[1..].compact_map do |chunk|
+      chunk.parent.try { |parent| chunks.directories[parent].name }
+    end
+    assert_equal ["sub"], parents
+  end
 end

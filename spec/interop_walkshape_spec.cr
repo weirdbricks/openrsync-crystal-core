@@ -253,8 +253,32 @@ class WalkShapeInteropTest < Minitest::Test
     end
   end
 
+  # The same listing with the walk asked for in pieces, which is what
+  # `--list-only` asks for now that this side reads a listing as it arrives. A
+  # tree this size is one chunk, so what the run proves is that the chunked
+  # reader prints a whole walk and closes it; a tree past the sender's lookahead
+  # is the shape that arrives in several chunks (`spec/interop_inc_spec.cr`).
+  def test_a_chunked_list_only_pull_prints_the_same_listing
+    # A chunked list is protocol 30's, so 27 is not one of these runs.
+    [30, 31].each do |protocol|
+      with_trees do |source, dest|
+        io = IO::Memory.new
+        pull(options(list_only: true), source, dest, protocol, io, chunked: true)
+
+        assert_equal ["."], names(dest), "a listing created something at the destination"
+        assert_equal reference_listing(source).sort!, io.to_s.lines.map(&.chomp).sort!,
+          "the chunked listing differs from the reference's at #{protocol}"
+      end
+    end
+  end
+
   # A push lists too and its peer writes nothing: the option crosses the command
   # line in both directions, and the receiving end is told to create nothing.
+  #
+  # The lines a *chunked* push prints are the receiving peer's, relayed over the
+  # message channel, so `Sender#listing_io` is the one-list shape's sink: this
+  # asserts the shape a run whose peer reads one list takes, and
+  # `spec/interop_inc_spec.cr` the chunked one.
   def test_list_only_on_a_push_leaves_the_destination_alone
     PROTOCOLS.each do |protocol|
       with_trees do |source, dest|
@@ -566,10 +590,12 @@ class WalkShapeInteropTest < Minitest::Test
   # One pull this side receives, from a stock sender.
   private def pull(options : Options, source : String, dest : String,
                    protocol : Int32, io : IO? = nil,
-                   sources : Array(String)? = nil) : Nil
+                   sources : Array(String)? = nil,
+                   chunked : Bool = false) : Nil
     argv = ServerArgs.build(options, :receiver,
-      sources: sources || ["#{source}/"], protocol: protocol)
-    run_client(argv, protocol) do |session|
+      sources: sources || ["#{source}/"], protocol: protocol,
+      inc_recurse: chunked)
+    run_client(argv, protocol, chunked) do |session|
       receiver = Receiver.new(session, options, dest)
       receiver.listing_io = io if io
       receiver.run

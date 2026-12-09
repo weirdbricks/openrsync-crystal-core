@@ -21,13 +21,16 @@ module OpenRsyncCrystalCore
   #     drwxrwxr-x             60 2026/12/08 21:43:53 other
   #     -rw-r--r--              3 2026/12/08 21:43:53 a.txt
   #     lrwxrwxrwx              5 2026/12/08 21:48:08 alink
+  #     -rw-rw-r--      1,234,567 2026/12/08 21:48:08 big.bin
   #
   # which is rsync's `list_file_entry()`: the ten permission characters, one
   # space, the size right-aligned in fourteen columns, one space, the
   # modification time as `YYYY/MM/DD HH:MM:SS` and then the name. A size is the
   # entry's own — a directory's, a link's target length, zero for a fifo — and
   # a link is printed by its name alone, without the `-> target` a look at the
-  # disk would add. The timestamp is always the long form, whatever the file's
+  # disk would add. The size is grouped in threes from the right with commas,
+  # which is what `do_big_num()` prints: measured, a 1,234,567-byte file is
+  # `      1,234,567`. The timestamp is always the long form, whatever the file's
   # age: measured, a 2010 stamp prints with its seconds like any other.
   #
   # A missing named source under `--delete-missing-args` is the one line that
@@ -42,9 +45,13 @@ module OpenRsyncCrystalCore
     # What a `--delete-missing-args` entry is labelled with.
     MISSING_LABEL = "*missing"
 
-    # Prints every entry of *list* to *io*.
+    # Prints every entry of *list* to *io*, skipping the copy a fold emptied:
+    # a repeat the peer named twice keeps its place in the list the transfer
+    # indexes into but is not a second name, and stock's own listing prints the
+    # entry once (measured: `-aR dir/ dir/file` is two lines there against a
+    # "Number of files: 4").
     def write(io : IO, list : FileList) : Nil
-      list.entries.each { |entry| write(io, entry) }
+      list.entries.each { |entry| write(io, entry) unless entry.folded? }
     end
 
     # Prints one entry.
@@ -54,8 +61,26 @@ module OpenRsyncCrystalCore
         return
       end
 
-      io.puts "#{permissions(entry.mode)} #{entry.size.to_s.rjust(COLUMN)} " \
+      io.puts "#{permissions(entry.mode)} #{grouped(entry.size).rjust(COLUMN)} " \
               "#{stamp(entry)} #{entry.name}"
+    end
+
+    # A size in the listing's own form: its digits grouped in threes from the
+    # right, which is what the reference prints for anything of a thousand
+    # bytes and up (`do_big_num()`).
+    def grouped(size : Int64) : String
+      digits = size.abs.to_s
+      return size.to_s if digits.size <= 3
+
+      groups = [] of String
+      index = digits.size
+      while index > 3
+        groups.unshift(digits[index - 3, 3])
+        index -= 3
+      end
+      groups.unshift(digits[0, index])
+      text = groups.join(',')
+      size.negative? ? "-#{text}" : text
     end
 
     # The ten characters a listing prints for a mode: the kind of name and its

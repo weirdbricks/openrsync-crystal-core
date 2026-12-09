@@ -23,9 +23,11 @@ class SenderChunkedTest < Minitest::Test
 
   # The options a pushing sender is built with: recursive with times, modes and
   # owners kept, which is what makes a chunked list eligible at all.
-  private def sender_options(del : OpenRsyncCrystalCore::DeleteMode = OpenRsyncCrystalCore::DeleteMode::None) : OpenRsyncCrystalCore::Options
+  private def sender_options(del : OpenRsyncCrystalCore::DeleteMode = OpenRsyncCrystalCore::DeleteMode::None,
+                             dry_run : OpenRsyncCrystalCore::DryRun = OpenRsyncCrystalCore::DryRun::Disabled) : OpenRsyncCrystalCore::Options
     OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
-      preserve_perms: true, preserve_uids: true, preserve_gids: true, del: del)
+      preserve_perms: true, preserve_uids: true, preserve_gids: true, del: del,
+      dry_run: dry_run)
   end
 
   # A source tree of `dirs` directories of `files` files each, each file
@@ -53,16 +55,22 @@ class SenderChunkedTest < Minitest::Test
   private def with_transfer(source : String, protocol : Int32 = 31,
                             options : OpenRsyncCrystalCore::Options? = nil,
                             slash : Bool = true, server : Bool = false,
-                            sources : Array(String)? = nil, &)
+                            sources : Array(String)? = nil,
+                            chunked : Bool = true, &)
     transfer = options || sender_options
     ours_in, peer_out = IO.pipe
     peer_in, ours_out = IO.pipe
     session = OpenRsyncCrystalCore::Session.new(
       Wire.new(SpecDuplex.new(ours_in, ours_out)),
-      local_version: protocol, inc_recurse_requested: true)
+      local_version: protocol, inc_recurse_requested: chunked)
     session.negotiate(protocol, SEED)
-    session.negotiate_flags(OpenRsyncCrystalCore::CompatFlags::INC_RECURSE |
-                            OpenRsyncCrystalCore::CompatFlags::SAFE_FLIST)
+    # A protocol-27 peer has no flag word to announce: the layout below 30 is
+    # one list with nothing to settle about it.
+    if protocol >= 30
+      flags = OpenRsyncCrystalCore::CompatFlags::SAFE_FLIST
+      flags |= OpenRsyncCrystalCore::CompatFlags::INC_RECURSE if chunked
+      session.negotiate_flags(flags)
+    end
     session.seed = SEED
 
     named = sources || [slash ? "#{source}/" : source]
@@ -252,6 +260,71 @@ class SenderChunkedTest < Minitest::Test
     end
   end
 
+  # A file asked for a second time is answered as a whole copy, even under an
+  # append, and the request that asks for it carries a block list.
+  #
+  # That is how a redo reaches a chunked sender: the receiving side asks for it
+  # inside the round of the chunk the file belongs to, before the marker that
+  # retires the chunk, so no phase marker has gone by to say "this is the redo
+  # round". rsync's sender decides it per entry instead (`send_files()` flips
+  # `append_mode` when `FLAG_FILE_SENT` is set), which is the same question this
+  # side asks with `@sent`: the first request is read as an append's prologue —
+  # with no checksums behind it — and the second as an ordinary prologue with a
+  # block list, whose answer starts at the file's first byte.
+  def test_a_second_request_for_one_file_is_answered_with_the_whole_copy
+    with_tree(dirs: 1, files: 1) do |source|
+      [OpenRsyncCrystalCore::AppendMode::Append,
+       OpenRsyncCrystalCore::AppendMode::Verify].each do |mode|
+        transfer = OpenRsyncCrystalCore::Options.new(recursive: true,
+          preserve_times: true, preserve_perms: true, append: mode)
+        with_transfer(source, options: transfer) do |_sender, _transfer, peer, done|
+          chunks = chunks_reader(transfer)
+          chunks.read_chunk(peer)
+          drain_chunks(peer, chunks)
+
+          content = File.read(File.join(source, "d0", "f0.txt"))
+          target = chunks.entries.find! { |entry| entry.name == "d0/f0.txt" }
+          # The sink is four bytes along, so an append starts there.
+          prefix = 4_i32
+
+          peer.write_ndx(target.wire_index, 31)
+          peer.write_short(OpenRsyncCrystalCore::Sender::ITEM_TRANSFER)
+          peer.write_bytes(OpenRsyncCrystalCore::BlkSet.append_head(prefix,
+            protocol: 31).ack_bytes)
+          peer.flush
+
+          assert_equal target.wire_index, peer.read_ndx(31)
+          peer.read_short
+          4.times { peer.read_int }
+          assert_equal content[prefix..], String.new(read_literal(peer)),
+            "#{mode}: the first answer is the part past the sink"
+          16.times { peer.read_byte }
+
+          # The redo: one index, one block describing the copy the sink now
+          # holds, and nothing that says which round it is.
+          peer.write_ndx(target.wire_index, 31)
+          peer.write_short(OpenRsyncCrystalCore::Sender::ITEM_TRANSFER)
+          peer.write_int(1)
+          peer.write_int(700)
+          peer.write_int(16)
+          peer.write_int(prefix)
+          peer.write_int(0)
+          peer.write_bytes(Bytes.new(16))
+          peer.flush
+
+          assert_equal target.wire_index, peer.read_ndx(31)
+          peer.read_short
+          4.times { peer.read_int }
+          assert_equal content, String.new(read_literal(peer)),
+            "#{mode}: the second answer is the whole file"
+          16.times { peer.read_byte }
+
+          answer_all(peer, chunks, done, MARKERS_31)
+        end
+      end
+    end
+  end
+
   # An index past the last chunk is a peer asking for an entry it was never
   # offered, and it is refused rather than looked up in a list that will grow.
   def test_an_index_past_the_list_is_refused
@@ -329,6 +402,104 @@ class SenderChunkedTest < Minitest::Test
         # Three retirements that leave the phase alone, the one that moves it
         # on, and the three phases left.
         assert_equal 7, rounds
+      end
+    end
+  end
+
+  # A full dry run is a transfer the peer takes no byte of, and the round count
+  # is the whole of what makes it safe to answer: `-n` is on the sending side's
+  # own command line, so its peer asks for a file by name and puts no block
+  # prologue behind the name, and the answer is the entry's index and flags
+  # with nothing behind them. An answer that reads a prologue nobody wrote
+  # walks into the next request and parks; one that writes tokens nobody reads
+  # desynchronises the same way. Neither happens without a round moving, so the
+  # markers are counted here rather than left to a stock peer to discover.
+  def test_a_dry_run_request_is_answered_without_a_prologue_and_costs_the_same_rounds
+    [{31, MARKERS_31}, {30, MARKERS_30}].each do |(protocol, markers)|
+      with_tree(dirs: 2, files: 1) do |source|
+        dry = sender_options(dry_run: OpenRsyncCrystalCore::DryRun::Full)
+        with_transfer(source, protocol: protocol, options: dry, server: true) do |sender, transfer, peer, done|
+          chunks = chunks_reader(transfer, protocol)
+          chunks.read_chunk(peer)
+          drain_chunks(peer, chunks)
+          assert_equal 3, chunks.chunks.size
+
+          target = chunks.entries.find! { |entry| entry.name == "d1/f0.txt" }
+          # What a peer told `-n` writes: the index, the change flags, and no
+          # block prologue behind them.
+          peer.write_ndx(target.wire_index, protocol)
+          peer.write_short(OpenRsyncCrystalCore::Sender::ITEM_TRANSFER)
+          peer.flush
+
+          # The answer names the entry back and stops, so the marker written
+          # next is answered straight away: a sum head, a token stream or a
+          # digest left behind would be read as that answer instead.
+          assert_equal target.wire_index, peer.read_ndx(protocol)
+          answered = peer.read_short
+          assert_equal OpenRsyncCrystalCore::Sender::ITEM_TRANSFER,
+            answered & OpenRsyncCrystalCore::Sender::ITEM_TRANSFER
+          peer.write_ndx(Wire::NDX_DONE, protocol)
+          peer.flush
+          assert_equal Wire::NDX_DONE, peer.read_ndx(protocol)
+
+          # Counted, because the report says what a real run would have moved,
+          # and moved nowhere: the answer carried no byte of the file.
+          assert_equal 1, sender.stats.files_transferred
+          assert_equal target.size, sender.stats.transferred_size
+
+          # Two retirements left at this protocol, so `(3 - 1) + markers`
+          # rounds in all — the same count a run that sends every byte costs.
+          rounds = answer_all(peer, chunks, done, markers, protocol, 1)
+          assert_equal 2 + markers, rounds
+        end
+      end
+    end
+  end
+
+  # The same answer in the one-piece list, which is the shape every protocol
+  # below 30 has and the one a client that asked for no chunks is answered
+  # with: the peer names the file, closes the two rounds a protocol-27 transfer
+  # costs, and reads a bare index for each. The closing totals a server sender
+  # reports sit after the second round, so a sender that counted a round too
+  # many would be read as having written an index where the totals begin, and
+  # one that counted too few would park on the goodbye it never reads.
+  def test_a_dry_run_request_in_one_list_is_answered_with_its_index_alone
+    with_tree(dirs: 1, files: 1) do |source|
+      dry = sender_options(dry_run: OpenRsyncCrystalCore::DryRun::Full)
+      with_transfer(source, protocol: 27, options: dry, server: true,
+        chunked: false) do |sender, transfer, peer, done|
+        list = OpenRsyncCrystalCore::FileList.read(peer, transfer.flist_options(27))
+        # Below protocol 30 the list's I/O-error count is a word of its own
+        # after the id lists.
+        assert_equal 0, peer.read_int
+        list.sort_by_name!(27)
+        target = list.entries.index! { |entry| entry.name == "d0/f0.txt" }
+
+        # A protocol-27 request is the index alone, with no prologue behind it
+        # and no flags in front: what a peer told `-n` writes.
+        peer.write_int(target)
+        peer.flush
+        assert_equal target, peer.read_int
+        assert_equal 1, sender.stats.files_transferred
+
+        2.times do
+          peer.write_ndx(Wire::NDX_DONE, 27)
+          peer.flush
+          assert_equal Wire::NDX_DONE, peer.read_int
+        end
+        # The totals: three 32-bit values for the sizes this transfer moved.
+        3.times { assert peer.read_int >= 0 }
+
+        peer.write_ndx(Wire::NDX_DONE, 27)
+        peer.flush
+        error = select
+        when value = done.receive
+          value
+        when timeout(PATIENCE)
+          raise "the sender never finished"
+        end
+        raise error if error
+        assert_equal 0, sender.errors
       end
     end
   end

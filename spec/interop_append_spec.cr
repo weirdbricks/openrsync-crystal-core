@@ -31,11 +31,28 @@ class InteropAppendTest < Minitest::Test
   # destination's prefix joins the digest.
   PROTOCOLS = [27, 30, 31]
 
+  # What a single-list pull of `with_pair`'s tree writes at protocol 27: the empty
+  # filter list, one append request per file that has bytes to add, the failed
+  # file asked for again with its block list, and the three markers a protocol-27
+  # transfer costs. Stock rsync 3.5.0's own client receiver writes the same 100
+  # bytes for a tree of this shape, counted with a tap between two stock
+  # processes; a marker of its own for the redo would make it 104.
+  REDO_WRITES = 100
+
   # The source's copy of the file that grows, eight KiB past the sink's.
   GROW_TAIL = "the part that is appended\n" * 300
 
   @@server : String?
   @@stand_in : String?
+
+  # The counters the server role of the last `run_rsync` wrote. A chunked run and
+  # a single list leave the same tree, so this is how a spec sees which shape the
+  # list arrived in.
+  @stats_path : String?
+
+  # The session the last `pull` built, for a spec that has to see what the run
+  # wrote rather than what it counted.
+  @last_session : Session?
 
   # The whole point of the option: the sink ends up exactly as stock rsync's own
   # run leaves it, for both spellings, at both protocols. The prefix the sink
@@ -185,9 +202,35 @@ class InteropAppendTest < Minitest::Test
     end
   end
 
+  # A redo costs no round of its own, and that is a fact about the bytes rather
+  # than about the tree: a single list's redo is asked inside the round the second
+  # phase's marker ends, so the run writes exactly what a run with nothing to redo
+  # writes. A marker of its own makes the run one round long, which retires a
+  # phase on the sending peer early — its closing message then answers a round this
+  # side is not waiting for, and its exit races the goodbye, which is the
+  # intermittent "Broken pipe" this pin was added for. The count is the reference's
+  # too: stock rsync 3.5.0's own client receiver writes the same bytes for the same
+  # tree (measured with a tap between two stock processes).
+  def test_a_single_list_redo_costs_no_round_of_its_own
+    with_pair do |source, dest, _reference|
+      pull(options(AppendMode::Verify), source, dest, 27)
+
+      assert_equal REDO_WRITES,
+        @last_session.try(&.wire.total_write),
+        "the redo cost a round of its own: one marker more than stock writes"
+    end
+  end
+
   # And the verifying spelling over the same seam, with a sink whose prefix is
   # wrong: this side's receiver has to fail the digest, ask for the file again
   # and take the whole copy the redo sends.
+  #
+  # From protocol 30 the client asks for a chunked list, so the redo is the
+  # in-round one: it names an index of the chunk the file belongs to, while that
+  # chunk is still the current one on the client's sender. A redo asked after the
+  # last chunk retired is refused by that peer outright ("File-list index N not
+  # in 0 - -1", measured), and the chunk count below is what says which of the
+  # two shapes the run took.
   def test_a_stock_push_append_verify_resends_a_wrong_prefix
     PROTOCOLS.each do |protocol|
       with_pair do |source, dest, reference|
@@ -198,6 +241,100 @@ class InteropAppendTest < Minitest::Test
         assert_equal tree(reference), tree(dest), "at protocol #{protocol}"
         assert_equal stale_source, File.read(File.join(dest, "stale.txt")),
           "the redo did not replace the wrong prefix at protocol #{protocol}"
+        assert_equal "receiver", server_stats["role"]
+        # Every name of this fixture sits in the transfer root, so the list is
+        # one chunk and the redo has nothing to outlive. The fixture below, with
+        # directories below the root, is the one that puts a redo in a chunk that
+        # later chunks follow.
+        assert_equal "1", server_stats["chunks"]
+      end
+    end
+  end
+
+  # The same run over a tree with directories below the root, which is the shape
+  # that tells the two redo timings apart: the failing file sits in the first
+  # chunk and later chunks are still to be walked, so the redo has to be asked
+  # before the sender retires that chunk.
+  def test_a_chunked_push_append_verify_redoes_a_file_of_a_retired_chunk
+    [30, 31].each do |protocol|
+      with_chunked_pair do |source, dest, reference|
+        run_rsync(push_argv(source, dest,
+          ["--append-verify", "--protocol=#{protocol}"]))
+        stock(source, reference, ["--append-verify"], protocol)
+
+        assert_equal tree(reference), tree(dest), "at protocol #{protocol}"
+        assert_equal chunked_stale, File.read(File.join(dest, "stale.txt")),
+          "the root file's wrong prefix survived at protocol #{protocol}"
+        assert_equal chunked_stale, File.read(File.join(dest, "sub1", "stale.txt")),
+          "the subdirectory file's wrong prefix survived at protocol #{protocol}"
+        stats = server_stats
+        assert_equal "receiver", stats["role"]
+        assert stats["chunks"].to_i > 1,
+          "the push at #{protocol} was one whole list, so the redo was never in a chunk"
+      end
+    end
+  end
+
+  # A chunked pull against a stock *sender*, which is the half that was refused
+  # outright: asked after the last chunk retired, the redo named an index that
+  # peer had already dropped ("File-list index 3 not in 0 - -1
+  # (read_ndx_and_attrs)", exit 2). The list arrives in pieces here, so the redo
+  # of a root file is asked inside the first chunk's round.
+  def test_a_chunked_pull_append_verify_takes_the_redo_from_a_stock_sender
+    [30, 31].each do |protocol|
+      with_chunked_pair do |source, dest, reference|
+        receiver = pull(options(AppendMode::Verify), source, dest, protocol,
+          chunked: true)
+        stock(source, reference, ["--append-verify"], protocol)
+
+        assert_equal tree(reference), tree(dest), "at protocol #{protocol}"
+        assert receiver.chunks_received > 1,
+          "the pull at #{protocol} read one whole list, so no redo was in a chunk"
+        assert_equal 0, receiver.errors,
+          "a failed verification was counted as an error at protocol #{protocol}"
+        assert_equal chunked_stale, File.read(File.join(dest, "sub1", "stale.txt"))
+      end
+    end
+  end
+
+  # The same direction the other way round: this side's `Sender` pushes a chunked
+  # list to a stock receiving server, whose generator asks for the failed file's
+  # redo inside the chunk's round. The request carries a block list and no phase
+  # marker has gone by, so the answer has to be the whole copy because that index
+  # has already been sent.
+  def test_a_chunked_push_append_verify_is_served_by_this_sides_sender
+    [30, 31].each do |protocol|
+      with_chunked_pair do |source, dest, reference|
+        sender = push_with_sender(options(AppendMode::Verify), source, dest, protocol)
+        stock(source, reference, ["--append-verify"], protocol)
+
+        assert_equal tree(reference), tree(dest), "at protocol #{protocol}"
+        assert sender.chunks_written > 1,
+          "the push at #{protocol} wrote one whole list, so no redo was in a chunk"
+        assert_equal chunked_stale, File.read(File.join(dest, "sub1", "stale.txt"))
+      end
+    end
+  end
+
+  # And a chunked pull *served* by this side's sender, where the generator asking
+  # for the redo is a stock client. Its redo request carries a block list for the
+  # copy the sink now holds, and no phase marker has gone by, so the sender has to
+  # read that prologue as a whole-file one because it has already sent that index
+  # (rsync's `FLAG_FILE_SENT`).
+  def test_a_chunked_pull_append_verify_is_served_by_this_sides_sender
+    [30, 31].each do |protocol|
+      with_chunked_pair do |source, dest, reference|
+        run_rsync(["-a", "--append-verify", "--protocol=#{protocol}",
+                   "-e", stand_in, "--rsync-path=#{server_binary}",
+                   "host:#{source}/", "#{dest}/"])
+        stock(source, reference, ["--append-verify"], protocol)
+
+        assert_equal tree(reference), tree(dest), "at protocol #{protocol}"
+        assert_equal chunked_stale, File.read(File.join(dest, "sub1", "stale.txt"))
+        stats = server_stats
+        assert_equal "sender", stats["role"]
+        assert stats["chunks"].to_i > 1,
+          "the pull at #{protocol} was one whole list, so no redo was in a chunk"
       end
     end
   end
@@ -280,6 +417,63 @@ class InteropAppendTest < Minitest::Test
     "stale file, whole\n" * 12
   end
 
+  # The file the chunked fixture's sinks hold a wrong prefix of. `--append-verify`
+  # fails its digest, asks for it whole, and takes the copy the redo sends.
+  private def chunked_stale : String
+    "the stale file a chunked run redoes\n" * 40
+  end
+
+  private def chunked_prefix : String
+    "not the source at all\n"
+  end
+
+  # A source tree with directories below the root, and two identical sinks whose
+  # copies of the stale file hold a wrong prefix. The directories are what make
+  # the list arrive in pieces, so the redo of a root file is asked while chunks
+  # below it are still to be walked — the moment the reference asks for one and
+  # the moment a retired chunk can no longer answer.
+  private def with_chunked_pair(&)
+    root = File.join(Dir.tempdir, "openrsync-append-chunked-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    reference = File.join(root, "reference")
+    begin
+      {
+        "stale.txt"       => chunked_stale,
+        "sub1/stale.txt"  => chunked_stale,
+        "sub1/plain.txt"  => "kept as it is\n",
+        "sub2/deep/x.txt" => "deeper still\n",
+      }.each do |name, content|
+        path = File.join(source, name)
+        Dir.mkdir_p(File.dirname(path))
+        File.write(path, content)
+        File.utime(OLD, OLD, path)
+      end
+      Dir.glob("#{source}/**/").each { |dir| File.utime(OLD, OLD, dir) }
+
+      ["stale.txt", "sub1/stale.txt"].each do |name|
+        [dest, reference].each do |sink|
+          path = File.join(sink, name)
+          Dir.mkdir_p(File.dirname(path))
+          File.write(path, chunked_prefix)
+          File.utime(OLD, OLD, path)
+        end
+      end
+      [dest, reference].each do |sink|
+        ["", "sub1", "sub2"].each do |dir|
+          path = File.join(sink, dir)
+          Dir.mkdir_p(path)
+          File.utime(OLD, OLD, path)
+        end
+      end
+      File.utime(OLD, OLD, source)
+      yield source, dest, reference
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
   private def wrong_prefix : String
     "not the source at all\n"
   end
@@ -350,16 +544,72 @@ class InteropAppendTest < Minitest::Test
   # How long a transfer against a stock peer may take before the spec gives up.
   TRANSFER_TIMEOUT = 2.minutes
 
-  # A pull: this side's receiver against a stock rsync sender, over the same
-  # seam a transport shard uses.
-  private def pull(options : Options, source : String, dest : String,
-                   protocol : Int32) : Receiver
-    argv = ServerArgs.build(options, :receiver, sources: ["#{source}/"],
-      protocol: protocol)
+  # A push driven from this side's `Sender` against a stock rsync *receiving
+  # server*, which is the one arrangement the server-role tests above do not
+  # reach: the generator asking for the redo is a stock server's, and this side's
+  # sender has to answer it inside the chunk's round.
+  private def push_with_sender(options : Options, source : String, dest : String,
+                               protocol : Int32) : Sender
+    argv = ServerArgs.build(options, :sender, sink: "#{dest}/", protocol: protocol,
+      inc_recurse: true)
     child = Transport::Child.new(argv)
     begin
-      session = Session.new(Wire.new(child), local_version: protocol)
+      session = Session.new(Wire.new(child), local_version: protocol,
+        inc_recurse_requested: true)
       Handshake.client(session)
+      sender = Sender.new(session, options, ["#{source}/"])
+      perform_sender(sender, child)
+      child.close_write
+      stderr = child.stderr.gets_to_end
+      status = child.wait(30.seconds)
+      assert_equal 0, status, "rsync exited #{status}: #{stderr}"
+      assert_equal "", stderr
+      sender
+    ensure
+      child.close
+    end
+  end
+
+  private def perform_sender(sender : Sender, child : Transport::Child) : Nil
+    finished = Channel(Exception?).new(1)
+    spawn do
+      exception = nil
+      begin
+        sender.run
+      rescue error
+        exception = error
+      end
+      finished.send(exception)
+    end
+
+    exception = select
+    when result = finished.receive
+      result
+    when timeout(TRANSFER_TIMEOUT)
+      child.terminate
+      raise Error.new("the transfer did not finish within #{TRANSFER_TIMEOUT}")
+    end
+
+    raise exception if exception
+  end
+
+  # A pull: this side's receiver against a stock rsync sender, over the same
+  # seam a transport shard uses.
+  #
+  # *chunked* is the caller's choice, exactly as it is for a real run: the `i`
+  # letter asks the sending peer for a list in pieces and the session is built
+  # to read one. Both halves come from one answer (`Options#inc_recurse?`), which
+  # is why they are passed together here.
+  private def pull(options : Options, source : String, dest : String,
+                   protocol : Int32, chunked : Bool = false) : Receiver
+    argv = ServerArgs.build(options, :receiver, sources: ["#{source}/"],
+      protocol: protocol, inc_recurse: chunked)
+    child = Transport::Child.new(argv)
+    begin
+      session = Session.new(Wire.new(child), local_version: protocol,
+        inc_recurse_requested: chunked)
+      Handshake.client(session)
+      @last_session = session
       receiver = Receiver.new(session, options, dest)
       perform(receiver, child)
       child.close_write
@@ -415,7 +665,8 @@ class InteropAppendTest < Minitest::Test
   private def run_rsync(argv : Array(String)) : String
     output = IO::Memory.new
     diagnostics = IO::Memory.new
-    process = Process.new("rsync", argv, output: output, error: diagnostics)
+    process = Process.new("rsync", argv, output: output, error: diagnostics,
+      env: {"OPENRSYNC_SERVER_STATS" => stats_path})
     finished = Channel(Process::Status).new(1)
     spawn { finished.send(process.wait) }
 
@@ -472,6 +723,25 @@ class InteropAppendTest < Minitest::Test
 
     at_exit { FileUtils.rm_rf(root) }
     binary
+  end
+
+  # A path the next server writes its counters to, unique per run.
+  private def stats_path : String
+    path = File.join(Dir.tempdir, "openrsync-append-stats-#{Random::Secure.hex(6)}")
+    @stats_path = path
+    path
+  end
+
+  # What the server role kept, as `name=value` pairs (see
+  # `spec/support/rsync_server.cr`).
+  private def server_stats : Hash(String, String)
+    path = @stats_path || raise "no server ran"
+    values = {} of String => String
+    File.read_lines(path).each do |line|
+      name, _, value = line.partition('=')
+      values[name] = value
+    end
+    values
   end
 
   private def matched_bytes(output : String) : Int64

@@ -1353,8 +1353,10 @@ module OpenRsyncCrystalCore
       end
 
       # `--delete` and how it is timed. A client that names no timing sends
-      # the bare flag, which this side reads as the delete-first run rsync's
-      # own server picks below protocol 30.
+      # the bare flag — stock rsync's own client writes it that way at every
+      # protocol — and it stays untimed here: the protocol settles whether it
+      # is a before-run or a during-run (`DeleteMode#settled`), which is what
+      # rsync's server does with the same word.
       private def delete_mode : DeleteMode
         return DeleteMode::After if switch?("delete-after")
         return DeleteMode::Delay if switch?("delete-delay")

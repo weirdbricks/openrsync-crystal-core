@@ -152,6 +152,18 @@ module OpenRsyncCrystalCore
     # that the index space the peer numbered stays the one this side asks in.
     property? pruned : Bool = false
 
+    # Whether this entry is a second copy of a name the list already holds,
+    # which a fold emptied: the copy that arrived first keeps the name, and this
+    # one holds nothing but its place in the index space.
+    #
+    # A wire index is a position in the list the peer numbered, so an entry a
+    # fold took out of the transfer cannot be taken out of the list either: a
+    # chunk after it starts where the peer said it does, and a request names a
+    # position rather than a name. Nothing is written, dressed or deleted
+    # because of a folded entry, and a peer that names its index is answered
+    # with the copy that survived (`FileChunks#fold`, `FileList.fold_repeat`).
+    property? folded : Bool = false
+
     # The mode the sink held for this name *before* this run touched it, or nil
     # when it held nothing under that name.
     #
@@ -195,6 +207,7 @@ module OpenRsyncCrystalCore
       @wire_index : Int32 = -1,
       @missing : Bool = false,
       @pruned : Bool = false,
+      @folded : Bool = false,
     )
     end
 
@@ -877,22 +890,54 @@ module OpenRsyncCrystalCore
       a.size <=> b.size
     end
 
-    # Sorts the entries into the order their wire indices refer to.
+    # Sorts the entries into the order their wire indices refer to, and leaves
+    # the copy of a repeated name that kept it where the peer keeps it: in the
+    # first slot of the run the copies sort into.
+    #
+    # A request names a position, not a name, and the peer answers from the copy
+    # it kept in that position — measured against stock rsync 3.5.0 at protocol
+    # 27, whose own receiving side asks for the first slot of the run (the second
+    # slot of a two-copy run names the copy a fold emptied). The two copies
+    # compare equal, so either can sort first; this puts the survivor there
+    # whatever the sort did.
     def sort_by_name!(protocol : Int32 = Session::DEFAULT_PROTOCOL) : Nil
       @entries.sort! { |a, b| FileList.compare_entries(a, b, protocol) }
+      place_survivors!
+    end
+
+    # Moves the copy of a repeated name that kept it to the head of the run its
+    # copies sort into. A list with no repeat is left exactly as it sorted.
+    private def place_survivors! : Nil
+      index = 0
+      while index < @entries.size
+        name = @entries[index].name
+        stop = index + 1
+        while stop < @entries.size && @entries[stop].name == name
+          stop += 1
+        end
+        if stop - index > 1
+          if (position = (index...stop).find { |slot| !@entries[slot].folded? }) && position > index
+            survivor = @entries[position]
+            position.downto(index + 1) { |slot| @entries[slot] = @entries[slot - 1] }
+            @entries[index] = survivor
+          end
+        end
+        index = stop
+      end
     end
 
     # Reads entries until the terminating zero byte, then the id lists.
     #
     # The list is bounded as it arrives: a peer that never sends its zero byte
-    # would otherwise be able to fill memory with entries, and a name repeated
-    # exactly is refused rather than passed on, because everything downstream
-    # indexes the list by name and a pair of identical names is one file
-    # described twice.
+    # would otherwise be able to fill memory with entries. A name the peer sends
+    # twice is one entry named twice — a stock sender writes that when one
+    # `--relative` argument implies a directory another one names — and the
+    # repeat is folded into the copy that arrived first (`fold_repeat`) rather
+    # than refused.
     def self.read(wire : Wire, options : Options = Options.new) : FileList
       list = new
       state = ListState.new
-      names = Set(String).new
+      seen = Hash(String, FileEntry).new
       name_bytes = 0
       xattrs = [] of Array(Xattr)
       acls = AclCaches.new
@@ -918,14 +963,53 @@ module OpenRsyncCrystalCore
         state.last_name = entry.name
         name_bytes += entry.name.bytesize
         check_size!(list.entries.size + 1, name_bytes)
-        raise ProtocolError.new("duplicate pathname #{entry.name}") unless names.add?(entry.name)
 
         list.entries << entry
+        if survivor = seen[entry.name]?
+          fold_repeat(entry, survivor)
+        else
+          seen[entry.name] = entry
+        end
         state.previous = entry
       end
 
       read_idents(wire, list.uids, list.gids, options)
       list
+    end
+
+    # Folds a second copy of a name the list already holds into the copy that
+    # arrived first, which is what stock rsync's `flist_sort_and_clean()` does
+    # with one name written twice: one of the two keeps the name and the other
+    # is emptied, so the sink is told about one entry and not two. It is the
+    # same fold `FileChunks#fold` makes of a repeat inside one chunk.
+    #
+    # The copy that arrived first keeps the name. Two directories fold with the
+    # marks of both, since a name the command line gave is one the transfer has
+    # content for whichever order the two copies were written in — measured:
+    # stock rsync 3.5.0 gives the destination directory the source's mode and
+    # stamp for `-aR dir/ dir/file` and for the same two arguments reversed. The
+    # emptied copy keeps its place in the list, because a request names a
+    # position in the sorted list and the peer's own list keeps the slot
+    # (measured: its stats count both copies, and its own receiving side asks
+    # for the first slot of the run). `FileEntry#folded?` is what keeps every
+    # step that writes, dresses or deletes a name away from it, and
+    # `sort_by_name!` puts the survivor in the slot the peer answers from.
+    #
+    # A repeat that changes what the name is — a directory where the first copy
+    # is a file, or the other way round — is refused, as it is in a chunk: a
+    # peer may not change what a path holds while naming it twice. Stock keeps
+    # the directory there and makes it (measured: `-aR link link/sub/f`, where
+    # `link` is a symlink, leaves a directory).
+    private def self.fold_repeat(entry : FileEntry, survivor : FileEntry) : Nil
+      if survivor.directory? != entry.directory?
+        raise ProtocolError.new(
+          "#{entry.name}: the peer named one path twice, once as a directory " \
+          "and once as something else")
+      end
+
+      entry.folded = true
+      survivor.top_level = true if entry.top_level?
+      survivor.implied_dir = false unless entry.implied_dir?
     end
 
     # The flag word of one entry, or the byte that ends the list. From protocol

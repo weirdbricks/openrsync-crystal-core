@@ -314,6 +314,22 @@ class WalkShapeTest < Minitest::Test
         mode: FileEntry::FORMAT_FILE | 0o7745_u32))
   end
 
+  # A size of a thousand and up is grouped in threes from the right with
+  # commas, which is what stock rsync 3.5.0 prints in that column (`measured:
+  # `-rw-rw-r--      1,234,567`` for a 1,234,567-byte file, and `24,060` for a
+  # directory of 1,200 entries). The column is fourteen wide either way.
+  def test_a_listing_size_of_a_thousand_and_up_is_grouped
+    assert_equal "-rw-rw-r--      1,234,567 #{stamp_text} big.bin",
+      line(FileEntry.new("big.bin", size: 1_234_567_i64, mtime: stamp,
+        mode: FileEntry::FORMAT_FILE | 0o664_u32))
+    assert_equal "drwxrwxr-x         24,060 #{stamp_text} many",
+      line(FileEntry.new("many", size: 24_060_i64, mtime: stamp,
+        mode: FileEntry::FORMAT_DIR | 0o775_u32))
+    assert_equal "-rw-r--r--          1,000 #{stamp_text} k",
+      line(FileEntry.new("k", size: 1_000_i64, mtime: stamp,
+        mode: FileEntry::FORMAT_FILE | 0o644_u32))
+  end
+
   # A missing named source under `--delete-missing-args` is the one line that
   # does not fit that shape: rsync prints `*missing` in the same column and then
   # the name.

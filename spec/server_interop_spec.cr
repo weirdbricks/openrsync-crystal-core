@@ -52,6 +52,53 @@ class ServerInteropTest < Minitest::Test
     end
   end
 
+  # A stock client's full dry run against this side's *sending* server, in both
+  # list shapes and at every protocol: `-n` is handed to this side too, which is
+  # what makes the client's generator name the files it would have taken and put
+  # no block prologue behind the names. The answer is the entry's index and
+  # flags and nothing else, so both ends finish instead of each waiting for the
+  # other — measured against stock rsync 3.5.0, which answers exactly that way.
+  # `run_rsync` fails on anything but exit 0 and an empty stderr, which is the
+  # exit status this pins; the rest is the untouched sink, the untouched source
+  # and a report that still says what a real run would have done.
+  def test_a_pull_dry_run_changes_nothing_and_finishes
+    PROTOCOLS.each do |protocol|
+      # 30 and 31 chunk at the client's own request, and `--no-inc-recursive` is
+      # the shape a client that asked for no chunks is answered with.
+      [true, false].each do |chunked|
+        words = ["-n", "--protocol=#{protocol}"]
+        words << "--no-inc-recursive" unless chunked
+        with_trees do |source, dest, program|
+          source_before = tree(source)
+          itemized = run_rsync(["-a", *words, "--itemize-changes", "-e", program,
+                                "--rsync-path=#{server_binary}", "host:#{source}/", "#{dest}/"])
+
+          assert_equal({} of String => String, tree(dest),
+            "a dry run at #{protocol} wrote to the sink")
+          assert_equal source_before, tree(source),
+            "a dry run at #{protocol} changed the source"
+          # Below protocol 29 no change flags travel, so a stock client can only
+          # report its files as missing data (`?`); those columns are its own
+          # report, and this side's answers are the same bytes stock's own
+          # server writes either way.
+          lines = itemized.lines
+          assert lines.any?(&.matches?(/^>f[+?]{9} sub\/nested\.txt$/)),
+            "no transfer was reported at #{protocol}:\n#{itemized}"
+          assert lines.any?(&.matches?(/^cL[+?]{9} hello\.link -> hello\.txt$/)),
+            "the link was not reported at #{protocol}:\n#{itemized}"
+
+          # A destination the client names that is not there stays absent: the
+          # full form makes no directory any more than it writes a file.
+          missing = File.join(dest, "made-here")
+          run_rsync(["-a", *words, "-e", program, "--rsync-path=#{server_binary}",
+                     "host:#{source}/", "#{missing}/"])
+          refute File.exists?(missing),
+            "a dry run at #{protocol} made the destination directory"
+        end
+      end
+    end
+  end
+
   # A push onto a copy the sink already holds: the client sender reads its own
   # block checksums out of our prologue and sends the delta, which only works
   # when the receiver offered them against a basis of the same size.

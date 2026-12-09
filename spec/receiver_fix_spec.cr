@@ -2,9 +2,9 @@ require "./spec_helper"
 require "file_utils"
 
 # The refusals and repairs a hostile or careless peer provokes on the
-# receiving side: a file list nothing bounds, a list that names one file
-# twice, a special file nothing ever made, and the runs that have to carry on
-# after the filesystem says no.
+# receiving side: a file list nothing bounds, a list that names one path twice
+# as two different things, a special file nothing ever made, and the runs that
+# have to carry on after the filesystem says no.
 class ReceiverFixTest < Minitest::Test
   # A file list that never ends: distinct entries generated as the reader asks
   # for them, so a spec can drive the ceilings without holding a hostile list
@@ -105,24 +105,30 @@ class ReceiverFixTest < Minitest::Test
     assert error.message.to_s.includes?("bytes of pathnames"), error.message.to_s
   end
 
-  # A conforming sender never lists one name twice, and a pair of identical
-  # names is one file described twice: the second becomes a hard link to the
-  # first, whose own path is cleared before the link that cannot be made.
-  def test_a_duplicate_name_is_refused
+  # A stock sender lists one name twice when a `--relative` argument implies a
+  # directory another one names, and the receiving side folds the repeat into
+  # the copy that arrived first instead of refusing it. The emptied copy keeps
+  # its place, because a request names a position in the list and the peer's own
+  # list keeps the slot.
+  def test_a_duplicate_name_is_folded_into_the_copy_that_arrived_first
     io = IO::Memory.new
     wire = OpenRsyncCrystalCore::Wire.new(io)
     2.times { write_plain(wire, "same.txt") }
+    wire.write_byte(0_u8)
     io.rewind
 
-    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
-      OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io), options_numeric)
-    end
-    assert error.message.to_s.includes?("duplicate pathname same.txt"), error.message.to_s
+    list = OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io),
+      options_numeric)
+
+    assert_equal %w[same.txt same.txt], list.entries.map(&.name)
+    refute list.entries[0].folded?
+    assert list.entries[1].folded?
+    assert_equal 1, list.last_index
   end
 
   # The same through the shorthand the wire uses for a run of names: a full
   # prefix and an empty suffix spells the name that went before it.
-  def test_a_name_that_repeats_through_a_shared_prefix_is_refused
+  def test_a_name_that_repeats_through_a_shared_prefix_is_folded
     io = IO::Memory.new
     wire = OpenRsyncCrystalCore::Wire.new(io)
     write_plain(wire, "same.txt")
@@ -136,12 +142,15 @@ class ReceiverFixTest < Minitest::Test
     wire.write_uint(0o100644_u32)
     wire.write_uint(0_u32)
     wire.write_uint(0_u32)
+    wire.write_byte(0_u8)
     io.rewind
 
-    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
-      OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io), options_numeric)
-    end
-    assert error.message.to_s.includes?("duplicate pathname"), error.message.to_s
+    list = OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io),
+      options_numeric)
+
+    assert_equal %w[same.txt same.txt], list.entries.map(&.name)
+    refute list.entries[0].folded?
+    assert list.entries[1].folded?
   end
 
   # A name can never be its own follower: the receiver would clear the leader's

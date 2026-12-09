@@ -940,6 +940,24 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # The same `-n` with the roles swapped: this side sends and stock receives,
+  # and both processes were told not to transfer. The peer's generator still
+  # names the files it would have taken, so what crosses is a request with no
+  # block prologue behind it and the attributes-only answer one earns. Nothing
+  # lands and nothing is claimed to have landed.
+  def test_a_full_dry_run_push_changes_nothing
+    [27, 30, 31].each do |protocol|
+      with_trees do |source, dest|
+        push = options(dry_run: OpenRsyncCrystalCore::DryRun::Full)
+
+        push_tree(push, source, dest, protocol: protocol)
+
+        assert_empty Dir.children(dest),
+          "a dry run at #{protocol} wrote to the sink"
+      end
+    end
+  end
+
   # The other dry mode reads the sender's data and throws it away: the peer
   # was not told -n, so its bytes still have to be consumed.
   def test_a_transfer_only_dry_run_consumes_without_writing

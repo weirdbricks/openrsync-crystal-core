@@ -11,6 +11,13 @@ require "file_utils"
 # files the whole list is already on the wire and the interleaving that this
 # mode is about never happens.
 class InteropIncRecurseTest < Minitest::Test
+  # The protocols a chunked list exists at.
+  PROTOCOLS = [30, 31]
+
+  # The stamp every tree here pins its directories and files to, so a run that
+  # forgets one is visible even when both lands fall in the same second.
+  STAMP = 1_500_000_000
+
   # Files the big tree holds: 40 directories of 30 files, which is over the
   # lookahead the sender keeps ahead of the receiver.
   BIG_DIRS  = 40
@@ -391,6 +398,330 @@ class InteropIncRecurseTest < Minitest::Test
     end
   end
 
+  # === `--list-only` ===
+
+  # A listing that arrives in chunks prints the same lines as stock rsync's own
+  # listing, in the same order, and creates nothing. The chunk count is asserted
+  # so the run really was chunked: a tree past the sender's lookahead is what
+  # makes the walk write chunks while the transfer runs.
+  def test_a_pull_reads_a_chunked_listing_at_protocol_30
+    with_tree { |source, dest| assert_listed(source, dest, 30) }
+  end
+
+  def test_a_pull_reads_a_chunked_listing_at_protocol_31
+    with_tree { |source, dest| assert_listed(source, dest, 31) }
+  end
+
+  # The push half: the letter goes on the peer's command line, so this side
+  # writes the walk in chunks and the *receiving* peer prints it, which is what
+  # stock rsync does with a push (measured: a stock client's push prints the
+  # lines its remote receiver sent back). Those lines are what is compared here.
+  def test_a_push_writes_a_chunked_listing_at_protocol_30
+    with_tree { |source, dest| assert_listed_by_the_peer(source, dest, 30) }
+  end
+
+  def test_a_push_writes_a_chunked_listing_at_protocol_31
+    with_tree { |source, dest| assert_listed_by_the_peer(source, dest, 31) }
+  end
+
+  private def assert_listed(source : String, dest : String, protocol : Int32) : Nil
+    listing = IO::Memory.new
+    receiver = pull(source, dest, protocol, options(list_only: true),
+      listing: listing)
+
+    assert_empty Dir.children(dest), "a listing created something at the destination"
+    assert_equal BIG_DIRS + 2, receiver.chunks_received,
+      "the listing did not arrive in chunks at #{protocol}"
+    assert_equal big_tree_entries, receiver.stats.total_files
+    assert_equal stock_listing(source, protocol),
+      listing.to_s.lines.map(&.chomp),
+      "the listing differs from stock rsync's own at #{protocol}"
+  end
+
+  private def assert_listed_by_the_peer(source : String, dest : String,
+                                        protocol : Int32) : Nil
+    relayed = [] of String
+    sender = push(source, dest, protocol, options(list_only: true),
+      relayed: relayed)
+
+    assert_empty Dir.children(dest), "a listing created something at the destination"
+    assert_equal BIG_DIRS + 2, sender.chunks_written,
+      "the listing was written as one list at #{protocol}"
+    assert_equal big_tree_entries, sender.stats.total_files
+    # `Wire#peer_messages` keeps a bounded buffer, so what this side holds is the
+    # tail of what the peer printed: those lines are the reference's last ones,
+    # in the reference's order.
+    refute_empty relayed, "the receiving peer printed nothing"
+    assert_equal stock_listing(source, protocol).last(relayed.size), relayed,
+      "the peer's listing differs from stock rsync's own at #{protocol}"
+  end
+
+  # What stock rsync prints for the same tree, through the same walk: a stock
+  # client pulling from a stock sender, which is the only way to ask two 3.5.0
+  # processes for the reference's own lines in the reference's own order.
+  private def stock_listing(source : String, protocol : Int32) : Array(String)
+    root = File.join(Dir.tempdir, "openrsync-inc-listing-#{Random::Secure.hex(6)}")
+    dest = File.join(root, "dest")
+    Dir.mkdir_p(dest)
+    begin
+      outcome = run_rsync(["-r", "--list-only", "--protocol=#{protocol}",
+                           "-e", stand_in, "host:#{source}/", "#{dest}/"])
+      assert outcome.status.success?, outcome.diagnostics
+      assert_equal "", outcome.diagnostics
+      outcome.stdout.lines.map(&.chomp)
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # === a pathname one argument implies and another names ===
+
+  # `rsync -aR dir/ dir/file` names one directory twice: `dir/` names it and
+  # `dir/file` implies it. Stock rsync's sender writes both entries and its own
+  # receiving side folds the repeat away (`flist.c`, `flist_sort_and_clean()`),
+  # so the transfer has two entries and one of each file — measured on the same
+  # tree, `--stats` reports "Number of files: 4 (reg: 2, dir: 2)" and one
+  # regular file transferred at protocols 30 and 31. This is the shape a chunked
+  # list has to fold for itself, since the peer is the side that wrote it.
+  def test_a_relative_pull_folds_the_directory_one_argument_implies
+    PROTOCOLS.each do |protocol|
+      with_repeated_directory do |source, dest|
+        receiver = pull_sources(source, dest, ["dir/", "dir/file"], protocol)
+
+        assert_equal underneath(source, "dir"), trees(dest), "at #{protocol}"
+        assert_equal 2, receiver.chunks_received,
+          "one chunk for the arguments and one for the directory's contents"
+        assert_equal 4, receiver.stats.total_files,
+          "both copies hold a place in the list, as they do in the peer's"
+        assert_equal 1, receiver.stats.files_transferred,
+          "the repeat is not a second copy of the file"
+      end
+    end
+  end
+
+  # The same two arguments the other way round: the implied copy arrives first,
+  # and the copy that keeps the name is still one the transfer has content for.
+  def test_a_relative_pull_folds_the_repeat_whatever_order_the_arguments_come
+    PROTOCOLS.each do |protocol|
+      with_repeated_directory do |source, dest|
+        receiver = pull_sources(source, dest, ["dir/file", "dir/"], protocol)
+
+        assert_equal underneath(source, "dir"), trees(dest), "at #{protocol}"
+        assert_equal 4, receiver.stats.total_files
+        assert_equal 1, receiver.stats.files_transferred
+      end
+    end
+  end
+
+  # A directory implied two levels down and named by the other argument, which
+  # is the same fold with the implied parents in between: the peer writes `a`,
+  # then `a/b` twice — once named and once implied — and the file below it.
+  # Measured against stock on the same tree: "Number of files: 5 (reg: 2,
+  # dir: 3)", one regular file transferred.
+  def test_a_relative_pull_folds_a_directory_implied_two_levels_down
+    PROTOCOLS.each do |protocol|
+      with_implied_parent_tree do |source, dest|
+        receiver = pull_sources(source, dest, ["a/b/c.txt", "a/b"], protocol)
+
+        assert_equal underneath(source, "a"), trees(dest), "at #{protocol}"
+        assert_equal 3, receiver.chunks_received
+        assert_equal 5, receiver.stats.total_files
+        assert_equal 1, receiver.stats.files_transferred
+      end
+    end
+  end
+
+  # The push half of the same shape, written by this side and read by stock
+  # rsync's receiving side. The sending walk describes the directory once, so
+  # there is no repeat for the peer to fold and the transfer is the same one.
+  def test_a_relative_push_of_a_directory_one_argument_implies
+    PROTOCOLS.each do |protocol|
+      with_repeated_directory do |source, dest|
+        sender = push_sources(source, dest, ["dir/", "dir/file"], protocol)
+
+        assert_equal underneath(source, "dir"), trees(dest), "at #{protocol}"
+        assert_equal 2, sender.chunks_written
+        assert_equal 2, sender.stats.total_files,
+          "this side writes the directory once"
+        assert_equal 1, sender.stats.files_transferred
+      end
+    end
+  end
+
+  # A delta over the entry a fold kept: the sink already holds the name with
+  # other bytes, so the receiving side offers its copy as blocks and the sender
+  # answers with the change. The file the repeat described is not a second
+  # request, and the bytes that land are the copy that kept the name.
+  def test_a_relative_pull_sends_a_delta_over_the_folded_entry
+    PROTOCOLS.each do |protocol|
+      with_repeated_directory do |source, dest|
+        text = String.build { |io| 4000.times { |line| io << "line #{line} of the file\n" } }
+        File.write(File.join(source, "dir", "file"),
+          text.sub("line 2000", "line XXXX"))
+        File.utime(Time.unix(STAMP), Time.unix(STAMP), File.join(source, "dir", "file"))
+        Dir.mkdir_p(File.join(dest, "dir"))
+        File.write(File.join(dest, "dir", "file"), text)
+
+        receiver = pull_sources(source, dest, ["dir/", "dir/file"], protocol)
+
+        assert_equal text.sub("line 2000", "line XXXX"),
+          File.read(File.join(dest, "dir", "file")), "at #{protocol}"
+        assert receiver.stats.matched.positive?,
+          "the sink's own copy was not offered as blocks at #{protocol}"
+        assert_equal 1, receiver.stats.files_transferred
+      end
+    end
+  end
+
+  # What a repeated name is not: two copies that disagree about the file *type*.
+  # Stock rsync keeps the directory there and makes it (measured: `rsync -aR
+  # link link/sub/f` leaves `link` a directory); this side refuses, so a peer
+  # cannot change what a name is while naming it twice.
+  def test_a_relative_pull_refuses_a_repeat_that_changes_the_file_type
+    root = temp_tree("folded type")
+    begin
+      source = File.join(root, "source")
+      Dir.mkdir_p(File.join(source, "real", "sub"))
+      File.write(File.join(source, "real", "sub", "f"), "hi\n")
+      File.symlink("real", File.join(source, "link"))
+      dest = File.join(root, "dest")
+      Dir.mkdir_p(dest)
+
+      transfer = relative_options
+      error = Dir.cd(source) do
+        argv = OpenRsyncCrystalCore::ServerArgs.build(transfer, :receiver,
+          sources: ["link", "link/sub/f"], protocol: 31, inc_recurse: true)
+        child = OpenRsyncCrystalCore::Transport::Child.new(argv)
+        session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
+          local_version: 31, inc_recurse_requested: true)
+        OpenRsyncCrystalCore::Handshake.client(session)
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, transfer, dest)
+        begin
+          assert_raises(OpenRsyncCrystalCore::ProtocolError) { receiver.run }
+        ensure
+          # The peer is a stock rsync left mid-transfer by a list this side would
+          # not read, so it reports the stream as broken. What matters here is
+          # the refusal, not what it cost the peer.
+          child.close_write
+          child.stderr.gets_to_end
+          child.wait(60.seconds)
+        end
+      end
+
+      assert_match(/named one path twice/, error.message)
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # === the same fold, in one list ===
+
+  # One list is the shape below protocol 30 and the shape a run an option
+  # disarms chunking for takes, and a stock sender writes the repeat there too:
+  # it is the *receiving* side that folds it (`flist.c`,
+  # `flist_sort_and_clean()`), which is this side. Measured on the same tree at
+  # protocols 27, 30 and 31 in both argument orders: "Number of files: 4 (reg: 2,
+  # dir: 2)", one regular file transferred, and the directory the command line
+  # named carrying the source's own mode and stamp — which is what the marks of
+  # both copies fold into.
+  def test_a_single_list_pull_folds_the_directory_one_argument_implies
+    single_list_rows.each do |protocol, transfer|
+      [["dir/", "dir/file"], ["dir/file", "dir/"]].each do |sources|
+        with_repeated_directory do |source, dest|
+          File.chmod(File.join(source, "dir"), 0o700)
+          File.utime(Time.unix(STAMP), Time.unix(STAMP), File.join(source, "dir"))
+
+          receiver = pull_sources(source, dest, sources, protocol, transfer)
+
+          assert_equal 1, receiver.chunks_received, "#{sources} at #{protocol} chunked"
+          assert_equal 4, receiver.stats.total_files,
+            "#{sources} at #{protocol}: both copies hold a place in the list"
+          assert_equal 1, receiver.stats.files_transferred,
+            "#{sources} at #{protocol}: the repeat is not a second copy of the file"
+          assert_equal underneath(source, "dir"), trees(dest), "#{sources} at #{protocol}"
+          assert_equal STAMP.to_i64,
+            File.info(File.join(dest, "dir")).modification_time.to_unix,
+            "#{sources} at #{protocol}: the directory the argument named is not implied"
+        end
+      end
+    end
+  end
+
+  # The same fold with an implied parent in between, in one list: `-aR a/b/c.txt
+  # a/b` names `a/b` twice. Measured against stock on the same tree, the count
+  # includes both copies — "Number of files: 5 (reg: 2, dir: 3)" for that order,
+  # and 6 (reg: 2, dir: 4) for the two arguments reversed, where `a` is implied
+  # twice as well. One regular file travels either way.
+  def test_a_single_list_pull_folds_a_directory_implied_two_levels_down
+    [{["a/b/c.txt", "a/b"], 5_i64}, {["a/b", "a/b/c.txt"], 6_i64}].each do |sources, expected|
+      single_list_rows.each do |protocol, transfer|
+        with_implied_parent_tree do |source, dest|
+          receiver = pull_sources(source, dest, sources, protocol, transfer)
+
+          assert_equal 1, receiver.chunks_received, "#{sources} at #{protocol} chunked"
+          assert_equal expected, receiver.stats.total_files, "#{sources} at #{protocol}"
+          assert_equal 1, receiver.stats.files_transferred, "#{sources} at #{protocol}"
+          assert_equal underneath(source, "a"), trees(dest), "#{sources} at #{protocol}"
+        end
+      end
+    end
+  end
+
+  # A delta over the entry a fold kept, in one list: the sink already holds the
+  # name with other bytes, so the receiving side offers its copy as blocks and
+  # the sender answers with the change. The request names the slot the peer kept
+  # the name in, and the copy a fold emptied is not a second request.
+  def test_a_single_list_pull_sends_a_delta_over_the_folded_entry
+    with_repeated_directory do |source, dest|
+      text = String.build { |io| 4000.times { |line| io << "line #{line} of the file\n" } }
+      File.write(File.join(source, "dir", "file"),
+        text.sub("line 2000", "line XXXX"))
+      File.utime(Time.unix(STAMP), Time.unix(STAMP), File.join(source, "dir", "file"))
+      Dir.mkdir_p(File.join(dest, "dir"))
+      File.write(File.join(dest, "dir", "file"), text)
+
+      receiver = pull_sources(source, dest, ["dir/", "dir/file"], 27)
+
+      assert_equal text.sub("line 2000", "line XXXX"),
+        File.read(File.join(dest, "dir", "file"))
+      assert receiver.stats.matched.positive?,
+        "the sink's own copy was not offered as blocks"
+      assert_equal 1, receiver.stats.files_transferred
+      assert_equal 4, receiver.stats.total_files
+    end
+  end
+
+  # The push half at the protocols one list is the only shape. This side's
+  # single-list walk repeats a name there itself — `-aR dir/ dir/file` describes
+  # `dir/file` twice, once from the walk of `dir/` and once as the argument —
+  # and the peer folds it, which is the same fold seen from the other side of
+  # the wire. A chunked push describes it once, so this list is the longer of
+  # the two and still sends one copy of the file.
+  def test_a_single_list_push_of_a_directory_one_argument_implies
+    single_list_rows.each do |protocol, transfer|
+      with_repeated_directory do |source, dest|
+        sender = push_sources(source, dest, ["dir/", "dir/file"], protocol, transfer)
+
+        assert_equal 1, sender.chunks_written, "at #{protocol}"
+        assert_equal 3, sender.stats.total_files,
+          "both the walk and the argument describe `dir/file` at #{protocol}"
+        assert_equal 1, sender.stats.files_transferred, "at #{protocol}"
+        assert_equal underneath(source, "dir"), trees(dest), "at #{protocol}"
+      end
+    end
+  end
+
+  # The protocols and options that leave one list: below 30 nothing chunks, and
+  # at 30 and 31 an option that narrows a *receiving* side does the same
+  # (`set_allow_inc_recurse()`), so the fold has to happen in the list reader.
+  private def single_list_rows : Array(Tuple(Int32, OpenRsyncCrystalCore::Options))
+    [
+      {27, relative_options},
+      {30, relative_options(prune_empty: true)},
+      {31, relative_options(del: OpenRsyncCrystalCore::DeleteMode::Before)},
+    ]
+  end
+
   # === the disarming options, in both directions ===
 
   # One row of the table below: a set of options, whether each direction puts the
@@ -405,11 +736,14 @@ class InteropIncRecurseTest < Minitest::Test
   # roles, and a bare `--delete` narrows neither at protocol 30 and above, where
   # rsync reads it as a during-run (`compat.c:683`).
   #
-  # A bare `--delete` is the one row where the letter and the outcome part ways
-  # for a *push*: this port spells it `--delete-before` on the peer's command
-  # line (openrsync's own choice, see `ServerArgs#append_delete`), so the
-  # receiving peer reads a before-run and answers without the flag. The letter is
-  # still the one the reference's predicate gives.
+  # The rows agree with the reference on both halves, because the word this port
+  # writes for an untimed delete is the timing the protocol settles it to
+  # (`DeleteMode#settled`, `ServerArgs#append_delete`): `--delete-before` below
+  # 30, where nothing chunks anyway, and `--delete-during` from 30, which is a
+  # timing a list arriving mid-transfer fits. A bare `--delete` therefore keeps
+  # its letter in both directions and chunks in both, and `--delete-excluded`
+  # alone — a delete transfer with no timing of its own — is settled the same
+  # way.
   private record DisarmRow,
     name : String,
     transfer : OpenRsyncCrystalCore::Options,
@@ -427,7 +761,9 @@ class InteropIncRecurseTest < Minitest::Test
       chunked,
       DisarmRow.new("--delete-before", options(del: before), true, false, 1, 1),
       DisarmRow.new("--delete-after", options(del: after), true, false, 1, 1),
-      DisarmRow.new("--delete", options(del: bare), true, true, 1, BIG_DIRS + 2),
+      DisarmRow.new("--delete", options(del: bare), true, true, BIG_DIRS + 2, BIG_DIRS + 2),
+      DisarmRow.new("--delete-excluded", options(del_excl: true), true, true,
+        BIG_DIRS + 2, BIG_DIRS + 2),
       DisarmRow.new("-m", options(prune_empty: true), true, false, 1, 1),
       DisarmRow.new("--delay-updates", options(delay_updates: true), true, false, 1, 1),
       DisarmRow.new("--use-qsort", options(use_qsort: true), false, false, 1, 1),
@@ -500,12 +836,23 @@ class InteropIncRecurseTest < Minitest::Test
     assert_equal big_tree_entries, stats.total_files, "#{what}: the list is short"
   end
 
+  # Whether one run left the spec's own stale name where it was, or removed it
+  # without being asked.
+  private def assert_stale(deleting : Bool, stale : String, what : String) : Nil
+    if deleting
+      refute File.exists?(stale), "#{what}: the stale name survived"
+    else
+      assert File.exists?(stale), "#{what}: it deleted without being asked"
+      File.delete(stale)
+    end
+  end
+
   # A delete timing that reached the sink removed the stale name; the rows that
   # name no timing leave it, because nothing asked for it to go. The name is
   # taken back out of the sink either way, so the tree comparison that follows
   # is about the transfer and not about this spec's own file.
   private def assert_stale(row : DisarmRow, stale : String, what : String) : Nil
-    deleting = row.transfer.del != OpenRsyncCrystalCore::DeleteMode::None
+    deleting = row.transfer.delete_timing != OpenRsyncCrystalCore::DeleteMode::None
     if deleting
       refute File.exists?(stale), "#{what} #{row.name}: the stale name survived"
     else
@@ -516,38 +863,102 @@ class InteropIncRecurseTest < Minitest::Test
 
   # Protocol 27 carries no capability string and no chunked list at all: every
   # delete timing is one whole list there, which is what the version-dependent
-  # half of the field predicate is about. `-m`, `--delay-updates` and
-  # `--use-qsort` are left out because a stock 3.5.0 peer refuses the first two
-  # below protocol 29 outright.
+  # half of the field predicate is about. Below 30 an untimed `--delete` is a
+  # before-run — the timing it is still spelled with, and the one the peer
+  # performs — so the stale name goes without anything chunking.
+  # `-m`, `--delay-updates` and `--use-qsort` are left out because a stock 3.5.0
+  # peer refuses the first two below protocol 29 outright.
   def test_protocol_27_reads_one_list_whatever_the_delete_timing
     before = OpenRsyncCrystalCore::DeleteMode::Before
     after = OpenRsyncCrystalCore::DeleteMode::After
     bare = OpenRsyncCrystalCore::DeleteMode::Unspecified
-    [options, options(del: before), options(del: after), options(del: bare)].each do |transfer|
-      assert_equal 1, run_at_27(transfer, :push), "#{transfer.del}: a push chunked at 27"
-      assert_equal 1, run_at_27(transfer, :pull), "#{transfer.del}: a pull chunked at 27"
+    [options, options(del: before), options(del: after), options(del: bare),
+     options(del_excl: true)].each do |transfer|
+      deleting = transfer.delete_timing != OpenRsyncCrystalCore::DeleteMode::None
+      [:sender, :receiver].each do |mode|
+        assert_equal 1, run_at_27(transfer, mode, deleting),
+          "#{transfer.del} (excluded: #{transfer.del_excl}) in #{mode}: something chunked at 27"
+      end
     end
   end
 
-  private def run_at_27(transfer : OpenRsyncCrystalCore::Options, mode : Symbol) : Int32
+  # One protocol-27 run in *mode*: the chunks it cost, and whether the stale
+  # name this spec wrote into the sink is gone — which is what a before-run at
+  # 27 has to do, one whole list or not.
+  private def run_at_27(transfer : OpenRsyncCrystalCore::Options, mode : Symbol,
+                        deleting : Bool) : Int32
     chunks = 0
     with_named_tree("protocol 27") do |source, dest|
-      File.write(File.join(dest, "stale.txt"), "old\n")
+      stale = File.join(dest, "stale.txt")
+      File.write(stale, "old\n")
       chunks = if mode == :sender
                  push(source, dest, 27, transfer).chunks_written
                else
                  pull(source, dest, 27, transfer).chunks_received
                end
+      assert_stale(deleting, stale, "#{mode} at 27")
     end
     chunks
   end
 
+  # The word an untimed `--delete` writes on the remote command line is the
+  # timing the protocol settles it to, and the measured outcome follows it: a
+  # stock receiving server narrows itself on `--delete-before` and answers
+  # without the flag, while a during-run at 30 and 31 is a timing a chunked
+  # list fits, so the letter survives and the run chunks. `--delete-excluded`
+  # alone names the same untimed timing.
+  def test_the_settled_timing_word_is_what_makes_a_bare_delete_chunk
+    bare = options(del: OpenRsyncCrystalCore::DeleteMode::Unspecified)
+    {27 => "--delete-before", 30 => "--delete-during", 31 => "--delete-during"}
+      .each do |protocol, word|
+        with_named_tree("settled timing") do |source, dest|
+          stale = File.join(dest, "stale.txt")
+          File.write(stale, "old\n")
+
+          argv = OpenRsyncCrystalCore::ServerArgs.build(bare, :sender,
+            sources: ["#{source}/"], sink: dest, protocol: protocol,
+            inc_recurse: letter_asked?(bare, :sender, protocol))
+          assert_includes argv, word, "a push at #{protocol}"
+          refute_includes argv, "--delete-before", "a push at #{protocol}" if protocol >= 30
+
+          push(source, dest, protocol, bare)
+          refute File.exists?(stale), "the push left a stale name at #{protocol}"
+          assert_equal trees(source), trees(dest), "the push at #{protocol}"
+        end
+      end
+  end
+
+  # A dry run removes nothing, whatever the protocol settles the untimed flag
+  # to: the scan finds the same candidates either way and `Delete.apply` reports
+  # them without touching the sink.
+  def test_a_bare_delete_dry_run_removes_nothing
+    bare = options(del: OpenRsyncCrystalCore::DeleteMode::Unspecified,
+      dry_run: OpenRsyncCrystalCore::DryRun::Full)
+    [27, 30, 31].each do |protocol|
+      with_named_tree("bare delete dry run") do |source, dest|
+        stale = File.join(dest, "stale.txt")
+        File.write(stale, "old\n")
+        before = trees(dest)
+
+        pull(source, dest, protocol, bare)
+
+        assert_equal before, trees(dest), "a dry run at #{protocol} changed the sink"
+        assert File.exists?(stale), "a dry run at #{protocol} removed the stale name"
+      end
+    end
+  end
+
   # A push of `source/` into `dest` with the letter asked for when the options
   # allow it, and a clean exit from the peer insisted on.
+  #
+  # A push with `--list-only` is listed by its *receiving* peer, which is what
+  # stock rsync does: the lines come back over the message channel and land in
+  # `relayed`, in the order the peer printed them.
   private def push(source : String, dest : String, protocol : Int32,
                    transfer : OpenRsyncCrystalCore::Options,
                    slash : Bool = true, letter : Bool = true,
-                   names : Array(OpenRsyncCrystalCore::FilesFrom::Name)? = nil) : OpenRsyncCrystalCore::Sender
+                   names : Array(OpenRsyncCrystalCore::FilesFrom::Name)? = nil,
+                   relayed : Array(String)? = nil) : OpenRsyncCrystalCore::Sender
     asks = letter && OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(transfer,
       protocol, OpenRsyncCrystalCore::TransferRole::Sender)
     sources = [slash ? "#{source}/" : source]
@@ -566,6 +977,13 @@ class InteropIncRecurseTest < Minitest::Test
       status = child.wait(60.seconds)
       assert_equal 0, status, "rsync exited #{status}: #{stderr}"
       assert_equal "", stderr
+      if relayed
+        session.wire.peer_messages.each do |frame|
+          next unless frame.tag == OpenRsyncCrystalCore::IOTag::Info
+
+          relayed.concat(String.new(frame.payload).lines.map(&.chomp))
+        end
+      end
     end
     sender
   end
@@ -584,19 +1002,23 @@ class InteropIncRecurseTest < Minitest::Test
 
   private def options(hard_links : Bool = false,
                       del : OpenRsyncCrystalCore::DeleteMode = OpenRsyncCrystalCore::DeleteMode::None,
+                      del_excl : Bool = false,
                       prune_empty : Bool = false, delay_updates : Bool = false,
-                      use_qsort : Bool = false) : OpenRsyncCrystalCore::Options
+                      use_qsort : Bool = false, list_only : Bool = false,
+                      dry_run : OpenRsyncCrystalCore::DryRun = OpenRsyncCrystalCore::DryRun::Disabled) : OpenRsyncCrystalCore::Options
     OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
-      preserve_perms: true, hard_links: hard_links, del: del,
+      preserve_perms: true, hard_links: hard_links, del: del, del_excl: del_excl,
       prune_empty: prune_empty, delay_updates: delay_updates,
-      use_qsort: use_qsort)
+      use_qsort: use_qsort, list_only: list_only, dry_run: dry_run)
   end
 
   # A pull of `source/` into `dest`, with the letter asked for when the options
-  # allow it, and a clean exit from the peer insisted on.
+  # allow it, and a clean exit from the peer insisted on. *listing* collects the
+  # lines a `--list-only` run prints.
   private def pull(source : String, dest : String, protocol : Int32,
                    transfer : OpenRsyncCrystalCore::Options,
-                   slash : Bool = true, letter : Bool = true) : OpenRsyncCrystalCore::Receiver
+                   slash : Bool = true, letter : Bool = true,
+                   listing : IO? = nil) : OpenRsyncCrystalCore::Receiver
     asks = letter && OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(transfer,
       protocol, OpenRsyncCrystalCore::TransferRole::Receiver)
     argv = OpenRsyncCrystalCore::ServerArgs.build(transfer, :receiver,
@@ -606,6 +1028,7 @@ class InteropIncRecurseTest < Minitest::Test
       local_version: protocol, inc_recurse_requested: asks)
     OpenRsyncCrystalCore::Handshake.client(session)
     receiver = OpenRsyncCrystalCore::Receiver.new(session, transfer, dest)
+    receiver.listing_io = listing if listing
     begin
       receiver.run
     ensure
@@ -669,6 +1092,117 @@ class InteropIncRecurseTest < Minitest::Test
     root
   end
 
+  # The tree a `-R dir/ dir/file` run names twice: one directory, one file in it,
+  # both stamped.
+  private def with_repeated_directory(&)
+    root = temp_tree("folded argument")
+    begin
+      source = File.join(root, "source")
+      Dir.mkdir_p(File.join(source, "dir"))
+      File.write(File.join(source, "dir", "file"), "hi\n")
+      stamp_directories(source)
+      File.utime(Time.unix(STAMP), Time.unix(STAMP), File.join(source, "dir", "file"))
+      dest = File.join(root, "dest")
+      Dir.mkdir_p(dest)
+      yield source, dest
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # The tree a `-R a/b/c.txt a/b` run names twice: a directory two levels down,
+  # implied by one argument and named by the other.
+  private def with_implied_parent_tree(&)
+    root = temp_tree("folded implied argument")
+    begin
+      source = File.join(root, "source")
+      Dir.mkdir_p(File.join(source, "a", "b"))
+      File.write(File.join(source, "a", "b", "c.txt"), "deep\n")
+      stamp_directories(source)
+      File.utime(Time.unix(STAMP), Time.unix(STAMP), File.join(source, "a", "b", "c.txt"))
+      dest = File.join(root, "dest")
+      Dir.mkdir_p(dest)
+      yield source, dest
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # What *name* and everything below it look like on disk, which is what a
+  # `--relative` transfer of that path should leave at the sink.
+  private def underneath(root : String, name : String) : Hash(String, String)
+    trees(root).select do |path, _|
+      path == name || path.starts_with?("#{name}/")
+    end
+  end
+
+  # The transfer options a `--relative` case runs with.
+  private def relative_options(
+    prune_empty : Bool = false,
+    del : OpenRsyncCrystalCore::DeleteMode = OpenRsyncCrystalCore::DeleteMode::None,
+  ) : OpenRsyncCrystalCore::Options
+    OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
+      preserve_perms: true, relative: true, prune_empty: prune_empty, del: del)
+  end
+
+  # A pull of several arguments from *cwd* — the shape a `--relative` transfer
+  # gets from a command line that names one path twice — with the letter asked
+  # for and a clean exit from the peer insisted on.
+  private def pull_sources(cwd : String, dest : String, sources : Array(String),
+                           protocol : Int32,
+                           transfer : OpenRsyncCrystalCore::Options = relative_options) : OpenRsyncCrystalCore::Receiver
+    asks = OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(transfer, protocol,
+      OpenRsyncCrystalCore::TransferRole::Receiver)
+    receiver : OpenRsyncCrystalCore::Receiver? = nil
+    Dir.cd(cwd) do
+      argv = OpenRsyncCrystalCore::ServerArgs.build(transfer, :receiver,
+        sources: sources, protocol: protocol, inc_recurse: asks)
+      child = OpenRsyncCrystalCore::Transport::Child.new(argv)
+      session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
+        local_version: protocol, inc_recurse_requested: asks)
+      OpenRsyncCrystalCore::Handshake.client(session)
+      receiver = OpenRsyncCrystalCore::Receiver.new(session, transfer, dest)
+      begin
+        receiver.run
+      ensure
+        child.close_write
+        stderr = child.stderr.gets_to_end
+        status = child.wait(60.seconds)
+        assert_equal 0, status, "rsync exited #{status}: #{stderr}"
+        assert_equal "", stderr
+      end
+    end
+    receiver || raise "the pull never built a receiver"
+  end
+
+  # The same for a push, whose sending walk is this side's own.
+  private def push_sources(cwd : String, dest : String, sources : Array(String),
+                           protocol : Int32,
+                           transfer : OpenRsyncCrystalCore::Options = relative_options) : OpenRsyncCrystalCore::Sender
+    asks = OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(transfer, protocol,
+      OpenRsyncCrystalCore::TransferRole::Sender)
+    sender : OpenRsyncCrystalCore::Sender? = nil
+    Dir.cd(cwd) do
+      argv = OpenRsyncCrystalCore::ServerArgs.build(transfer, :sender,
+        sources: sources, sink: dest, protocol: protocol, inc_recurse: asks)
+      child = OpenRsyncCrystalCore::Transport::Child.new(argv)
+      session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
+        local_version: protocol, inc_recurse_requested: asks)
+      OpenRsyncCrystalCore::Handshake.client(session)
+      sender = OpenRsyncCrystalCore::Sender.new(session, transfer, sources)
+      begin
+        sender.run
+      ensure
+        child.close_write
+        stderr = child.stderr.gets_to_end
+        status = child.wait(60.seconds)
+        assert_equal 0, status, "rsync exited #{status}: #{stderr}"
+        assert_equal "", stderr
+      end
+    end
+    sender || raise "the push never built a sender"
+  end
+
   # An old stamp on every directory, so a run that forgets to restore them is
   # visible even when both runs land in the same second.
   private def stamp_directories(root : String) : Nil
@@ -705,5 +1239,42 @@ class InteropIncRecurseTest < Minitest::Test
   private def assert_linked(dest : String, first : String, second : String) : Nil
     assert_equal inode(File.join(dest, first)), inode(File.join(dest, second)),
       "#{first} and #{second} should name one inode"
+  end
+
+  # === the harness a stock-to-stock run needs ===
+
+  # The stand-in for ssh: the first word is the host, the rest is the command a
+  # remote login shell would run, which runs here.
+  private def stand_in : String
+    @@stand_in ||= begin
+      path = File.join(Dir.tempdir, "openrsync-inc-stand-in-#{Random::Secure.hex(6)}")
+      File.write(path, "#!/bin/sh\nhost=\"$1\"; shift\nexec /bin/sh -c \"$*\"\n")
+      File.chmod(path, 0o755)
+      at_exit { File.delete(path) rescue nil }
+      path
+    end
+  end
+
+  @@stand_in : String?
+
+  private record RunOutcome, status : Process::Status, stdout : String,
+    diagnostics : String
+
+  private def run_rsync(argv : Array(String)) : RunOutcome
+    output = IO::Memory.new
+    diagnostics = IO::Memory.new
+    process = Process.new("rsync", argv, output: output, error: diagnostics)
+    finished = Channel(Process::Status).new(1)
+    spawn { finished.send(process.wait) }
+
+    status = select
+    when result = finished.receive
+      result
+    when timeout(2.minutes)
+      process.terminate(graceful: false)
+      raise OpenRsyncCrystalCore::Error.new("rsync did not finish: #{argv}")
+    end
+
+    RunOutcome.new(status, output.to_s, diagnostics.to_s)
   end
 end

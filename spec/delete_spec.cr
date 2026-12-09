@@ -135,6 +135,40 @@ class DeleteTest < Minitest::Test
     refute DeleteMode::None.deletes_first?
   end
 
+  # An untimed `--delete` names no timing, so the protocol settles it, which is
+  # what rsync does with the same word (`compat.c:683`): a before-run below 30
+  # and a during-run from 30. A named timing is itself at every protocol, and
+  # no mode but the untimed one needs the protocol at all.
+  def test_an_untimed_delete_is_settled_by_the_protocol
+    assert_equal DeleteMode::Before, DeleteMode::Unspecified.settled(27)
+    assert_equal DeleteMode::Before, DeleteMode::Unspecified.settled(29)
+    assert_equal DeleteMode::During, DeleteMode::Unspecified.settled(30)
+    assert_equal DeleteMode::During, DeleteMode::Unspecified.settled(31)
+    assert_equal DeleteMode::During, DeleteMode::Unspecified.settled(33)
+
+    [DeleteMode::Before, DeleteMode::During, DeleteMode::Delay,
+     DeleteMode::After, DeleteMode::None].each do |mode|
+      [27, 29, 30, 31, 33].each do |protocol|
+        assert_equal mode, mode.settled(protocol),
+          "#{mode} is its own answer at #{protocol}"
+      end
+    end
+  end
+
+  # `--delete-excluded` on its own is a delete transfer too, and the timing it
+  # names is the untimed one: stock rsync sets its delete mode from the flag
+  # alone, and then settles it by the protocol like any bare `--delete`.
+  def test_delete_excluded_alone_names_the_untimed_timing
+    excluded = Options.new(recursive: true, del_excl: true)
+
+    assert_equal DeleteMode::Unspecified, excluded.delete_timing
+    assert_equal DeleteMode::Before, excluded.delete_timing.settled(27)
+    assert_equal DeleteMode::During, excluded.delete_timing.settled(31)
+    assert_equal DeleteMode::Unspecified, Options.new(recursive: true,
+      del: DeleteMode::Unspecified).delete_timing
+    assert_equal DeleteMode::None, Options.new(recursive: true).delete_timing
+  end
+
   # -x leaves another filesystem whole. A device other than the sink's stands
   # in for a mount boundary that a test cannot create.
   def test_one_file_system_keeps_the_other_device_whole

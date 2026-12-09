@@ -95,6 +95,78 @@ class ServerArgvTest < Minitest::Test
     end
   end
 
+  # The word an untimed `--delete` writes on the peer's command line is the
+  # timing the protocol settles it to (`DeleteMode#settled`), so the two ends
+  # cannot read the flag differently: `--delete-before` below 30, exactly as
+  # before, and `--delete-during` from 30. A stock rsync 3.5.0 peer measures
+  # the same way — its own client writes the bare flag and its server settles it
+  # by the protocol (`compat.c:683`) — and the during-run is what lets the run
+  # chunk, since a receiving peer narrows itself on a before-run and answers
+  # without `CF_INC_RECURSE`.
+  def test_the_word_an_untimed_delete_writes_follows_the_protocol
+    bare = OpenRsyncCrystalCore::Options.new(recursive: true,
+      del: OpenRsyncCrystalCore::DeleteMode::Unspecified)
+
+    {27 => "--delete-before", 30 => "--delete-during", 31 => "--delete-during"}
+      .each do |protocol, word|
+        [:sender, :receiver].each do |mode|
+          argv = OpenRsyncCrystalCore::ServerArgs.build(bare, mode,
+            sources: ["src/"], sink: "dst/", protocol: protocol)
+
+          assert_includes argv, word, "#{mode} at #{protocol}"
+          unless word == "--delete-before"
+            refute_includes argv, "--delete-before", "#{mode} at #{protocol}"
+          end
+        end
+      end
+  end
+
+  # `--delete-excluded` on its own is a delete transfer too, and its timing is
+  # the untimed one (`Options#delete_timing`), so the word it writes is settled
+  # the same way — the flag alone would leave the peer to pick.
+  def test_delete_excluded_alone_writes_the_settled_timing
+    excluded = OpenRsyncCrystalCore::Options.new(recursive: true, del_excl: true)
+
+    below = OpenRsyncCrystalCore::ServerArgs.build(excluded, :sender,
+      sink: "dst/", protocol: 27)
+    assert_includes below, "--delete-before"
+    assert_includes below, "--delete-excluded"
+
+    above = OpenRsyncCrystalCore::ServerArgs.build(excluded, :sender,
+      sink: "dst/", protocol: 31)
+    assert_includes above, "--delete-during"
+    assert_includes above, "--delete-excluded"
+    refute_includes above, "--delete-before"
+  end
+
+  # The parser reads back the timing the word names, which is the same answer
+  # the receiving side then performs.
+  def test_the_settled_word_reads_back_as_the_timing_it_names
+    {27 => OpenRsyncCrystalCore::DeleteMode::Before,
+     30 => OpenRsyncCrystalCore::DeleteMode::During}.each do |protocol, mode|
+      options = OpenRsyncCrystalCore::Options.new(recursive: true,
+        del: OpenRsyncCrystalCore::DeleteMode::Unspecified)
+      argv = OpenRsyncCrystalCore::ServerArgs.build(options, :sender,
+        sink: "dst/", protocol: protocol)
+
+      invocation = OpenRsyncCrystalCore::ServerArgv.parse(argv[1..])
+      assert_equal mode, invocation.options.delete_timing.settled(protocol)
+    end
+  end
+
+  # A stock client's own word is the bare flag at every protocol, and it stays
+  # untimed here: the protocol settles it, exactly as the reference's server
+  # does, so a push that arrives at 30 or 31 is a during-run.
+  def test_a_stock_clients_bare_delete_settles_at_the_servers_protocol
+    invocation = parse_words("--server -rltp --delete . dest/")
+    options = invocation.options
+
+    assert_equal OpenRsyncCrystalCore::DeleteMode::Unspecified, options.del
+    assert_equal OpenRsyncCrystalCore::DeleteMode::Before, options.delete_timing.settled(27)
+    assert_equal OpenRsyncCrystalCore::DeleteMode::During, options.delete_timing.settled(30)
+    assert_equal OpenRsyncCrystalCore::DeleteMode::During, options.delete_timing.settled(31)
+  end
+
   def test_a_standalone_dash_e_takes_the_next_word
     invocation = OpenRsyncCrystalCore::ServerArgv.parse(
       ["--server", "-r", "-e", ".fxC", ".", "dest/"])

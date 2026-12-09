@@ -195,10 +195,14 @@ module OpenRsyncCrystalCore
     # ordinary case, and it is what tells #receive_file where the metadata goes.
     @staged_path : String?
 
-    # Whether the round being served is the redo phase's. An append asks for the
-    # whole file again in that round (rsync flips its own mode there,
-    # `append_mode = -append_mode`), so the same mode is not the same request.
-    @redo_round : Bool
+    # The entries this side has asked for a second time, because the bytes that
+    # came back did not match their digest. An append asks for such a file as a
+    # whole copy rather than as a growth of the destination (rsync flips its own
+    # mode, `append_mode = -append_mode`), and that is a property of the *entry*
+    # rather than of a round: a chunked transfer asks for a redo inside the round
+    # of the chunk the entry belongs to, before the marker that retires it, so
+    # there is no round boundary to hang the question on.
+    @redone : Set(Int32)
 
     def initialize(@session : Session, @options : Options, @sink : String,
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil,
@@ -222,7 +226,7 @@ module OpenRsyncCrystalCore
       @xattr_values_received = 0
       @in_place_backups = Set(String).new
       @forwarded_framed = true
-      @redo_round = false
+      @redone = Set(Int32).new
       @delayed = [] of Tuple(FileEntry, String, String)
       @staged_path = nil
       @batch = nil
@@ -354,14 +358,15 @@ module OpenRsyncCrystalCore
     # The wire it speaks is the one a transfer that asks for no file speaks,
     # because that is what this is: the peer's sender sees the rounds a full dry
     # run asks for and sends no data. Measured against stock rsync 3.5.0, a
-    # client pull prints the entries in the order the walk found them — before
-    # any sorting — and leaves the destination exactly as it was, exit 0.
+    # client pull prints the entries and leaves the destination exactly as it
+    # was, exit 0.
     #
-    # A chunked list is never asked for under the option (`Options#inc_recurse?`
-    # withholds the letter here in both roles, which is narrower than the
-    # reference — rsync chunks a listing), so a listing is always one list and
-    # this reader is the only shape it has to handle.
+    # A list that arrives in one piece is printed in the order it holds its
+    # entries, which is the order the sending walk wrote them. A list that
+    # arrives in chunks is the other half: #run_listed_chunks.
     private def run_listing(forwarding : Channel(Exception?)?) : Nil
+      return run_listed_chunks(forwarding) if @session.inc_recurse?
+
       before = @session.wire.total_read
       list = FileList.read(@session.wire, flist_options)
       @list = list
@@ -384,6 +389,166 @@ module OpenRsyncCrystalCore
       expect_marker("the second phase")
       close_transfer
       @stats.count_wire(@session.wire)
+    end
+
+    # The listing of a walk that arrives in chunks: incremental recursion.
+    #
+    # Stock rsync chunks a listing in both directions — measured at protocols 30
+    # and 31 on a tree of 1,247 entries in 42 directories, it arrives as 43
+    # chunks — and it costs the rounds a chunked *transfer* of the same tree
+    # costs: one `NDX_DONE` per chunk, the last of which doubles as the first
+    # phase's, and then the second phase's marker, the delay-updates round from
+    # 29 and the deletion round from 31. Measured through a tap between two
+    # stock processes, the client writes `chunks + 3` markers at protocol 30 and
+    # `chunks + 4` at 31 (46 and 47 for that tree), and it writes no marker of
+    # its own for the listing itself — one more than the peer's phase count is
+    # enough to make the peer retire a phase early.
+    #
+    # A listing asks for no file, so a round is the marker and nothing else: the
+    # client's whole write stream is its checksum negotiation, one empty rule
+    # list and those markers. The chunks arrive in batches — the sending walk
+    # writes a directory's chunk while the receiver is still printing the one
+    # before it, up to its 1,000-entry lookahead — so one round can bring
+    # several of them, which is why the walk is counted in retirements and not
+    # in rounds.
+    #
+    # The closing I/O error count is the one each chunk's end-of-list marker
+    # carries, added up across the walk (`FileChunks#record_io_error`); there is
+    # no separate word after the last chunk, and #read_control_index refuses a
+    # non-zero count the moment a chunk brings one.
+    private def run_listed_chunks(forwarding : Channel(Exception?)?) : Nil
+      before = @session.wire.total_read
+      chunks = FileChunks.new(flist_options(inline_ids: true))
+      @chunks = chunks
+      @list = chunks.list
+      chunks.read_chunk(@session.wire)
+      # rsync reads one more message when the first chunk holds a single entry:
+      # a walk that began at one file, or at one directory with no contents of
+      # its own, would otherwise leave the receiving side with nothing to print
+      # and no way to learn that the walk is over.
+      chunks.read_extra(@session.wire) if chunks.entries.size == 1
+      wait_for(forwarding)
+      refuse_io_errors(chunks)
+
+      # One round retires one chunk, and the peer counts its phases on exactly
+      # those retirements: while it still holds a chunk it answers the marker
+      # without moving on, and the round that retires its last one *is* the
+      # first phase's. A chunk that arrives while this side is still printing
+      # the one before it joins the queue rather than waiting for a round of its
+      # own (#close_listed_round reads whatever the round brings).
+      index = 0
+      while index < chunks.chunks.size
+        index += 1
+        close_listed_round
+      end
+
+      @chunks_received = chunks.chunks.size
+      @stats.file_list_size = @session.wire.total_read - before
+      @stats.count_list(chunks.entries)
+
+      if io = @listing_io
+        write_listed_tree(chunks, io)
+      end
+
+      # Every chunk is in, so the first phase is over and the rounds left are
+      # the ones a chunked transfer closes with. Nothing is created, so the sink
+      # is never resolved and no name is ever looked up through it.
+      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
+      expect_marker("the second phase")
+      close_transfer
+      @stats.count_wire(@session.wire)
+    end
+
+    # Ends one chunk's round of a listing. The marker is the whole of it: a
+    # listing asks for no file and for no entry's attributes, so nothing may
+    # come back in answer, and an index that does is a peer talking a shape this
+    # run never asked for. A chunk, the end of the walk and a deletion report
+    # are not answers and are consumed on the way past.
+    private def close_listed_round : Nil
+      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
+      loop do
+        index = read_answer_index
+        return if index == Wire::NDX_DONE
+
+        raise ProtocolError.new(
+          "peer answered file index #{index} in a listing, which asked for nothing")
+      end
+    end
+
+    # Prints the walk's entries, a directory at a time.
+    #
+    # A directory's own entries are printed where that directory stands, and
+    # everything below it comes before the next name beside it: the walk's
+    # order, which is the order stock rsync's listing prints. The chunk the walk
+    # wrote for a directory is found by the directory its marker named, so the
+    # chunks can be printed as a tree however they were batched on the wire —
+    # measured on a tree of 40 directories, where a receiver that printed each
+    # chunk where it arrived would put all 40 directories before any of their
+    # contents.
+    #
+    # At protocols 30 and 31 this is also the order a one-piece listing prints,
+    # because the list's own comparison already sorts a directory's contents
+    # with it (`FileList.compare_entries` compares path pieces); a chunked
+    # listing and a one-piece one of the same tree are byte for byte the same
+    # (measured). At protocol 27, where the comparison is the whole name, a
+    # one-piece listing sorts a root file named `zz.txt` after every directory's
+    # contents instead.
+    #
+    # A directory with no chunk of its own — an empty one, one `-d` describes,
+    # one `--relative` implies — costs a comparison and nothing else, since the
+    # marker's own answer is the question and not "does this directory have
+    # contents". A chunk whose directory this walk has already passed is printed
+    # after the walk, in arrival order: every entry the peer wrote is one the
+    # listing owes, and a walk that does not nest as a tree is not a shape to
+    # lose names over.
+    private def write_listed_tree(chunks : FileChunks, io : IO) : Nil
+      frames = [] of Tuple(FileChunks::Chunk, Int32)
+      frames << {chunks.chunks[0], 0}
+      index = 1
+      until frames.empty?
+        chunk, cursor = frames.last
+        entries = chunk_entries(chunks, chunk)
+        if cursor >= entries.size
+          frames.pop
+          next
+        end
+
+        frames[frames.size - 1] = {chunk, cursor + 1}
+        entry = entries[cursor]
+        Listing.write(io, entry) unless entry.folded?
+
+        child = chunks.chunks[index]?
+        next unless child && listed_child?(chunks, child, entry)
+
+        index += 1
+        frames << {child, 0}
+      end
+
+      while index < chunks.chunks.size
+        write_listed_chunk(chunks, chunks.chunks[index], io)
+        index += 1
+      end
+    end
+
+    # Prints one chunk's entries, in the order the peer numbered that chunk.
+    private def write_listed_chunk(chunks : FileChunks, chunk : FileChunks::Chunk,
+                                   io : IO) : Nil
+      chunk_entries(chunks, chunk).each do |entry|
+        Listing.write(io, entry) unless entry.folded?
+      end
+    end
+
+    # Whether *chunk* carries the contents of the directory *entry* names, which
+    # is the marker's directory matching the entry this side is standing on. A
+    # directory nobody will write a chunk for belongs to no marker at all, so
+    # this is the question and not "does this directory have contents".
+    private def listed_child?(chunks : FileChunks, chunk : FileChunks::Chunk,
+                              entry : FileEntry) : Bool
+      parent = chunk.parent
+      return false unless parent
+
+      directory = chunks.directories[parent]?
+      !directory.nil? && directory.same?(entry)
     end
 
     # Ends the recording a `--write-batch` run keeps. A receiving recorder
@@ -456,6 +621,13 @@ module OpenRsyncCrystalCore
       # the uploader's state machine; here that mode deletes afterwards, which
       # reaches the same entries and so the same result.
       #
+      # Which moment this run takes is `DeleteMode#settled`, the same predicate
+      # the peer's command line was built from: an untimed `--delete` is a
+      # before-run below protocol 30 and a during-run from 30, where the
+      # reference settles it (`compat.c:683`). The scan itself does not move —
+      # a candidate is a name the list does not carry, and the list is in hand
+      # either way — so both moments reach the entries the tree says must go.
+      #
       # --delete-excluded asks for the scan on its own. The peer reads the pair
       # as a delete transfer and removes what the rules hide, so this side has
       # to reach the same names or the two ends disagree about what the sink
@@ -469,8 +641,9 @@ module OpenRsyncCrystalCore
       # scanned before its entries are written; only its `--delete-after` runs
       # late enough to see what the transfer just made, and its own auto-added
       # protect rule covers the ordinary `--delete` case there.
+      timing = delete_timing
       deletions = deleting? ? Delete.scan(@sink, list, @rules, @options, backup: backup_protect) : nil
-      if deletions && @options.del.deletes_first?
+      if deletions && timing.deletes_first?
         @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io, backup: @backup))
       end
 
@@ -495,20 +668,28 @@ module OpenRsyncCrystalCore
       # deleted from a tree that already holds what this run brought.
       apply_delayed_updates
 
-      if deletions && !@options.del.deletes_first?
+      if deletions && !timing.deletes_first?
         @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io, backup: @backup))
       end
 
       # The sender closes the first phase with its own marker. A file whose
-      # bytes did not match its digest is asked for again in the second phase,
-      # which has nothing else to do; the hard links are made once nothing
-      # else is going to rewrite a leader.
+      # bytes did not match its digest is asked for again in the round the
+      # second phase's marker ends — the redo costs no round of its own, which is
+      # what a stock receiver does too: its generator writes the failed files'
+      # requests *between* the two markers (`check_for_finished_files()` runs
+      # before the phase's `write_ndx()`), so a run with a redo crosses the same
+      # number of markers as one without. A marker written for the redo alone
+      # makes the peer retire a phase too early, and its final message then lands
+      # where this side still expects a round: measured as an intermittent
+      # "Broken pipe" on the goodbye, because that peer has already exited.
       expect_marker("the first phase")
-      redo_files(failed)
+      remaining = redo_requests(failed)
+      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
+      @marker_seen = true if read_redo_answers(remaining)
+      # The hard links are made once nothing else is going to rewrite a leader.
       link_followers(links) if links
       apply_directory_metadata(list)
       apply_symlink_times(list)
-      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
       expect_marker("the second phase")
       close_transfer
       @stats.count_wire(@session.wire)
@@ -556,8 +737,7 @@ module OpenRsyncCrystalCore
       @backup = build_backup
       @basis = BasisDirs.for(@options, @sink)
       @fuzzy = FuzzyBasis.for(@options, @basis, @session.protocol)
-      failed = [] of Int32
-      transfer_chunks(chunks, failed)
+      transfer_chunks(chunks)
 
       # Every chunk is in, so the two things a list can say that are not a name
       # to write — a missing argument, and a directory `--prune-empty-dirs` takes
@@ -576,23 +756,18 @@ module OpenRsyncCrystalCore
       # asks the same question of this side's own command line, so the two ends
       # cannot disagree about what the sink holds.
       #
-      # A bare `--delete` does reach here at protocol 30 and above, which is
-      # where rsync reads it as a during-run rather than a before-run
-      # (`compat.c:683`). This side's `deletes_first?` spelling is then only a
-      # statement about a single list — the scan sits in front of everything it
-      # makes — and a chunked pull has already made most of the tree by the time
-      # the last chunk is in, so the deletions are applied here whichever
-      # spelling brought them. Nothing a chunk describes is up for deletion
-      # (`Delete.scan` skips what the list names), so the entries reached and
-      # the tree left behind are the same ones the earlier scan would have taken.
-      #
-      # `--delete-during` on the receiving side of a *push* is the exception:
-      # there the deletions happen as each chunk retires (see #process_chunk),
+      # An untimed `--delete` does reach here at protocol 30 and above, where
+      # `DeleteMode#settled` reads it as a during-run (`compat.c:683`). On this
+      # side's *server* role — the receiving half of a push — that timing has
+      # already cleaned each directory as its chunk retired (#process_chunk),
       # which is what the reference's generator does, and a second scan here
-      # would find nothing left to do. A pull keeps the whole-list scan, for
-      # the reason recorded under "Deliberate divergences": its requests go out
-      # a window at a time, and knowing a directory is complete is exactly what
-      # a window cannot promise.
+      # would find nothing left to do. A chunked *pull* keeps the whole-list
+      # scan, for the reason recorded under "Deliberate divergences": its
+      # requests go out a window at a time, and knowing a directory is complete
+      # is exactly what a window cannot promise. Nothing a chunk describes is up
+      # for deletion (`Delete.scan` skips what the list names), so the entries
+      # reached and the tree left behind are the ones the reference's own
+      # during-run reaches.
       apply_delayed_updates
       deletions = deleting? && !deletes_per_chunk? ? Delete.scan(@sink, chunks.list, @rules, @options, backup: backup_protect) : nil
       @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io, backup: @backup)) if deletions
@@ -601,9 +776,11 @@ module OpenRsyncCrystalCore
       # With -H the whole list says which names are one file, including the
       # followers whose leader arrived in an earlier chunk.
       links = @options.hard_links ? HardLinks.build(chunks.list) : nil
-      # The chunk rounds end the first phase, so there is no marker left to
-      # read here.
-      redo_files(failed)
+      # Nothing is left to redo: a file that failed its digest was asked for
+      # again inside the round of the chunk it belongs to (#close_chunk_round),
+      # which is the only moment the peer still holds that chunk. The chunk
+      # rounds also end the first phase, so there is no marker left to read
+      # here.
       link_followers(links) if links
       apply_directory_metadata(chunks.list)
       apply_symlink_times(chunks.list)
@@ -616,22 +793,48 @@ module OpenRsyncCrystalCore
     # Walks the chunks as they arrive, one round of requests and answers each.
     # A chunk that arrives while the previous one is being answered joins the
     # queue rather than waiting for the round to end.
-    private def transfer_chunks(chunks : FileChunks, failed : Array(Int32)) : Nil
+    private def transfer_chunks(chunks : FileChunks) : Nil
       # `chunks.chunks` grows as the transfer runs: a chunk that arrives while
       # the previous one is being answered is queued and walked in its turn,
       # and the loop ends when nothing is left to walk. That is also what says
       # the first phase is over — the sender answers every `NDX_DONE` it has a
       # successor for without advancing its phase, so the round that retires the
       # last chunk is the one that moves it on.
+      #
+      # The queue of files that failed their digest belongs to one round rather
+      # than to the transfer: it is drained by the redo that closes the round it
+      # was filled in (#close_chunk_round), so nothing carries over.
+      failed = [] of Int32
       index = 0
       while index < chunks.chunks.size
         chunk = chunks.chunks[index]
         index += 1
         process_chunk(chunks, chunk, failed)
-        @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
-        read_until_done(chunks, failed)
+        close_chunk_round(chunks, failed)
         stamp_chunk_directory(chunks, chunk)
       end
+    end
+
+    # Ends one chunk's round: the files of that round whose digest did not match
+    # are asked for again, and the marker that retires the chunk closes it.
+    #
+    # The redo goes out *here*, while the chunk is still the one the sending walk
+    # is serving, because that is the only moment the peer can answer it: rsync's
+    # generator asks for a chunk's redos before it sends the marker that retires
+    # the chunk (`check_for_finished_files()` refuses to retire a list with
+    # `to_redo` left), and its sender frees a chunk's index range once that
+    # marker retires it, so a request naming one of those indexes later is
+    # refused outright ("File-list index N not in 0 - -1 (read_ndx_and_attrs)",
+    # measured against stock rsync 3.5.0 under `--append-verify`).
+    private def close_chunk_round(chunks : FileChunks, failed : Array(Int32)) : Nil
+      remaining = redo_requests(failed)
+      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
+      return if read_redo_answers(remaining)
+
+      # The peer answered every redo before the marker, so the round's end is
+      # still to come; anything else it sends here is a skipped request it gave
+      # up on.
+      read_until_done(chunks, failed)
     end
 
     # Makes what one chunk describes and asks for its files, a window of
@@ -671,6 +874,10 @@ module OpenRsyncCrystalCore
       requested = [] of Int32
       entries.each do |entry|
         next if links.try(&.follows?(entry.name))
+        # A chunk carries nothing for an entry it does not describe as a name to
+        # write, which is a copy of a name a fold emptied: the copy that kept
+        # the name is the one window that asks for it.
+        next if undescribed?(entry)
         guard_parents!(entry.name)
 
         if entry.regular?
@@ -719,16 +926,32 @@ module OpenRsyncCrystalCore
       end
       return unless entry.regular?
 
-      failed << index unless receive_file(entry)
+      failed << index unless receive_file(entry, index)
+    end
+
+    # The delete timing this run performs, which is the peer's command line's
+    # answer as `DeleteMode#settled` settles it: an untimed `--delete` (and
+    # `--delete-excluded` on its own, which names no timing either) is a
+    # before-run below protocol 30 and a during-run from 30, where the
+    # reference reads it as `delete_during` (`compat.c:683`). Both the moment
+    # a one-piece list deletes and the per-chunk cleanup below read this one
+    # answer, so the two cannot disagree.
+    private def delete_timing : DeleteMode
+      @options.delete_timing.settled(@session.protocol)
     end
 
     # Whether the deletions of this transfer happen as each chunk retires,
-    # which is the receiving side of a *push* under `--delete-during`: the peer
-    # is a stock client's sender, and its generator deletes a directory the
+    # which is the receiving side of a *push* under a during-run: the peer is
+    # a stock client's sender, and its generator deletes a directory the
     # moment that directory's chunk is done (`delete_in_dir()`), not once the
     # whole tree is known.
+    #
+    # Only this side's *server* role cleans per chunk. A chunked *pull* still
+    # scans once the last chunk is in, because its requests go out a window at
+    # a time and a window is not a promise that a directory is complete; the
+    # entries reached and the tree left behind are the same either way.
     private def deletes_per_chunk? : Bool
-      @server && @options.del.during? && deleting?
+      @server && deleting? && delete_timing.during?
     end
 
     # Removes what one directory of the sink holds and the chunk that just
@@ -1281,7 +1504,7 @@ module OpenRsyncCrystalCore
           raise ProtocolError.new("peer answered #{entry.name}, which was not asked for")
         end
 
-        if receive_file(entry)
+        if receive_file(entry, index)
           report_success(index, entry)
         else
           failed << index
@@ -1387,32 +1610,48 @@ module OpenRsyncCrystalCore
     # check. The answers that do come are the requests that were sent, in
     # order and minus the ones skipped; a file that never arrives is counted
     # and the transfer carries on without it.
-    private def redo_files(failed : Array(Int32)) : Nil
-      # The redo is its own round: a file asked for again is asked for as a
-      # whole copy, whatever the first round was doing with it.
-      @redo_round = true
-      return if failed.empty?
-
-      failed.each do |index|
+    #
+    # The redo is never a round of its own: a single list asks for it inside the
+    # round the second phase's marker ends (`Receiver#run_single`), and a chunked
+    # transfer inside the round of the chunk the file belongs to
+    # (`Receiver#close_chunk_round`), which is the only moment that peer still
+    # holds the index.
+    #
+    # This writes the second request for every file of one round whose digest did
+    # not match, and returns their indexes in the order they went out. A file
+    # asked for again is asked for as a whole copy, whatever the first round was
+    # doing with it: an append's destination has already been grown by the bytes
+    # that failed, so `@redone` is what turns the mode off for this entry alone
+    # (`--append` implies `--inplace`, so the copy is still written into the
+    # destination rather than built beside it).
+    private def redo_requests(failed : Array(Int32)) : Array(Int32)
+      asked = failed.dup
+      failed.clear
+      asked.each do |index|
         entry = entry_at(index)
         raise ProtocolError.new("the redo names file index #{index}, which this side never read") unless entry
 
+        @redone << index
         # A value the first round never delivered is asked for again with the
         # file, which is what a redo of an entry the peer skipped entirely
         # needs; one it did answer is no longer abbreviated, so nothing is
         # named and no message goes out.
         request(index, entry, full_csum_size, xattr_requests(entry, path_for(entry)))
       end
-      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
+      asked
+    end
 
-      remaining = failed.dup
+    # Reads the answers to a redo until every file asked for has been answered.
+    # Reports whether the marker that ends the round arrived inside the loop
+    # instead, which a peer that gave up on some of them ends the round with.
+    private def read_redo_answers(remaining : Array(Int32)) : Bool
+      asked = remaining.size
       reports = 0
       until remaining.empty?
         answer = read_answer_index
         if answer == Wire::NDX_DONE
           @errors += remaining.size
-          @marker_seen = true
-          break
+          return true
         end
 
         entry = entry_at(answer)
@@ -1424,7 +1663,7 @@ module OpenRsyncCrystalCore
         # and counted, since it never shortens the queue.
         if (flags & ITEM_TRANSFER).zero?
           reports += 1
-          raise ProtocolError.new("peer sent #{reports} reports without the redo they answer") if reports > failed.size + 1
+          raise ProtocolError.new("peer sent #{reports} reports without the redo they answer") if reports > asked + 1
           next
         end
 
@@ -1439,10 +1678,11 @@ module OpenRsyncCrystalCore
         unless entry
           raise ProtocolError.new("peer answered unknown file index #{answer}")
         end
-        next if receive_file(entry)
+        next if receive_file(entry, answer)
 
         raise ProtocolError.new("#{entry.name}: received data does not match the sender's checksum")
       end
+      false
     end
 
     # Starts writing the name list to the peer and returns the channel that
@@ -1977,11 +2217,12 @@ module OpenRsyncCrystalCore
     end
 
     # Whether the list carries this entry without describing a name to write:
-    # a directory `--prune-empty-dirs` took back out, or a missing argument that
-    # only asks for a deletion. Such an entry is skipped by every step that
-    # creates, dresses or reports something.
+    # a directory `--prune-empty-dirs` took back out, a missing argument that
+    # only asks for a deletion, or a second copy of a name a fold emptied. Such
+    # an entry is skipped by every step that creates, dresses or reports
+    # something.
     private def undescribed?(entry : FileEntry) : Bool
-      entry.pruned? || entry.missing?
+      entry.pruned? || entry.missing? || entry.folded?
     end
 
     # Makes way for a name the list describes as something other than a
@@ -2118,7 +2359,7 @@ module OpenRsyncCrystalCore
         # cleanup` its generator takes for this case. A destination that is not
         # a regular file is not one to append to, and goes through the ordinary
         # path.
-        return if appending_to_longer?(entry, path)
+        return if appending_to_longer?(index, entry, path)
         # An alternate basis directory may already hold the file the sender
         # describes, which settles it without a byte crossing: the sink is left
         # without the name, given a copy of it or given a link to it, by the
@@ -2204,7 +2445,7 @@ module OpenRsyncCrystalCore
       end
       return unless transfer
 
-      basis = append_request? ? append_head(entry, path_for(entry)) : basis_blocks(entry, csum)
+      basis = append_request?(index) ? append_head(entry, path_for(entry)) : basis_blocks(entry, csum)
       @session.wire.write_bytes(basis.ack_bytes)
       basis.blks.each do |block|
         @session.wire.write_int(block.chksum_short.unsafe_as(Int32))
@@ -2271,17 +2512,18 @@ module OpenRsyncCrystalCore
       BlkSet.new(0, 0, 0, 0)
     end
 
-    # Whether this run is growing the destination rather than rebuilding it: an
-    # append on its first round. A redo asks for the whole file, so the mode is a
-    # property of the round and not of the run alone.
-    private def append_request? : Bool
-      @options.appending? && !@redo_round
+    # Whether this entry grows the destination rather than rebuilding it: a
+    # first request under an append. A file asked for a second time is asked for
+    # whole, whatever the run was doing with it, so the mode is a property of the
+    # entry and not of the run alone.
+    private def append_request?(index : Int32) : Bool
+      @options.appending? && !@redone.includes?(index)
     end
 
     # Whether the destination already holds at least as many bytes as the
     # sender describes, which is what makes an appended transfer skip it.
-    private def appending_to_longer?(entry : FileEntry, path : String) : Bool
-      return false unless append_request?
+    private def appending_to_longer?(index : Int32, entry : FileEntry, path : String) : Bool
+      return false unless append_request?(index)
 
       info = File.info?(path, follow_symlinks: false)
       return false unless info && info.file?
@@ -2812,7 +3054,7 @@ module OpenRsyncCrystalCore
     # is given. Everything else — the delta, the digest, the attributes and what
     # the numbers say afterwards — is the same on both paths, which is why the
     # second half of this method is shared.
-    private def receive_file(entry : FileEntry) : Bool
+    private def receive_file(entry : FileEntry, index : Int32) : Bool
       # The temporary file, the destination and the rename into place all open
       # the name again, so the parent path is checked once more here rather than
       # trusted from the request that asked for the file.
@@ -2838,13 +3080,13 @@ module OpenRsyncCrystalCore
 
       @staged_path = nil
       intact =
-        if append_request?
+        if append_request?(index)
           receive_appending(entry, path, blocks, digest)
         elsif @options.inplace || @options.appending?
           # `--append` implies `--inplace` (rsync's parser sets it, `options.c`),
-          # so a round that is not appending any more — the redo of a file that
-          # failed verification — is still written into the destination rather
-          # than built beside it.
+          # so a file that is not being appended any more — the redo of one that
+          # failed verification, which asks for the whole copy — is still written
+          # into the destination rather than built beside it.
           receive_in_place(entry, path, blocks, digest)
         else
           receive_by_rename(entry, path, blocks, digest)
@@ -3826,7 +4068,7 @@ module OpenRsyncCrystalCore
 
       list.entries.each do |entry|
         next unless entry.directory?
-        next if entry.pruned?
+        next if entry.pruned? || entry.folded?
         # From protocol 30 a sender marks the directories it carries no content
         # for. What that means depends on the run: under `--relative` they are
         # the parents a name hangs off, which keep the sink's own attributes,
@@ -3913,6 +4155,7 @@ module OpenRsyncCrystalCore
 
       list.entries.each do |entry|
         next unless entry.symlink?
+        next if entry.folded?
 
         path = path_for(entry)
         next unless File.symlink?(path)

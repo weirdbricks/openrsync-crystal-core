@@ -845,6 +845,135 @@ class FileListTest < Minitest::Test
     assert_equal ["sub", "sub/deep", "sub/nested.txt"], list.entries.map(&.name)
   end
 
+  # === a pathname the peer writes twice ===
+
+  # A stock sender names one path twice when one `--relative` argument implies a
+  # directory another one names (`rsync -aR dir/ dir/file`), and the receiving
+  # side folds the repeat away (`flist.c`, `flist_sort_and_clean()`): the copy
+  # that arrived first keeps the name and the other is emptied, so everything
+  # downstream is told about one entry and not two. The emptied copy keeps its
+  # own fields; nothing reads them again.
+  def test_a_repeated_name_is_folded_into_the_copy_that_arrived_first
+    list = repeated_name_list
+
+    assert_equal ["a.txt", "a.txt", "b.txt"], list.entries.map(&.name)
+    refute list.entries[0].folded?
+    assert list.entries[1].folded?
+    assert_equal 4_i64, list.entries[0].size
+    assert_equal 9_i64, list.entries[1].size
+  end
+
+  # The emptied copy keeps its place in the list, because a wire index is a
+  # position in the list the peer numbered and its own list keeps the slot: its
+  # stats count both copies, and the first slot of the run is the one it answers
+  # a request from. `FileEntry#folded?` is what the receiving side skips it by.
+  def test_a_folded_copy_keeps_its_place_in_the_index_space
+    list = repeated_name_list
+
+    assert_equal 2, list.last_index
+    assert_equal ["a.txt", "a.txt", "b.txt"],
+      (0..2).map { |index| list.entry_at(index).try(&.name) }
+    refute list.entries[0].folded?
+    assert list.entries[1].folded?
+  end
+
+  # A request names a position, so the copy that kept the name has to sit in the
+  # slot the peer answers from: the first one of the run the copies sort into
+  # (measured: stock rsync 3.5.0's own receiving side asks for that slot, at
+  # protocols 27, 30 and 31, in both argument orders). The two copies compare
+  # equal, so the sort on its own may leave the emptied one there.
+  def test_a_sort_puts_the_survivor_of_a_repeat_in_the_first_slot
+    survivor = OpenRsyncCrystalCore::FileEntry.new("a.txt", size: 4_i64,
+      mode: 0o100644_u32)
+    emptied = OpenRsyncCrystalCore::FileEntry.new("a.txt", size: 9_i64,
+      mode: 0o100644_u32, folded: true)
+    list = OpenRsyncCrystalCore::FileList.new([emptied, survivor])
+
+    list.sort_by_name!(27)
+
+    assert_same survivor, list.entries[0]
+    assert_same emptied, list.entries[1]
+  end
+
+  # Two copies of one directory fold with the marks of both, which is what
+  # `--relative` needs: a name the command line gave is one the transfer has
+  # content for, whichever order the two arguments were given in. Measured
+  # against stock rsync 3.5.0, the sink's directory takes the source's own mode
+  # and stamp in either order.
+  def test_a_folded_directory_keeps_the_marks_of_both_copies
+    named = OpenRsyncCrystalCore::FileEntry.new("sub",
+      mode: OpenRsyncCrystalCore::FileEntry::FORMAT_DIR | 0o755_u32, top_level: true)
+    implied = OpenRsyncCrystalCore::FileEntry.new("sub",
+      mode: OpenRsyncCrystalCore::FileEntry::FORMAT_DIR | 0o755_u32,
+      top_level: true, implied_dir: true)
+
+    [[named, implied], [implied, named]].each do |copies|
+      list = round_trip(OpenRsyncCrystalCore::FileList.new(copies), protocol: 30)
+      survivor = list.entries.find! { |entry| !entry.folded? }
+
+      assert_equal 1, list.entries.count(&.folded?)
+      assert survivor.top_level?, copies[1].implied_dir?.to_s
+      refute survivor.implied_dir?, "a name the command line gave carries content"
+    end
+  end
+
+  # A repeat that changes what the name *is* cannot be folded: a peer may not
+  # change what a path holds while naming it twice. Stock keeps the directory
+  # there and makes it (measured: `-aR link link/sub/f`, with `link` a symlink,
+  # leaves a directory), and this side refuses instead.
+  def test_a_repeat_that_changes_what_the_name_is_is_refused
+    [0o100644_u32, 0o040755_u32].each do |first|
+      io = IO::Memory.new
+      wire = OpenRsyncCrystalCore::Wire.new(io)
+      write_plain(wire, "node", first)
+      write_plain(wire, "node", first == 0o040755_u32 ? 0o100644_u32 : 0o040755_u32)
+      io.rewind
+
+      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+        OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io),
+          options_numeric)
+      end
+      assert_match(/named one path twice/, error.message)
+    end
+  end
+
+  private def repeated_name_list : OpenRsyncCrystalCore::FileList
+    io = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    write_plain_size(wire, "a.txt", 4_i64)
+    write_plain_size(wire, "a.txt", 9_i64)
+    write_plain_size(wire, "b.txt", 3_i64)
+    wire.write_byte(0_u8)
+    io.rewind
+    OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io), options_numeric)
+  end
+
+  # One entry whose size is the argument, so a fold can be seen to keep the copy
+  # that arrived first rather than the last one read.
+  private def write_plain_size(wire : OpenRsyncCrystalCore::Wire, name : String,
+                               size : Int64) : Nil
+    wire.write_byte(OpenRsyncCrystalCore::FileList::NAME_LONG.to_u8)
+    wire.write_int(name.bytesize)
+    wire.write_bytes(name.to_slice)
+    wire.write_long(size)
+    wire.write_uint(0_u32) # mtime
+    wire.write_uint(0o100644_u32)
+    wire.write_uint(0_u32) # uid
+    wire.write_uint(0_u32) # gid
+  end
+
+  # A list written the way the peer writes it and read back, which is the only
+  # way a protocol-30 entry carries the mark of a directory it has no content
+  # for.
+  private def round_trip(list : OpenRsyncCrystalCore::FileList,
+                         protocol : Int32) : OpenRsyncCrystalCore::FileList
+    options = options_numeric(protocol: protocol)
+    io = IO::Memory.new
+    list.write(OpenRsyncCrystalCore::Wire.new(io), options)
+    io.rewind
+    OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io), options)
+  end
+
   private def entry_stream(name : String, mode : UInt32 = 0o100644_u32) : Bytes
     io = IO::Memory.new
     wire = OpenRsyncCrystalCore::Wire.new(io)

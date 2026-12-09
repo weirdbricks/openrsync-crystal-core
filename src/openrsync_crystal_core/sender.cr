@@ -125,12 +125,17 @@ module OpenRsyncCrystalCore
     # The batch recording this run writes, or nil.
     @batch : Batch::Writer?
 
-    # Whether the round being served is the redo phase's. It is the one thing an
-    # append changes back: a file whose digest failed is asked for again as a
-    # whole copy, so the second round offers the destination as an ordinary
-    # delta basis and sends the file from its start (rsync flips its own mode
-    # for the same reason, `receiver.c`: `append_mode = -append_mode`).
-    @redo_phase : Bool
+    # The indexes this side has already answered with data. It is the one thing
+    # an append changes back: a file whose digest failed is asked for again as a
+    # whole copy, so the second request for one index offers the destination as
+    # an ordinary delta basis and sends the file from its start (rsync asks the
+    # same question with `FLAG_FILE_SENT` and flips `append_mode` on the answer
+    # for the same reason, `send_files()`).
+    #
+    # The index and not the round, because a chunked transfer's receiver asks
+    # for a redo inside the round of the chunk the file belongs to: no marker
+    # has gone by, so there is no round to ask about.
+    @sent : Set(Int32)
 
     def initialize(@session : Session, @options : Options, @sources : Array(String),
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil,
@@ -147,7 +152,7 @@ module OpenRsyncCrystalCore
       @missing = nil
       @removal_diagnostics = [] of String
       @plan = [] of Planned
-      @redo_phase = false
+      @sent = Set(Int32).new
       @batch = nil
     end
 
@@ -853,7 +858,44 @@ module OpenRsyncCrystalCore
         return
       end
 
+      # The peer asked for a file it will not take a byte of: it was told `-n`,
+      # so its request names the entry and stops, with no block prologue behind
+      # the name (rsync's generator writes the sum head only when `do_xfers` is
+      # on, and its sender reads it in `receive_sums()` for the same reason).
+      # The answer is therefore the attributes-only message a report-only item
+      # earns, and the file itself is never opened.
+      return answer_without_data(index, node, flags) if takes_no_data?
+
       answer(index, node, flags, positions)
+    end
+
+    # Whether the peer's request carries no data, which is what `-n` on its own
+    # command line settles: a full dry run is the one dry form the peer is told
+    # about, so it is the one where its sender is asked for nothing. rsync
+    # reaches the same branch through `do_xfers`, off in every dry run it is
+    # given; a *transfer-only* dry run here leaves the peer believing it may
+    # transfer, so its requests still carry prologues and still want answers.
+    private def takes_no_data? : Bool
+      @options.dry_run.full?
+    end
+
+    # The answer to a request whose peer takes no data: the entry is named back
+    # with the flags it was asked about and nothing follows — no sum head, no
+    # token stream, no digest, because the peer reads none of them
+    # (`write_ndx_and_attrs` is the whole of rsync's `!do_xfers` answer). The
+    # file is still counted, so a report says what a real run would have moved,
+    # and a source that has gone since the walk is not an error here: a run that
+    # reads no file cannot fail to read one.
+    private def answer_without_data(index : Int32, node : LocalTree::Node,
+                                    flags : UInt16) : Nil
+      require_regular!(node)
+      @stats.files_transferred += 1
+      @stats.transferred_size += node.entry.size
+      if @session.protocol >= 29
+        write_answer_attrs(index, flags, node, EMPTY_POSITIONS)
+      else
+        @session.wire.write_ndx(index, @session.protocol)
+      end
     end
 
     # The entry a request's index names, or nil when nothing sits there.
@@ -908,10 +950,6 @@ module OpenRsyncCrystalCore
 
           markers += 1
           close_round(markers, stats_at)
-          # The first round is the transfer's own; everything after it is a
-          # redo, where a file that failed verification is asked for as a whole
-          # copy even under `--append`.
-          @redo_phase = true
           remove_confirmed_sources
           break if markers >= needed
           next
@@ -1154,6 +1192,17 @@ module OpenRsyncCrystalCore
       @xattr_values_answered += answers.size
     end
 
+    # A request names an entry of the list this side sent, and only a regular
+    # file has bytes to send: a peer that asks for a directory or a link is
+    # refused rather than answered with something the entry never described.
+    # The dry-run answer makes the same refusal, because `-n` changes what
+    # crosses and not what may be asked for.
+    private def require_regular!(node : LocalTree::Node) : Nil
+      return if node.entry.regular?
+
+      raise ProtocolError.new("peer asked for #{node.entry.name}, which is not a regular file")
+    end
+
     # Answers one request, or leaves it unanswered when the source cannot be
     # opened: the reference counts a failed `openat()` in `send_files()` as one
     # error and moves on, sending nothing, so the peer reads the next answer in
@@ -1166,14 +1215,15 @@ module OpenRsyncCrystalCore
     private def answer(index : Int32, node : LocalTree::Node,
                        flags : UInt16 = 0_u16,
                        xattr_positions : Array(Int32) = EMPTY_POSITIONS) : Nil
-      unless node.entry.regular?
-        raise ProtocolError.new("peer asked for #{node.entry.name}, which is not a regular file")
-      end
+      require_regular!(node)
 
       # The request is a block prologue followed by one checksum per block;
-      # the echo must be byte-identical, so it is rebuilt from what was read.
+      # the echo must be byte-identical, so it is rebuilt from what was read. An
+      # append's prologue stands alone, and one naming an index this side has
+      # already sent is the peer asking for the whole file instead.
+      appending = append_request?(index)
       blocks = BlkSetReader.new(@session.wire, node.path,
-        @session.checksum_length, append_request?).read
+        @session.checksum_length, appending).read
 
       # Opened before the answer begins, so a source this side cannot read is
       # still a skip rather than half an answer on the wire.
@@ -1198,10 +1248,13 @@ module OpenRsyncCrystalCore
         # so a source at or above 2 GiB goes out like any other. The reader
         # was opened above and outlives this block, which is why the digest
         # pass below opens the file a second time.
-        @session.wire.write_bytes(answered_digest(blocks, reader, node.path))
+        @session.wire.write_bytes(answered_digest(blocks, reader, node.path, appending))
       ensure
         reader.close
       end
+      # Only an append asks the question, so an ordinary run keeps no list of
+      # what it has sent.
+      @sent << index if @options.appending?
 
       left = @stats.total_files - @stats.files_transferred
       @progress.try(&.update(node.entry.size, node.entry.size, true, left))
@@ -1266,8 +1319,8 @@ module OpenRsyncCrystalCore
     # which is what makes a destination whose leading bytes are not the
     # source's fail verification instead of being silently kept
     # (`match_sums()` in `match.c`).
-    private def digest_from(blocks : BlkSet) : Int64
-      return 0_i64 unless append_request?
+    private def digest_from(blocks : BlkSet, appending : Bool) : Int64
+      return 0_i64 unless appending
       return 0_i64 if append_verifies?
 
       blocks.append_prefix
@@ -1283,10 +1336,10 @@ module OpenRsyncCrystalCore
     end
 
     # Whether this answer grows the destination instead of rebuilding it. The
-    # question is about the *round*: an append's redo asks for the whole file,
-    # so the mode is not a property of the run alone.
-    private def append_request? : Bool
-      @options.appending? && !@redo_phase
+    # question is about the *entry*: a file the peer asks for a second time is
+    # asked for whole, so the mode is not a property of the run alone.
+    private def append_request?(index : Int32) : Bool
+      @options.appending? && !@sent.includes?(index)
     end
 
     # The strong checksum this session speaks: MD4 below protocol 30, MD5
@@ -1300,10 +1353,10 @@ module OpenRsyncCrystalCore
     # Either way the answer ends where the protocol says it does, and the
     # entry is counted once.
     private def answered_digest(blocks : BlkSet, reader : Chunks::Reader,
-                                path : String) : Bytes
-      if send_tokens(blocks, reader, path)
+                                path : String, appending : Bool) : Bytes
+      if send_tokens(blocks, reader, path, appending)
         begin
-          return file_digest(path, digest_from(blocks))
+          return file_digest(path, digest_from(blocks, appending))
         rescue File::Error
           # The file vanished for the digest pass, after its data had gone.
         end
@@ -1315,7 +1368,8 @@ module OpenRsyncCrystalCore
 
     # Writes the token stream that rebuilds the file, and reports whether the
     # source was read to the end it was listed with.
-    private def send_tokens(blocks : BlkSet, reader : Chunks::Reader, path : String) : Bool
+    private def send_tokens(blocks : BlkSet, reader : Chunks::Reader, path : String,
+                            appending : Bool) : Bool
       # One piece of the file at a time: the only image a sender holds is the
       # run it is writing right now, whatever the file's size. A compressed
       # transfer writes through an encoder, which sees the same runs and names
@@ -1329,7 +1383,7 @@ module OpenRsyncCrystalCore
                        end
 
       begin
-        if append_request?
+        if appending
           # An append has no blocks to match: the destination's prefix is
           # trusted, and everything past it goes as literals. rsync does the
           # same thing by clearing the block count and starting its literal walk

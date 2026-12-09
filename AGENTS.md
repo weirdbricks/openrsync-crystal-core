@@ -119,7 +119,10 @@ What 30 changes, in the order a transfer meets it:
 - **A directory with no content is marked**, not left out (`NO_CONTENT_DIR`).
   That is what makes `--relative --no-implied-dirs` work against stock rsync:
   the implied parents are in the list, and `Receiver#apply_directory_metadata`
-  leaves their attributes to the sink.
+  leaves their attributes to the sink. An argument spelled `./name` implies the
+  transfer root itself, so a `.` marked the same way travels in front of it
+  (`LocalTree.implied_dirs`, `#implies_root?`); a `./` argument *is* that entry
+  and travels unmarked, because its contents are the first chunk's.
 - **The strong checksum is negotiated, and its length is part of the wire.**
   The menu is rsync's own order, `xxh128 xxh3 xxh64 md5 md4`, and both ends
   take the first name the peer offered, so the order is the protocol
@@ -203,12 +206,17 @@ connection changes, so it is the one to be careful with.
   answered with one whole list, and runs as a single list. That is measured
   against stock rsync 3.5.0 at protocols 30 and 31, in both directions, over
   every one of the options above (`spec/interop_inc_spec.cr`).
-- **A bare `--delete` on a push reaches a stock peer as `--delete-before`.**
-  This port's untimed delete *is* a before-run (`DeleteMode#deletes_first?`,
-  openrsync's `DMODE_BEFORE`), and the word it writes says so, so a stock
-  receiving server narrows itself and answers without the flag even at 31. The
-  letter is the one the reference's predicate gives; only this port's spelling
-  of the timing differs, and the tree that results is the same.
+- **A bare `--delete` keeps its letter, and it is settled by the protocol.**
+  An untimed delete names no timing, so the protocol settles it — a before-run
+  below 30 and a during-run from 30 (`DeleteMode#settled`, rsync's
+  `compat.c:683`) — and both halves read that one answer: the word
+  `ServerArgs#append_delete` writes on the peer's command line, and the moment a
+  receiving side deletes. A push therefore sends `i`, is answered with
+  `CF_INC_RECURSE` at 30 and 31, and chunks; below 30 the word is
+  `--delete-before` and the run is one list, exactly as it was. Measured against
+  stock rsync 3.5.0 at protocols 27, 30 and 31 in both directions
+  (`spec/interop_inc_spec.cr`), and in the server role against a stock client
+  (`spec/interop_server_inc_spec.cr`).
 - **`-A` does not disarm it.** A chunked list has no id list beside it, so an
   ACL's named entries carry their ids by name inline, which is stock rsync's
   own form whenever `inc_recurse` is on (`send_ida_entries()`): `Acls.write`
@@ -236,11 +244,14 @@ connection changes, so it is the one to be careful with.
   the rest of the path as a relname of the directory above it, which
   `send1extra()` turns into entries when that directory's chunk is written — and
   `LocalTree::Walk` does it as it places each argument (`#imply`, `#queue`,
-  `#open_implied`). A named directory keeps its contents for its own chunk even
-  when a trailing slash asked for them; only the transfer root (`.`, whatever
-  the source was called) has its contents in the first chunk. A directory
-  reached both ways — implied by one argument and named by another, or named
-  outright and listed again by a walk — is one frame and one chunk
+  `#open_implied`). The `.` an argument's own `./` implies heads no chunk: the
+  first chunk is already that directory's, so it is only an entry of it and
+  never a frame, because a frame would ask the peer for a second chunk for a
+  directory it has read one for. A named directory keeps its contents for its
+  own chunk even when a trailing slash asked for them; only the transfer root
+  (`.`, whatever the source was called) has its contents in the first chunk. A
+  directory reached both ways — implied by one argument and named by another,
+  or named outright and listed again by a walk — is one frame and one chunk
   (`Walk#descend` and `#open_argument` share `@frames`), because a peer refuses
   a second chunk for a directory it has already read one for.
 - **`--delete-missing-args` places a typeless entry by the same rule.** The
@@ -257,6 +268,32 @@ connection changes, so it is the one to be careful with.
   as the first phase's. So a chunked transfer costs one round per chunk plus the
   phases a single list costs, less that one (`Sender#serve_requests`: retire one
   chunk, and only count a phase round when none is left).
+- **A redo never costs a round of its own.** A file whose digest did not match is
+  asked for again inside the round it failed in, never in a round of its own,
+  because a round is what the sending peer counts phases with. With chunks, that
+  means *before* the `NDX_DONE` that retires the file's chunk, which is also the
+  only moment the peer still holds the index: asked after the last chunk retired,
+  the request names an index a stock peer no longer holds and is refused
+  outright — "File-list index N not in 0 - -1 (read_ndx_and_attrs)", exit 2,
+  measured against stock rsync 3.5.0. So `Receiver#close_chunk_round` asks for
+  the round's failures and then ends the round, and nothing is left to redo once
+  the walk is over. With one list, the redo rides the round the *second phase's*
+  marker ends (`Receiver#run_single`), so a run that redoes a file writes exactly
+  the markers a run that does not does — 100 bytes at protocol 27 either way,
+  which is what stock's own client receiver writes (measured with a tap between
+  two stock processes). A marker of its own there is a round too many: the
+  sending peer retires a phase early, its closing message answers a round this
+  side is not waiting for, and its exit then races the goodbye — measured as an
+  intermittent "Broken pipe" while writing it, and pinned by
+  `spec/interop_append_spec.cr#test_a_single_list_redo_costs_no_round_of_its_own`.
+  rsync agrees on both counts: `check_for_finished_files()` will not retire a list
+  while its `to_redo` is non-zero, and it emits the requests before the phase's
+  `write_ndx()`. The other half is per *entry* rather than per round: a request
+  naming an index this side has already answered is read as a whole-file prologue
+  with its block list (`Sender#@sent`, rsync's `FLAG_FILE_SENT`), since a redo
+  arrives with no phase marker in front of it to say so. A chunked
+  `--append-verify` run therefore completes against stock rsync in both
+  directions (`spec/interop_append_spec.cr`).
 - **The wire index is the chunk's sorted position, in one growing space.** Each
   chunk starts one index past where the last ended (rsync's `flist_new()`), so
   the space has a gap between chunks and starts at 1. Both sides sort a chunk
@@ -328,9 +365,10 @@ connection changes, so it is the one to be careful with.
   `--delete-during` removes a directory's extraneous names when that directory's
   chunk retires (`Receiver#delete_chunk_directory`, rsync's `delete_in_dir()`),
   comparing that one directory against the chunk that describes it
-  (`Delete.scan_one`). A chunked *pull* still deletes once the whole tree is
-  known; the entries reached and the result are the same, only the moment
-  differs (see "Deliberate divergences").
+  (`Delete.scan_one`), and an untimed `--delete` is that same timing from
+  protocol 30 (`DeleteMode#settled`). A chunked *pull* still deletes once the
+  whole tree is known; the entries reached and the result are the same, only the
+  moment differs (see "Deliberate divergences").
 - **The name stream comes before the first chunk.** `-i` changes nothing about
   *when* a `--files-from` list is read: a push whose list lives on the far end
   reads every forwarded name first, and only then writes the first chunk, so
@@ -395,15 +433,20 @@ here.
   ride between the last round and the goodbye, and the two file-list times in
   them are real measurements (`Sender#record_list_times`, build floored at
   1 ms as rsync floors it) — a stock client's `--stats` prints a generation
-  time from them.
+  time from them. A dry run costs the same chunks and the same rounds, because
+  the receiving side retires and closes them as usual and only leaves the block
+  prologues out (`Sender#takes_no_data?`; see "A dry run changes nothing on
+  disk").
 - **The reading half is the same `Receiver`.** `FileChunks` accumulates the one
   index space, resolves the inline owners, resolves a follower whose leader
   arrived in an earlier chunk, and refuses a marker naming a directory this side
   never read, a second chunk for one directory, an index that is not a chunk
   marker and a duplicate pathname — the same refusals a client's pull makes.
-  `--delete-during` is the one timing that cleans per chunk
-  (`Receiver#delete_chunk_directory`), and a bare `--delete` is this port's
-  before-run at every protocol, so it never reaches a chunked receive at all.
+  `--delete-during` is the timing that cleans per chunk
+  (`Receiver#delete_chunk_directory`), and an untimed `--delete` is that same
+  timing from protocol 30, where the flag is a during-run
+  (`DeleteMode#settled`); below 30 it is a before-run, whose chunked push is
+  narrowed away and answered with one whole list.
 - **`-A` works in both directions.** See the `-A` bullet above: the block a
   chunk carries is the block a single list carries, with its named entries'
   ids named inline.
@@ -1308,11 +1351,27 @@ tree its runs leave behind — and each has a spec of its own in
   and the name — a link by name alone, no `-> target`; a `--delete-missing-args`
   entry prints as `*missing` in the same column. Nothing prints unless a caller
   hands over an IO (`Sender#listing_io`, `Receiver#listing_io`), like `-i`.
-  `--list-only` also disarms incremental recursion *here*, in both roles, which
-  the reference does not do: rsync keeps the flag and chunks a listing (measured
-  at 30 and 31), while `Receiver#run_listing` reads one list and would misread a
-  chunked stream. Withholding the letter reaches the same listing, because the
-  peer writes the one list this side can print.
+  **A listing is chunked like any other run, in both roles.** `--list-only` used
+  to withhold the `i` letter here — the last narrowing that was this port's own —
+  because `Receiver#run_listing` read one list; the reader is
+  `Receiver#run_listed_chunks` now, and the reference's answer is kept.
+  Measured at 30 and 31: a tree of 1,247 entries in 42 directories is 43 chunks,
+  a chunk costs one `NDX_DONE` and nothing else (a listing asks for no file and
+  no attribute, so the client's whole write stream is its negotiation, one empty
+  rule list and those markers), and the rounds are a chunked transfer's — one
+  per chunk, the last of which *is* the first phase's own, then the second
+  phase, the delay-updates round of 29 and the deletion round of 31, plus the
+  goodbye: `chunks + 3` markers at 30 and `chunks + 4` at 31, read off a tap
+  between two stock processes, which is exactly what this side writes. Every
+  entry is printed once, a directory's contents where that directory stands
+  (`Receiver#write_listed_tree`), which is stock's order — at 30 and 31 it is
+  also the order a one-piece listing prints, because the list's own order
+  already groups a directory's contents with it — and the closing I/O error
+  count is the one each chunk's end-of-list marker carries, added up across the
+  walk, with no word after the last chunk. A *push* is listed by its receiving
+  peer, which is what stock does (the lines come back over the message
+  channel), so `Sender#listing_io` is the one-piece shape's sink and a chunked
+  push leaves it empty.
 - **`--use-qsort` acts on nothing but is read, because it narrows the flag.**
   rsync's own sort is chosen at build time and only picks a routine over the
   same comparison, so the list is byte-identical either way; this port's list is
@@ -1556,19 +1615,6 @@ used for everything else.
 
 ## Deliberate divergences from the C
 
-- **A stock client's bare `--delete` on a push is answered with one whole
-  list.** The client sends the letter — a bare `--delete` reads as a during-run
-  from 30 (`compat.c:683`), so nothing narrows it — but this port's untimed
-  delete is a before-run at every protocol (`DeleteMode#deletes_first?`,
-  openrsync's `DMODE_BEFORE`), which is what `ServerArgs#append_delete` writes
-  onto the peer's command line. A receiving server narrows itself on
-  `--delete-before` and answers without the flag, so the client reads one list.
-  The entries reached and the result are the same, and `--delete-during` is the
-  timing that does chunk. Deciding the *letter* by the protocol instead (as the
-  reference does) would make this port write a bare `--delete` and delete at a
-  different moment, which is a change of timing, not of the flag; the tree is
-  the same either way.
-
 - **A chunked pull is not rsync's split process.** rsync's receiving side is a
   generator and a receiver child that talk over a socketpair, so its generator
   can write every request and let the child read the answers in parallel. This
@@ -1789,28 +1835,77 @@ used for everything else.
 - **A single list leaves `--relative`'s implied parents out under
   `--no-implied-dirs`; a chunked one always names them.** The option asks the
   sink to keep its own attributes for the directories a path hangs off, and a
-  single list says so by omitting them — which a protocol 27 receiver refuses,
-  since it insists that every entry's parent is in the list. A chunked list
-  cannot omit them: a name below the transfer root has nowhere else to go, so
-  they travel marked as carrying no content (`NO_CONTENT_DIR`, rsync's
-  `FLAG_IMPLIED_DIR`), and that mark is the option's meaning at 30 and above —
-  the sink leaves the attributes of such a directory to itself. Stock rsync does
-  the same (`send_implied_dirs()` is not gated on the option while
+  single list says so by omitting them — which a receiving side refuses
+  whenever a name's parent is not in the list, at 27 *and* at 30 and 31
+  (measured: this side's single-list `--no-implied-dirs` push is answered with
+  `RERR_PROTOCOL` by stock rsync 3.5.0 at every protocol, because stock's own
+  sender only omits them below 30 and names them marked from 30 — so this
+  omission is a defect of this side rather than a form stock accepts). A
+  chunked list cannot omit them: a name below the transfer root has nowhere
+  else to go, so they travel marked as carrying no content (`NO_CONTENT_DIR`,
+  rsync's `FLAG_IMPLIED_DIR`), and that mark is the option's meaning at 30 and
+  above — the sink leaves the attributes of such a directory to itself. Stock
+  rsync does the same (`send_implied_dirs()` is not gated on the option while
   `inc_recurse` is on), and the entry and chunk counts are the same with the
-  option as without it. Only the client's receiving side, and a chunked push,
-  are interop-tested against stock rsync for this option.
+  option as without it. The `.` an argument's `./` implies follows the same
+  rule: a single list leaves it out under the option too (a name needs no
+  parent of its own), and a chunked one names it. Only the client's receiving
+  side, and a chunked push, are interop-tested against stock rsync for this
+  option.
 
-- **The sending side never repeats a pathname; the receiving side refuses one.**
-  Stock rsync's sender can name a directory twice when one argument implies it
-  and another names it outright, and its own receiving side clears the repeat
-  (`flist.c`, `flist_sort_and_clean()`). This port's chunked walk describes such
-  a directory once — the argument's entry wins over the implied copy, whichever
-  order the two are given in — and `FileChunks` refuses a duplicate pathname
-  from a peer rather than clearing it, so a stock peer's `-R` list that names
-  both a directory and a name inside it is refused here where stock would fold
-  the repeat away (measured: a stock sender's `-R dir/ dir/file` pull at 30 and
-  31, and the same push the other way). The entries reached are the same, and
-  no list written by this side repeats a name.
+- **A pathname named twice is folded by the receiving side, whatever list it
+  arrived in.** Stock rsync's sender names a path twice when one argument
+  implies a directory another one names — `rsync -aR dir/ dir/file` writes
+  `dir` twice in the first chunk and `dir/file` twice in the chunk of `dir`,
+  and `-aR a/b/c.txt a/b` does the same for `a/b` — and its own receiving side
+  clears the repeat (`flist.c`, `flist_sort_and_clean()`). Both readers here do
+  the same: `FileChunks#fold` for a chunk, `FileList.fold_repeat` for one list.
+  The copy that arrived first keeps the name, the repeat keeps its place in the
+  index space (a wire index is a position in the list the peer numbered — in a
+  chunk the chunk's own, one past which the next chunk starts, and in a single
+  list the *sorted* position, which the peer's own list keeps for the repeat
+  too), and everything that creates, dresses, reports or deletes a name skips
+  it (`FileEntry#folded?`, folded into `Receiver#undescribed?`). Two copies of
+  one directory fold with the marks of both, since a name the command line gave
+  is one the transfer has content for — including the implied mark, which the
+  single-list fold clears when either copy was named, so a `-aR` sink takes the
+  source's mode and stamp whichever order the two arguments came in (measured;
+  `FileChunks#fold` keeps the first copy's own mark instead, which leaves the
+  reversed order's directory implied and holding the sink's own attributes —
+  still open, out of this change's file). A request or a hard-link reference
+  that names an emptied index is answered with the copy that survived, and a
+  single list's requests never name one: its fold leaves the survivor in the
+  first slot of the run, which is the slot stock 3.5.0's own receiving side
+  asks in (measured off the wire at protocol 27, in both argument orders —
+  index 2 of the four a `-aR dir/ dir/file` list holds, and 3 of the five and 4
+  of the six the two orders of `-aR a/b/c.txt a/b` hold, the repeats keeping
+  their slots; asking the other slot of a run would name the copy a fold
+  emptied). Measured against stock 3.5.0: the tree is the same, "Number of
+  files" is the same (both copies count, as they do in the peer's own list — 4
+  (reg: 2, dir: 2) for `dir/ dir/file`, 5 and 6 for the two orders of
+  `a/b/c.txt a/b`) and one copy of the file travels, at 30 and 31 chunked and
+  at 27, 30 and 31 with one list (below 30, or from 30 under `-m`,
+  `--delete-before`, `--delete-after` or `--delay-updates`), in both
+  directions — a stock client's push into this side's *receiving server* is the
+  same reader and is not interop-tested here. Three shapes stay refusals for a
+  chunked list — a repeat of an entry from an *earlier* chunk (a walk this side
+  has already written, and no stock sender splits one name over two chunks), a
+  repeat that changes what the name is, and a chunk marker naming a directory a
+  fold emptied — and the type disagreement is a refusal in one list too (stock
+  keeps the directory there and makes it — `-aR link link/sub/f`, where `link`
+  is a symlink, leaves a directory — and a peer may not change what a path
+  holds while naming it twice). A single list has no earlier chunk to guard and
+  no marker, so those two have no counterpart there. One thing still prints the
+  repeat: a one-piece `--list-only` listing walks the list it holds and does
+  not skip a folded copy, so `-aR dir/ dir/file` at 27 prints both copies where
+  stock prints the entry once (the chunked listing skips it,
+  `Receiver#write_listed_tree`; nothing is created either way, and stock's own
+  stats count both copies). This port's own *chunked* sending walk describes
+  such a name once, so a chunked push is the two entries; its single-list walk
+  does not — measured, `-aR dir/ dir/file` at 27 is `dir`, `dir/file`,
+  `dir/file` (3 entries) and the two arguments reversed is 4 — which a stock
+  receiver folds the same way, and which a port receiving *server* folds now
+  that one list folds too.
 
 - **A missing named source whose parents are missing too.** Both sides send
   nothing for the argument, but the reference reports it as vanished and settles
@@ -1819,20 +1914,24 @@ used for everything else.
   `-R --delete-missing-args zzz/nope.txt` where `zzz` is not there either; the
   run's result is the same — nothing travels for that argument.
 
-- **`--delete-during` deletes after the transfer.** openrsync interleaves the
-  scan with the uploader's per-directory state machine. This port has no
-  uploader, so the scan runs up front and the deletions land at the end; the
-  entries reached are the same. `--delete-before`, `--delete-after` and
-  `--delete-delay` keep their timing. An unqualified `--delete` goes out as
-  `--delete-before`, because `main.c` turns `DMODE_UNSPECIFIED` into
-  `DMODE_BEFORE` and a bare flag would let the peer pick its own timing, and
-  `--delete-excluded` on its own asks for the scan here as well as there,
-  since stock rsync reads that flag as a delete transfer. On a chunked *pull* an
-  unqualified `--delete` deletes once the last chunk is in (`Receiver#run_chunked`),
-  because that is the first moment the whole list is in hand: the flag survives
-  there at protocol 30 and above (`compat.c:683` reads it as a during-run), and
-  nothing a chunk describes is up for deletion, so the entries reached and the
-  tree left behind are the ones an up-front scan would have taken.
+- **`--delete-during` deletes after the transfer on a pull.** openrsync
+  interleaves the scan with the uploader's per-directory state machine. This
+  port has no uploader, so on a *pull* the scan runs up front and the deletions
+  land at the end; the entries reached are the same, and the receiving side of a
+  *push* does clean per chunk (`Receiver#delete_chunk_directory`).
+  `--delete-before`, `--delete-after` and `--delete-delay` keep their timing. An
+  unqualified `--delete` carries no timing, so it goes out as the one the
+  protocol settles it to (`DeleteMode#settled`): `--delete-before` below 30 and
+  `--delete-during` from 30, where the reference's own server reads the bare flag
+  as a during-run (`compat.c:683`). Spelling it out is this port's choice —
+  stock's client writes the bare word and lets its peer settle it — and both ends
+  then agree by construction. `--delete-excluded` on its own names the same
+  untimed timing, so it is settled the same way, and it asks for the scan here as
+  well as there, since stock rsync reads that flag as a delete transfer. On a
+  chunked *pull* an unqualified `--delete` deletes once the last chunk is in
+  (`Receiver#run_chunked`), because that is the first moment the whole list is in
+  hand, and nothing a chunk describes is up for deletion, so the entries reached
+  and the tree left behind are the ones an up-front scan would have taken.
 
 - **`-8` is not `--dirs`.** openrsync `fargs.c` emits `--dirs` for `bit8` as
   well as `-8`; `-8` is `--8-bit-output` and `--dirs` is `-d`, so the duplicate
@@ -1866,7 +1965,16 @@ used for everything else.
   `FilesFrom.parse` and `sanitize_path` do, rather than keeping it as
   `flist_path_normalize` does: a name is relative to the transfer root, and a
   conforming receiver rejects one that rises above it. The local path an entry
-  was read from keeps its own `..`; only the name on the wire is folded.
+  was read from keeps its own `..`; only the name on the wire is folded. A
+  `./` in front of a path is folded the same way, and what it leaves behind is
+  an *implied parent* rather than noise: `./name` names the transfer root, so
+  the list carries a `.` entry for it (`LocalTree.implied_dirs`). A `/./`
+  inside the path is the reference's relative-root marker instead —
+  `rsync -R a/./b/c` sends `b/c` with nothing above it — and this side
+  reproduces the marker only where the part it drops is `.` components, which
+  the fold removes anyway: `././a` travels as `a` with no root implied, while
+  `a/./b/c` travels as `a/b/c` here where stock sends `b/c`. That last shape
+  is measured and still open.
 
 - **Whole-file and delta both work, but the receiver always offers blocks.**
   It sends real block checksums when a copy exists, and the sender matches
@@ -2226,17 +2334,8 @@ used for everything else.
   of an implementation: diagnostics are the caller's, not the peer's.
 
 - **The server refuses what it cannot act on instead of dropping it.**
-  `ServerArgv` names every rsync option the roles cannot carry out — `--append`,
-  batch files, iconv, `-F`, a client-supplied rule file, and a compression
-  method this port does not write (an unknown name, `auto`, or `lz4` where its
-  library is absent) — and refuses the command line with the reason,
-  because a dropped flag runs a different transfer than the one that was asked
-  for. Backups (`-b`, `--backup-dir`, `--suffix`), `--temp-dir`, `--partial`,
-  `--partial-dir`, `--fake-super`, `-XX`, `--inplace`, `--mkpath`, `--fuzzy`,
-  `--fsync`, `--preallocate`, `--open-noatime`, `--max-alloc`, `--log-file`,
-  `--log-file-format`, `--out-format`, `--secluded-args`/`-s`
   `ServerArgv` names every rsync option the roles cannot carry out — iconv,
-  `--protect-args`, `--dirs`, a client-supplied rule file, and a compression
+  `--protect-args`, a client-supplied rule file, and a compression
   method this port does not write (an unknown name, `auto`, or `lz4` where its
   library is absent) — and refuses the command line with the reason,
   because a dropped flag runs a different transfer than the one that was asked
@@ -2246,28 +2345,26 @@ used for everything else.
   parser as an unknown option with exit 1, so nothing a stock client writes can
   name it. Backups (`-b`, `--backup-dir`, `--suffix`), `--temp-dir`, `--partial`,
   `--partial-dir`, `--fake-super`, `-XX`, `--inplace`, `--mkpath`, `--fuzzy`,
-  `--append`, `--append-verify`, `--delay-updates`
+  `--append`, `--append-verify`, `--delay-updates`, `-d`/`--dirs`,
+  `-m`/`--prune-empty-dirs`, `-C`/`--cvs-exclude`, `--force`, `--list-only`,
+  `--use-qsort` (which acts on nothing but narrows a chunked list in both roles,
+  and is not an option the reference build has), the two missing-argument
+  options, the metadata options (`--atimes`, `--executability`,
+  `--modify-window`, `--super`, `--usermap`, `--groupmap` and
+  `--remove-source-files`, each with its own section above), `--fsync`,
+  `--preallocate`, `--open-noatime`, `--max-alloc`, `--log-file`,
+  `--log-file-format`, `--out-format`, `--secluded-args`/`-s`
   and the alternate basis directories
   (`--compare-dest`, `--copy-dest`, `--link-dest`) were on that list and are
-<<<<<<< HEAD
-  carried in both roles now, and so are `-d`/`--dirs`, `-m`/`--prune-empty-dirs`,
-  `-C`/`--cvs-exclude`, `--force`, `--list-only`, `--use-qsort` (which acts on
-  nothing but narrows a chunked list in both roles, and is not an option the
-  reference build has) and the two missing-argument options (see "The
-  file-list shape" above). `-F` stays
+  carried in both roles now. `-F` stays
   refused: its `/.rsync-filter` form is an anchored dir-merge this port's
   per-directory rule file does not model, and the option never travels to the
   peer anyway (measured: a stock client that passed it wrote nothing extra on
-  the remote command line). The options that are read and act on nothing are the ones
-=======
-  carried in both roles now, and so are the metadata options: `--atimes`,
-  `--executability`, `--modify-window`, `--super`, `--usermap`, `--groupmap`
-  and `--remove-source-files` (each has its own section above). What is left of
-  that list in the metadata family is `--crtimes`, which stock rsync refuses on
-  Linux too, `--open-noatime`, `--chown`, and a combination this side cannot read
-  an order from (`--super` beside `--fake-super`).
+  the remote command line). What is left of that list in the metadata family is
+  `--crtimes`, which stock rsync refuses on Linux too, `--chown`, and a
+  combination this side cannot read an order from (`--super` beside
+  `--fake-super`).
   The options that are read and act on nothing are the ones
->>>>>>> agent/metaknobs
   where doing nothing *is* the faithful answer: `--skip-compress`, whose per-file
   skip logic rsync 3.5 compiles out so the list changes no bytes, `-J` and `-O`
   on a receiver, `-W` where the receiver always offers
@@ -2282,10 +2379,12 @@ used for everything else.
   prints a generation time rather than nothing. In a chunked transfer both
   numbers describe the chunk that is complete when the client reads them.
 
-- **An untimed `--delete` deletes first.** rsync's server turns the bare flag
-  into a before-run below protocol 30 and a during-run from it; this port has
-  no uploader to interleave with, so it scans up front and keeps the
-  before-run timing at every protocol. The entries reached are the same.
+- **An untimed `--delete` is settled by the protocol.** rsync's server turns the
+  bare flag into a before-run below protocol 30 and a during-run from it, and
+  this side reads it the same way (`DeleteMode#settled`): a receiving server that
+  is handed the bare flag from 30 cleans a directory as that directory's chunk
+  retires, and scans up front below 30, where a chunked list does not exist. The
+  entries reached are the same.
 
 - **A destination that cannot hold the list is a protocol error.** A peer that
   names a file where the arriving list needs a directory is refused with
@@ -2435,21 +2534,21 @@ price of not having a mmap.
   offset and hashes the file from there, which is where the two spellings part:
   `--append` hashes only what it sent, and `--append-verify` hashes the
   destination's prefix as well, so a destination whose leading bytes are not the
-  source's fails its digest and is asked for again as a whole file (the redo
-  round turns the mode off, rsync's `append_mode = -append_mode`). Both roles
-  carry it: rsync writes `--append` once for the trusting form and twice for the
-  verifying one, which is how its own server counts them. Two divergences, both
-  measured and both on the receiving side: a failed verification earns one `-i`
-  line here where stock prints two (`-i` is computed once, up front), and
-  `--append-verify` asks for one whole file list rather than chunks, in *both*
-  roles, which the reference's predicate does not say (rsync keeps the flag and
-  finishes a chunked `--append-verify` run either way — measured at 30 and 31).
-  What fails here is this port's redo, which is a round of its own after the last
-  chunk has retired: asked of a stock sender it names an index in a dropped chunk
-  and stock refuses it ("File-list index N not in 0 - -1 (read_ndx_and_attrs)",
-  exit 2, measured), and in a chunked push this side's sender answers the redo
-  while the peer never drains it, so the run parks on both ends until it is
-  killed (measured). One whole list redoes the same files with no chunk to lose.
+  source's fails its digest and is asked for again as a whole file. Which
+  request is which is a property of the *entry*, not of a run or a round: on the
+  receiving side an index joins `Receiver#@redone`, and on the sending side one
+  it has already answered joins `Sender#@sent` — the question rsync asks with
+  `FLAG_FILE_SENT`, flipping `append_mode` per file (`send_files()`). That is
+  what lets the redo travel inside a chunk's round (see "Incremental recursion").
+  Both roles carry it: rsync writes `--append` once for the trusting form and
+  twice for the verifying one, which is how its own server counts them. One
+  divergence, measured and on the receiving side of a *pull*: a failed
+  verification earns one `-i` line there where stock prints two (`-i` is computed
+  once, up front; the receiving side of a push reports both). A verifying append
+  asks for a chunked list exactly like any other run, in both roles — measured at
+  30 and 31 in both directions, where the letter and `CF_INC_RECURSE` survive,
+  the failed files are redone and the trees match stock's
+  (`spec/interop_append_spec.cr`).
 
 - **`--delay-updates` stages files and renames them at the end.** Every received
   file is written into a holding directory — `--partial-dir` when the caller
@@ -2482,6 +2581,27 @@ price of not having a mmap.
   not even ask the peer for a file (`-n` is on the peer's command line too);
   the transfer-only form does ask, reads the data to keep the stream in step
   and drops it. The report still says what a real run would have done.
+
+  The *sending* side of the full form has to know that its peer asked for
+  nothing, and `-n` rides on its own command line too, so the request it reads
+  names the entry and stops: no block prologue behind the name. rsync's
+  `send_files()` takes the same branch when `do_xfers` is off, logging the item
+  and answering it and never reaching `receive_sums()`, where a prologue would
+  be read; the answer is therefore the attributes-only message a report-only
+  item earns, with no sum head, no token stream and no digest, written by
+  `Sender#answer_without_data`. The rounds do not change — a peer retires its
+  chunks and closes its phases exactly as it does when every byte crosses, it
+  simply writes no prologue — so the count is `markers_needed` either way. A
+  sender that reads one anyway takes the next request's bytes for a sum head
+  and either refuses them ("negative size", which a client reports as a broken
+  pipe) or parks both ends. Measured against stock rsync 3.5.0 into an empty
+  sink: at 27 the peer names four files with no prologue and writes three
+  markers (two rounds and the goodbye), at 30 six (two chunk retirements, three
+  rounds and the goodbye) and at 31 seven (two, four and the goodbye).
+  `Sender#takes_no_data?` is the one predicate; `spec/sender_chunked_spec.cr`
+  counts the rounds hermetically, in both list shapes, and
+  `spec/server_interop_spec.cr` drives a stock client's `-n` pull at 27, 30 and
+  31.
 
 - **Directory attributes are set last.** `Receiver` applies a directory's
   mode and mtime once the transfer and the deletions are done, because writing

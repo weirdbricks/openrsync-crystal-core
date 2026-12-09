@@ -176,20 +176,124 @@ class InteropServerIncRecurseTest < Minitest::Test
 
   # A bare `--delete` is the other side of the same clause: from protocol 30 the
   # client's own predicate reads it as a during-run, so it stays narrowed
-  # neither way and this receiving server announces the flag. The deletions then
-  # happen once the whole tree is known, which is all a pull can promise here.
-  def test_a_push_with_a_bare_delete_is_chunked_at_protocol_31
-    with_named_tree("push bare delete") do |source, dest, program|
+  # neither way and this receiving server announces the flag. The deletions are
+  # then a during-run too (`DeleteMode#settled`), which on this side means a
+  # directory is cleaned as its chunk retires — the moment the reference's
+  # generator picks.
+  def test_a_push_with_a_bare_delete_is_chunked_from_protocol_30
+    PROTOCOLS.each do |protocol|
+      with_named_tree("push bare delete") do |source, dest, program|
+        Dir.mkdir_p(File.join(dest, "a"))
+        File.write(File.join(dest, "a", "stale.txt"), "old\n")
+        File.write(File.join(dest, "stale.txt"), "old\n")
+
+        stats = push(source, dest, program, protocol, ["--delete"])
+
+        refute File.exists?(File.join(dest, "stale.txt")),
+          "the push at #{protocol} left a stale name"
+        refute File.exists?(File.join(dest, "a", "stale.txt")),
+          "the push at #{protocol} left a stale name"
+        assert_same_tree source, dest
+        assert stats["chunks"].to_i > 1,
+          "the flag was withheld for a during-run at #{protocol}"
+      end
+    end
+  end
+
+  # `--delete-excluded` on its own is a delete transfer with no timing of its
+  # own, so both ends settle it by the protocol: this receiving server keeps the
+  # flag from 30 and reads one whole list at 27, and the stale names go either
+  # way.
+  def test_a_push_with_delete_excluded_alone_is_settled_by_the_protocol
+    PROTOCOLS.each do |protocol|
+      with_named_tree("push delete excluded") do |source, dest, program|
+        Dir.mkdir_p(File.join(dest, "a"))
+        File.write(File.join(dest, "a", "stale.txt"), "old\n")
+        File.write(File.join(dest, "stale.txt"), "old\n")
+
+        stats = push(source, dest, program, protocol, ["--delete-excluded"])
+
+        refute File.exists?(File.join(dest, "stale.txt")),
+          "the push at #{protocol} left a stale name"
+        refute File.exists?(File.join(dest, "a", "stale.txt")),
+          "the push at #{protocol} left a stale name"
+        assert_same_tree source, dest
+        assert stats["chunks"].to_i > 1,
+          "the flag was withheld for a during-run at #{protocol}"
+      end
+    end
+
+    with_named_tree("push delete excluded 27") do |source, dest, program|
       Dir.mkdir_p(File.join(dest, "a"))
       File.write(File.join(dest, "a", "stale.txt"), "old\n")
       File.write(File.join(dest, "stale.txt"), "old\n")
 
-      stats = push(source, dest, program, 31, ["--delete"])
+      stats = push(source, dest, program, 27, ["--delete-excluded"])
 
-      refute File.exists?(File.join(dest, "stale.txt")), "the push left a stale name"
-      refute File.exists?(File.join(dest, "a", "stale.txt")), "the push left a stale name"
+      refute File.exists?(File.join(dest, "stale.txt")), "the push at 27 left a stale name"
+      refute File.exists?(File.join(dest, "a", "stale.txt")), "the push at 27 left a stale name"
       assert_same_tree source, dest
-      assert stats["chunks"].to_i > 1, "the flag was withheld for a during-run"
+      assert_equal 1, stats["chunks"].to_i, "something chunked at 27"
+    end
+  end
+
+  # The same two shapes from the other side of the wire: a stock client's
+  # *pull* keeps the letter, because the client is the receiving side and its
+  # own predicate settles a bare `--delete` as a during-run from 30. This
+  # sending server is never narrowed by a delete timing, so it writes the chunks
+  # the client asked for and the client's generator deletes as they arrive; at
+  # 27 there is no letter at all and the whole list arrives in one piece.
+  def test_a_pull_with_a_bare_delete_or_delete_excluded_is_settled_by_the_protocol
+    ["--delete", "--delete-excluded"].each do |word|
+      PROTOCOLS.each do |protocol|
+        with_named_tree("pull settled timing") do |source, dest, program|
+          Dir.mkdir_p(File.join(dest, "a"))
+          File.write(File.join(dest, "a", "stale.txt"), "old\n")
+          File.write(File.join(dest, "stale.txt"), "old\n")
+
+          stats = pull(source, dest, program, protocol, [word])
+
+          assert_equal "sender", stats["role"], "#{word} at #{protocol}"
+          refute File.exists?(File.join(dest, "stale.txt")),
+            "#{word} at #{protocol} left a stale name"
+          refute File.exists?(File.join(dest, "a", "stale.txt")),
+            "#{word} at #{protocol} left a stale name"
+          assert_same_tree source, dest
+          assert stats["chunks"].to_i > 1,
+            "#{word} at #{protocol} did not chunk a pull that asked for it"
+        end
+      end
+
+      with_named_tree("pull settled timing 27") do |source, dest, program|
+        Dir.mkdir_p(File.join(dest, "a"))
+        File.write(File.join(dest, "a", "stale.txt"), "old\n")
+        File.write(File.join(dest, "stale.txt"), "old\n")
+
+        stats = pull(source, dest, program, 27, [word])
+
+        refute File.exists?(File.join(dest, "stale.txt")), "#{word} at 27 left a stale name"
+        refute File.exists?(File.join(dest, "a", "stale.txt")), "#{word} at 27 left a stale name"
+        assert_same_tree source, dest
+        assert_equal 1, stats["chunks"].to_i, "#{word} chunked at 27"
+      end
+    end
+  end
+
+  # A dry run removes nothing: the client hands `-n` to this side, so the sink
+  # is neither written nor cleaned, whatever the protocol settles the untimed
+  # flag to.
+  def test_a_push_dry_run_changes_nothing
+    PROTOCOLS.each do |protocol|
+      with_named_tree("push dry run") do |source, dest, program|
+        stale = File.join(dest, "stale.txt")
+        File.write(stale, "old\n")
+        before = tree(dest)
+
+        push(source, dest, program, protocol, ["--delete", "-n"])
+
+        assert_equal before, tree(dest), "a dry run at #{protocol} changed the sink"
+        assert File.exists?(stale), "a dry run at #{protocol} removed the stale name"
+      end
     end
   end
 
@@ -260,6 +364,30 @@ class InteropServerIncRecurseTest < Minitest::Test
       assert_equal "hello\n", File.read(File.join(dest, "hello.txt"))
       assert_equal 1, stats["chunks"].to_i
       assert_equal 1, stats["files"].to_i
+    end
+  end
+
+  # The shape a stock client writes when one argument implies a directory and
+  # another names it: `-aR dir/ dir/file` sends the directory twice, in the
+  # chunk of the arguments, and this receiving server folds the repeat the way
+  # the client's own receiving side would (`flist.c`, `flist_sort_and_clean()`).
+  # Measured on the same tree: four entries in the list — both copies hold a
+  # place in the peer's numbering — and one regular file transferred.
+  def test_a_push_of_a_repeated_relative_argument_is_folded
+    PROTOCOLS.each do |protocol|
+      with_repeated_directory do |source, dest, program|
+        run_rsync(["-a", "-R", "--old-args", "--protocol=#{protocol}",
+                   "--stats", "-e", program, "--rsync-path=#{server_binary}",
+                   "dir/", "dir/file", "host:#{dest}/"], chdir: source)
+
+        assert_equal underneath(source, "dir"), tree(dest), "at #{protocol}"
+        stats = read_stats
+        assert_equal 2, stats["chunks"].to_i, "at #{protocol}"
+        assert_equal 4, stats["entries"].to_i,
+          "both copies hold a place in the list at #{protocol}"
+        assert_equal 1, stats["files"].to_i,
+          "the repeat is not a second copy of the file"
+      end
     end
   end
 
@@ -337,6 +465,71 @@ class InteropServerIncRecurseTest < Minitest::Test
           "the chunked push lost an ACL at protocol #{protocol}"
       end
     end
+  end
+
+  # === `--list-only` ===
+
+  # A listing the server *writes*: the client asks with the letter, this side
+  # answers with the flag and walks the tree in chunks, and the client's own
+  # receiver prints the lines. What it prints is compared with the lines two
+  # stock processes print for the same tree, and the server's counters say the
+  # walk really carried 43 chunks.
+  def test_a_stock_client_pull_lists_a_chunked_walk_at_protocol_30
+    with_big_tree { |source, dest, program| assert_listed_pull(source, dest, program, 30) }
+  end
+
+  def test_a_stock_client_pull_lists_a_chunked_walk_at_protocol_31
+    with_big_tree { |source, dest, program| assert_listed_pull(source, dest, program, 31) }
+  end
+
+  # A listing the server *reads*: the client's sender writes the chunks and this
+  # side is the receiving half, which prints nothing (a receiving server has no
+  # listing sink) and creates nothing. What matters is that the chunks are read
+  # and the run ends cleanly, which the counters and the empty sink say.
+  def test_a_stock_client_push_lists_a_chunked_walk_at_protocol_30
+    with_big_tree { |source, dest, program| assert_listed_push(source, dest, program, 30) }
+  end
+
+  def test_a_stock_client_push_lists_a_chunked_walk_at_protocol_31
+    with_big_tree { |source, dest, program| assert_listed_push(source, dest, program, 31) }
+  end
+
+  private def assert_listed_pull(source : String, dest : String, program : String,
+                                 protocol : Int32) : Nil
+    output = run_rsync(pull_argv(source, dest, program,
+      ["--protocol=#{protocol}", "--list-only"]))
+    stats = read_stats
+
+    assert_equal big_tree_chunks, stats["chunks"].to_i,
+      "the listing was not written in chunks at #{protocol}"
+    assert_equal big_tree_entries, stats["entries"].to_i
+    assert_empty Dir.children(dest), "a listing created something at the destination"
+    assert_equal stock_listing(source, dest, program, protocol),
+      output.lines.map(&.chomp),
+      "the client's listing differs from stock rsync's own at #{protocol}"
+  end
+
+  private def assert_listed_push(source : String, dest : String, program : String,
+                                 protocol : Int32) : Nil
+    run_rsync(push_argv(source, dest, program,
+      ["--protocol=#{protocol}", "--list-only"]))
+    stats = read_stats
+
+    assert_equal "receiver", stats["role"]
+    assert_equal big_tree_chunks, stats["chunks"].to_i,
+      "the listing did not arrive in chunks at #{protocol}"
+    assert_equal big_tree_entries, stats["entries"].to_i
+    assert_empty Dir.children(dest), "a listing created something at the destination"
+  end
+
+  # What two stock rsync processes print for the same tree, through the same
+  # walk: a stock client pulling from a stock sender (no `--rsync-path`, so the
+  # far end is the real thing).
+  private def stock_listing(source : String, dest : String, program : String,
+                            protocol : Int32) : Array(String)
+    output = run_rsync(["-r", "--list-only", "--protocol=#{protocol}",
+                        "-e", program, "host:#{source}/", "#{dest}/"])
+    output.lines.map(&.chomp)
   end
 
   # === one direction at a time ===
@@ -444,11 +637,12 @@ class InteropServerIncRecurseTest < Minitest::Test
 
   # Runs stock rsync as a client and insists on a clean exit, with the server's
   # counters pointed at a fresh path.
-  private def run_rsync(argv : Array(String)) : String
+  private def run_rsync(argv : Array(String), chdir : String? = nil) : String
     env = {"OPENRSYNC_SERVER_STATS" => stats_path}
     output = IO::Memory.new
     diagnostics = IO::Memory.new
-    process = Process.new("rsync", argv, output: output, error: diagnostics, env: env)
+    process = Process.new("rsync", argv, output: output, error: diagnostics,
+      env: env, chdir: chdir)
     finished = Channel(Process::Status).new(1)
     spawn { finished.send(process.wait) }
 
@@ -610,6 +804,31 @@ class InteropServerIncRecurseTest < Minitest::Test
       yield source, make_dest(root), make_program(root)
     ensure
       FileUtils.rm_rf(root)
+    end
+  end
+
+  # The tree a `-R dir/ dir/file` run names twice: one directory, one file in it,
+  # both stamped.
+  private def with_repeated_directory(&)
+    root = temp_tree("repeated argument")
+    begin
+      source = File.join(root, "source")
+      Dir.mkdir_p(File.join(source, "dir"))
+      File.write(File.join(source, "dir", "file"), "hi\n")
+      stamp_directories(source)
+      File.utime(Time.unix(old_stamp), Time.unix(old_stamp),
+        File.join(source, "dir", "file"))
+      yield source, make_dest(root), make_program(root)
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # What *name* and everything below it look like on disk, which is what a
+  # `--relative` transfer of that path should leave at the sink.
+  private def underneath(root : String, name : String) : Hash(String, String)
+    tree(root).select do |path, _|
+      path == name || path.starts_with?("#{name}/")
     end
   end
 

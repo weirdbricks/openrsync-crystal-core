@@ -68,11 +68,29 @@ module OpenRsyncCrystalCore
       # receiving side refuses. `send_implied_dirs()` reaches the same
       # conclusion the same way, its `link_stat()` failing and the argument
       # being dropped with an error.
+      #
+      # An argument spelled `./name` names the transfer root itself as one of
+      # its own parents, so it hangs off `.` (measured: stock rsync 3.5.0's
+      # `-R ./f` lists `.` before `f`, marked `XMIT_TOP_DIR|XMIT_NO_CONTENT_DIR`
+      # — a directory entry for the transfer root, carrying no content of its
+      # own). Its local directory is this process's, because that is what the
+      # argument's own `.` names, and the two marks are what a receiving side
+      # reads as `FLAG_IMPLIED_DIR`: the transfer root keeps its own attributes
+      # rather than taking the source's.
       private def implied_dirs(source : String, name : String) : Array(Node)
-        parts = name.split('/')
-        return [] of Node if parts.size < 2
-
         nodes = [] of Node
+        if implies_root?(source, name)
+          stat = File.info?(".")
+          if stat && (root = node(".", ".", stat))
+            root.entry.implied_dir = true
+            root.entry.top_level = true
+            nodes << root
+          end
+        end
+
+        parts = name.split('/')
+        return nodes if parts.size < 2
+
         prefix = ""
         (parts.size - 1).times do |depth|
           prefix = depth.zero? ? parts[depth] : "#{prefix}/#{parts[depth]}"
@@ -87,6 +105,23 @@ module OpenRsyncCrystalCore
           end
         end
         nodes
+      end
+
+      # Whether the argument spells the transfer root as one of its own
+      # parents, which `./name` does and `name` does not. A `.` that is the
+      # argument's whole path is the transfer root itself rather than a parent
+      # of it, so it is the argument's entry and not an implied one.
+      #
+      # A `/./` inside the path is the reference's relative-root marker
+      # (`rsync -R a/./b/c` sends `b/c`), and nothing above the marker is
+      # implied, so a path carrying one implies no root. Folding the marker's
+      # `.` components away is the only part of it reproduced here; a marker
+      # standing in front of real components is recorded as still open.
+      private def implies_root?(source : String, name : String) : Bool
+        return false if name == "."
+        return false unless source.starts_with?("./")
+
+        !source.includes?("/./")
       end
 
       # The same names, appended to a list that may already hold some of them:
@@ -215,7 +250,15 @@ module OpenRsyncCrystalCore
           marked << name
         end
 
-        nodes.each { |node| node.entry.top_level = marked.includes?(node.entry.name) }
+        nodes.each do |node|
+          # An implied parent is already the top of the path that reached
+          # through it, and the reference marks it so (`XMIT_TOP_DIR` beside
+          # `NO_CONTENT_DIR`), so the names this scan collected say nothing
+          # about it either way.
+          next if node.entry.implied_dir?
+
+          node.entry.top_level = marked.includes?(node.entry.name)
+        end
       end
 
       # Whether `name` sits inside the directory `parent`.
@@ -405,6 +448,11 @@ module OpenRsyncCrystalCore
       end
 
       if entry = node(name, source, stat)
+        # An argument's entry wins over an implied description of the same
+        # name, whichever order the two arguments are given in: the argument is
+        # what the caller asked for, and the implied copy is a parent that only
+        # happens to be there.
+        nodes.reject! { |node| node.entry.name == entry.entry.name && node.entry.implied_dir? }
         nodes << entry
       end
       contents << name if root
@@ -1119,15 +1167,14 @@ module OpenRsyncCrystalCore
         entry
       end
 
-      # Places one argument below the directories --relative implies for it: the
-      # first implied parent is a name in the transfer root, so it travels in the
-      # first chunk, and every name below it belongs to the chunk of the
-      # directory it sits in.
+      # Places one argument below the directories --relative implies for it: a
+      # name in the transfer root travels in the first chunk, and every name
+      # below it belongs to the chunk of the directory it sits in.
       #
       # That is the reference's arrangement for a chunked list, and the reason
       # for it is the check every receiving side makes: an entry of a chunk has
       # to sit in the directory the chunk belongs to (`flist.c`, "invalid path
-      # from sender"). `send_implied_dirs()` writes the first parent and
+      # from sender"). `send_implied_dirs()` writes the outermost parent and
       # remembers the rest of the path as a `relname` of the directory above it,
       # which `send1extra()` turns into entries when that directory's chunk is
       # written; this is the same split, made before any of it is written.
@@ -1140,31 +1187,51 @@ module OpenRsyncCrystalCore
         # (`flist.c`, `recv_file_entry()`), and then the sink applies attributes
         # the option asked it to leave alone. `--no-implied-dirs` travels as
         # exactly this mark. One that another argument names itself is that
-        # directory's own entry instead, so it says what the argument asked for.
+        # directory's own entry instead, so it says what the argument asked for
+        # and loses the mark that would have kept its attributes here.
         implied.each do |node|
-          next if @named.includes?(node.entry.name)
+          if @named.includes?(node.entry.name)
+            node.entry.implied_dir = false
+            next
+          end
 
           node.entry.implied_dir = true
           node.entry.top_level = true
         end
 
-        # The first implied parent is a name in the transfer root, so it travels
-        # in the first chunk; the rest hang below it, each with a chunk of its
-        # own for the names that sit in it.
-        first = implied.first
-        entries << first if @placed.add?(first.entry.name)
+        # A name in the transfer root travels in the first chunk, whether it is
+        # the `.` a `./`-prefixed argument implies or the first component of a
+        # relative path; the rest hang below one of those, each with a chunk of
+        # its own for the names that sit in it.
+        implied.each do |node|
+          next if node.entry.name.includes?('/')
+
+          entries << node if @placed.add?(node.entry.name)
+        end
         imply_frames(implied)
 
         (implied + [entry]).each_cons(2) do |(parent, child)|
-          queue(parent, child)
+          # A name under the transfer root itself is in the first chunk, which
+          # is the chunk the root belongs to.
+          if parent.entry.name == "."
+            entries << child if @placed.add?(child.entry.name)
+          else
+            queue(parent, child)
+          end
         end
       end
 
       # Gives every implied parent a frame of its own, in the order the path
       # descends, so that the walk reaches it: the chunk it heads carries the
       # names the arguments left below it.
+      #
+      # The transfer root is the exception: the first chunk is already its own,
+      # so a frame for it would be a second chunk for a directory the peer has
+      # read one for.
       private def imply_frames(implied : Array(Node)) : Nil
         implied.each do |node|
+          next if node.entry.name == "."
+
           existing = @frames[node.entry.name]?
           if existing
             # A directory the walk has already listed — or will — is the same

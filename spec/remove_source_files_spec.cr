@@ -20,7 +20,7 @@ class RemoveSourceFilesTest < Minitest::Test
                    @confirm : Array(Int32),
                    @local_pair : {Int64, Int64}? = nil,
                    @bad_length : Bool = false, @unknown : Int32? = nil,
-                   @mutate : (-> Nil)? = nil)
+                   @mutate : (-> Nil)? = nil, @dry_run : Bool = false)
       @wire.multiplex_writes = true
     end
 
@@ -28,13 +28,20 @@ class RemoveSourceFilesTest < Minitest::Test
       FileList.read(@wire, Options.new.flist_options(Session::DEFAULT_PROTOCOL))
       @wire.read_int # the io-error count below protocol 30
 
+      # A peer told `-n` names the files it would have taken and writes no
+      # block prologue behind the names, and the answer it reads back is the
+      # entry's index alone: rsync's `send_files()` skips `receive_sums()` and
+      # the tokens for exactly this case (`do_xfers` off), and a peer that
+      # wrote a prologue here would be asking for data both ends were told not
+      # to move.
       @requests.each do |index|
         @wire.write_int(index)
-        @wire.write_bytes(BlkSet.new(0, 0, 0, 0).ack_bytes)
+        @wire.write_bytes(BlkSet.new(0, 0, 0, 0).ack_bytes) unless @dry_run
       end
 
       @requests.each do |index|
         next unless @wire.read_int == index
+        next if @dry_run
 
         BlkSet.from_ack(@wire.read_bytes(BlkSet::ACK_SIZE))
         read_answer
@@ -277,7 +284,8 @@ class RemoveSourceFilesTest < Minitest::Test
       dry_run: dry_run ? DryRun::Full : DryRun::Disabled)
     sender = Sender.new(session, options, ["#{root}/"])
     peer = FakePeer.new(Wire.new(SpecDuplex.new(peer_in, peer_out), true),
-      requests, confirm, local_pair: local_pair, unknown: unknown, mutate: mutate)
+      requests, confirm, local_pair: local_pair, unknown: unknown, mutate: mutate,
+      dry_run: dry_run)
 
     # The peer is not waited for: everything this spec asserts happens inside
     # `run`, which is also where the last report is read — the sending side

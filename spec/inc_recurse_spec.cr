@@ -65,8 +65,10 @@ class IncRecurseTest < Minitest::Test
   end
 
   private def write_directory_entry(wire : Wire, name : String,
-                                    mtime : UInt32 = 1_600_000_000_u32) : Nil
-    write_file_entry(wire, name, size: 40_i64, mtime: mtime, mode: 0o040755_u32)
+                                    mtime : UInt32 = 1_600_000_000_u32,
+                                    flag : UInt32 = 0_u32) : Nil
+    write_file_entry(wire, name, size: 40_i64, mtime: mtime, mode: 0o040755_u32,
+      flag: flag)
   end
 
   # The word that ends a chunk.
@@ -367,6 +369,10 @@ class IncRecurseTest < Minitest::Test
     assert_match(/12 bytes of pathnames is more than the 4/, error.message)
   end
 
+  # One chunk is one list, and a list names a pathname once: the reference
+  # clears a repeat inside it (`flist.c`, `flist_sort_and_clean()`), and a
+  # repeat that arrives in a *later* chunk is a name this side has already
+  # written and a walk a stock sender never makes. It stays a refusal.
   def test_a_duplicate_pathname_across_chunks_is_refused
     io = IO::Memory.new
     peer = Wire.new(io)
@@ -380,6 +386,174 @@ class IncRecurseTest < Minitest::Test
     chunks.read_chunk(wire)
     error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { chunks.read_chunk(wire) }
     assert_match(/duplicate pathname a\.txt/, error.message)
+  end
+
+  # The shape a stock sender really writes: `rsync -aR dir/ dir/file` names the
+  # directory twice, once as the argument it is and once as the parent the other
+  # argument implies (measured against rsync 3.5.0 at protocols 30 and 31, in
+  # both directions). Both copies hold a place in the chunk — that is what the
+  # next chunk's first index is counted from — and one of them is emptied.
+  def test_a_pathname_a_chunk_writes_twice_is_folded
+    io = IO::Memory.new
+    peer = Wire.new(io)
+    write_directory_entry(peer, "sub", flag: OpenRsyncCrystalCore::FileList::TOP_LEVEL)
+    write_directory_entry(peer, "sub",
+      flag: OpenRsyncCrystalCore::FileList::TOP_LEVEL |
+            OpenRsyncCrystalCore::FileList::NO_CONTENT_DIR)
+    write_end(peer)
+
+    wire = rewind(io)
+    chunks = reader_for(wire)
+    chunk = chunks.read_chunk(wire)
+
+    # Two entries arrived, so the chunk holds two wire indexes and the walk
+    # after it starts at 4.
+    assert_equal 2, chunk.count
+    assert_equal 2, chunks.entries.size
+    assert_equal 2, chunks.directories.size
+    assert_equal 1, chunks.entries.count(&.folded?)
+    assert_equal 1, chunks.directories.count(&.folded?)
+
+    survivor = chunks.entries.find! { |entry| !entry.folded? }
+    # Either index names the copy that kept the name, which is what a request
+    # or a hard-link reference written against the peer's numbering means.
+    assert_same survivor, chunks.entry_at(1)
+    assert_same survivor, chunks.entry_at(2)
+    assert_same survivor, chunks.leader_at(1)
+    assert_same survivor, chunks.leader_at(2)
+  end
+
+  # The copy that arrived first is the one the sink is told about, which is the
+  # one rsync's sort leaves where it was; the repeat's own fields are never read
+  # again. A peer that writes one name as two different sizes therefore cannot
+  # change what the transfer fetches.
+  def test_the_first_copy_of_a_name_is_the_one_that_survives
+    io = IO::Memory.new
+    peer = Wire.new(io)
+    write_file_entry(peer, "a.txt", size: 4_i64)
+    write_file_entry(peer, "a.txt", size: 9_i64)
+    write_end(peer)
+
+    wire = rewind(io)
+    chunks = reader_for(wire)
+    chunks.read_chunk(wire)
+
+    assert_equal [4_i64, 9_i64], chunks.entries.map(&.size)
+    assert_equal 4_i64, chunks.entry_at(1).try(&.size)
+    assert_equal 4_i64, chunks.entry_at(2).try(&.size)
+  end
+
+  # Two copies of one directory fold into one entry with the marks of both, the
+  # way `--relative` names a directory on the command line and implies it for
+  # another argument: the copy that keeps the name is one the transfer has
+  # content for, and the implied mark of the copy that arrived first is the one
+  # that decides whether the sink's own attributes are left alone.
+  def test_a_folded_directory_keeps_the_marks_of_both_copies
+    implied = OpenRsyncCrystalCore::FileList::TOP_LEVEL |
+              OpenRsyncCrystalCore::FileList::NO_CONTENT_DIR
+
+    named_first = IO::Memory.new
+    peer = Wire.new(named_first)
+    write_directory_entry(peer, "sub", flag: OpenRsyncCrystalCore::FileList::TOP_LEVEL)
+    write_directory_entry(peer, "sub", flag: implied)
+    write_end(peer)
+    wire = rewind(named_first)
+    chunks = reader_for(wire)
+    chunks.read_chunk(wire)
+    survivor = chunks.entries.find! { |entry| !entry.folded? }
+    assert survivor.top_level?
+    refute survivor.implied_dir?, "the argument's copy keeps a directory with content"
+
+    implied_first = IO::Memory.new
+    peer = Wire.new(implied_first)
+    write_directory_entry(peer, "sub", flag: implied)
+    write_directory_entry(peer, "sub", flag: OpenRsyncCrystalCore::FileList::TOP_LEVEL)
+    write_end(peer)
+    wire = rewind(implied_first)
+    chunks = reader_for(wire)
+    chunks.read_chunk(wire)
+    survivor = chunks.entries.find! { |entry| !entry.folded? }
+    refute survivor.implied_dir?,
+      "a name the command line gave is never left implied, whichever order the " \
+      "two copies arrived in"
+    assert survivor.top_level?, "and the name the other copy gave it is kept too"
+  end
+
+  # A repeat that changes what the name *is* is not one entry described twice:
+  # stock keeps the directory there, and this side refuses rather than let a
+  # peer change what a path holds while naming it twice.
+  def test_a_repeat_that_changes_what_the_name_is_refused
+    [%w[file dir], %w[dir file]].each do |kinds|
+      io = IO::Memory.new
+      peer = Wire.new(io)
+      kinds.each do |kind|
+        if kind == "dir"
+          write_directory_entry(peer, "node")
+        else
+          write_file_entry(peer, "node")
+        end
+      end
+      write_end(peer)
+
+      wire = rewind(io)
+      chunks = reader_for(wire)
+      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+        chunks.read_chunk(wire)
+      end
+      assert_match(/named one path twice/, error.message)
+    end
+  end
+
+  # The directory list keeps both copies, because a marker names a position in
+  # the list the peer numbered; a marker naming the copy a fold emptied is a
+  # chunk for a directory this side has already been told about, which is a
+  # second chunk for one directory however it is spelled.
+  def test_a_chunk_for_a_folded_directory_is_refused
+    io = IO::Memory.new
+    peer = Wire.new(io)
+    write_directory_entry(peer, "sub", flag: OpenRsyncCrystalCore::FileList::TOP_LEVEL)
+    write_directory_entry(peer, "sub",
+      flag: OpenRsyncCrystalCore::FileList::TOP_LEVEL |
+            OpenRsyncCrystalCore::FileList::NO_CONTENT_DIR)
+    write_end(peer)
+
+    wire = rewind(io)
+    chunks = reader_for(wire)
+    chunks.read_chunk(wire)
+    folded = chunks.directories.index!(&.folded?)
+
+    body = IO::Memory.new
+    peer = Wire.new(body)
+    write_file_entry(peer, "sub/a.txt")
+    write_end(peer)
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      chunks.read_marked_chunk(rewind(body), Wire::NDX_FLIST_OFFSET - folded)
+    end
+    assert_match(/repeat of one this side already holds/, error.message)
+  end
+
+  # A hard-link group whose first entry is the repeat names the copy that kept
+  # the name: the reference is an arrival position, and the slot the repeat held
+  # answers with the entry it repeats.
+  def test_a_hard_link_reference_to_a_folded_copy_names_the_survivor
+    io = IO::Memory.new
+    peer = Wire.new(io)
+    write_file_entry(peer, "a.txt", size: 9_i64)
+    write_file_entry(peer, "a.txt", size: 9_i64)
+    peer.write_short((OpenRsyncCrystalCore::FileList::NAME_LONG |
+                      OpenRsyncCrystalCore::FileList::HARDLINKED |
+                      OpenRsyncCrystalCore::FileList::EXTENDED_FLAGS).to_u16!)
+    peer.write_varint("b.txt".bytesize)
+    peer.write_bytes("b.txt".to_slice)
+    peer.write_varint(2) # the arrival position the repeat took
+    write_end(peer)
+
+    wire = rewind(io)
+    chunks = OpenRsyncCrystalCore::FileChunks.new(options(hard_links: true))
+    chunks.read_chunk(wire)
+
+    follower = chunks.entries.find! { |entry| entry.name == "b.txt" }
+    assert_equal "a.txt", follower.hard_link_leader
   end
 
   # A follower whose leader is in the same chunk is nothing but the reference:
@@ -613,9 +787,11 @@ class IncRecurseTest < Minitest::Test
     end
 
     # A bare `--delete` is settled by the protocol: `delete_before` below 30,
-    # `delete_during` from 30 (`compat.c:683`). So the same command line narrows
-    # a chunked list at 27 and leaves it alone at 30 and 31 — and it only ever
-    # narrows a receiving side.
+    # `delete_during` from 30 (`compat.c:683`, `DeleteMode#settled`). So the
+    # same command line narrows a chunked list at 27 and leaves it alone at 30
+    # and 31 — and it only ever narrows a receiving side. The settlement is the
+    # same answer the word on the peer's command line is built from and the
+    # moment a receiving side deletes, so the three cannot disagree.
     bare = OpenRsyncCrystalCore::Options.new(recursive: true,
       del: OpenRsyncCrystalCore::DeleteMode::Unspecified)
     refute bare.inc_recurse?(29, receiver)
@@ -623,6 +799,10 @@ class IncRecurseTest < Minitest::Test
     assert bare.inc_recurse?(30, receiver)
     assert bare.inc_recurse?(31, receiver)
     assert bare.inc_recurse?(30, sender)
+    assert_equal OpenRsyncCrystalCore::DeleteMode::Before,
+      bare.delete_timing.settled(29)
+    assert_equal OpenRsyncCrystalCore::DeleteMode::During,
+      bare.delete_timing.settled(30)
 
     # `--delete-excluded` on its own is a bare `--delete` to rsync's parser
     # (`options.c:2334`), so it follows the same rule.
@@ -654,16 +834,201 @@ class IncRecurseTest < Minitest::Test
     assert OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(recursive, 31, receiver)
   end
 
-  # `--list-only` is not in the reference's predicate at all — a stock pull that
-  # lists is chunked, measured at 30 and 31 — but this port reads a listing as
-  # one list (`Receiver#run_listing`), so it withholds the letter in both roles
-  # rather than misread a chunked stream. The names printed are the same either
-  # way, and `spec/interop_inc_spec.cr` runs the case.
-  def test_a_listing_asks_for_one_list_on_purpose
+  # `--list-only` is not in the reference's predicate at all: stock rsync chunks
+  # a listing in both directions, measured at 30 and 31 (43 chunks for a tree of
+  # 1,247 entries in 42 directories). This port used to withhold the letter in
+  # both roles because it read a listing as one list; the reader is
+  # `Receiver#run_listed_chunks` now, so the letter is kept exactly as the
+  # reference keeps it.
+  def test_a_listing_asks_for_a_chunked_list_like_any_other_run
     listing = OpenRsyncCrystalCore::Options.new(recursive: true, list_only: true)
-    refute listing.inc_recurse?(31, OpenRsyncCrystalCore::TransferRole::Receiver)
-    refute listing.inc_recurse?(31, OpenRsyncCrystalCore::TransferRole::Sender)
-    refute OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(listing, 31,
+    assert listing.inc_recurse?(31, OpenRsyncCrystalCore::TransferRole::Receiver)
+    assert listing.inc_recurse?(31, OpenRsyncCrystalCore::TransferRole::Sender)
+    assert OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(listing, 31,
       OpenRsyncCrystalCore::TransferRole::Receiver)
+    assert OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(listing, 31,
+      OpenRsyncCrystalCore::TransferRole::Sender)
+    # The protocol floor and a run that walks nothing still apply, as they do
+    # to every other run.
+    refute OpenRsyncCrystalCore::Options.new(list_only: true)
+      .inc_recurse?(31, OpenRsyncCrystalCore::TransferRole::Receiver)
+    refute OpenRsyncCrystalCore::Options.new(recursive: true, list_only: true)
+      .inc_recurse?(29, OpenRsyncCrystalCore::TransferRole::Receiver)
   end
+
+  # `--list-only` over a walk that arrives in chunks: a peer writes the root's
+  # entries, then the chunk of each of the two directories they name, and the
+  # receiver prints the listing from all three, once each, in the walk's order.
+  #
+  # The order is the point. A directory's contents are printed where that
+  # directory stands, so `d0` and what it holds come before `d1` — a receiver
+  # that printed each chunk where it arrived would put both directories first and
+  # their contents after, because every chunk but the first arrives after the
+  # chunk that named it.
+  #
+  # The rounds are the second half of it: one `NDX_DONE` per chunk retires that
+  # chunk and the round that retires the last one *is* the first phase's, so
+  # there is one marker here for each of the three chunks and then the three a
+  # protocol-31 transfer closes with (the second phase, the delay-updates round
+  # and the deletion round), plus the goodbye.
+  def test_a_chunked_listing_prints_the_walk_once_and_closes_its_rounds
+    with_dest do |dest|
+      transfer = listing_options
+      chunks, ending = listing_chunks(transfer)
+
+      ours_in, peer_out = IO.pipe
+      peer_in, ours_out = IO.pipe
+      session = OpenRsyncCrystalCore::Session.new(
+        Wire.new(SpecDuplex.new(ours_in, ours_out)),
+        local_version: 31, inc_recurse_requested: true)
+      session.negotiate(31, LISTING_SEED)
+      session.negotiate_flags(OpenRsyncCrystalCore::CompatFlags::INC_RECURSE |
+                              OpenRsyncCrystalCore::CompatFlags::SAFE_FLIST)
+      session.seed = LISTING_SEED
+
+      receiver = OpenRsyncCrystalCore::Receiver.new(session, transfer, dest,
+        OpenRsyncCrystalCore::Rules.new, server: true, dest: dest)
+      listing = IO::Memory.new
+      receiver.listing_io = listing
+      done = spawn_listing(receiver)
+
+      peer = Wire.new(SpecDuplex.new(peer_in, peer_out))
+      begin
+        peer.write_bytes(chunks[0])
+        peer.flush
+
+        # Nothing is asked about what a chunk holds — a listing wants no file and
+        # no attribute, so a round is the marker alone — and a sending walk keeps
+        # a directory's chunk written ahead of the side printing it, so the next
+        # chunk arrives without a request for it.
+        expect_listing_round(peer, "the first round")
+        peer.write_bytes(chunks[1])
+        peer.write_ndx(Wire::NDX_DONE, 31)
+        peer.flush
+
+        expect_listing_round(peer, "the second round")
+        peer.write_bytes(chunks[2])
+        peer.write_bytes(ending)
+        peer.write_ndx(Wire::NDX_DONE, 31)
+        peer.flush
+
+        # This round retires the last chunk, so one marker per chunk is all the
+        # first phase costs: the peer answers it and counts the phase.
+        expect_listing_round(peer, "the round that retires the last chunk")
+        peer.write_ndx(Wire::NDX_DONE, 31)
+        peer.flush
+
+        expect_listing_round(peer, "the second phase")
+        peer.write_ndx(Wire::NDX_DONE, 31)
+        peer.flush
+        expect_listing_round(peer, "the delay-updates phase")
+        peer.write_ndx(Wire::NDX_DONE, 31)
+        peer.flush
+        expect_listing_round(peer, "the deletion phase")
+        peer.write_ndx(Wire::NDX_DONE, 31)
+        peer.flush
+        # The goodbye: the sender reads it and answers nothing.
+        expect_listing_round(peer, "the goodbye")
+
+        raise_on_failure(done, "the listing")
+
+        # Three chunks, five entries and one line each: the root, `d0` and what
+        # it holds, then `d1` and what it holds.
+        assert_equal 3, receiver.chunks_received
+        assert_equal 5, receiver.stats.total_files
+        lines = listing.to_s.lines.map(&.chomp)
+        assert_equal [".", "d0", "d0/x.txt", "d1", "d1/y.txt"],
+          lines.map { |line| line.split(/\s+/)[4] },
+          "the listing is not the walk's order, printed once each"
+        # Seven markers, and not one more: the three chunk rounds and the four a
+        # protocol-31 transfer closes with. A marker the peer is not waiting for
+        # would retire a phase early, so the count is asserted rather than the
+        # shape of each one.
+        assert_equal 7, session.wire.total_write
+        assert_empty Dir.children(dest), "a listing created something"
+      ensure
+        peer_in.close rescue nil
+        peer_out.close rescue nil
+        ours_in.close rescue nil
+        ours_out.close rescue nil
+      end
+    end
+  end
+
+  # A listing with no rule list either way and nothing created: the peer writes
+  # the walk and reads the rounds, and the one thing this side owes it is the
+  # marker that closes each one.
+  private def listing_options : OpenRsyncCrystalCore::Options
+    OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
+      preserve_perms: true, list_only: true)
+  end
+
+  private def spawn_listing(receiver : OpenRsyncCrystalCore::Receiver) : Channel(Exception?)
+    done = Channel(Exception?).new(1)
+    spawn do
+      receiver.run
+      done.send(nil)
+    rescue error
+      done.send(error)
+    end
+    done
+  end
+
+  private def raise_on_failure(done : Channel(Exception?), what : String) : Nil
+    error = select
+    when value = done.receive
+      value
+    when timeout(20.seconds)
+      raise "#{what} never finished"
+    end
+    raise error if error
+  end
+
+  # The bytes of the walk the listing test drives: the root's own entries, the
+  # chunk of each of the two directories they name, and the word that says the
+  # walk is over.
+  private def listing_chunks(transfer : OpenRsyncCrystalCore::Options) : {Array(Bytes), Bytes}
+    io = IO::Memory.new
+    writer = OpenRsyncCrystalCore::FlistWriter.new(Wire.new(io),
+      transfer.flist_options(31, true, false), 31)
+    root = listing_node(".", 0o040755_u32, 40_i64)
+    writer.write([root,
+                  listing_node("d0", 0o040755_u32, 40_i64),
+                  listing_node("d1", 0o040755_u32, 40_i64)], root)
+    pieces = [io.to_slice.dup]
+    io.clear
+
+    writer.write([listing_node("d0/x.txt", 0o100644_u32, 5_i64)],
+      writer.directories[1])
+    pieces << io.to_slice.dup
+    io.clear
+
+    writer.write([listing_node("d1/y.txt", 0o100644_u32, 6_i64)],
+      writer.directories[2])
+    pieces << io.to_slice.dup
+    io.clear
+
+    writer.eof!
+    {pieces, io.to_slice.dup}
+  end
+
+  private def listing_node(name : String, mode : UInt32,
+                           size : Int64) : OpenRsyncCrystalCore::LocalTree::Node
+    OpenRsyncCrystalCore::LocalTree::Node.new(
+      OpenRsyncCrystalCore::FileEntry.new(name, size: size,
+        mtime: 1_600_000_000_u32, mode: mode), "/nowhere/#{name}")
+  end
+
+  # Reads the marker that ends one round of a listing, which is the only thing
+  # the receiving side writes in one.
+  private def expect_listing_round(peer : Wire, what : String) : Nil
+    marker = peer.read_ndx(31)
+    return if marker == Wire::NDX_DONE
+
+    raise "expected #{what} to end with a marker, got #{marker}"
+  end
+
+  # The seed the hermetic listing sessions run under, so a spec that mixed two
+  # of them up would see it in what each one checksums.
+  LISTING_SEED = 0x0bad_f00d
 end

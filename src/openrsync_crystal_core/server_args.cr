@@ -20,10 +20,9 @@ module OpenRsyncCrystalCore
     # `DMODE_NONE`: no deletion.
     None
 
-    # `DMODE_UNSPECIFIED`: `--delete` without a timing hint. openrsync
-    # `main.c` turns it into `DMODE_BEFORE`, and the argv builder spells that
-    # out as `--delete-before`; a bare `--delete` would let the peer choose
-    # its own timing instead.
+    # `DMODE_UNSPECIFIED`: `--delete` without a timing hint. It names no
+    # timing of its own — the protocol settles that (`#settled` below), so the
+    # value says only that the caller asked for deletions and not when.
     Unspecified
 
     # `DMODE_BEFORE`: compute and delete up front.
@@ -38,10 +37,30 @@ module OpenRsyncCrystalCore
     # `DMODE_AFTER`: compute and delete after the transfer.
     After
 
-    # Whether the deletions happen before the transfer starts. openrsync
-    # turns an unqualified `--delete` into `DMODE_BEFORE` in `main.c`.
+    # Whether this timing deletes before the transfer starts, as spelled.
+    # openrsync turns an unqualified `--delete` into `DMODE_BEFORE` in
+    # `main.c`, while the reference settles it by the protocol — `#settled`
+    # is where that is read, and it is what a run of this port performs.
     def deletes_first? : Bool
       before? || unspecified?
+    end
+
+    # The timing a run really uses: an untimed `--delete` is settled by the
+    # protocol, exactly as rsync settles it in `compat.c:683` — a before-run
+    # below 30, a during-run from 30. Every other timing is itself, so nothing
+    # else here needs the protocol.
+    #
+    # One answer, two readers, and they must agree: the word the argv builder
+    # writes for the peer (`ServerArgs#append_delete`) and the moment a
+    # receiving side deletes (see `Receiver`). Spelling an untimed delete as
+    # `--delete-before` at every protocol is what used to keep a stock peer —
+    # and this port's own receiving side — from chunking a bare `--delete`,
+    # since a before-run is the one timing that cannot carry a list arriving
+    # mid-transfer.
+    def settled(protocol : Int32) : DeleteMode
+      return self unless unspecified?
+
+      protocol >= 30 ? DeleteMode::During : DeleteMode::Before
     end
 
     # Whether this timing rules a chunked list out on a *receiving* side,
@@ -52,18 +71,15 @@ module OpenRsyncCrystalCore
     # (`--delete-after`). `--delete-during` and `--delete-delay` are the two
     # timings that fit.
     #
-    # A bare `--delete` is settled by the protocol, which is why this asks for
-    # one: below 30 rsync turns it into `delete_before`, and from 30 into
-    # `delete_during` (`compat.c:683`). So the same command line narrows a
-    # chunked list below 30 and leaves it alone at 30 and 31.
+    # An untimed `--delete` answers through `#settled`, so the same command
+    # line narrows a chunked list below 30 and leaves it alone at 30 and 31.
     #
     # Nothing here narrows a *sending* side: the reference's clause is
     # `!am_sender && (…)`, so a push keeps the letter under every one of these
     # timings, and `Options#inc_recurse?` is where the role is read.
     def disarms_inc_recurse?(protocol : Int32) : Bool
-      return true if before? || after?
-
-      unspecified? && protocol < 30
+      timing = settled(protocol)
+      timing.before? || timing.after?
     end
   end
 
@@ -742,27 +758,18 @@ module OpenRsyncCrystalCore
       # routine decides how the list is built, and a list built by `fsort` is
       # never the one a chunked transfer writes (`flist.c:1953`).
       return false if use_qsort
-      # A listing wants the whole list in its own order before anything else
-      # happens, and this port reads one only from a list that arrived in one
-      # piece (`Receiver#run_listing`): a chunked transfer would have to print
-      # each chunk as it landed. rsync keeps the flag here and chunks the
-      # listing; withholding the letter reaches the same result — the peer
-      # writes one list and prints the same names — so this is narrower than the
-      # reference on purpose, and the two halves still agree.
-      return false if list_only
-      # This port's own narrower answer, and not the reference's: rsync keeps
-      # the flag for `--append-verify` in both directions and finishes a
-      # chunked run (measured, protocols 30 and 31, both ways: the letter and
-      # `CF_INC_RECURSE` survive, the failed files are redone and the trees
-      # match). What breaks here is this port's redo, which is a round of its
-      # own after the last chunk has retired: asked of a stock *sender*, it
-      # names an index in a chunk that peer has already dropped, and stock
-      # answers "File-list index N not in 0 - -1 (read_ndx_and_attrs)" and
-      # exits 2; asked in a chunked *push*, this side's sender serves the redo
-      # and the peer never drains it, so the run parks on both ends until it is
-      # killed. Both are measured, so the letter is withheld in both roles
-      # until the redo can be served inside the chunk's own round.
-      return false if append.verifies?
+      # `--list-only` is not one of the reference's narrowings: rsync chunks a
+      # listing in both directions (measured at 30 and 31, and the rounds are a
+      # chunked transfer's), and a receiving side here prints a listing that
+      # arrives in pieces (#run_listed_chunks). It used to be withheld in both
+      # roles, which was the last narrowing this port had recorded as its own.
+      #
+      # `--append-verify` is deliberately absent: its redo is asked inside the
+      # round of the chunk the failed file belongs to
+      # (`Receiver#close_chunk_round`), which is the only moment the peer still
+      # holds that index, so a verifying append chunks exactly like any other run
+      # and the reference keeps the letter for it too.
+      #
       # Everything below narrows the receiving side only, which is the
       # reference's `!am_sender` clause. A push keeps the letter under all of
       # them and reads the peer's answer instead: a receiving server that cannot
@@ -778,16 +785,19 @@ module OpenRsyncCrystalCore
       # a rename (`compat.c:175` lists `delay_updates` beside the delete
       # timings).
       return false if delay_updates
-      # A bare `--delete` only narrows below protocol 30, where it is a
-      # before-run; from 30 it is a during-run (`DeleteMode#disarms_inc_recurse?`).
+      # An untimed `--delete` only narrows below protocol 30, where it is a
+      # before-run; from 30 it is a during-run
+      # (`DeleteMode#disarms_inc_recurse?`, `DeleteMode#settled`).
       # `--delete-excluded` on its own deletes the same way (`delete_timing`).
       !delete_timing.disarms_inc_recurse?(protocol)
     end
 
-    # The delete timing this run would actually use: `--delete-excluded` on its
-    # own makes stock rsync delete (`options.c:2334` sets `delete_mode` from
-    # it), and the timing is then settled by the protocol exactly as a bare
-    # `--delete` is.
+    # The delete timing the command line names: `--delete-excluded` on its own
+    # makes stock rsync delete (`options.c:2334` sets `delete_mode` from it),
+    # and the timing it names is then the untimed one. It is not yet the timing
+    # the run performs — `DeleteMode#settled` turns an untimed delete into the
+    # protocol's own — so anything that has to act on it asks for the protocol
+    # too.
     def delete_timing : DeleteMode
       return del unless del.none?
 
@@ -924,7 +934,7 @@ module OpenRsyncCrystalCore
       args << "--server"
       args << "--sender" if receiver
 
-      append_delete(args, options)
+      append_delete(args, options, protocol)
       append_transfer_flags(args, options, receiver)
       append_attribute_flags(args, options, receiver)
       append_verbosity(args, verbose)
@@ -1196,27 +1206,34 @@ module OpenRsyncCrystalCore
       "'#{word.gsub("'", "'\\''")}'"
     end
 
-    # The `--delete*` timing flag.
+    # The `--delete*` timing flag, spelled as the timing this run performs.
     #
-    # An unqualified `--delete` carries no timing and stock rsync reads it as
-    # its own default, while openrsync `main.c` turns it into `DMODE_BEFORE`.
-    # The peer only sees the flag on its own command line, so spell the timing
-    # out rather than let both ends pick differently.
-    private def append_delete(args : Array(String), options : Options) : Nil
-      case options.del
+    # An unqualified `--delete` carries no timing of its own, so the word is
+    # the one the protocol settles it to (`DeleteMode#settled`):
+    # `--delete-before` below 30, exactly as before, and `--delete-during` from
+    # 30, which is what rsync's own `compat.c:683` settles an untimed delete to
+    # there. That is what lets a bare `--delete` chunk: a stock receiving server
+    # narrows itself on `--delete-before` and answers without
+    # `CF_INC_RECURSE`, while a during-run is a timing a list arriving
+    # mid-transfer fits.
+    #
+    # `--delete-excluded` alone is a delete transfer too (stock rsync reads it
+    # as one, `options.c`), and its timing is the untimed one, so it is
+    # settled the same way rather than left to the peer.
+    private def append_delete(args : Array(String), options : Options,
+                              protocol : Int32) : Nil
+      case options.delete_timing.settled(protocol)
       when DeleteMode::After
         args << "--delete-after"
-      when DeleteMode::Before, DeleteMode::Unspecified
+      when DeleteMode::Before
         args << "--delete-before"
       when DeleteMode::Delay
         args << "--delete-delay"
       when DeleteMode::During
         args << "--delete-during"
-      when DeleteMode::None
-        # `--delete-excluded` alone makes stock rsync delete, while this side
-        # runs no scan unless the receiver is told to. Name the timing so both
-        # ends agree; the receiver scans when `del_excl` is set.
-        args << "--delete-before" if options.del_excl
+      when DeleteMode::None, DeleteMode::Unspecified
+        # `DeleteMode::None` is no delete transfer at all; a settled timing is
+        # never `Unspecified`, so there is nothing to write for it.
       end
     end
 
