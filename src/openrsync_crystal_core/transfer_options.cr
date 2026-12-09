@@ -13,7 +13,8 @@ module OpenRsyncCrystalCore
     def flist_options(protocol : Int32 = Session::DEFAULT_PROTOCOL,
                       safe_flist : Bool = false,
                       varint_flags : Bool = false,
-                      checksum_length : Int32 = FileEntry::DIGEST_SIZE) : FileList::Options
+                      checksum_length : Int32 = FileEntry::DIGEST_SIZE,
+                      rules : Rules? = nil) : FileList::Options
       # Both roles come through here before they touch a file list, so the two
       # combinations a transfer cannot mean are settled here rather than in
       # each of them.
@@ -53,7 +54,22 @@ module OpenRsyncCrystalCore
         preserve_xattrs: carries_attributes?,
         preserve_acls: acls,
         checksum_length: checksum_length,
+        xattr_policy: xattr_policy(rules),
       )
+    end
+
+    # The receiving side's view of whose attribute names it may write and
+    # remove: `Xattrs::Policy` is the built-in namespace default, and the
+    # caller's own filter rules are what can take it over — one rule carrying
+    # the `x` modifier switches the default off for the whole process, which is
+    # why the policy the *list reader* uses has to be built from the same rules
+    # the roles hold (`Xattrs::Policy#owns_namespace?`). A sending side asks its
+    # rules directly instead (`Xattrs.collect`), because the only question there
+    # is what may be listed.
+    def xattr_policy(rules : Rules? = nil,
+                     side : Side = Side::Receiver) : Xattrs::Policy
+      Xattrs::Policy.new(root: LibC.geteuid.zero?, acls: acls,
+        copy_all: copy_all_xattrs, rules: rules, side: side)
     end
 
     # Whether any extended-attribute traffic happens at all: `-X`, or the

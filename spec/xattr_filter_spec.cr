@@ -282,3 +282,307 @@ class XattrFilterGrammarTest < Minitest::Test
     end
   end
 end
+
+# What the rules decide, name by name, for the three idioms the manual names.
+class XattrFilterMatchTest < Minitest::Test
+  include OpenRsyncCrystalCore
+
+  private def rules(*lines : String) : Rules
+    list = Rules.new
+    lines.each { |line| list.add(line) }
+    list
+  end
+
+  # `--filter='-x system.*'` skips the system namespace.
+  def test_a_system_rule_hides_the_system_namespace
+    list = rules("-x system.*")
+
+    assert list.xattr_excluded?("system.posix_acl_access", Side::Sender)
+    assert list.xattr_excluded?("system.posix_acl_default", Side::Receiver)
+    refute list.xattr_excluded?("user.tag", Side::Sender)
+    refute list.xattr_excluded?("trusted.tag", Side::Receiver)
+  end
+
+  # `--filter='-x! user.*'` is a negated-user match: everything that is not a
+  # `user.` name is hidden.
+  def test_a_negated_user_rule_hides_every_other_namespace
+    list = rules("-x! user.*")
+
+    refute list.xattr_excluded?("user.tag", Side::Sender)
+    assert list.xattr_excluded?("system.posix_acl_access", Side::Sender)
+    assert list.xattr_excluded?("trusted.tag", Side::Sender)
+    assert list.xattr_excluded?("security.selinux", Side::Receiver)
+  end
+
+  # `--filter='-xr *'` excludes every name on the receiving side, which is both
+  # halves of the receiving answer: nothing is applied and nothing is removed.
+  def test_a_receiver_only_wildcard_hides_every_name_on_the_receiver
+    list = rules("-xr *")
+
+    assert list.xattr_excluded?("user.tag", Side::Receiver)
+    assert list.xattr_excluded?("system.posix_acl_access", Side::Receiver)
+    refute list.xattr_excluded?("user.tag", Side::Sender)
+  end
+
+  def test_a_sender_only_rule_hides_nothing_from_a_receiver
+    list = rules("-xs user.tag")
+
+    assert list.xattr_excluded?("user.tag", Side::Sender)
+    refute list.xattr_excluded?("user.tag", Side::Receiver)
+  end
+
+  # A wildcard rule is one wildcard: the pattern language is the path language,
+  # `*` not spanning a separator and `**` therefore not either, since an
+  # attribute name has none.
+  def test_a_wildcard_rule_hides_the_names_it_names
+    list = rules("-x user.test*")
+
+    assert list.xattr_excluded?("user.test1", Side::Sender)
+    assert list.xattr_excluded?("user.test2", Side::Sender)
+    refute list.xattr_excluded?("user.other", Side::Sender)
+    refute list.xattr_excluded?("user.tes", Side::Sender)
+  end
+
+  def test_a_first_match_decides
+    list = rules("+x user.keep", "-x user.*")
+
+    refute list.xattr_excluded?("user.keep", Side::Sender)
+    assert list.xattr_excluded?("user.other", Side::Sender)
+  end
+
+  # The default a rule switches off: with no x rule the built-in namespace
+  # filtering stands, and one rule — any rule — takes it over.
+  def test_one_rule_switches_the_built_in_default_off
+    refute Xattrs::Policy.new.owns_namespace?
+    refute Xattrs::Policy.new(rules: rules("- user.tag")).owns_namespace?
+    assert Xattrs::Policy.new(rules: rules("-x user.tag")).owns_namespace?
+
+    # A sending side is asked through the same state.
+    assert Xattrs::Policy.new(rules: rules("-xr *"), side: Side::Sender).owns_namespace?
+  end
+
+  # Without the switch a `system.*` name is never one this side writes, and a
+  # `user.*` name is, which is the default the manual describes.
+  def test_the_policy_hides_a_name_the_rules_hide
+    policy = Xattrs::Policy.new(rules: rules("-x user.secret"))
+
+    refute policy.manages?("user.secret")
+    refute policy.removable?("user.secret")
+    assert policy.manages?("user.tag")
+    assert policy.removable?("user.tag")
+  end
+
+  # A receiver-only rule protects without hiding anything from a sender, so a
+  # name it protects can still arrive — it just never leaves.
+  def test_a_protected_name_is_still_the_senders_to_send
+    list = rules("-xr user.keep")
+    policy = Xattrs::Policy.new(rules: list)
+
+    refute list.xattr_excluded?("user.keep", Side::Sender)
+    refute policy.removable?("user.keep")
+  end
+
+  # A rule can narrow what is removed and never widen it: a `system.*` name is
+  # not the sink's to lose, whatever was asked for. Stock rsync's own
+  # switch-off would let a root receiver remove one.
+  def test_no_rule_makes_a_system_name_removable
+    [false, true].each do |root|
+      policy = Xattrs::Policy.new(root: root, rules: rules("-x user.*"))
+
+      refute policy.removable?("system.posix_acl_access")
+      refute Xattrs::Policy.new(root: root, rules: rules("-x system.*"))
+        .removable?("system.posix_acl_access")
+    end
+  end
+end
+
+# The same rules against a real file system: what a sending side lists, and what
+# a receiving side writes and removes.
+class XattrFilterFileSystemTest < Minitest::Test
+  include OpenRsyncCrystalCore
+
+  private def rules(*lines : String) : Rules
+    list = Rules.new
+    lines.each { |line| list.add(line) }
+    list
+  end
+
+  private def with_file(&)
+    path = File.join(Dir.tempdir, "openrsync-xfilter-#{Random::Secure.hex(6)}")
+    File.write(path, "data\n")
+    begin
+      yield path
+    ensure
+      File.delete(path) if File.exists?(path)
+    end
+  end
+
+  # The sending side lists what the rules allow, and nothing else.
+  def test_a_hidden_name_is_not_listed
+    with_file do |path|
+      spec_set_xattr(path, "user.tag", "one")
+      spec_set_xattr(path, "user.other", "two")
+
+      listed = Xattrs.collect(path, rules: rules("-x user.tag"))
+      assert_equal ["user.other"], listed.map(&.name)
+
+      both = Xattrs.collect(path, rules: rules("-x user.gone"))
+      assert_equal ["user.other", "user.tag"], both.map(&.name)
+    end
+  end
+
+  def test_a_negated_rule_lists_only_the_user_namespace
+    with_file do |path|
+      spec_set_xattr(path, "user.tag", "one")
+      spec_set_xattr(path, "system.posix_acl_access", ACL_BLOB)
+
+      listed = Xattrs.collect(path, rules: rules("-x! user.*"))
+
+      assert_equal ["user.tag"], listed.map(&.name)
+    end
+  end
+
+  # Two paths that differ only in a name the rules hide collect to the same set,
+  # which is what keeps the file list's set cache honest: the name is dropped
+  # before the block is built and the set numbered.
+  def test_a_hidden_name_leaves_the_same_set_to_cache
+    with_file do |first|
+      with_file do |second|
+        spec_set_xattr(first, "user.tag", "one")
+        spec_set_xattr(first, "user.secret", "s1")
+        spec_set_xattr(second, "user.tag", "one")
+        spec_set_xattr(second, "user.secret", "s2")
+
+        list = rules("-x user.secret")
+        assert_equal Xattrs.collect(first, rules: list), Xattrs.collect(second, rules: list)
+      end
+    end
+  end
+
+  # A receiving side writes only what the rules allow, and leaves a hidden name
+  # where it was: it is neither applied nor taken away.
+  def test_a_hidden_name_is_neither_applied_nor_removed
+    with_file do |path|
+      spec_set_xattr(path, "user.keep", "mine")
+      spec_set_xattr(path, "user.stale", "gone")
+
+      failures = Xattrs.apply_path(path,
+        [Xattr.value("user.keep", "mine".to_slice),
+         Xattr.value("user.stale", "theirs".to_slice)],
+        Xattrs::Policy.new(rules: rules("-x user.stale")))
+
+      assert_equal 0, failures
+      assert_equal "mine", spec_xattr_text(path, "user.keep")
+      assert_equal "gone", spec_xattr_text(path, "user.stale"),
+        "a hidden name must keep the sink's value"
+    end
+  end
+
+  # A receiver-only rule hides its names from both halves of the receiving
+  # answer, so what the sink holds stays: measured on 3.5.0, where a source
+  # `user.a` of `SRC` and a sink's `DST` under `-f'-xr user.a'` leave `DST` in
+  # place. The name is dropped when the set is read — rsync's `receive_xattr`
+  # does the same in the receiving process — and it is protected from removal.
+  def test_a_receiver_only_rule_leaves_the_sinks_copy
+    with_file do |path|
+      spec_set_xattr(path, "user.keep", "mine")
+
+      failures = Xattrs.apply_path(path,
+        [Xattr.value("user.keep", "theirs".to_slice)],
+        Xattrs::Policy.new(rules: rules("-xr user.keep")))
+
+      assert_equal 0, failures
+      assert_equal "mine", spec_xattr_text(path, "user.keep")
+    end
+  end
+
+  # `--filter='-xr *'` stops any attribute from being deleted, and — because the
+  # receiver drops what it is shown nothing of — any from being written either.
+  # Measured on stock rsync 3.5.0: the sink keeps exactly what it had.
+  def test_a_receiver_only_wildcard_changes_nothing
+    with_file do |path|
+      spec_set_xattr(path, "user.keep", "mine")
+      spec_set_xattr(path, "user.stale", "gone")
+
+      failures = Xattrs.apply_path(path,
+        [Xattr.value("user.keep", "theirs".to_slice),
+         Xattr.value("user.fresh", "new".to_slice)],
+        Xattrs::Policy.new(rules: rules("-xr *")))
+
+      assert_equal 0, failures
+      assert_equal({"user.keep" => "mine", "user.stale" => "gone"},
+        spec_xattrs(path).transform_values { |value| String.new(value) })
+    end
+  end
+
+  # `-x system.*` keeps the system namespace out of the set the sink keeps,
+  # while the names it is shown are applied and the sink's own extra names go.
+  def test_a_system_rule_leaves_the_sink_system_names_alone
+    with_file do |path|
+      spec_set_xattr(path, "system.posix_acl_access", ACL_BLOB)
+      spec_set_xattr(path, "user.stale", "gone")
+
+      failures = Xattrs.apply_path(path,
+        [Xattr.value("user.tag", "one".to_slice)],
+        Xattrs::Policy.new(rules: rules("-x system.*")))
+
+      assert_equal 0, failures
+      assert_equal ["system.posix_acl_access", "user.tag"], spec_xattrs(path).keys.sort!
+    end
+  end
+
+  # A `system.*` name a stock sender lists because the caller owns the
+  # namespaces is read rather than refused, and then kept out of what a
+  # non-root side writes: refusing it would fail a transfer the reference
+  # completes, and writing it is not this side's to do.
+  def test_a_system_name_is_read_once_the_caller_owns_the_namespace
+    with_stream("system.posix_acl_access", "v") do |wire, cache|
+      policy = Xattrs::Policy.new(rules: rules("-x user.tag"))
+
+      assert_equal ["system.posix_acl_access"],
+        Xattrs.read(wire, cache, policy).map(&.name)
+    end
+  end
+
+  # Without an x rule the same name is the back door `-X` refuses to open.
+  def test_a_system_name_is_refused_when_no_rule_owns_the_namespace
+    with_stream("system.posix_acl_access", "v") do |wire, cache|
+      error = assert_raises(ProtocolError) do
+        Xattrs.read(wire, cache, Xattrs::Policy.new(rules: rules("- user.tag")))
+      end
+
+      assert_match "access control list", error.message.to_s
+    end
+  end
+
+  # One literal set with one name in it, as a peer would write it.
+  private def with_stream(name : String, value : String, &) : Nil
+    io = IO::Memory.new
+    wire = Wire.new(io)
+    wire.write_varint(0)
+    wire.write_varint(1)
+    wire.write_varint(name.bytesize + 1)
+    wire.write_varint(value.bytesize)
+    wire.write_bytes(name.to_slice)
+    wire.write_byte(0_u8)
+    wire.write_bytes(value.to_slice)
+
+    yield Wire.new(IO::Memory.new(io.to_slice)), [] of Array(Xattr)
+  end
+
+  # A POSIX access control list as the kernel stores one: the version, then
+  # user-object, a named user, group-object, mask and other. It is the one
+  # `system.*` name an unprivileged process can put on its own file here, which
+  # is why it is the fixture for that namespace.
+  ACL_BLOB = Bytes.new(4 + 5 * 8).tap do |bytes|
+    IO::ByteFormat::LittleEndian.encode(2_u32, bytes[0, 4])
+    [{0x01_u16, 6_u8, 0xffff_ffff_u32}, {0x02_u16, 4_u8, 1000_u32},
+     {0x04_u16, 6_u8, 0xffff_ffff_u32}, {0x10_u16, 4_u8, 0xffff_ffff_u32},
+     {0x20_u16, 4_u8, 0xffff_ffff_u32}].each_with_index do |(tag, perm, id), index|
+      offset = 4 + index * 8
+      IO::ByteFormat::LittleEndian.encode(tag, bytes[offset, 2])
+      IO::ByteFormat::LittleEndian.encode(perm.to_u16, bytes[offset + 2, 2])
+      IO::ByteFormat::LittleEndian.encode(id, bytes[offset + 4, 4])
+    end
+  end
+end

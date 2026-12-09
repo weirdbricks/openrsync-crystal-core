@@ -338,7 +338,13 @@ module OpenRsyncCrystalCore
       # digest is written into the middle of every entry, so a reader that
       # sizes it by anything but the negotiated algorithm reads the next entry
       # out of its tail.
-      checksum_length : Int32 = FileEntry::DIGEST_SIZE
+      checksum_length : Int32 = FileEntry::DIGEST_SIZE,
+      # Whose attribute names the reader may carry, which is `Xattrs::Policy`
+      # and the caller's filter rules: `-X` alone refuses a
+      # `system.posix_acl_*` name, while a caller that supplied an `x` rule owns
+      # the namespaces and the name is read (`Xattrs.check_name!`). A writer
+      # never asks this; it is the receiving side's question.
+      xattr_policy : Xattrs::Policy = Xattrs::Policy.new
 
     # What one direction of a list repeats from the entry before it: the
     # previous name, the previous entry, and the device numbers this side or
@@ -854,7 +860,7 @@ module OpenRsyncCrystalCore
                                acls : AclCaches) : Nil
       entry.digest = wire.read_bytes(options.checksum_length) if sends_digest?(entry, options)
       read_acls(wire, options, entry, acls)
-      entry.xattrs = Xattrs.read(wire, xattrs) if options.preserve_xattrs
+      entry.xattrs = Xattrs.read(wire, xattrs, options.xattr_policy) if options.preserve_xattrs
       return unless options.protocol >= 30 && (flag & HARDLINKED) != 0
 
       entry.hard_linked = true if entry.regular?
@@ -943,7 +949,7 @@ module OpenRsyncCrystalCore
       # They are read once the leader's mode is in place, since which blocks an
       # entry has is decided by its kind.
       read_acls(wire, options, entry, acls)
-      entry.xattrs = Xattrs.read(wire, xattrs) if options.preserve_xattrs
+      entry.xattrs = Xattrs.read(wire, xattrs, options.xattr_policy) if options.preserve_xattrs
       entry
     end
 
