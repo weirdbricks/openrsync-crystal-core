@@ -651,6 +651,139 @@ left.
   attributes-only update print `.f.......a.` or `.f........x` instead of
   nothing.
 
+### The file-list shape: `-d`, `-m`, `-C`, `--force`, `--list-only`
+
+Five options change what the list holds rather than how it travels, and one of
+them (`-d`) changes the shape of the walk itself. Each was measured against
+stock rsync 3.5.0 first — its remote command line through a logging stand-in for
+ssh, its file list read back with this port's own reader, and the exit status and
+tree its runs leave behind — and each has a spec of its own in
+`spec/walkshape_spec.cr` and `spec/interop_walkshape_spec.cr`.
+
+- **`-d` is a listing depth, not a filter.** A directory named as an argument
+  contributes its immediate contents when the name ends in a slash and its own
+  entry alone otherwise ("a directory's contents are not copied unless the
+  directory name specified is \".\" or ends with a trailing slash"), and every
+  directory in that listing travels as a bare entry with no content.
+  `LocalTree.scan`/`Walk` take `dirs:`, `Options#walks_directories?` is
+  `recursive || dirs`, and **`-r` wins over `-d`** (`ServerArgs` writes one or
+  the other; `ServerArgv` clears `dirs` when it saw `-r`).
+- **A bare directory is `NO_CONTENT_DIR` from 30, and nothing below it.** The
+  flag is the same bit `--relative`'s implied parents use, because it means the
+  same thing on the wire ("this directory has no content in this list"): the
+  bit does not exist below 30, where a stock sender's `-d` list simply leaves
+  the contents out. Measured: `rsync --server --sender -de… . src/` marks every
+  directory of the list except the transfer root.
+- **Which is why the receiving side tells the two runs apart by its own
+  options.** `Receiver#apply_directory_metadata` skips a marked directory only
+  under `--relative`, where it is a parent a name reaches through and keeps the
+  sink's attributes; under `-d` it is an ordinary directory whose subdirectories
+  did not travel, and stock rsync gives it the sender's mode and time (measured:
+  a `-d` pull leaves `other`/`sub` with the source's `0775` and stamp, not a
+  fresh mkdir's). Metadata, the default ACL, the `-X` round and the per-chunk
+  delete scan still skip a marked directory — it has no content to carry them.
+- **The delete scan under `-d` compares one level.** `Delete.scan` runs when
+  `Options#deletes_directories?` (`-r` or `-d`) and scans a top directory with
+  `one_level: !recursive`: a directory the list *names* is never entered (its
+  contents are none of this run's business, measured: `sub/extra.txt` survives
+  `-d --delete`), while a directory the list does not name is emptied and
+  removed whole, contents included.
+- **`-m` is judged on the side that reads the list, after the rules.**
+  `LocalTree` prunes in the walk as well, so a stock receiver sees the list it
+  would have produced, but the authority is the receiving side: stock rsync
+  writes `-m` onto a *receiving* peer's command line and never onto a sending
+  one's (measured: a push asks for `-nme…`, a pull for `-ne…`), so a pull
+  prunes a list the stock sender sent unpruned. A directory survives only when
+  something that is not a directory sits below it, a chain of empty directories
+  goes as a whole, and the transfer root always survives (measured: a source of
+  empty directories alone still lists and makes `.`).
+- **A pruned entry is marked, not removed** (`FileEntry#pruned?`). A wire index
+  is a position in the list the *peer* numbered, so removing entries would make
+  every later request name the wrong file; the receiver marks them and they are
+  skipped by creation, metadata, the `-X` round, the itemized report and the
+  delete scan's "wanted" set. rsync compacts its own array instead.
+- **`-m` disarms incremental recursion**, like the delete timings do: emptiness
+  is a property of the whole tree, and a chunked receive makes a directory as
+  soon as its parent's chunk retires — before the chunk that would prove it
+  empty has arrived. `Options#inc_recurse?` answers without the flag, so the
+  client sends one list. rsync chunks here and prunes chunk by chunk; the tree
+  left behind is the same.
+- **`-m` is also a rule-list request.** A receiver that was told `-m` expects
+  the client's filter list *before* the file list — rsync's
+  `receiver_wants_list` is `prune_empty_dirs || delete_mode …`, because the
+  emptiness is judged after the rules. `Sender#receiver_wants_list?` and
+  `Receiver#peer_sends_rules?` both say so; without it a stock 3.5.0 receiver
+  reads the file list as a rule list (measured: "buffer overflow: recv_rules").
+- **`-C` is a local expansion of the rule list, and the `C` letter is what the
+  peer expands.** `Rules#add_cvs_exclude` appends rsync's own two rules in
+  rsync's own order — `:C` (the per-directory `.cvsignore` dir-merge, whose CVS
+  modifier implies `-nw`) and then `-C` (the built-in list with `~/.cvsignore`
+  and `$CVSIGNORE`) — and the `C` letter on both command lines is what makes
+  each end do the same. Below protocol 29 neither rule can travel in that
+  spelling, so `add_cvs_exclude(protocol)` expands the built-in list in place
+  and drops the dir-merge; each end's own expansion is what carries the same
+  names there (measured: stock rsync excludes identically at 27 in either
+  direction). A *client* receiver adds the list this way because it always
+  writes its rules; a client sender adds the whole thing, because its rules only
+  travel when the peer asked for a list at all.
+- **The CVS dir-merge travels as `:C` alone.** Its modifier is the whole
+  modifier string: rsync's parser refuses a dir-merge that spells the implied
+  `-nw` beside it ("invalid modifier 'C' at position 2 in filter rule:
+  `:-Cnw .cvsignore`", measured), and it refuses `-` after any other modifier
+  too, which is why `-` and `+` lead the `FilterRule::MODIFIERS` order.
+- **`--force` deletes a non-empty directory a name has to replace**, which is
+  the whole of the option ("delete a non-empty directory when it is to be
+  replaced by a non-directory"): an *empty* one is replaced without being asked
+  (measured: exit 0, no option). `Receiver#make_way!` runs before a regular
+  file's request, removes the tree with `--force` and reports each name it
+  removed as a deletion (stock prints `*deleting x/keep.txt` and no line for
+  `x/`), and without the option counts one error and leaves the entry alone —
+  which is rsync's "cannot delete non-empty directory" and exit 23. It travels
+  only onto a receiving peer's command line (measured: a push asks for
+  `--force`, a pull asks for nothing).
+- **`--list-only` speaks the wire of a transfer that asks for no file.** A
+  receiving side reads the list, prints it and creates nothing; the phases close
+  the way an empty transfer's do (`Receiver#run_listing`), and the sink is never
+  resolved. Stock rsync writes the option onto both command lines, and a *stock
+  client's* push prints its own listing and leaves the destination untouched
+  (measured: empty destination, exit 0), so a sending side only has to accept
+  the word. The listing is rsync's `list_file_entry()`: the ten permission
+  characters, the size right-aligned in fourteen columns, `YYYY/MM/DD HH:MM:SS`
+  and the name — a link by name alone, no `-> target`; a `--delete-missing-args`
+  entry prints as `*missing` in the same column. Nothing prints unless a caller
+  hands over an IO (`Sender#listing_io`, `Receiver#listing_io`), like `-i`.
+  `--list-only` also disarms incremental recursion: a listing wants the whole
+  list in the walk's own order before anything else.
+- **`--use-qsort` is read and acts on nothing.** rsync's own sort is chosen at
+  build time and only picks a routine over the same comparison, so the list is
+  byte-identical either way; this port's list is always sorted the protocol's
+  way (`FileList.compare_entries`). The option is not one stock rsync 3.5.0 has
+  — this build compiles it out, and `rsync --use-qsort` exits 1 with "unknown
+  option" (measured) — so it can never arrive from the reference peer, and
+  `ServerArgs` writes no word for it.
+- **`--ignore-missing-args` and `--delete-missing-args` are the sender's, and
+  only the second changes the wire.** A named source that does not exist is a
+  skip with no error under the first (rsync's exit 23 becomes 0), and an entry
+  with **no file type at all** under the second (measured: `mode=0`, size 0,
+  mtime 0 — `FileEntry#mode_less?`/`#missing?`), which the receiving side reads
+  as "delete the sink's copy of this name". `LocalTree.split_missing` splits
+  with `lstat`, so a dangling symlink is a name the transfer carries.
+  `Options#missing_args_ignored?` is the one predicate (`--delete-missing-args`
+  implies the other), and it travels where the side that acts on it is: a pull
+  asks its sending peer for `--ignore-missing-args`, while
+  `--delete-missing-args` goes on both command lines (measured). A receiving
+  side refuses a typeless entry unless its own options asked for one. The
+  deletion honours rsync's own limits: a non-empty directory goes only under
+  `--force` or a delete timing, and a dry run removes nothing.
+  **Known gap:** the entry this side *writes* for a push is not yet accepted by
+  a stock receiver (measured: exit 2, no diagnostics, for a list holding one
+  missing argument), while the same entry from a stock sender *is* honoured by
+  this side's receiver in both roles. The wire form is right for reading and
+  not yet right for writing.
+- **A directory with neither `-r` nor `-d` is skipped**, entry included, which
+  is rsync's "skipping directory": `LocalTree.scan` lists nothing of it. Every
+  internal caller that wants a directory entry passes `dirs:` now.
+
 ### The server role
 
 `Server` runs the half a stock client expects on the far side, over any IO
@@ -970,9 +1103,13 @@ used for everything else.
   is ssh, since a custom `-e` command need not understand it.
 
 - **The walks have no `fts`.** `Delete`, `LocalTree` and the sending walk
-  walk their trees themselves instead of porting `fts`: the delete scan has no
-  `--dirs` gate (a transfer has to be recursive), and `-x` is one device
-  comparison per directory rather than an `fts` flag. A directory is only
+  walk their trees themselves instead of porting `fts`: `-x` is one device
+  comparison per directory rather than an `fts` flag, and where `fts` gives the
+  reference a depth-first order that interleaves a directory's entries with its
+  subtrees, this port lists a directory's entries and then enters its
+  subdirectories. Both sides sort the list before anything names a position in
+  it, so only a `--list-only` listing shows the difference (its lines are the
+  same, in a different order). A directory is only
   scheduled for deletion once nothing inside it survived, so a protected entry
   keeps its parents alive; a removal that finds a directory non-empty is not an
   error. The delete scan folds names into one canonical form on both sides
@@ -1148,16 +1285,22 @@ used for everything else.
 
 - **The server refuses what it cannot act on instead of dropping it.**
   `ServerArgv` names every rsync option the roles cannot carry out — `--append`,
-  batch files, iconv,
-  `--protect-args`, `--dirs`, a client-supplied rule file, and a compression
-  method this port does not write (an unknown name, `auto`, or `lz4` where its
-  library is absent) — and refuses the command line with the reason,
+  batch files, iconv, `--protect-args`, `-F`, a client-supplied rule file, and a
+  compression method this port does not write (an unknown name, `auto`, or `lz4`
+  where its library is absent) — and refuses the command line with the reason,
   because a dropped flag runs a different transfer than the one that was asked
   for. Backups (`-b`, `--backup-dir`, `--suffix`), `--temp-dir`, `--partial`,
   `--partial-dir`, `--fake-super`, `-XX`, `--inplace`, `--mkpath`, `--fuzzy`
   and the alternate basis directories
   (`--compare-dest`, `--copy-dest`, `--link-dest`) were on that list and are
-  carried in both roles now. The options that are read and act on nothing are the ones
+  carried in both roles now, and so are `-d`/`--dirs`, `-m`/`--prune-empty-dirs`,
+  `-C`/`--cvs-exclude`, `--force`, `--list-only`, `--use-qsort` (which acts on
+  nothing and is not an option the reference build has) and the two
+  missing-argument options (see "The file-list shape" above). `-F` stays
+  refused: its `/.rsync-filter` form is an anchored dir-merge this port's
+  per-directory rule file does not model, and the option never travels to the
+  peer anyway (measured: a stock client that passed it wrote nothing extra on
+  the remote command line). The options that are read and act on nothing are the ones
   where doing nothing *is* the faithful answer: `--skip-compress`, whose per-file
   skip logic rsync 3.5 compiles out so the list changes no bytes, `-J` and `-O`
   on a receiver, `-W` where the receiver always offers
