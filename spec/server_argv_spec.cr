@@ -7,6 +7,8 @@ require "./spec_helper"
 # from protocol 30 both carry the `-e` capability string packed onto the end of
 # the flag cluster.
 class ServerArgvTest < Minitest::Test
+  alias FilesFrom = OpenRsyncCrystalCore::FilesFrom
+
   # What `rsync -a` sends for `rsync -a src/ host:dst/` at protocol 27.
   PUSH_27 = %w[--server -logDtpr . /tmp/dst/]
 
@@ -243,18 +245,18 @@ class ServerArgvTest < Minitest::Test
   # the option and says why.
   def test_options_this_port_cannot_act_on_are_refused
     {
-      "-dr"                      => "recursive",
-      "-sr"                      => "protected arguments",
-      "-Cr"                      => "cvsignore",
-      "--append"                 => "appended",
-      "--iconv=UTF-8,UTF-8"      => "name conversion",
-      "--usermap=*:nobody"       => "id mapping",
-      "--super"                  => "super-user",
-      "--modify-window=2"        => "modification-time window",
-      "--read-batch=x"           => "batch files",
-      "--files-from=/etc/passwd" => "name list",
-      "--protect-args"           => "protected arguments",
-      "--dirs"                   => "recursive",
+      "-dr"                 => "recursive",
+      "-sr"                 => "protected arguments",
+      "-Cr"                 => "cvsignore",
+      "--append"            => "appended",
+      "--iconv=UTF-8,UTF-8" => "name conversion",
+      "--usermap=*:nobody"  => "id mapping",
+      "--super"             => "super-user",
+      "--modify-window=2"   => "modification-time window",
+      "--read-batch=x"      => "batch files",
+      "--files-from=-"      => "names belong to the side",
+      "--protect-args"      => "protected arguments",
+      "--dirs"              => "recursive",
     }.each do |word, expected|
       error = assert_raises(OpenRsyncCrystalCore::Error) do
         OpenRsyncCrystalCore::ServerArgv.parse(["--server", "-r", word, ".", "dest/"])
@@ -533,6 +535,64 @@ class ServerArgvTest < Minitest::Test
 
     assert invocation.options.files_from
     assert invocation.options.from0
+    # `-` is the names off the connection, so there is no file to open here.
+    assert_nil invocation.options.files_from_path
+  end
+
+  # A list on this host is what a stock client writes for `--files-from=:FILE`
+  # in either direction: the prefix names the far end, which is *this* side
+  # once the command line has arrived, so the path travels bare.
+  def test_a_list_on_this_host_is_read_here
+    invocation = parse_words("--server --sender -r --files-from /var/lists/names . src/")
+
+    assert invocation.options.files_from
+    assert_equal "/var/lists/names", invocation.options.files_from_path
+    source = invocation.options.files_from_source
+    assert_equal FilesFrom::Origin::Local, source.try(&.origin)
+  end
+
+  # rsync's own parser accepts either shape, and a stock client writes the two
+  # words; the `=` form arrives from a client that spelled it itself.
+  def test_a_list_on_this_host_may_carry_its_value_attached
+    invocation = parse_words("--server --sender -r --files-from=/var/lists/names . src/")
+
+    assert_equal "/var/lists/names", invocation.options.files_from_path
+  end
+
+  # `--files-from` implies `-R` in rsync's own parser, whichever side reads the
+  # command line, and `--no-relative` is the word that turns it back off — the
+  # one `ServerArgs` writes when the caller turned it off.
+  def test_a_list_implies_relative_paths
+    implied = parse_words("--server --sender -r --files-from /var/lists/names . src/")
+    assert implied.options.relative
+
+    refused = parse_words("--server --sender -r --files-from /var/lists/names --no-relative . src/")
+    refute refused.options.relative
+  end
+
+  # A receiving server reads a list this host holds — it is the side that
+  # forwards those names back to the client's sender — but a forwarded list
+  # belongs to the side that builds one, and a receiving side builds none.
+  def test_a_receiving_side_reads_a_file_but_not_a_connection_list
+    invocation = parse_words("--server -r --files-from /var/lists/names . dest/")
+
+    assert invocation.options.files_from
+    assert_equal "/var/lists/names", invocation.options.files_from_path
+  end
+
+  # A client that forwarded a host prefix verbatim wrote a command line rsync
+  # refuses outright ("The --files-from sent to the server cannot specify a
+  # host"), and so does this side.
+  def test_a_host_prefix_in_the_servers_list_is_refused
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server --sender -r --files-from example.com:/lists . src/")
+    end
+    assert_includes error.message.to_s, "cannot name a host"
+
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server --sender -r --files-from rsync://host/module/list . src/")
+    end
+    assert_includes error.message.to_s, "daemon"
   end
 
   # The names are resolved against one source directory, which is the shape

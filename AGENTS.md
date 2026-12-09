@@ -274,6 +274,19 @@ connection changes, so it is the one to be careful with.
   (`Delete.scan_one`). A chunked *pull* still deletes once the whole tree is
   known; the entries reached and the result are the same, only the moment
   differs (see "Deliberate divergences").
+- **The name stream comes before the first chunk.** `-i` changes nothing about
+  *when* a `--files-from` list is read: a push whose list lives on the far end
+  reads every forwarded name first, and only then writes the first chunk, so
+  where the name stream sits relative to the chunks is "before all of them" —
+  chunk 1 is built *from* the names. From there it is the ordinary chunked
+  transfer of a list in hand (`plan_chunks`). A pull's names never cross the
+  connection at all, so its chunks are the plain ones whatever the list says;
+  the writing side's framing window (`Receiver#forward_names`) is closed before
+  the first request goes out, so no raw name can land between two chunks. A
+  server never announces `CF_INC_RECURSE`, so a stock client that asks for
+  chunks is answered with one whole list and its forwarded names are written
+  around that one list. Interop covers all of it at 31
+  (`spec/interop_files_from_remote_spec.cr`).
 - **A list already in hand is split like a walk's.** rsync reads every
   `--files-from` name before it writes anything, so such a push has no walk to
   pause; `Sender#plan_chunks` breaks the resolved list into the same chunks a
@@ -553,6 +566,91 @@ left.
   attributes-only update print `.f.......a.` or `.f........x` instead of
   nothing.
 
+### `--files-from`, and where its list lives
+
+openrsync has no `--files-from`, so all of this is measured against stock rsync
+3.5.0 through a logging stand-in for the remote shell (the exact remote command
+line and both directions of the wire, at 27, 30 and 31). The list has three
+shapes, and *which end reads it* is the whole feature:
+
+- **`--files-from=FILE`** names a file on this host. This side reads it — with
+  `FilesFrom.read_file` — before the transfer starts, and hands the names to
+  `Sender`/`Receiver`. Nothing about it travels.
+- **`--files-from=-`** means the names come over the connection. A pull writes
+  them from a fiber while the list comes back (`Receiver#forward_names`), and a
+  sending server reads them (`Server#read_names`).
+- **`--files-from=[HOST:]FILE`** names a file on the *far* end, where an empty
+  HOST is the `:` shortcut for "the far end of the transfer". Both ends are
+  then handed `--files-from PATH` on the *peer's* own command line:
+  - a **pull** tells the remote sender, which opens the file and builds the
+    list from it. No name crosses the connection in either direction;
+  - a **push** tells the remote receiving server, which opens the file and
+    **forwards the names back** to this side's sender (`do_server_recv()`'s
+    `start_filesfrom_forwarding()`, run in the reverse direction). This side is
+    still the side that builds the list, so `Sender#forwarded_names` reads the
+    names off the connection before it builds anything.
+
+  `FilesFrom.parse_argument` reads the spelling (`/` before `:` makes it a
+  local path, as rsync's own `parse_hostspec()` does, so `./a:b` still names a
+  file with a colon), `ServerArgs.validate_files_from_host!` settles the host
+  and refuses one that is not the transfer's far end (rsync's "--files-from
+  hostname is not the same as the transfer hostname", exit 1) or a remote list
+  on a transfer with no far end ("cannot be remote when the transfer is
+  local", exit 1). The daemon spellings — `rsync://host/module/file` and
+  `host::module/file` — are refused by name: rsync forwards the `module/file`
+  tail and lets the server fail to open it, which is not a behaviour worth
+  copying.
+
+**The order, which is what makes it work.** A push reads its names *after* the
+filter list has gone out and *before* the first byte of the file list:
+
+1. this side writes its filter list (only when the receiving peer wants one);
+2. the peer opens its list file and starts forwarding names;
+3. this side reads them, NUL separated, ended by an empty name;
+4. this side builds and writes the list, then serves requests.
+
+Below protocol 31 the names travel **unframed** in both directions, because the
+forwarding side turns its multiplexing off for exactly that stretch — measured
+at 30, where a framed read there would take a frame header out of the middle of
+a name. From 31 they travel inside data frames like everything else. That is
+`Wire#raw_reads` on the reading side and the `multiplex_writes` window
+`Receiver#forward_names`/`#wait_for` opens and closes on the writing side, which
+**restores whatever the framing was** rather than assuming: a client receiver
+below 30 never framed its writes, and a server receiver frames every one from
+23 on. The window also has to close *early* — `FilesFrom.write_connection`
+flushes, because the writing side is a fiber whose main side is blocked reading
+the peer, and a name list left in a buffered stream deadlocks both ends.
+
+**A list file and a name stream are not the same list.** Measured against stock,
+and both follow it:
+
+- a list **file** is delimited by a newline (`--from0` switches to NUL), drops
+  whole-entry comments that start with `#` or `;`, and has every entry cleaned
+  by rsync's `sanitize_path()` at depth zero — `../foo` becomes `foo`, `/sub/b`
+  becomes `sub/b`, `a/../..` becomes `.`;
+- a name **stream** is always NUL separated whatever `--from0` says, strips no
+  comments (rsync clears `RL_DUMP_COMMENTS` for it, so `#foo` is a name), and
+  may hold any byte but NUL — a newline included, which is the only way such a
+  file can be listed. Its entries are *not* cleaned: see "Deliberate
+  divergences".
+
+**Bounds, before anything is allocated.** A name may not exceed
+`FilesFrom::MAX_NAME` (the file-list limit, `FileList::MAX_PATH`), and a whole
+list may not exceed `FilesFrom::MAX_LIST` (16 MiB), counted as it is read for a
+stream and read off the file's size for a file. rsync has neither bound and
+streams; this port holds a list whole, so a peer could otherwise pin memory
+with one message.
+
+`--files-from` also **implies `-R`** on whichever side reads the command line
+(rsync's `relative_paths < 0 ? files_from ? 1 : 0`), and `--no-relative` is the
+word that turns it off again — which is why `ServerArgs` writes `--no-relative`
+when the caller left `relative` false, and why `ServerArgv` reads `-R` back as
+implied. A caller therefore passes `relative: true` with a list unless the user
+asked for `--no-relative`, and must remember the other half of rsync's rule:
+`-a` stops implying `-r` once a list is in play (`options.c`: `if (recurse ==
+1) recurse = 0`, which leaves an *explicit* `-r` standing), so a list that names
+a directory is only walked into when `recursive` was asked for.
+
 ### The server role
 
 `Server` runs the half a stock client expects on the far side, over any IO
@@ -607,10 +705,18 @@ at all. What the server does that the client does not:
   (`Receiver#dest`), the way `get_local_name()` does: an existing directory is
   the sink, a path that has to become one is made, and a transfer of a single
   entry takes the name it was given.
-- **`--files-from` names arrive over the connection**, unframed below protocol
-  31 and inside a frame at 31, NUL separated and ended by an empty name
-  (`Server#read_names`). The draining fiber must not be running while they are
-  read raw, so the server starts it after them rather than at the handshake.
+- **`--files-from` has three shapes, and the server role reads two of them.**
+  With `--files-from=-` the names arrive over the connection, unframed below
+  protocol 31 and inside a frame at 31, NUL separated and ended by an empty
+  name (`Server#read_names`). With `--files-from FILE` the file is *this
+  host's* and this side opens it (`Server#list_names`): a sending server builds
+  its list from those names, and a receiving server reads them and forwards
+  them back to the client's sender, which is the side that builds a push's
+  list. That forwarding is what makes the window below protocol 31 exist on a
+  server's *write* side too — see "`--files-from`, and where its list lives"
+  under "Deliberate divergences". The draining fiber must not be running while
+  a name stream is read raw, so the server starts it after those reads rather
+  than at the handshake, and `Sender#run` does the same on a client.
 - **Errors are announced, not just printed.** A diagnostic goes to stderr,
   because the output stream carries the protocol, and the status is rsync's:
   1 for a command line this port will not act on, 2 for a peer that breaks the
@@ -819,17 +925,44 @@ used for everything else.
 
 - **`--files-from` has no openrsync counterpart.** `fargs.c` and `flist.c`
   know nothing about it, so the behaviour follows stock rsync's documentation
-  and `sanitize_path()`: names stay relative to the source directory, leading
-  slashes and surplus `..` components are folded away, and a trailing slash
-  keeps asking for the directory's contents. A pull forwards the names to the
-  remote sender NUL separated, told by `--files-from=-` and `--from0`, and
+  and `sanitize_path()`, measured: names stay relative to the source directory,
+  leading slashes and surplus `..` components are folded away, and a trailing
+  slash keeps asking for the directory's contents. A pull forwards the names to
+  the remote sender NUL separated, told by `--files-from=-` and `--from0`, and
   writes them from a fiber so neither side fills its pipe. Below protocol 31
   the peer turns multiplexing off to read them as bare text, so
   `Receiver#forward_names` turns this side's framing off for exactly that
   window and back on once every name is out (`start_filesfrom_forwarding()`
   in rsync's `io.c`); at 30 a framed name list is read as a frame header and
   the peer aborts. Do not model the rest on the C; there is nothing to model
-  it on.
+  it on. The remote-list shapes, the ordering and the two bounds are under
+  "`--files-from`, and where its list lives"; three things there are this
+  port's own and are listed below.
+
+- **A name that arrives over the connection is refused, not folded.** rsync
+  cleans every `--files-from` entry with `sanitize_path()` at depth zero
+  whichever side reads it, so a remote list holding `../hello.txt` or
+  `/sub/nested.txt` transfers `hello.txt` and `sub/nested.txt`; measured, on a
+  push and on a pull. This port folds a list *file* the same way (those names
+  are the caller's, and folding cannot leave the root), but a name that arrives
+  over the connection is the *peer's*: `FilesFrom.parse_connection` refuses an
+  absolute name, any `..` component and a doubled slash with a
+  `ProtocolError`, rather than silently sending a file the caller never named.
+  So a stock client pushing `--files-from=:list` with such an entry against
+  this port's server is refused where stock folds it — deliberate, and the one
+  place where a stock-legal list is not accepted. A `./` component is dropped,
+  because it names the same entry and cannot escape.
+
+- **A name list is bounded.** `FilesFrom::MAX_LIST` (16 MiB) and
+  `FilesFrom::MAX_NAME` (the file list's own limit) are checked before
+  anything is held: rsync streams a list of any length, this port holds one
+  whole and forwards it, so a peer could otherwise pin memory with a single
+  message. A name list *file* is bounded by its size before it is read.
+
+- **The daemon spellings of a list are refused by name.** `rsync://host/module
+  /file` and `host::module/file` both mean "a list in a module", and this port
+  has no daemon: stock rsync quietly forwards the `module/file` tail to the far
+  end and lets it fail to open it, which is not worth copying.
 
 - **`--no-implied-dirs` cannot work against stock rsync below protocol 30.**
   A protocol 27 receiver insists that every entry's parent directory is in the
@@ -1079,9 +1212,13 @@ is **bounded chunks with `Fiber.yield`**, not threading:
 
 `Chunks` is the only file reader and writer in the transfer paths: it is what
 `Sender`, `Receiver` and the `--checksum` digest walk use. `Wire#start_reader`
-runs the draining fiber, started by `Handshake.client` once framing begins, so
-the bytes a peer sends while this side is writing a file are already off the
-pipe. Keep new file I/O on `Chunks`; a whole-file `File.read` in a transfer
+runs the draining fiber, so the bytes a peer sends while this side is writing a
+file are already off the pipe. The *roles* start it, not the handshake:
+`Sender#run`, `Receiver#run` and `Server#run_role` each call it once their own
+raw reads are done, because a `--files-from` name stream can arrive unframed
+and a fiber parked in `Mplex.read` would eat it as a frame header (see
+"`--files-from`, and where its list lives"). It is idempotent, so a role that
+starts it twice costs nothing. Keep new file I/O on `Chunks`; a whole-file `File.read` in a transfer
 path is a bug, not a shortcut.
 
 Two readers cover the transfer paths. `Chunks.each` walks a file front to back,

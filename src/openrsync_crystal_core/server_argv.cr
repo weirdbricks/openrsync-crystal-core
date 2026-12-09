@@ -124,9 +124,14 @@ module OpenRsyncCrystalCore
     # desynchronise the run. rsync's `server_options()` is what writes them
     # that way, and its own parser (`popt`) accepts either for either option,
     # which is why this side does too.
+    #
+    # `--files-from` is there because a remote name list is written as exactly
+    # those two words (`--files-from /path/list`, measured through a logging
+    # stand-in for ssh against rsync 3.5.0), where the path is the one the peer
+    # opens.
     VALUE_WORD_OPTIONS = Set{"backup-dir", "suffix", "temp-dir", "partial-dir",
                              "compare-dest", "copy-dest", "link-dest",
-                             "checksum-choice"}
+                             "checksum-choice", "files-from"}
 
     # The checksum names this port has a digest for, in rsync's own spelling,
     # as a diagnostic lists them.
@@ -288,6 +293,10 @@ module OpenRsyncCrystalCore
       @basedirs : Array(String)
       @base_mode : BaseMode
 
+      # The file a `--files-from` on this command line names, or nil when the
+      # names arrive over the connection (the `-` form) or there is no list.
+      @files_from_path : String?
+
       def initialize(@words : Array(String))
         @sender = false
         @letters = Hash(Char, Int32).new(0)
@@ -300,6 +309,7 @@ module OpenRsyncCrystalCore
         @checksum_choice = nil
         @basedirs = [] of String
         @base_mode = BaseMode::Off
+        @files_from_path = nil
       end
 
       # The invocation the words describe, once every one has been read.
@@ -344,8 +354,17 @@ module OpenRsyncCrystalCore
             raise Error.new("a receiver takes one destination, got #{@paths.size}")
           end
           if @values["files-from"]?
-            raise Error.new("refusing --files-from of a receiving side: the " \
-                            "names belong to the side that builds the list")
+            # A *receiving* server builds no list, so it has nothing to do
+            # with names it is told about over the connection — rsync never
+            # writes that form. It does read a list *file* on this host when
+            # the client's list is the remote one (`--files-from=:FILE`),
+            # because it is the side that forwards those names back to the
+            # client's sender (`do_server_recv`'s
+            # `start_filesfrom_forwarding()`).
+            if @files_from_path.nil?
+              raise Error.new("refusing --files-from=- of a receiving side: the " \
+                              "names belong to the side that builds the list")
+            end
           end
         end
       end
@@ -472,9 +491,9 @@ module OpenRsyncCrystalCore
       # file this side would have to open is checked for what it may be.
       private def store_value(name : String, value : String) : Nil
         reject_control!("--#{name} value", value)
-        if name == "files-from" && value != "-"
-          raise Error.new("refusing --files-from=#{value.inspect}: a name list " \
-                          "arrives over the connection, not from a file here")
+        if name == "files-from"
+          store_files_from(value)
+          return
         end
 
         if mode = BaseMode.from_option(name)
@@ -488,6 +507,34 @@ module OpenRsyncCrystalCore
         end
 
         @values[name] = value
+      end
+
+      # `--files-from` on a server's command line, which is one of two things.
+      #
+      # A bare `-` means the names arrive over the connection: this side is a
+      # sending server whose peer forwards them, which is what a pull with a
+      # list of its own writes. Anything else names a file **on this host**
+      # that the peer asked for — rsync's `--files-from=:FILE` and
+      # `--files-from=HOST:FILE` both strip the prefix before they write the
+      # peer's command line, so the reading side is handed a plain path it
+      # opens itself. A prefix that still carries a host is a client that
+      # forwarded the prefix verbatim, which rsync refuses outright ("The
+      # --files-from sent to the server cannot specify a host").
+      private def store_files_from(value : String) : Nil
+        if value == "-"
+          @values["files-from"] = value
+          return
+        end
+
+        source = FilesFrom.parse_argument(value)
+        if source.remote?
+          raise Error.new("refusing --files-from=#{value.inspect}: the --files " \
+                          "from a peer sends the server cannot name a host, only " \
+                          "a file this side opens")
+        end
+
+        @files_from_path = source.path
+        @values["files-from"] = value
       end
 
       # One alternate basis directory, kept in the order it was given. The
@@ -795,6 +842,19 @@ module OpenRsyncCrystalCore
         @letters[letter] > 0
       end
 
+      # Whether names keep their place under the transfer root.
+      #
+      # `--files-from` implies it in rsync's own parser (`options.c`:
+      # `relative_paths < 0 ? files_from ? 1 : 0`), whichever side reads the
+      # command line, and a client that wanted it off says `--no-relative` —
+      # which is the word `ServerArgs` writes for exactly that case, since the
+      # `--files-from` it wrote would otherwise turn the prefix back on here.
+      private def relative? : Bool
+        return false if switch?("no-relative")
+
+        letter?('R') || switch?("relative") || !@values["files-from"]?.nil?
+      end
+
       # The options the roles run with. A stock client always empties
       # `--files-from` into the connection rather than naming a file this
       # side could read, which is what the flag is checked for.
@@ -845,6 +905,9 @@ module OpenRsyncCrystalCore
           copy_unsafe_links: switch?("copy-unsafe-links"),
           from0: switch?("from0"),
           files_from: !@values["files-from"]?.nil?,
+          files_from_source: @files_from_path.try do |path|
+            FilesFrom::Source.new(FilesFrom::Origin::Local, path)
+          end,
           hard_links: letter?('H'),
           ignore_errors: switch?("ignore-errors"),
           ignore_existing: switch?("ignore-existing"),
@@ -889,7 +952,7 @@ module OpenRsyncCrystalCore
           fake_super: switch?("fake-super"),
           acls: letter?('A') || switch?("acls"),
           recursive: letter?('r'),
-          relative: switch?("relative") && !switch?("no-relative"),
+          relative: relative?,
           safe_links: switch?("safe-links"),
           size_only: switch?("size-only"),
           sparse: letter?('S'),

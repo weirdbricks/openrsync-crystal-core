@@ -133,12 +133,38 @@ module OpenRsyncCrystalCore
       # line); this keeps our own writes under the same cap.
       @session.wire.bwlimit = @options.bwlimit
       send_rules unless @server
+      @names = forwarded_names if @names.nil? && @options.files_from
+      # Only now: below protocol 31 the names above arrive raw, and a draining
+      # fiber parked in a framed read would have taken them for a frame header.
+      @session.wire.start_reader
       if @session.inc_recurse?
         run_chunked
       else
         run_single
       end
       @stats.count_wire(@session.wire)
+    end
+
+    # The names of a `--files-from` list that lives on the *far* end of a push,
+    # read off the connection.
+    #
+    # This is `start_filesfrom_forwarding()` in the reverse direction, and the
+    # ordering is the whole feature. A push's list is this side's to build, and
+    # the list file is the receiving server's to read, so stock rsync sets the
+    # client sender's `filesfrom_fd` to the connection itself (`main.c`: `if
+    # (filesfrom_host) filesfrom_fd = f_in`) and the sender reads the names the
+    # server forwards while it writes the file list. It does so *after* the
+    # filter list has gone out — the server only starts forwarding once it has
+    # read ours — and nothing else may be in flight on the read side, which is
+    # why `Wire#raw_reads` is the window and why the draining fiber is not yet
+    # running.
+    private def forwarded_names : Array(FilesFrom::Name)
+      wire = @session.wire
+      # Below protocol 31 the server turns its own multiplexing off to write
+      # the names, so this side reads them unframed for the same stretch.
+      return wire.raw_reads { FilesFrom.read_connection(wire) } if @session.protocol < 31
+
+      FilesFrom.read_connection(wire)
     end
 
     # The list that arrives in one piece before any data, which is every

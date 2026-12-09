@@ -216,7 +216,20 @@ module OpenRsyncCrystalCore
     devices : Bool = false,
     force_delete : Bool = false,
     from0 : Bool = false,
+
+    # `--files-from`: whether a name list is in use at all, in any of its
+    # three shapes.
     files_from : Bool = false,
+
+    # Where that list's file lives, when there is one and neither end has read
+    # it yet: `FilesFrom::Source.new(Origin::Remote, path, host)` for a list
+    # the far end opens (rsync's `--files-from=[HOST:]FILE`), and
+    # `Origin::Local` for the file a peer named on this side's own command
+    # line. Nil is a list already in hand — the caller read its own file and
+    # passed the names — and also `--files-from=-`, whose names arrive over
+    # the connection.
+    files_from_source : FilesFrom::Source? = nil,
+
     hard_links : Bool = false,
     ignore_errors : Bool = false,
     ignore_existing : Bool = false,
@@ -326,6 +339,20 @@ module OpenRsyncCrystalCore
     # value rather than from what was typed.
     def preserve_perms? : Bool
       preserve_perms || acls
+    end
+
+    # Whether the name list lives on the far end of the transfer, so that the
+    # peer opens it and this side never sees the file.
+    def remote_list? : Bool
+      !!(files_from && files_from_source.try(&.remote?))
+    end
+
+    # The file a name list comes from, when there is one: the peer's path for
+    # a remote list, and this side's own for the file a peer named on this
+    # side's command line. Nil for a list already in hand or one that arrives
+    # over the connection.
+    def files_from_path : String?
+      files_from_source.try(&.path)
     end
 
     # Whether a *receiving* run with these options honours incremental
@@ -468,6 +495,14 @@ module OpenRsyncCrystalCore
       # parses its own command line first and exits 1 without connecting.
       options.refuse_inplace_conflicts!
 
+      # `--files-from=[HOST:]FILE` names the host whose file the peer reads,
+      # so the prefix has to be this transfer's far end. Stock rsync compares
+      # it with the remote shell's machine and nothing else (`main.c`: "--files
+      # -from hostname is not the same as the transfer hostname", exit 1), and
+      # a list on the far end of a transfer that has no far end is refused too
+      # ("--files-from cannot be remote when the transfer is local", exit 1).
+      validate_files_from_host!(options, host)
+
       receiver = receiver?(mode)
       args = [] of String
 
@@ -514,6 +549,42 @@ module OpenRsyncCrystalCore
     # `--delete-after` and a bare `--delete`.
     def asks_for_inc_recurse?(options : Options, protocol : Int32) : Bool
       options.inc_recurse?(protocol)
+    end
+
+    # Whether a `--files-from` list has to be read off the connection by the
+    # side that builds the list from it — a *push* whose list lives on the far
+    # end. There this side is the sender and the peer is the receiving server,
+    # so the peer reads its own file and forwards the names back for this side
+    # to build the list from (`start_filesfrom_forwarding()`, run in the
+    # reverse direction), which `Sender#run` is what reads.
+    #
+    # Every other shape has nothing to forward: a pull's names go out with
+    # `--files-from=-` or the peer opens its own file, a push with a local
+    # list has its names in hand, and both server roles are told what to do by
+    # their own command line.
+    def forwards_list_to_sender?(options : Options, mode : Symbol) : Bool
+      options.remote_list? && !receiver?(mode)
+    end
+
+    # The host a `--files-from=[HOST:]FILE` prefix has to name: the far end of
+    # the transfer, and nothing else, which is what stock rsync compares it
+    # with. An empty prefix is the `:` shortcut and names no host.
+    private def validate_files_from_host!(options : Options, host : String?) : Nil
+      source = options.files_from_source
+      return unless source
+      return unless source.remote?
+
+      prefix = source.host
+      remote = host
+      unless remote
+        raise Error.new("refusing --files-from=#{source.path.inspect}: a name " \
+                        "list cannot be remote when the transfer is local")
+      end
+      return if prefix.nil? || prefix.empty?
+      return if prefix == remote
+
+      raise Error.new("refusing --files-from=#{prefix}:#{source.path}: the host " \
+                      "prefix is not the same as the transfer hostname #{remote}")
     end
 
     # `FARGS_RECEIVER` means the remote end is the sender.
@@ -972,17 +1043,36 @@ module OpenRsyncCrystalCore
     end
 
     # `--files-from` has no counterpart in openrsync, whose `fargs_cmdline()`
-    # knows nothing about it; this is rsync's own argv contract. Only a pull
-    # needs it: the remote end is the sender, and this side forwards the
-    # names over the wire, so the sender has to be told to read them before
-    # it builds the list. They travel NUL separated, which is why `--from0`
-    # rides along, and a push needs neither because this side builds the list
-    # itself.
+    # knows nothing about it; this is rsync's own argv contract, measured
+    # against stock 3.5.0 for all four arrangements.
+    #
+    # * A list **on the far end** (`--files-from=[HOST:]FILE`) is written as
+    #   `--files-from PATH` in either direction, because the peer is the side
+    #   that opens it: for a pull the remote end is the sender and builds the
+    #   list from its own file, and for a push it is the receiving server,
+    #   which reads the file and forwards the names back to this side's
+    #   sender. `--from0` rides along only when the caller asked for it, since
+    #   it decides that file's own delimiters.
+    # * A list **in hand** (`--files-from=FILE` on this side, or the names
+    #   already read) needs a word only for a pull: the remote sender is told
+    #   `--files-from=-` and reads the names off the connection, which is why
+    #   `--from0` rides along (rsync always separates a forwarded list with
+    #   NULs). A push builds the list itself and says nothing.
+    # * `--no-relative` travels with either form when the caller turned `-R`
+    #   off, because the peer implies `-R` from `--files-from` alone
+    #   (`options.c`: `relative_paths < 0 ? files_from ? 1 : 0`).
     private def append_list_flags(args : Array(String), options : Options, receiver : Bool) : Nil
-      return unless receiver && options.files_from
+      return unless options.files_from
 
-      args << "--files-from=-"
-      args << "--from0"
+      if source = options.files_from_source
+        args << "--files-from"
+        append_word(args, "--files-from path", source.path)
+        args << "--from0" if options.from0
+      elsif receiver
+        args << "--files-from=-"
+        args << "--from0"
+      end
+      args << "--no-relative" unless options.relative
     end
 
     # The paths the remote end works on: the receiver's sources, or the
