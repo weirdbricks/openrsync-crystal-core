@@ -117,6 +117,7 @@ module OpenRsyncCrystalCore
       "copy-dest",
       "link-dest",
       "checksum-choice",
+      "max-alloc",
     }
 
     # The options rsync's own server command line may spell as a value word of
@@ -168,7 +169,6 @@ module OpenRsyncCrystalCore
       "ignore-non-existing-directory" => "implied-directory filtering is not implemented",
       "list-only"                     => "a listing-only run is not implemented",
       "log-file"                      => "a remote log file is not implemented",
-      "max-alloc"                     => "the allocation ceiling is not implemented",
       "modify-window"                 => "the modification-time window is not implemented",
       "only-write-batch"              => "batch files are not implemented",
       "out-format"                    => "the peer's log format is not ours to honour",
@@ -281,6 +281,12 @@ module OpenRsyncCrystalCore
       # command line.
       @checksum_choice : Checksum::Algorithm?
 
+      # `--max-alloc`: the ceiling on one allocation from a peer's length, and
+      # the spelling the peer wrote it with, which is what the *other* end is
+      # told when this side forwards the option.
+      @max_alloc : Int64?
+      @max_alloc_arg : String?
+
       # The alternate basis directories, in the order they were given, and the
       # family they belong to. They are the one thing on this command line that
       # repeats, so they do not live in `@values` with the single-valued ones:
@@ -300,6 +306,8 @@ module OpenRsyncCrystalCore
         @checksum_choice = nil
         @basedirs = [] of String
         @base_mode = BaseMode::Off
+        @max_alloc = nil
+        @max_alloc_arg = nil
       end
 
       # The invocation the words describe, once every one has been read.
@@ -484,6 +492,16 @@ module OpenRsyncCrystalCore
 
         if name == "checksum-choice"
           @checksum_choice = checksum_method(value)
+          return
+        end
+
+        # The one value that is a size rather than a name or a path. It is
+        # resolved here, so a value rsync would refuse is refused before a
+        # single byte moves, and its spelling is kept for the peer's command
+        # line.
+        if name == "max-alloc"
+          @max_alloc_arg = value
+          @max_alloc = SizeArg.parse_max_alloc(value)
           return
         end
 
@@ -882,6 +900,11 @@ module OpenRsyncCrystalCore
           # and has nothing to write, exactly as rsync's own sender does with
           # the ones a pull hands it.
           fsync: switch?("fsync"),
+          # The allocation ceiling, with rsync's own default when the client
+          # named none, and the caller's spelling kept for the peer's command
+          # line.
+          max_alloc: @max_alloc || Session::DEFAULT_MAX_ALLOC,
+          max_alloc_arg: @max_alloc_arg,
           preallocate: switch?("preallocate"),
           open_noatime: switch?("open-noatime"),
           preserve_gids: letter?('g'),

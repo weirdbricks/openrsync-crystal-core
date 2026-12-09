@@ -72,8 +72,17 @@ module OpenRsyncCrystalCore
     end
 
     # Reads exactly one frame: its header and its payload.
-    def read(io : IO) : Frame
+    #
+    # `max_alloc` is `--max-alloc`: a frame's payload length is the peer's
+    # number, so a payload past the ceiling is refused before it is allocated.
+    # Zero is rsync's "no limit", and the default keeps a caller that knows
+    # nothing of the option reading frames exactly as it did.
+    def read(io : IO, max_alloc : Int64 = 0_i64) : Frame
       tag, length = decode_header(io.read_bytes(UInt32, IO::ByteFormat::LittleEndian))
+      if max_alloc > 0 && length.to_i64 > max_alloc
+        raise ProtocolError.new("a #{length}-byte frame is past the " \
+                                "#{max_alloc}-byte allocation ceiling")
+      end
       payload = Bytes.new(length)
       io.read_fully(payload) unless payload.empty?
       Frame.new(tag, payload)

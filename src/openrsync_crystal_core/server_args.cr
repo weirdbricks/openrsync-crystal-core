@@ -286,6 +286,20 @@ module OpenRsyncCrystalCore
     # onto either end's command line (measured in both directions).
     open_noatime : Bool = false,
 
+    # `--max-alloc`: the ceiling on any *single* allocation this process makes
+    # from a length the peer named, which is what rsync caps with the option
+    # (its own comment: "a sanity-check value for each individual allocation").
+    # The value is the resolved byte count, 0 for rsync's "no limit", and it
+    # defaults to rsync's own one gibibyte (`Session::DEFAULT_MAX_ALLOC`).
+    # Nothing about it travels on the wire; it travels on the peer's command
+    # line, which is why `max_alloc_arg` keeps the spelling the caller used.
+    max_alloc : Int64 = Session::DEFAULT_MAX_ALLOC,
+
+    # The `--max-alloc` value as it was written (`100M`, `0`), which is what
+    # the peer's command line carries: rsync forwards the argument it was
+    # given rather than the number it resolved, and only when the two ends
+    # would otherwise disagree (see `ServerArgs`).
+    max_alloc_arg : String? = nil,
     preserve_gids : Bool = false,
     preserve_links : Bool = false,
     preserve_perms : Bool = false,
@@ -886,6 +900,18 @@ module OpenRsyncCrystalCore
         args << "--preallocate" if options.preallocate
       end
       args << "--open-noatime" if options.open_noatime
+
+      # `--max-alloc` travels in the spelling the caller used and only when the
+      # ceiling is not rsync's own default, which is its own rule: "you can
+      # override an environmental value by specifying --max-alloc=1g, which will
+      # make rsync avoid sending the option to the remote side (because "1G" is
+      # the default)". A peer that does not understand the option then never
+      # hears it.
+      if (arg = options.max_alloc_arg) &&
+         options.max_alloc != Session::DEFAULT_MAX_ALLOC
+        reject_control!("--max-alloc value", arg)
+        args << "--max-alloc=#{arg}"
+      end
     end
 
     # The `-e` capability string, from protocol 30 on. rsync packs it onto the

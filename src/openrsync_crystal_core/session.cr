@@ -78,6 +78,13 @@ module OpenRsyncCrystalCore
     SUPPORTED_MIN = 27
     SUPPORTED_MAX = 33
 
+    # rsync's own `DEFAULT_MAX_ALLOC` (`options.c`): the ceiling on one
+    # allocation, one gibibyte unless `--max-alloc` says otherwise. It lives
+    # here because the ceiling is a property of the connection — the lengths
+    # that reach it are the peer's — and both roles read it from the same place
+    # rather than each defaulting to its own number.
+    DEFAULT_MAX_ALLOC = 1024_i64 * 1024_i64 * 1024_i64
+
     # Bounds a peer's announced version must land in. The floor is the oldest
     # protocol rsync itself accepts. The ceiling exists because the handshake
     # reads the peer's version as a raw little-endian int, so a non-rsync

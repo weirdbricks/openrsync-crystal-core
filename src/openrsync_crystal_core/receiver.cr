@@ -208,6 +208,9 @@ module OpenRsyncCrystalCore
     # Reads the file list and writes everything the sender offers.
     def run : Nil
       @session.wire.bwlimit = @options.bwlimit
+      # `--max-alloc` bounds every allocation this process makes from a
+      # length the peer named, so it is set before the first message is read.
+      @session.wire.max_alloc = @options.max_alloc
 
       if @server
         # A server receiver never writes its own list: the client sender sent

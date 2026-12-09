@@ -1,14 +1,14 @@
 require "./spec_helper"
 require "file_utils"
 
-# `--fsync`, `--preallocate` and `--open-noatime` against a *stock rsync 3.5.0*
-# driving this shard's server role.
+# `--fsync`, `--preallocate`, `--open-noatime` and `--max-alloc` against a
+# *stock rsync 3.5.0* driving this shard's server role.
 #
 # The tree comparisons are what a transfer shows; the syscalls are what three of
 # the options are, so one test here runs the same push under `strace` and reads
 # back the calls the receiving side made. Every expectation was taken from stock
 # rsync 3.5.0 first — its own remote command line through a logging stand-in for
-# ssh, and its syscalls under `strace` — and none of the three changes a byte on
+# ssh, and its syscalls under `strace` — and none of the four changes a byte on
 # the wire, so every protocol carries the same flags.
 class InteropIoOptionsTest < Minitest::Test
   include OpenRsyncCrystalCore
@@ -120,6 +120,35 @@ class InteropIoOptionsTest < Minitest::Test
       assert_match(/fallocate\(\d+, FALLOC_FL_KEEP_SIZE, 0, \d+\)\s+=\s+0/, log)
       assert_match(/fsync\(\d+\)\s+=\s+0/, log)
       assert_match(/O_NOATIME/, log)
+    end
+  end
+
+  # `--max-alloc` is read off the peer's command line and bounds what this side
+  # allocates from the client's own numbers. A ceiling the list and the files
+  # fit under therefore changes nothing a tree can see, which is the point: the
+  # transfer has to be the one it would have been.
+  def test_a_stock_push_under_an_allocation_ceiling_transfers_the_same_tree
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, program|
+        run_rsync(["-a", "--protocol=#{protocol}", "--max-alloc=1M", "-e", program,
+                   "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+
+        assert_same_tree source, dest
+      end
+    end
+  end
+
+  # And a stock *pull*, where the client hands the ceiling to this side's
+  # sending role: both ends make allocations from the other's lengths, so rsync
+  # forwards the option in both directions (measured).
+  def test_a_stock_pull_under_an_allocation_ceiling_transfers_the_same_tree
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, program|
+        run_rsync(["-a", "--protocol=#{protocol}", "--max-alloc=100M", "-e", program,
+                   "--rsync-path=#{server_binary}", "host:#{source}/", "#{dest}/"])
+
+        assert_same_tree source, dest
+      end
     end
   end
 

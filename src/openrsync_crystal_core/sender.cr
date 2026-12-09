@@ -132,6 +132,9 @@ module OpenRsyncCrystalCore
       # The peer throttles what it sends itself (the flag is on its command
       # line); this keeps our own writes under the same cap.
       @session.wire.bwlimit = @options.bwlimit
+      # `--max-alloc` bounds every allocation this process makes from a
+      # length the peer named, so it is set before the first message is read.
+      @session.wire.max_alloc = @options.max_alloc
       send_rules unless @server
       if @session.inc_recurse?
         run_chunked

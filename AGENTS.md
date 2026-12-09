@@ -1086,6 +1086,27 @@ used for everything else.
   and it is a flag on the open, not a policy: a descriptor opened without it
   reads exactly the same bytes.
 
+- **`--max-alloc` is one ceiling on every peer-named length, and rsync's own
+  minimum is what refuses a small one.** rsync caps a *single*
+  `malloc`/`realloc` with it, so here it caps a single allocation made from a
+  length the peer chose: `Wire#max_alloc`, checked in `Wire#read_bytes` and in
+  `Mplex.read` for a frame's own payload, both *before* a buffer exists. Every
+  site that already bounds its own length (a literal run, a block size, a
+  pathname, an attribute value) keeps its bound; this sits on top of them, and
+  both roles set it from the options before the first message is read. The
+  value is parsed by `SizeArg`, the port of `parse_size_arg()`: the suffix
+  grammar (`1.5M`, `2g+1`, `1mb` for a decimal multiplier, `1MiB`) and the
+  refusals are rsync's own words, measured on its command line —
+  `--max-alloc=1` is "too small (min: 1.00M or 0 for unlimited)",
+  `--max-alloc=abc` and `--max-alloc=+5` are "invalid", `--max-alloc=-5` and a
+  value past a signed 64-bit count are "too large", and `0` is accepted as "the
+  largest limit this build supports", which for a ceiling is no limit. The
+  option travels on the peer's command line in the spelling it was given, in
+  both directions (measured), and only when the resolved value differs from
+  rsync's default gibibyte, because rsync deliberately leaves an explicit
+  `--max-alloc=1g` off so that a peer which never heard of the option is not
+  handed one.
+
 - **Backups are rsync's too, and the rules were measured off it.** `Backup`
   owns the scheme: in place a replaced name becomes `name<suffix>` (default
   `~`), inside `--backup-dir` it becomes `dir/<same path>` with an empty default
@@ -1138,7 +1159,7 @@ used for everything else.
   because a dropped flag runs a different transfer than the one that was asked
   for. Backups (`-b`, `--backup-dir`, `--suffix`), `--temp-dir`, `--partial`,
   `--partial-dir`, `--fake-super`, `-XX`, `--inplace`, `--mkpath`, `--fuzzy`,
-  `--fsync`, `--preallocate`, `--open-noatime`
+  `--fsync`, `--preallocate`, `--open-noatime`, `--max-alloc`
   and the alternate basis directories
   (`--compare-dest`, `--copy-dest`, `--link-dest`) were on that list and are
   carried in both roles now. The options that are read and act on nothing are the ones

@@ -67,6 +67,14 @@ module OpenRsyncCrystalCore
     # path, which is where this is too, so either role stays under it.
     getter bwlimit : Int64
 
+    # `--max-alloc`: the largest single allocation this side may make from a
+    # length the peer named, which is what rsync's own option caps
+    # (`options.c`, where it is the ceiling on one `malloc`/`realloc`). Zero is
+    # rsync's "no limit" spelling, and the default is rsync's own default of
+    # one gibibyte, so a peer's numbers are bounded before one of them reaches
+    # a buffer even when a caller never mentions the option.
+    property max_alloc : Int64
+
     # Sets the cap for the rest of the transfer. The pacing period starts
     # over here, so bytes written before the cap was in effect are not
     # charged against it: a limit introduced mid-stream must not owe for a
@@ -186,6 +194,7 @@ module OpenRsyncCrystalCore
       @pending = Bytes.empty
       @pending_pos = 0
       @bwlimit = 0_i64
+      @max_alloc = Session::DEFAULT_MAX_ALLOC
       @paced_from = 0_i64
       @write_started = nil
       @reader = nil
@@ -237,7 +246,7 @@ module OpenRsyncCrystalCore
     # behind the sentinel, so every later receive fails the same way instead
     # of waiting forever on a second frame that will never come either.
     private def read_frames(io : IO, channel : Channel(Mplex::Frame?)) : Nil
-      loop { channel.send(channel_frame(Mplex.read(io))) }
+      loop { channel.send(channel_frame(Mplex.read(io, @max_alloc))) }
     rescue IO::EOFError
       # A break in the stream is a sentinel, not a lost frame: a waiting
       # reader fails the way a raw read would instead of hanging.
@@ -439,6 +448,14 @@ module OpenRsyncCrystalCore
       # A request written through a buffered stream has to reach the peer
       # before we can wait for its answer, or both sides block.
       flush if @write_pending
+      # The length is the peer's number: `--max-alloc` is the ceiling on what
+      # one allocation may cost, and it is checked before one byte of buffer
+      # exists. openrsync bounds each site instead (a literal token, a block
+      # size, a name), which is what this ceiling sits on top of.
+      if @max_alloc > 0 && count.to_i64 > @max_alloc
+        raise ProtocolError.new("a #{count}-byte read is past the " \
+                                "#{@max_alloc}-byte allocation ceiling")
+      end
 
       buffer = Bytes.new(count)
       offset = 0
@@ -511,7 +528,7 @@ module OpenRsyncCrystalCore
     # running and straight off the stream otherwise.
     private def next_frame : Mplex::Frame
       unless reader = @reader
-        return Mplex.read(@io)
+        return Mplex.read(@io, @max_alloc)
       end
 
       frame = begin
