@@ -1043,9 +1043,18 @@ module OpenRsyncCrystalCore
     # (`match_sums()` in `match.c`).
     private def digest_from(blocks : BlkSet) : Int64
       return 0_i64 unless append_request?
-      return 0_i64 if @options.append.verifies?
+      return 0_i64 if append_verifies?
 
       blocks.append_prefix
+    end
+
+    # Whether the destination's own prefix joins the digest. Below protocol 30
+    # either spelling means the verifying one, which is rsync's own rule: its
+    # manual says the trusting `--append` is a 3.0.0 change and a protocol-30
+    # peer is what tells the two apart, so an older peer's sender hashes the
+    # prefix whatever its command line said.
+    private def append_verifies? : Bool
+      @options.append.verifies? || @session.protocol < 30
     end
 
     # Whether this answer grows the destination instead of rebuilding it. The

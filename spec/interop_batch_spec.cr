@@ -21,6 +21,10 @@ class InteropBatchTest < Minitest::Test
   # always sees a difference and the two runs are comparable.
   OLD = Time.unix(1_600_000_000)
 
+  # The protocols a batch is written and replayed at. Protocol 27 is deliberately
+  # absent and refused by name: its answers carry no change-flag word, so a report
+  # the recording's own generator asked for cannot be told from a file this side
+  # asked for (measured — such a batch replays to nothing).
   PROTOCOLS = [30, 31]
 
   @@server : String?
@@ -130,6 +134,23 @@ class InteropBatchTest < Minitest::Test
       assert File.exists?(batch), "no batch file was written"
       assert_equal transfer_with_stock(source, seeded), replay_with_stock(batch, seeded),
         "the batch does not replay into the tree the transfer would have left"
+    end
+  end
+
+  # A batch recorded below protocol 30 is refused by name rather than replayed:
+  # its answers carry no change-flag word, so a report the recording's generator
+  # asked for cannot be told from a file this side asked for.
+  def test_a_batch_recorded_below_protocol_30_is_refused
+    root = File.join(Dir.tempdir, "openrsync-batch-old-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    begin
+      path = File.join(root, "old")
+      write_batch_header(path, flags: Batch.bit(Batch::StreamFlag::Recurse),
+        protocol: 27, seed: 0)
+      error = assert_raises(Error) { Batch::Reader.open(path) }
+      assert_includes error.message.to_s, "a batch recorded below protocol 30 does not replay here"
+    ensure
+      FileUtils.rm_rf(root)
     end
   end
 

@@ -292,6 +292,20 @@ module OpenRsyncCrystalCore
             raise Error.new("#{path}: the batch file's protocol #{protocol} is not one " \
                             "this port speaks (#{Session::SUPPORTED_MIN}..#{Session::SUPPORTED_MAX})")
           end
+          # Below protocol 30 an answer carries no change-flag word, so a report
+          # the recording's own generator asked for — a directory's metadata, say
+          # — cannot be told from a file this side asked for. Measured: a batch
+          # stock rsync 3.5.0 records at protocol 27 replays to nothing here,
+          # because its first answer is for the transfer root and this side reads
+          # it as an answer to a request it never made. A live 27 transfer is not
+          # affected: there this side asks, and a peer answers only what it was
+          # asked.
+          if protocol < 30
+            raise Error.new("#{path}: a batch recorded below protocol 30 does not " \
+                            "replay here: its answers carry no change-flag word, so a " \
+                            "report the recording's generator asked for cannot be told " \
+                            "from a file this side asked for")
+          end
 
           compat = protocol >= 30 ? wire.read_varint.to_u32 : 0_u32
           seed = wire.read_int

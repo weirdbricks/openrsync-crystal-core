@@ -2572,7 +2572,7 @@ module OpenRsyncCrystalCore
                                   digest : Checksum::Stream) : Bool
       prefix = Math.min(BlkSet.prefix_length(blocks.blksz, blocks.len, blocks.rem),
         File.info?(path, follow_symlinks: false).try(&.size) || 0_i64)
-      hash_prefix(digest, path, prefix) if @options.append.verifies?
+      hash_prefix(digest, path, prefix) if append_verifies?
 
       # A copy of what is being grown is taken before the first byte, the way an
       # in-place update takes one: there is no second copy to rename over it, so
@@ -2614,6 +2614,14 @@ module OpenRsyncCrystalCore
       ensure
         basis.close
       end
+    end
+
+    # Whether the destination's own prefix joins the digest. Below protocol 30
+    # either spelling means the verifying one (rsync's manual: the trusting
+    # `--append` arrived with 3.0.0, and a protocol-30 peer is what tells the two
+    # apart), so an older run hashes the prefix whatever the option said.
+    private def append_verifies? : Bool
+      @options.append.verifies? || @session.protocol < 30
     end
 
     # Feeds the first `length` bytes of `path` into `digest`, which is what

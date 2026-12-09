@@ -894,11 +894,17 @@ whole of it.
   every name in the stream goes through the same `validate_path!` and
   `guard_parents!` a wire name does. `--read-batch` with `--files-from` is
   refused, and so is naming both a writer and a reader (rsync refuses both).
-- **What is not implemented.** A batch whose stream is compressed with anything
-  but the legacy `zlib` stream, a recording written by a side whose id lists this
-  port cannot read (there is no such form left), and the replay *script*. A
-  recording is written with mode `0600`, refuses a symlink at its own name, and
-  is replayed from a regular file only.
+- **What is not implemented, and why.** A batch *recorded* below protocol 30 is
+  refused by name: its answers carry no change-flag word, so a report the
+  recording's own generator asked for — a directory's metadata, which rsync's
+  generator does ask for — cannot be told from a file this side asked for.
+  Measured: such a batch replays to nothing here, because its first answer is for
+  the transfer root. A *live* 27 transfer is unaffected, since there this side
+  asks and a peer answers only what it was asked. Also left out: a stream
+  compressed with anything but the legacy `zlib` stream (refused where the
+  methods are settled), and the `FILE.sh` replay script. A recording is written
+  with mode `0600`, refuses a symlink at its own name, and is replayed from a
+  regular file only.
 
 Tested against stock rsync 3.5.0 at protocols 30 and 31
 (`spec/interop_batch_spec.cr`): a batch this side's sender writes on a push and

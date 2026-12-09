@@ -28,7 +28,10 @@ class InteropDelayUpdatesTest < Minitest::Test
   # leaves the watcher plenty of sweeps.
   BW_LIMIT = 512 * 1024_i64
 
-  PROTOCOLS = [30, 31]
+  # Below 30 there is no end-of-phase round to hang the renames on, so the
+  # moment has to come from the first phase's own end: protocol 27 is where that
+  # is exercised.
+  PROTOCOLS = [27, 30, 31]
 
   # The holding directory rsync makes when no `--partial-dir` was named.
   HOLDING = ".~tmp~"

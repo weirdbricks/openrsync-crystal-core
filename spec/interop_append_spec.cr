@@ -25,11 +25,11 @@ class InteropAppendTest < Minitest::Test
   # The stamp every fixture and every seeded sink file carries.
   OLD = Time.unix(1_600_000_000)
 
-  # The append pair is a protocol-30 feature in this port's terms: below 30
-  # rsync itself reads either spelling as `--append-verify` (its manual says so
-  # and `options.c` is what makes it true), so what the two ends say to each
-  # other is only settled from 30 on.
-  PROTOCOLS = [30, 31]
+  # The protocols the pair is exercised at. Below 30 either spelling means
+  # `--append-verify` — rsync's manual says so, and its own sender treats them
+  # alike — so protocol 27 is where the flag is *not* what says whether the
+  # destination's prefix joins the digest.
+  PROTOCOLS = [27, 30, 31]
 
   # The source's copy of the file that grows, eight KiB past the sink's.
   GROW_TAIL = "the part that is appended\n" * 300
@@ -45,7 +45,7 @@ class InteropAppendTest < Minitest::Test
       [AppendMode::Append, AppendMode::Verify].each do |mode|
         with_pair do |source, dest, reference|
           pull(options(mode), source, dest, protocol)
-          stock(source, reference, [flag(mode)])
+          stock(source, reference, [flag(mode)], protocol)
 
           assert_equal tree(reference), tree(dest), "#{flag(mode)} at protocol #{protocol}"
           assert_equal grow_source, File.read(File.join(dest, "grow.txt"))
@@ -84,7 +84,7 @@ class InteropAppendTest < Minitest::Test
           before_same = {File.read(same), File.info(same).modification_time}
 
           pull(options(mode), source, dest, protocol)
-          stock(source, reference, [flag(mode)])
+          stock(source, reference, [flag(mode)], protocol)
 
           assert_equal tree(reference), tree(dest), "#{flag(mode)} at protocol #{protocol}"
           assert_equal before_longer,
@@ -113,12 +113,17 @@ class InteropAppendTest < Minitest::Test
     PROTOCOLS.each do |protocol|
       with_pair do |source, dest, reference|
         pull(options(AppendMode::Append), source, dest, protocol)
-        stock(source, reference, ["--append"])
+        stock(source, reference, ["--append"], protocol)
 
         assert_equal tree(reference), tree(dest), "at protocol #{protocol}"
-        assert_equal wrong_prefix + stale_source[wrong_prefix.size..],
-          File.read(File.join(dest, "stale.txt")),
-          "--append did not trust the sink's prefix at protocol #{protocol}"
+        expected = protocol < 30 ? stale_source : wrong_prefix + stale_source[wrong_prefix.size..]
+        assert_equal expected, File.read(File.join(dest, "stale.txt")),
+          if protocol < 30
+            "--append below protocol 30 did not behave as --append-verify " \
+            "at protocol #{protocol}"
+          else
+            "--append did not trust the sink's prefix at protocol #{protocol}"
+          end
       end
 
       # The verifying spelling gets its own fixture, because the run before it
@@ -126,7 +131,7 @@ class InteropAppendTest < Minitest::Test
       # option skips.
       with_pair do |source, dest, reference|
         receiver = pull(options(AppendMode::Verify), source, dest, protocol)
-        stock(source, reference, ["--append-verify"])
+        stock(source, reference, ["--append-verify"], protocol)
 
         assert_equal tree(reference), tree(dest), "at protocol #{protocol}"
         assert_equal stale_source, File.read(File.join(dest, "stale.txt")),
@@ -158,7 +163,8 @@ class InteropAppendTest < Minitest::Test
 
   # The server role: a stock client pushes with the spelling it builds for this
   # side (`--append`, and `--append --append` for the verifying form) and the
-  # files it sends grow the ones already there. The client's own sender reports
+  # files it sends grow the ones already there. Below 30 the words still travel
+  # and both mean the verifying form. The client's own sender reports
   # no matched data, which is how the spec sees that this side offered a length
   # rather than a block list.
   def test_a_stock_push_append_grows_the_files_this_side_finds
@@ -168,7 +174,7 @@ class InteropAppendTest < Minitest::Test
 
         output = run_rsync(push_argv(source, dest,
           ["--append", "--stats", "--protocol=#{protocol}"]))
-        stock(source, reference, ["--append"])
+        stock(source, reference, ["--append"], protocol)
 
         assert_equal tree(reference), tree(dest), "at protocol #{protocol}"
         assert_equal before, FileIdentity.of(File.join(dest, "grow.txt")),
@@ -187,7 +193,7 @@ class InteropAppendTest < Minitest::Test
       with_pair do |source, dest, reference|
         run_rsync(push_argv(source, dest,
           ["--append-verify", "--protocol=#{protocol}"]))
-        stock(source, reference, ["--append-verify"])
+        stock(source, reference, ["--append-verify"], protocol)
 
         assert_equal tree(reference), tree(dest), "at protocol #{protocol}"
         assert_equal stale_source, File.read(File.join(dest, "stale.txt")),
@@ -204,7 +210,7 @@ class InteropAppendTest < Minitest::Test
       with_pair do |source, dest, reference|
         run_rsync(["-a", "--append", "--protocol=#{protocol}", "-e", stand_in,
                    "--rsync-path=#{server_binary}", "host:#{source}/", "#{dest}/"])
-        stock(source, reference, ["--append"])
+        stock(source, reference, ["--append"], protocol)
 
         assert_equal tree(reference), tree(dest), "at protocol #{protocol}"
         assert_equal grow_source, File.read(File.join(dest, "grow.txt"))
@@ -390,10 +396,15 @@ class InteropAppendTest < Minitest::Test
     raise exception if exception
   end
 
-  # The reference run: stock rsync on both ends, the same tree, the same flags.
-  private def stock(source : String, dest : String, args : Array(String)) : Nil
+  # The reference run: stock rsync on both ends, the same tree, the same flags
+  # and the same protocol. The protocol matters here more than anywhere else:
+  # below 30 either append spelling hashes the destination's prefix, so a
+  # reference run at 32 would not be comparing like with like.
+  private def stock(source : String, dest : String, args : Array(String),
+                    protocol : Int32) : Nil
     output = IO::Memory.new
-    status = Process.run("rsync", ["-a", "--no-whole-file"] + args +
+    status = Process.run("rsync", ["-a", "--no-whole-file",
+                                   "--protocol=#{protocol}"] + args +
                                   ["#{source}/", "#{dest}/"],
       output: output, error: output)
     return if status.success?
