@@ -2761,7 +2761,13 @@ module OpenRsyncCrystalCore
     private def apply_temp_acls(entry : FileEntry, file : IO::FileDescriptor) : Nil
       return unless @options.acls
 
-      @errors += 1 unless Acls.apply_fd(file.fd, entry.access_acl || Acl.empty, entry.mode)
+      acl = entry.access_acl || Acl.empty
+      kept = if @options.fake_super
+               Acls.store_fd(file.fd, acl, entry.mode)
+             else
+               Acls.apply_fd(file.fd, acl, entry.mode)
+             end
+      @errors += 1 unless kept
     end
 
     # An entry's access ACL applied through its path: what an attributes-only
@@ -2769,14 +2775,27 @@ module OpenRsyncCrystalCore
     # mode-derived one, which is exactly what clears a stale ACL on the sink.
     # A transferred file took its own through the temp file's descriptor, so it
     # does not come here.
+    #
+    # `mode` is the mode the kernel blob is completed from, which only the
+    # transfer root overrides. A `--fake-super` sink stores the ACL instead of
+    # applying it, and does so against the *sender's* mode rather than that
+    # override: the stored blob is what a later fake-super sender reads back
+    # beside the stored stat, so it has to be complete in the same bits stock
+    # rsync completes it in at file-list read time (`recv_rsync_acl()`), which
+    # is the entry's own mode whatever the sink's happens to be.
     private def apply_acls(entry : FileEntry, path : String,
                            mode : UInt32? = nil) : Nil
       return unless @options.acls
       return unless @options.dry_run.disabled?
       return if entry.symlink?
 
-      @errors += 1 unless Acls.apply_path(path, entry.access_acl || Acl.empty,
-                            mode || entry.mode)
+      acl = entry.access_acl || Acl.empty
+      kept = if @options.fake_super
+               Acls.store_path(path, acl, entry.mode)
+             else
+               Acls.apply_path(path, acl, mode || entry.mode)
+             end
+      @errors += 1 unless kept
     end
 
     # A directory's default ACL, installed as soon as the directory exists:
@@ -2789,7 +2808,13 @@ module OpenRsyncCrystalCore
       return if entry.implied_dir?
       return if File.symlink?(path) || !File.directory?(path)
 
-      @errors += 1 unless Acls.apply_default(path, entry.default_acl || Acl.empty, entry.mode)
+      acl = entry.default_acl || Acl.empty
+      kept = if @options.fake_super
+               Acls.store_path(path, acl, entry.mode, default: true)
+             else
+               Acls.apply_default(path, acl, entry.mode)
+             end
+      @errors += 1 unless kept
     end
 
     # The modification time an entry describes. From protocol 31 the field

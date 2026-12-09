@@ -528,9 +528,54 @@ left.
   (refused below it in `ServerArgs.build`, the same gate as `-X`), and is
   accepted by `ServerArgv` in both spellings (`-A`, `--acls`) so a stock
   client's `-A` works against this side's server role.
+- **A `--fake-super` receiver stores the ACL instead of applying it.** The two
+  names are `user.rsync.%aacl` for the access ACL and `user.rsync.%dacl` for a
+  directory's default one, and a fake-super *sender* reads those back as the
+  entry's ACL instead of asking the kernel — which is the whole reason the
+  encoding exists, since a file a fake-super sink holds has no ACL of its own.
+  The blob is rsync's own `rsync_acl`: four little-endian 32-bit words for the
+  owner, owning group, mask and other entries, each a permission (0..7) or
+  `0x80` for one that is absent (`Acls::NO_ENTRY`), then one `(id, access)`
+  pair per named entry, also little-endian, where the access is the permission
+  bits with bit 31 set for a user. There is no count — the value's length is
+  the count — which is why a length that is not `16 + 8n` is refused.
+  `Acls.stored_bytes`/`#parse_stored` are the codec, and the golden table in
+  `spec/fake_super_acl_spec.cr` is stock rsync 3.5.0's own bytes.
+- **The stored blob is not the stripped one.** What crosses the wire is
+  stripped, and the receiving side then puts the mask *back*: the mode's group
+  bits for an access ACL, the union of what the named entries and the owning
+  group grant for a default one. That is rsync's `recv_rsync_acl()` at
+  file-list read time, and it is why an entry with named entries always stores
+  a mask even though the wire carried none. The completion is from the
+  *entry's* mode and never the sink's, the transfer root included, because the
+  stored blob is what a later fake-super sender reads back beside the stored
+  stat.
+- **The two kinds are cleaned differently, and both were measured.** An entry
+  with nothing to keep stores nothing, so a sink that already held an access
+  ACL and is sent one the mode explains is given the all-`NO_ENTRY` blob (four
+  `0x80` words) rather than having the attribute removed; an *empty default*
+  ACL instead *removes* `%dacl`, because that is how rsync says "this directory
+  has no default ACL". A second run of the same transfer rewrites neither:
+  `Acls.stored_same?` is rsync's `rsync_acl_equal_enough()` for an access ACL
+  (owner and other are the mode's, the mask must be there in both or neither,
+  the owning group only matters under a mask) and `rsync_acl_equal()` for a
+  default one, which has no mode to be completed from and is compared whole.
+- **Bounds, all with a spec** (`spec/fake_super_acl_spec.cr`): a length that is
+  not `16 + 8n`, a value past `Acls::MAX_STORED` (which is
+  `16 + 8 × MAX_NAMES`, so the length is the name count's bound as well), an
+  object word that is neither a permission nor `NO_ENTRY`, a named entry with a
+  bit other than its permissions and its user bit, and a named entry with no id.
+  A malformed stored value stops the run the way a malformed `rsync.%stat`
+  does; the encoder is held to the same numbers.
+- **`-X` carries none of these names as data, `-XX` carries all of them.**
+  `rsync.%` is one rule and the new names sit behind it with `%stat`:
+  `user.rsync.%aacl`, `%dacl` and `%stat` are dropped under a plain `-X` and
+  copied byte for byte under a doubled one, and `Xattrs::Policy#removable?`
+  keeps the attribute pass from taking away what the ACL pass just wrote.
 - **The sending side reads each name's ACL in the walk** (`Sender#fill_acls`,
   beside `fill_xattrs`, `fill_identities` and `fill_digests`), with
-  `Acls.fetch_path` and then the strip above, and fills
+  `Acls.fetch_path` — or `Acls.read_stored` under `--fake-super`, see above —
+  and then the strip, and fills
   `FileEntry#access_acl`/`#default_acl`. `ENODATA`, `ENOTSUP`/`EOPNOTSUPP` and
   `EPERM` are all "no ACL here", never an error: a file system without ACLs, a
   name without one and one this side may not look at are the same absence, and
@@ -977,9 +1022,22 @@ used for everything else.
   writes neither, and the server role meets the option only through the
   `-M--fake-super` a client can pass. `-XX` is *not* a spelling of it: a doubled
   `-X` copies rsync's own names as data, and rsync refuses the two together,
-  which this side does too. Deliberate divergence: the ACL half
-  (`rsync.%aacl`/`%dacl`) is not implemented, so a fake-super receiver applies an
-  ACL through `-A`'s ordinary path and stores none.
+  which this side does too. The ACL half is `rsync.%aacl`/`%dacl` and lives in
+  "Access control lists" above; it is stored and read in both roles. Three
+  things about it are this port's own. A stored object word that is neither a
+  permission nor `NO_ENTRY` is refused, where stock rsync reads it into its ACL
+  and lets `pack_smb_acl()` write whatever the kernel makes of it — measured: a
+  `0x90` word silently became a different mask, which is a change to a file's
+  permissions nobody described. A value past `Acls::MAX_STORED` is refused
+  before it is read, where rsync reads whatever the file system hands it. And
+  the group word a stored access ACL's mask is compared against comes from the
+  entry's mode, where rsync completes the *sink's* own ACL from the mode the
+  file landed with: the two agree on every re-run of a fake-super transfer,
+  which is where the comparison decides anything. One measurement rule for
+  anyone adding a spec here: a *local* `rsync -aA --fake-super src/ dst/` puts
+  the option on both ends of one command line, so its sender reads the stored
+  ACL instead of the kernel and an ordinary source's ACLs never travel at all.
+  A reference sink therefore needs `--fake-super` on its receiving side alone.
 
 - **Backups are rsync's too, and the rules were measured off it.** `Backup`
   owns the scheme: in place a replaced name becomes `name<suffix>` (default

@@ -1,7 +1,7 @@
 # Crystal's own bindings carry no extended-attribute calls, so the ones this
 # port uses are declared here. The `l` forms do not follow a symlink, which is
-# what an entry describes, and the `f` form sets a name on an open descriptor,
-# which is where a received file's own attributes belong.
+# what an entry describes, the `f` forms set and read a name on an open
+# descriptor, which is where a received file's own attributes belong.
 require "digest/md5"
 
 lib LibC
@@ -10,6 +10,7 @@ lib LibC
   fun lsetxattr(path : Char*, name : Char*, value : Void*, size : SizeT, flags : Int) : Int
   fun lremovexattr(path : Char*, name : Char*) : Int
   fun fsetxattr(fd : Int, name : Char*, value : Void*, size : SizeT, flags : Int) : Int
+  fun fgetxattr(fd : Int, name : Char*, value : Void*, size : SizeT) : SSizeT
 end
 
 module OpenRsyncCrystalCore
