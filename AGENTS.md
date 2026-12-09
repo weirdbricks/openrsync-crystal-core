@@ -731,6 +731,97 @@ left.
   attributes-only update print `.f.......a.` or `.f........x` instead of
   nothing.
 
+### The id maps (`--usermap`, `--groupmap`)
+
+`IdMap` is the port of rsync's `parse_name_map()` and `recv_add_id()`
+(`uidlist.c`), and it is the largest of the metadata options because it changes
+what the *receiving* side applies: an entry's owner is rewritten before it is
+used, so what lands is not what the sender described. Every rule below was
+measured against stock rsync 3.5.0, the owner half through `--super` (a mapping
+to an id the process cannot set fails the chown, one to its own id does not) and
+the group half through a group a non-root process *can* set.
+
+- **The grammar is four shapes of `FROM`, and the first match wins.** A numeric
+  id (`1000:root`), an inclusive range (`0-99:nobody`), a name compared exactly
+  (`wayne:admin`), or a name pattern matched with the filter rules' own
+  wildcards (`*:normal`). A `FROM` value that opens with a digit is a number or
+  a range and nothing else, so `10x:root` is refused rather than read as a name.
+  A `TO` value is an id or a name resolved on *this* host.
+- **A wildcard only ever matches a name.** An id the sender could not name has
+  the empty name, which is why `*` and an empty `FROM` (`:nobody`) match it and
+  nothing else does — the manual says so and the measurement agrees.
+  `RMatch` is the filter rules' matcher, where the subject is a path and a path
+  is never empty, so `*` against `""` needs `IdMap#wildcard_matches?`'s one
+  special case: a pattern that is nothing but wildcards matches nothing at all.
+- **Resolution order: the map, then the name, then the number.** rsync's
+  `recv_add_id()`: a matching rule wins outright; otherwise a name this host
+  knows replaces the sender's number; otherwise the number stays. An id zero and
+  a nameless id have nothing to look up, so they keep their number unless a rule
+  names them — and id zero is *assumed to be called "root"*, which is what makes
+  `--usermap=*:nobody` reach root's files (`parse_name_map()`'s last step, spelled
+  `Idents::ROOT_NAME` here).
+- **Two paths reach it, and each applies it once.** A chunked list carries the
+  sender's names inline, so `FileList.read_one_owner` resolves the owner as it
+  reads it (`Options#inline_ids`); a single list carries no names inline and is
+  resolved afterwards from its id lists (`FileList#assign_idents` →
+  `Idents.assign`). Applying it in both places would map a rule's own output a
+  second time.
+- **It works under `--numeric-ids` too.** No names travel then, so every id is
+  nameless and only a numeric rule or `*` can match — which is exactly why
+  `assign_idents` is no longer skipped in that mode when a map is in play.
+- **`--usermap` implies `-o` and `--groupmap` implies `-g`**, on the command
+  line and in what this side applies: `Options#preserve_uids?`/`#preserve_gids?`
+  are the one place, and every reader of the ids asks them (the chown, the id
+  lists, the `-i` owner and group slots).
+- **Both travel to a *receiving* peer only**, with the value attached
+  (`--usermap=0-99:nobody,wayne:admin,*:normal`), because that is the side that
+  applies them; a pull keeps them here and writes nothing. A value this side
+  cannot act on is refused where the command line is read
+  (`Options#validate_id_maps!`), which is both parsers.
+- **Refused by name, each with its reason**: a pair with no colon, a pair with
+  nothing after it, a numeric `FROM` that is not a number or a range, a number
+  that does not fit 32 bits, and a `TO` value this host does not know. The last
+  one is a divergence: the reference prints "Unknown --usermap name on receiver"
+  and silently drops that pair, which is a transfer that differs from the one
+  that was asked for. `--chown` is refused too, with the two options it stands
+  for, because that is exactly what rsync's own parser turns it into.
+
+### `--super`
+
+`--super` tells the receiving side that it is (or may act as) the super-user, so
+it *attempts* the work a super-user does instead of quietly leaving the sink's
+own values. rsync keeps it in the same integer as `am_root` — 1 for a process
+that really is root, 2 for `--super`, -1 for `--fake-super` — which is why the
+rules below are all `am_root` tests upstream.
+
+- **It travels to a *receiving* peer only**, and only from a client that asked
+  for it: `server_options()` writes it for `am_root > 1 && am_sender`. Measured,
+  a push from a *non-root* client that asked for it still writes the word, and a
+  plain root run writes nothing, so `Options#super_user` is the whole of the
+  condition. `--no-super` is read as clearing it.
+- **What it turns on** is `Options#super_work?` = `super_user || getuid.zero?`,
+  and it decides two things: whether an *owner* is set at all (`-o`'s chown;
+  `Receiver#apply_owner`), and whether a socket or device node is attempted
+  (`Receiver#skipped_special?`). Without it a non-root receiver sets no owner at
+  all, which is rsync's `change_uid = am_root && uid_ndx && …`.
+- **A gid is a different question**, and not `--super`'s alone: the reference
+  gives a file to a group this process is already a member of, and *skips* one it
+  is not (`uidlist.c`'s `FLAG_SKIP_GROUP`), so a plain non-root receiver never
+  reports a `chgrp` failure the reference does not. `Permissions.in_group?` is
+  that test, and it is why the group map is measurable without any privilege.
+- **A chown that was attempted and refused fails the file and the run.**
+  Measured with `--super` and `--usermap=*:root` as a non-root user: the file
+  keeps the temporary mode `0600` and the stamp it was created with, the
+  diagnostic names the chown, and the status is 23. `apply_owner` returns false
+  and `apply_metadata` stops there, which is rsync's `goto cleanup` after a
+  failed `lchown`. A removal of the old behaviour: this port used to swallow
+  `EPERM` and go on to set the mode and the times.
+- **`--super` and `--fake-super` together are refused by name.** They are one
+  value upstream, so a command line carrying both means whichever came last
+  (measured: `--super --fake-super` lands a stored mode, `--fake-super --super`
+  lands the real one) — and this side keeps no order to read that from. A
+  refusal says so instead of picking one.
+
 ### Removing source files (`--remove-source-files`)
 
 The only wire element here that travels *backwards*: a sending side removes a

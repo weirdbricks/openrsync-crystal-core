@@ -285,6 +285,28 @@ module OpenRsyncCrystalCore
     preserve_times : Bool = false,
     preserve_uids : Bool = false,
 
+    # `--usermap` and `--groupmap`: the id mappings a *receiving* side applies,
+    # as written. They imply `-o` and `-g` (rsync's own parser turns each on
+    # because the mapping needs the ids to be preserved at all), and they travel
+    # to a receiving peer only — a pull keeps them here, where this side is the
+    # one that applies them.
+    #
+    # A value naming an id or a name this host does not know is refused by
+    # `IdMap.parse`, which is where the whole grammar lives.
+    usermap : String? = nil,
+    groupmap : String? = nil,
+
+    # `--super`: the receiving side really is the super-user, so it attempts the
+    # work a super-user does — `-o`'s chown and `--devices`' `mknod` — even when
+    # the process is not root, and reports the work it cannot do instead of
+    # quietly leaving the sink's own values. `--no-super` turns it back off,
+    # which is the one form a super-user has to undo it with.
+    #
+    # It travels only to a *receiving* peer, and only from a client that is root
+    # or that asked for it (rsync's `am_root > 1`), which is why a plain root run
+    # writes nothing.
+    super_user : Bool = false,
+
     # `--remove-source-files`, counted rather than flagged: 1 is that option and
     # 2 is its deprecated spelling `--remove-sent-files`, which rsync keeps as a
     # distinct *value* and not as a repeat. The two differ in more than a name —
@@ -383,6 +405,44 @@ module OpenRsyncCrystalCore
     # `if (preserve_perms)`).
     def executability? : Bool
       executability && !preserve_perms?
+    end
+
+    # The compiled id maps, or nil when the caller named none. Both are built
+    # once per run: parsing resolves every target name against this host, which
+    # is work no per-entry path should repeat.
+    def user_map : IdMap?
+      usermap.try { |spec| IdMap.parse(spec, usernames: true) }
+    end
+
+    def group_map : IdMap?
+      groupmap.try { |spec| IdMap.parse(spec, usernames: false) }
+    end
+
+    # Compiles both maps and throws them away, so a spelling this side cannot
+    # act on is refused where the command line is read rather than in the middle
+    # of a transfer. `IdMap.parse` is the one place the grammar lives, so this
+    # cannot drift from what the roles actually use.
+    def validate_id_maps! : Nil
+      user_map
+      group_map
+    end
+
+    # Whether the owners travel and are applied: `-o`, which a user map implies.
+    def preserve_uids? : Bool
+      preserve_uids || !usermap.nil?
+    end
+
+    # Whether the groups travel and are applied: `-g`, which a group map
+    # implies.
+    def preserve_gids? : Bool
+      preserve_gids || !groupmap.nil?
+    end
+
+    # Whether this side should attempt super-user work, which is `--super` or a
+    # process that really is root: rsync's `am_root` is one value for both, and
+    # every reader of it asks this question.
+    def super_work? : Bool
+      super_user || LibC.getuid.zero?
     end
 
     # Whether a sending side removes each source file once the receiving side
@@ -520,6 +580,7 @@ module OpenRsyncCrystalCore
               protocol : Int32 = Session::DEFAULT_PROTOCOL,
               inc_recurse : Bool = false) : Array(String)
       refuse_protocol_gates!(options, protocol)
+      options.validate_id_maps!
 
       # `Options#ipf` holds only 0 (unspecified), 4 (`-4`) or 6 (`-6`); another
       # value would put a nonsense `-N` on the remote command line. Checked
@@ -854,7 +915,7 @@ module OpenRsyncCrystalCore
       args << "--inplace" if options.inplace
       append_removal(args, options)
       args << "--numeric-ids" if options.numeric_ids.full?
-      args << "-g" if options.preserve_gids
+      args << "-g" if options.preserve_gids?
       args << "-l" if options.preserve_links
       args << "-n" if options.dry_run.full?
       args << "--partial" if options.partial && !receiver
@@ -887,7 +948,7 @@ module OpenRsyncCrystalCore
     # and a peer that keeps its own mode ends up with the two disagreeing.
     private def append_attribute_flags(args : Array(String), options : Options,
                                        receiver : Bool) : Nil
-      args << "-o" if options.preserve_uids
+      args << "-o" if options.preserve_uids?
       args << "-p" if options.preserve_perms?
       append_executability(args, options, receiver)
       args << "-D" if options.devices
@@ -1028,8 +1089,45 @@ module OpenRsyncCrystalCore
       args << "--bwlimit=#{options.bwlimit // 1024}" if options.bwlimit >= 1024
       append_temp_dir(args, options) unless receiver
       args << "-B#{options.block_size}" if options.block_size > 0
+      append_super(args, options, receiver)
+      append_id_maps(args, options, receiver)
       args << "--force" if options.force_delete
       args << "--ignore-errors" if options.ignore_errors
+    end
+
+    # `--super`, which tells a *receiving* peer that this side expects it to
+    # behave as the super-user. rsync's own `server_options()` writes it for
+    # `am_root > 1` and `am_sender`, which is a client that is root or that asked
+    # for the option; measured, a push from a non-root client that asked for it
+    # still writes the word, and a plain root run writes nothing.
+    private def append_super(args : Array(String), options : Options,
+                             receiver : Bool) : Nil
+      args << "--super" if !receiver && options.super_user
+    end
+
+    # `--usermap` and `--groupmap`, which only a *receiving* peer is given: it
+    # is the side that applies them, so a pull keeps them here and writes
+    # nothing. Stock rsync 3.5.0 writes them with the value attached
+    # (`--usermap=0-99:nobody,wayne:admin,*:normal`), and a value with a
+    # wildcard in it is shell-quoted on the way out like any other word.
+    private def append_id_maps(args : Array(String), options : Options,
+                               receiver : Bool) : Nil
+      return if receiver
+
+      if spec = options.usermap
+        args << "--usermap=#{checked_value("--usermap", spec)}"
+      end
+      if spec = options.groupmap
+        args << "--groupmap=#{checked_value("--groupmap", spec)}"
+      end
+    end
+
+    # A one-word option value: it lands on the remote command line as one word,
+    # so a control byte in it is refused the way every other value is.
+    private def checked_value(label : String, value : String) : String
+      reject_control!("#{label} value", value)
+      reject_leading_dash!(label, value)
+      value
     end
 
     # The `-e` capability string, from protocol 30 on. rsync packs it onto the

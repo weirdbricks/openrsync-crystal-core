@@ -50,22 +50,50 @@ module OpenRsyncCrystalCore
     # that keeps the sender's number would grant a different user here. Both
     # lists are remapped through the one pass, each for its own kind of entry.
     def assign(entries : Enumerable(FileEntry), idents : Array(FileList::Ident),
-               is_gid : Bool = false, acls : Bool = false) : Nil
-      return if idents.empty?
+               is_gid : Bool = false, acls : Bool = false,
+               map : IdMap? = nil, names_sent : Bool = true) : Nil
+      # The name each listed id was given, which is what a `--usermap` rule
+      # matches when it is a name or a pattern. An id the sender did not list —
+      # and every id at all under `--numeric-ids` — has the empty name, which is
+      # exactly what makes `*` and an empty `FROM` match it.
+      listed = {} of UInt32 => String
+      idents.each { |ident| listed[ident.id] = ident.name }
+      # The sender never names id zero, so the reference assumes "root" for it
+      # (`parse_name_map()`'s last step) unless no names travel at all. Without
+      # that, `--usermap=*:nobody` would leave root's files alone.
+      listed[0] ||= ROOT_NAME if names_sent
+      return if listed.empty? && map.nil?
 
+      # One resolution per distinct id, remembered: an entry and an ACL entry
+      # naming the same id must not be moved twice.
       local = {} of UInt32 => UInt32
-      idents.each do |ident|
-        local[ident.id] = lookup_id(ident.name, is_gid) || ident.id
-      end
+      resolve = ->(id : UInt32) { local[id] ||= resolve_local(id, listed, map, is_gid) }
 
       # An ACL is shared by every entry that presented the same one, so it is
       # remapped the first time it is reached and never again: two passes over
       # a chain of ids would move an id twice.
       seen = Set(UInt64).new
       entries.each do |entry|
-        assign_owner(entry, local, is_gid)
-        assign_acl_ids(entry, local, is_gid, seen) if acls
+        assign_owner(entry, resolve, is_gid)
+        assign_acl_ids(entry, resolve, is_gid, seen) if acls
       end
+    end
+
+    # The name the sender's id zero is assumed to carry, rsync's own guess.
+    ROOT_NAME = "root"
+
+    # What one sender-side id becomes here: the map first (rsync's
+    # `recv_add_id()`), then the name looked up on this host, then the number
+    # the sender sent. An id zero and an id with no name keep their number,
+    # because there is nothing to look up.
+    private def resolve_local(id : UInt32, listed : Hash(UInt32, String),
+                              map : IdMap?, is_gid : Bool) : UInt32
+      name = listed[id]? || ""
+      mapped = map.try(&.map(id, name))
+      return mapped if mapped
+      return id if id.zero? || name.empty?
+
+      lookup_id(name, is_gid) || id
     end
 
     # The name an owner's id carries here, or nil when this host has none. A
@@ -116,14 +144,14 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # One entry's owner, rewritten from the map.
-    private def assign_owner(entry : FileEntry, local : Hash(UInt32, UInt32),
+    # One entry's owner, rewritten from the map. Root is not spared: a map that
+    # names id zero is how a caller asks for it (`--usermap=0:nobody`), and the
+    # reference applies it there too.
+    private def assign_owner(entry : FileEntry, resolve : UInt32 -> UInt32,
                              is_gid : Bool) : Nil
       id = is_gid ? entry.gid : entry.uid
-      return if id.zero?
-
-      mapped = local[id]?
-      return unless mapped
+      mapped = resolve.call(id)
+      return if mapped == id
 
       if is_gid
         entry.gid = mapped
@@ -134,7 +162,7 @@ module OpenRsyncCrystalCore
 
     # The ids of one entry's ACLs, rewritten from the same map. An id with no
     # name in the list keeps its number, exactly as an owner does.
-    private def assign_acl_ids(entry : FileEntry, local : Hash(UInt32, UInt32),
+    private def assign_acl_ids(entry : FileEntry, resolve : UInt32 -> UInt32,
                                is_gid : Bool, seen : Set(UInt64)) : Nil
       {entry.access_acl, entry.default_acl}.each do |acl|
         next unless acl
@@ -143,8 +171,7 @@ module OpenRsyncCrystalCore
         acl.names.each do |named|
           next unless named.user? != is_gid
 
-          mapped = local[named.id]?
-          named.id = mapped if mapped
+          named.id = resolve.call(named.id)
         end
       end
     end

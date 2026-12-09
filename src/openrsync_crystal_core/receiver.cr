@@ -384,7 +384,7 @@ module OpenRsyncCrystalCore
     # order instead of one list.
     private def run_chunked(forwarding : Channel(Exception?)?) : Nil
       before = @session.wire.total_read
-      chunks = FileChunks.new(flist_options)
+      chunks = FileChunks.new(flist_options(inline_ids: true))
       @chunks = chunks
       @list = chunks.list
       chunks.read_chunk(@session.wire)
@@ -1454,13 +1454,18 @@ module OpenRsyncCrystalCore
     private def skipped_special?(entry : FileEntry) : Bool
       return false unless special?(entry)
       return !@options.specials if entry.fifo?
-      # A fake-super transfer always has somewhere to put a special it may not
-      # create: the placeholder `create_special` makes, which needs no
-      # privilege at all.
-      return !@options.specials || (!@options.fake_super && !LibC.geteuid.zero?) if entry.socket?
+
+      # A socket and a device node are `mknod()` calls only a super-user may
+      # make, which is the test `--super` is for: with it this side attempts
+      # them anyway and reports what it could not do, instead of leaving the
+      # peer's entry silently missing. A fake-super transfer always has
+      # somewhere to put a special it may not create — the placeholder
+      # `create_special` makes — so that one never needs the privilege.
+      privileged = @options.super_work?
+      return !@options.specials || (!@options.fake_super && !privileged) if entry.socket?
       return true unless @options.devices
 
-      !@options.fake_super && !LibC.geteuid.zero?
+      !@options.fake_super && !privileged
     end
 
     # One special entry made where it belongs, with the attributes the sender
@@ -1945,10 +1950,10 @@ module OpenRsyncCrystalCore
     private def same_attributes?(entry : FileEntry, stat : File::Info,
                                  perms : Bool = true) : Bool
       return false if perms && !same_manner?(entry, stat)
-      if @options.preserve_uids && stat.owner_id.to_u32? != entry.uid
+      if @options.preserve_uids? && stat.owner_id.to_u32? != entry.uid
         return false
       end
-      if @options.preserve_gids && stat.group_id.to_u32? != entry.gid
+      if @options.preserve_gids? && stat.group_id.to_u32? != entry.gid
         return false
       end
       return true unless @options.preserve_times
@@ -2322,9 +2327,10 @@ module OpenRsyncCrystalCore
     # `f` capability for the closing marker and the varint flag word when it
     # was negotiated, and this side's rules — a list reader has to know them
     # because an `x` rule decides whether a `system.*` name is refused or read.
-    private def flist_options : FileList::Options
-      @options.flist_options(@session.protocol, @session.safe_flist?,
+    private def flist_options(inline_ids : Bool = false) : FileList::Options
+      options = @options.flist_options(@session.protocol, @session.safe_flist?,
         @session.varint_flist_flags?, @session.checksum_length, @rules)
+      inline_ids ? options.with_inline_ids : options
     end
 
     # Rebuilds one file from the sender's token stream and reports whether it
@@ -2737,7 +2743,8 @@ module OpenRsyncCrystalCore
                                accurate_time : Bool = false) : Nil
       return unless @options.dry_run.disabled?
 
-      apply_owner(entry, path)
+      return unless apply_owner(entry, path)
+
       # The ACL goes on before the chmod and never after it: setting an access
       # ACL also sets the mode's group bits to the ACL's mask, so a chmod that
       # ran first would be overwritten by the ACL, and one that runs last is
@@ -3040,27 +3047,38 @@ module OpenRsyncCrystalCore
     # file away, so a non-root run never sets the uid; the group is set
     # whenever `-g` asked for it. A permission failure is not fatal: it means
     # this host cannot express the id, which the reference only warns about.
-    private def apply_owner(entry : FileEntry, path : String) : Nil
+    private def apply_owner(entry : FileEntry, path : String) : Bool
       # `--fake-super` never gives a file away: the owner it describes is the
       # owner the sink's `rsync.%stat` records, and a receiving side that could
       # apply it would not have needed the encoding at all.
-      return if @options.fake_super
+      return true if @options.fake_super
 
-      uid = if @options.preserve_uids && LibC.getuid.zero?
-              entry.uid
+      # Which of the two ids this side may attempt is rsync's own decision: a
+      # uid only root or `--super` may set (`change_uid` in `set_file_attrs`),
+      # and a gid only root, `--super`, or a process that is already a member of
+      # it (`uidlist.c` sets `FLAG_SKIP_GROUP` for the others). A gid outside
+      # that set is *skipped* rather than attempted, which is why a plain
+      # non-root receiver never reports a `chgrp` failure the reference does not
+      # report.
+      privileged = @options.super_work?
+      uid = @options.preserve_uids? && privileged ? entry.uid : NO_ID
+      gid = if @options.preserve_gids? && (privileged || Permissions.in_group?(entry.gid))
+              entry.gid
             else
               NO_ID
             end
-      gid = @options.preserve_gids ? entry.gid : NO_ID
-      return if uid == NO_ID && gid == NO_ID
+      return true if uid == NO_ID && gid == NO_ID
 
       status = LibC.lchown(path, uid, gid)
-      return if status.zero?
-      # A permission failure means this host cannot express the id, which the
-      # reference only warns about.
-      return if Errno.value == Errno::EPERM
+      return true if status.zero?
 
-      raise File::Error.new("Cannot change owner (errno #{Errno.value})", file: path)
+      # A chown that was attempted and refused is a failure of the transfer, not
+      # a detail to swallow: rsync reports it, gives up on that file's remaining
+      # metadata and settles the run's status on 23. Measured with `--super` as
+      # a non-root user, where the file keeps the temporary mode and the stamp
+      # it was created with.
+      @errors += 1
+      false
     end
 
     # Sets the attributes the sender described on the directories of the

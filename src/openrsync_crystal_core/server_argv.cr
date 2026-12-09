@@ -103,6 +103,8 @@ module OpenRsyncCrystalCore
       "remove-source-files",
       "remove-sent-files",
       "executability",
+      "super",
+      "no-super",
       "xattrs",
       "fake-super",
       "backup",
@@ -114,6 +116,8 @@ module OpenRsyncCrystalCore
     ACCEPTED_VALUES = Set{
       "bwlimit",
       "modify-window",
+      "usermap",
+      "groupmap",
       "checksum-seed",
       "timeout",
       "max-delete",
@@ -173,6 +177,7 @@ module OpenRsyncCrystalCore
       "append"                        => "an appended transfer is not implemented",
       "copy-devices"                  => "copying a device's contents is not implemented",
       "crtimes"                       => CRTIMES_REFUSAL,
+      "chown"                         => "write the two maps it stands for: --usermap=*:USER --groupmap=*:GROUP",
       "cvs-exclude"                   => "the .cvsignore rules are not implemented",
       "debug"                         => "diagnostics are the caller's, not the peer's",
       "delete-missing-args"           => "missing arguments are not implemented",
@@ -181,7 +186,6 @@ module OpenRsyncCrystalCore
       "dirs"                          => "a transfer has to be recursive",
       "force"                         => "forcing a deletion inside an excluded directory is not implemented",
       "fsync"                         => "fsync is not implemented",
-      "groupmap"                      => "id mapping by name is not implemented",
       "iconv"                         => "name conversion is not implemented",
       "ignore-missing-args"           => "missing arguments are not implemented",
       "ignore-non-existing-directory" => "implied-directory filtering is not implemented",
@@ -196,10 +200,8 @@ module OpenRsyncCrystalCore
       "prune-empty-dirs"              => "pruning empty directories is not implemented",
       "read-batch"                    => "batch files are not implemented",
       "stream-source"                 => "a stream source is not implemented",
-      "super"                         => "super-user behaviour is the caller's",
       "update-links"                  => "updating links is not implemented",
       "use-qsort"                     => "the list is always sorted the protocol's way",
-      "usermap"                       => "id mapping by name is not implemented",
       "write-batch"                   => "batch files are not implemented",
       "write-devices"                 => "writing a device is not implemented",
     }
@@ -897,14 +899,7 @@ module OpenRsyncCrystalCore
       private def options : Options
         devices = letter?('D')
 
-        # A command line that asks for both halves of the attribute story is
-        # refused, with stock rsync's own reason ("--fake-super conflicts with
-        # -XX"): one keeps privileged metadata in attributes, the other copies
-        # attributes as the sender's data, and a run that named both would have
-        # no single meaning.
-        if switch?("fake-super") && @letters['X'] > 1
-          raise Error.new("--fake-super conflicts with -XX")
-        end
+        refuse_conflicts!
 
         # A pair of options that cannot both mean anything is refused here, the
         # way stock rsync's own parser refuses it, so the peer hears a syntax
@@ -993,6 +988,15 @@ module OpenRsyncCrystalCore
           # parser does the same, and a sending end simply finds nothing to do
           # with it.
           executability: letter?('E') || switch?("executability"),
+          # `--super` is written onto a receiving peer's command line by a
+          # client that is root or that asked for it, and `--no-super` is how a
+          # super-user turns it back off. It is read in either role and acted on
+          # by the receiving one alone.
+          super_user: switch?("super") && !switch?("no-super"),
+          # The two id maps travel to a receiving peer as one word each, and are
+          # applied there — which is here when this side is the receiver.
+          usermap: @values["usermap"]?,
+          groupmap: @values["groupmap"]?,
           # `--modify-window=N` and `-@N` are one number, and only a receiving
           # peer is ever written one: it is the side that compares stamps.
           modify_window: @modify_window,
@@ -1018,6 +1022,7 @@ module OpenRsyncCrystalCore
         )
 
         settled.refuse_inplace_conflicts!
+        settled.validate_id_maps!
         settled
       end
 
@@ -1035,6 +1040,24 @@ module OpenRsyncCrystalCore
         return 2 if switch?("remove-sent-files")
 
         switch?("remove-source-files") ? 1 : 0
+      end
+
+      # The pairs of options this side cannot give one meaning. They are refused
+      # where the command line is read, so the peer hears a syntax error instead
+      # of a handshake followed by a refusal.
+      #
+      # Both are conflicts stock rsync names itself: "-XX" keeps privileged
+      # metadata in attributes where "--fake-super" *copies* attributes as data,
+      # and "--super" and "--fake-super" are one value in its parser (`am_root`,
+      # 2 and -1), so a command line carrying both means whichever came last.
+      private def refuse_conflicts! : Nil
+        if switch?("fake-super") && @letters['X'] > 1
+          raise Error.new("--fake-super conflicts with -XX")
+        end
+        if switch?("super") && !switch?("no-super") && switch?("fake-super")
+          raise Error.new("--super conflicts with --fake-super: one applies " \
+                          "privileged metadata, the other keeps it in attributes")
+        end
       end
 
       # `--delete` and how it is timed. A client that names no timing sends

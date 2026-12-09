@@ -33,14 +33,26 @@ module OpenRsyncCrystalCore
         raise Error.new("--fake-super conflicts with -XX: one keeps metadata " \
                         "in attributes, the other copies attributes as data")
       end
+      # `--super` and `--fake-super` are one value in rsync's own parser
+      # (`am_root`: 2 and -1), so a command line carrying both means whichever
+      # of the two came last — and this side keeps no order to read that from.
+      # Refusing says so instead of quietly picking one and transferring
+      # something the caller did not ask for.
+      if super_user && fake_super
+        raise Error.new("--super and --fake-super describe opposite receiving " \
+                        "sides: one applies privileged metadata, the other keeps " \
+                        "it in attributes, and stock rsync picks whichever it " \
+                        "read last")
+      end
+
       # The same reason, for the pair that decides where a received file is
       # built: `--inplace` spends the destination itself, so an option naming a
       # place for a temporary copy contradicts it.
       refuse_inplace_conflicts!
 
       FileList::Options.new(
-        preserve_uids: preserve_uids,
-        preserve_gids: preserve_gids,
+        preserve_uids: preserve_uids?,
+        preserve_gids: preserve_gids?,
         preserve_links: preserve_links,
         devices: devices,
         specials: specials,
@@ -54,6 +66,8 @@ module OpenRsyncCrystalCore
         preserve_xattrs: carries_attributes?,
         preserve_acls: acls,
         preserve_atimes: preserve_atimes?,
+        user_map: user_map,
+        group_map: group_map,
         checksum_length: checksum_length,
         xattr_policy: xattr_policy(rules),
       )

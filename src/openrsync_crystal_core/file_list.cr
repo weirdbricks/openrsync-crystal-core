@@ -367,6 +367,18 @@ module OpenRsyncCrystalCore
       # only protocol 28, where the flag word grows the high byte that says the
       # value repeats.
       preserve_atimes : Bool = false,
+      # Whether an owner is resolved where it is read, which only a chunked list
+      # does: it carries the sender's names inline instead of an id list, so the
+      # id map and the name lookup have to happen there. A single list sets
+      # nothing here and is resolved afterwards, from its id lists.
+      inline_ids : Bool = false,
+      # The id maps a *receiving* side applies, one per kind: `--usermap` and
+      # `--groupmap`. They are compiled from the command line by `IdMap.parse`
+      # and reach the list through this, because the mapping happens where the
+      # ids are resolved (`Idents.assign`) and nothing else knows the names the
+      # sender gave them.
+      user_map : IdMap? = nil,
+      group_map : IdMap? = nil,
       # How many bytes an entry's whole-file digest field holds, which is the
       # session's `Checksum::Algorithm#length`: sixteen for MD4, MD5 and
       # `xxh128`, eight for `xxh64` and `xxh3`. It is not a free choice - the
@@ -379,7 +391,22 @@ module OpenRsyncCrystalCore
       # `system.posix_acl_*` name, while a caller that supplied an `x` rule owns
       # the namespaces and the name is read (`Xattrs.check_name!`). A writer
       # never asks this; it is the receiving side's question.
-      xattr_policy : Xattrs::Policy = Xattrs::Policy.new
+      xattr_policy : Xattrs::Policy = Xattrs::Policy.new do
+      # The same options with an owner resolved where it is read, which only a
+      # chunked list asks for (`Options#inline_ids`).
+      def with_inline_ids : Options
+        Options.new(
+          preserve_uids: preserve_uids, preserve_gids: preserve_gids,
+          preserve_links: preserve_links, devices: devices, specials: specials,
+          hard_links: hard_links, checksum: checksum, relative: relative,
+          numeric_ids: numeric_ids, protocol: protocol, safe_flist: safe_flist,
+          varint_flags: varint_flags, preserve_xattrs: preserve_xattrs,
+          preserve_acls: preserve_acls, preserve_atimes: preserve_atimes,
+          user_map: user_map, group_map: group_map,
+          checksum_length: checksum_length, xattr_policy: xattr_policy,
+          inline_ids: true)
+      end
+    end
 
     # What one direction of a list repeats from the entry before it: the
     # previous name, the previous entry, and the device numbers this side or
@@ -473,13 +500,19 @@ module OpenRsyncCrystalCore
     # an ACL that grants a user by the sender's number grants the wrong user
     # here unless the lists are applied to it too.
     def assign_idents(options : Options = Options.new) : Nil
-      return unless options.numeric_ids.off?
+      # Under `--numeric-ids` no name travels, so there is nothing to look up —
+      # but a map still applies, and the reference treats every id as nameless
+      # so a numeric rule (or `*`) matches it. With neither a list nor a map
+      # there is nothing to do at all.
+      return unless options.numeric_ids.off? || options.user_map || options.group_map
 
-      if options.preserve_uids || options.preserve_acls
-        Idents.assign(@entries, @uids, acls: options.preserve_acls)
+      if options.preserve_uids || options.preserve_acls || options.user_map
+        Idents.assign(@entries, @uids, acls: options.preserve_acls,
+          map: options.user_map, names_sent: options.numeric_ids.off?)
       end
-      if options.preserve_gids || options.preserve_acls
-        Idents.assign(@entries, @gids, is_gid: true, acls: options.preserve_acls)
+      if options.preserve_gids || options.preserve_acls || options.group_map
+        Idents.assign(@entries, @gids, is_gid: true, acls: options.preserve_acls,
+          map: options.group_map, names_sent: options.numeric_ids.off?)
       end
     end
 
@@ -1128,9 +1161,32 @@ module OpenRsyncCrystalCore
       return previous_id || 0_u32 if flag?(flag, same_bit)
 
       id = read_owner(wire, options)
-      return id unless options.protocol >= 30 && flag?(flag, name_bit)
+      name = ""
+      if options.protocol >= 30 && flag?(flag, name_bit)
+        name = read_owner_name(wire, id)
+      end
 
-      read_owner_name(wire, id, options, is_gid)
+      resolve_owner(wire, id, name, options, is_gid)
+    end
+
+    # The id an owner takes here. A *chunked* list is the only one that carries
+    # the sender's name in the entry itself, so it is the only place an owner is
+    # resolved as it is read: the id map first, then this host's number for the
+    # name, then the number that was sent. A single list carries no names inline
+    # and resolves its owners from the id lists afterwards
+    # (`FileList#assign_idents`), which is where the map reaches that path — and
+    # applying it twice would map a rule's own output again.
+    private def self.resolve_owner(wire : Wire, id : UInt32, name : String,
+                                   options : Options, is_gid : Bool) : UInt32
+      return id unless options.inline_ids
+
+      map = is_gid ? options.group_map : options.user_map
+      mapped = map.try(&.map(id, name))
+      return mapped if mapped
+      return id unless options.numeric_ids.off?
+      return id if name.empty?
+
+      Idents.resolve_name(name, is_gid) || id
     end
 
     # The owner's name, which a chunked list carries inline because there are no
@@ -1142,16 +1198,14 @@ module OpenRsyncCrystalCore
     # The bytes are always consumed, whatever `--numeric-ids` says: a peer that
     # sent the flag wrote them, and stopping short would read the next entry's
     # flags out of the middle of a name.
-    private def self.read_owner_name(wire : Wire, id : UInt32, options : Options,
-                                     is_gid : Bool) : UInt32
+    private def self.read_owner_name(wire : Wire, id : UInt32) : String
       length = wire.read_byte.to_i32
-      return id if length.zero?
+      return "" if length.zero?
 
       name = wire.read_bytes(length)
       raise ProtocolError.new("identifier #{id} name contains a NUL byte") if name.index(0_u8)
-      return id unless options.numeric_ids.off?
 
-      Idents.resolve_name(String.new(name), is_gid) || id
+      String.new(name)
     end
 
     # Reads the device number, symlink target and hard-link identity, each

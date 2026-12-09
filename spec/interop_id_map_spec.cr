@@ -1,0 +1,353 @@
+require "./spec_helper"
+require "file_utils"
+
+# `--usermap`, `--groupmap` and `--super` against a *stock rsync 3.5.0*, in both
+# roles.
+#
+# The maps are the largest of the metadata options because they change what the
+# *receiving* side applies: an entry's owner is rewritten before it is used, so
+# what lands is not what the sender described. A group is the measurable half of
+# that — a non-root process may set a group it belongs to — and the owner half is
+# measurable through `--super`, where a mapping to an id this process cannot set
+# makes the chown fail, the file keeps the mode it was built with, and the run
+# ends at 23. Every case here is run through this side and through stock rsync
+# and compared.
+class InteropIdMapTest < Minitest::Test
+  include OpenRsyncCrystalCore
+
+  STAND_IN = "#!/bin/sh\nhost=\"$1\"; shift\nexec /bin/sh -c \"$*\"\n"
+
+  PROTOCOLS = [27, 30, 31]
+
+  @@server : String?
+  @@stand_in : String?
+
+  # A pull applies its own map, because a pull's receiving side is this one.
+  # Measured against stock: the sink's group becomes the mapped one.
+  def test_a_pull_applies_its_own_group_map
+    PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, reference|
+        pull(options(groupmap: "*:#{settable_group}"), source, dest, protocol)
+        stock(reference, ["--groupmap=*:#{settable_group}"])
+
+        assert_equal groups(reference), groups(dest), "at protocol #{protocol}"
+        assert_equal settable_group, group_of(File.join(dest, "hello.txt")),
+          "the group map did not reach the sink at protocol #{protocol}"
+      end
+    end
+  end
+
+  # A numeric `FROM` value matches the sender's id, and a range matches any id
+  # inside it. Both are measured with the same visible group.
+  def test_a_numeric_rule_and_a_range_both_match
+    with_pair do |source, dest, reference|
+      own = "#{LibC.getuid}:#{settable_group}"
+      pull(options(groupmap: own), source, dest, 30)
+      stock(reference, ["--groupmap=#{own}"])
+
+      assert_equal groups(reference), groups(dest)
+      assert_equal settable_group, group_of(File.join(dest, "hello.txt"))
+    end
+
+    with_pair do |source, dest, reference|
+      range = "0-#{LibC.getuid + 100}:#{settable_group}"
+      pull(options(groupmap: range), source, dest, 30)
+      stock(reference, ["--groupmap=#{range}"])
+
+      assert_equal groups(reference), groups(dest)
+      assert_equal settable_group, group_of(File.join(dest, "hello.txt"))
+    end
+  end
+
+  # A rule that matches nothing leaves the sink exactly as it was, and so does a
+  # mapping to a group this process may not set: the reference *skips* that one
+  # rather than attempting it, which is why the run is still clean.
+  def test_an_unmatched_or_unsettable_group_is_left_alone
+    with_pair do |source, dest, reference|
+      pull(options(groupmap: "2000-3000:#{settable_group}"), source, dest, 30)
+      stock(reference, ["--groupmap=2000-3000:#{settable_group}"])
+      assert_equal groups(reference), groups(dest)
+      assert_equal original_group, group_of(File.join(dest, "hello.txt"))
+    end
+
+    with_pair do |source, dest, reference|
+      pull(options(groupmap: "*:0"), source, dest, 30)
+      stock(reference, ["--groupmap=*:0"])
+
+      assert_equal groups(reference), groups(dest)
+      assert_equal original_group, group_of(File.join(dest, "hello.txt")),
+        "a group this process may not set was applied anyway"
+    end
+  end
+
+  # Under `--numeric-ids` no names travel, so only a numeric `FROM` value (or a
+  # bare `*`) can match — which is what the reference documents and what this
+  # pins.
+  def test_a_numeric_rule_works_under_numeric_ids
+    with_pair do |source, dest, _reference|
+      pull(options(groupmap: "#{LibC.getuid}:#{settable_group}",
+        numeric_ids: NumericIds::Full), source, dest, 30)
+
+      assert_equal settable_group, group_of(File.join(dest, "hello.txt"))
+    end
+
+    with_pair do |source, dest, _reference|
+      # An empty `FROM` matches every id, because under `--numeric-ids` every id
+      # is nameless.
+      pull(options(groupmap: ":#{settable_group}",
+        numeric_ids: NumericIds::Full), source, dest, 30)
+
+      assert_equal settable_group, group_of(File.join(dest, "hello.txt"))
+    end
+  end
+
+  # The same map through this side's *server* role, which is where a stock
+  # client's push forwards it.
+  def test_a_push_into_this_sides_server_applies_the_map
+    PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, reference|
+        push_into_server(source, dest, protocol,
+          "--groupmap=*:#{settable_group}")
+        stock(reference, ["--groupmap=*:#{settable_group}"])
+
+        assert_equal groups(reference), groups(dest), "at protocol #{protocol}"
+        assert_equal settable_group, group_of(File.join(dest, "hello.txt"))
+      end
+    end
+  end
+
+  # `--super`: with a map that names an id this process cannot set, the chown is
+  # *attempted* — that is what the option is for — and its refusal is the run's
+  # failure. Measured against stock: exit 23, the file keeps the temporary mode
+  # and its own owner.
+  def test_super_attempts_a_chown_it_cannot_make
+    with_pair do |source, dest, reference|
+      status = push_into_server_status(source, dest, 30,
+        "--super", "--usermap=*:root")
+      stock_status = stock_status(reference, ["--super", "--usermap=*:root"])
+
+      assert_equal stock_status, status, "the exit status differs from stock"
+      assert_equal 23, status, "a refused chown is not a clean run"
+      assert_equal original_owner, owner_of(File.join(dest, "hello.txt")),
+        "the sink's owner moved without the privilege to move it"
+      assert_equal 0o600, mode_of(File.join(dest, "hello.txt")),
+        "the mode was applied after the chown was refused"
+    end
+  end
+
+  # Without `--super` the same map is applied to the *description* but never
+  # attempted, so the run is clean and the sink keeps its owner: that is the
+  # pair of behaviours the option turns on.
+  def test_without_super_a_chown_is_not_attempted
+    with_pair do |source, dest, reference|
+      status = push_into_server_status(source, dest, 30, "--usermap=*:root")
+      stock_status = stock_status(reference, ["--usermap=*:root"])
+
+      assert_equal 0, stock_status, "stock reported the same case as a failure"
+      assert_equal stock_status, status
+      assert_equal original_owner, owner_of(File.join(dest, "hello.txt"))
+      assert_equal 0o644, mode_of(File.join(dest, "hello.txt")),
+        "the run was not clean, so the mode should have been applied"
+    end
+  end
+
+  private def options(groupmap : String? = nil, numeric_ids : NumericIds = NumericIds::Off,
+                      usermap : String? = nil) : Options
+    Options.new(recursive: true, preserve_times: true, preserve_perms: true,
+      preserve_links: true, groupmap: groupmap, usermap: usermap,
+      numeric_ids: numeric_ids)
+  end
+
+  private def pull(options : Options, source : String, dest : String,
+                   protocol : Int32) : Receiver
+    argv = ServerArgs.build(options, :receiver, sources: ["#{source}/"],
+      protocol: protocol)
+    child = Transport::Child.new(argv)
+    begin
+      session = Session.new(Wire.new(child), local_version: protocol)
+      Handshake.client(session)
+      receiver = Receiver.new(session, options, dest)
+      perform { receiver.run }
+      child.close_write
+      stderr = child.stderr.gets_to_end
+      status = child.wait(30.seconds)
+      assert_equal 0, status, "rsync exited #{status}: #{stderr}"
+      assert_equal "", stderr
+      receiver
+    ensure
+      child.close
+    end
+  end
+
+  private def push_into_server(source : String, dest : String, protocol : Int32,
+                               *args : String) : Nil
+    status = push_into_server_status(source, dest, protocol, *args)
+    assert_equal 0, status, "the push exited #{status}"
+  end
+
+  private def push_into_server_status(source : String, dest : String,
+                                      protocol : Int32, *args : String) : Int32
+    run_rsync_status(["-rltpg"] + args.to_a + ["--protocol=#{protocol}",
+                                               "-e", stand_in,
+                                               "--rsync-path=#{server_binary}",
+                                               "#{source}/", "host:#{dest}/"])
+  end
+
+  private def perform(&block : -> Nil) : Nil
+    finished = Channel(Exception?).new(1)
+    spawn do
+      exception = nil
+      begin
+        block.call
+      rescue error
+        exception = error
+      end
+      finished.send(exception)
+    end
+
+    exception = select
+    when result = finished.receive
+      result
+    when timeout(45.seconds)
+      raise Error.new("the transfer did not finish within 45 seconds")
+    end
+
+    raise exception if exception
+  end
+
+  # The reference run: stock rsync on both ends, over a second copy of the same
+  # source tree.
+  private def stock(dest : String, args : Array(String)) : Nil
+    status = stock_status(dest, args)
+    return if status.zero?
+
+    raise Error.new("the reference run exited #{status}")
+  end
+
+  private def stock_status(dest : String, args : Array(String)) : Int32
+    source = File.join(File.dirname(dest), "twin")
+    run_rsync_status(["-rltpg"] + args + ["#{source}/", "#{dest}/"])
+  end
+
+  private def run_rsync_status(argv : Array(String)) : Int32
+    output = IO::Memory.new
+    process = Process.new("rsync", argv, output: output, error: output)
+    finished = Channel(Process::Status).new(1)
+    spawn { finished.send(process.wait) }
+
+    select
+    when result = finished.receive
+      result.exit_code
+    when timeout(2.minutes)
+      process.terminate(graceful: false)
+      raise Error.new("rsync did not finish: #{argv}")
+    end
+  end
+
+  private def stand_in : String
+    @@stand_in ||= begin
+      root = File.join(Dir.tempdir, "openrsync-idmap-prog-#{Random::Secure.hex(6)}")
+      Dir.mkdir_p(root)
+      path = File.join(root, "stand-in")
+      File.write(path, STAND_IN)
+      File.chmod(path, 0o755)
+      at_exit { FileUtils.rm_rf(root) }
+      path
+    end
+  end
+
+  private def server_binary : String
+    @@server ||= begin
+      root = File.join(Dir.tempdir, "openrsync-idmap-server-#{Random::Secure.hex(6)}")
+      Dir.mkdir_p(root)
+      binary = File.join(root, "rsync-server")
+      source = File.expand_path("support/rsync_server.cr", __DIR__)
+      command = ["crystal", "build", "--no-debug", source, "-o", binary]
+      lock = File.join(ENV["HOME"]? || Dir.tempdir, ".cache", "agent-compile.lock")
+      if File.directory?(File.dirname(lock)) && Process.run("flock", ["-n", lock, "true"]).success?
+        command = ["flock", lock] + command
+      end
+      output = IO::Memory.new
+      status = Process.run(command.first, command[1..], output: output, error: output,
+        chdir: File.expand_path("..", __DIR__))
+      raise "could not build #{source}:\n#{output}" unless status.success?
+
+      at_exit { FileUtils.rm_rf(root) }
+      binary
+    end
+  end
+
+  private def with_pair(&)
+    root = File.join(Dir.tempdir, "openrsync-idmap-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    source = File.join(root, "source")
+    twin = File.join(root, "twin")
+    dest = File.join(root, "dest")
+    reference = File.join(root, "reference")
+    begin
+      build_source(source)
+      build_source(twin)
+      Dir.mkdir_p(dest)
+      Dir.mkdir_p(reference)
+      yield source, dest, reference
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  private def build_source(root : String) : Nil
+    Dir.mkdir_p(File.join(root, "sub"))
+    File.write(File.join(root, "hello.txt"), "hello\n")
+    File.write(File.join(root, "sub", "nested.txt"), "nested\n")
+    old = Time.unix(1_600_000_000)
+    %w[. sub].each { |dir| File.utime(old, old, File.join(root, dir)) }
+  end
+
+  # A group this process is a member of and that its files do not already carry,
+  # so a mapping to it is visible: a non-root process may give a file to a group
+  # it belongs to, which is what makes the map measurable at all. The
+  # process's own group is where every fixture file starts.
+  private def settable_group : UInt32
+    others = `id -G`.split.map(&.to_u32).reject { |gid| gid == original_group }
+    others.first? || original_group
+  end
+
+  # The group the fixture's files were created with, which is the process's own:
+  # `id -G` names the primary group first.
+  private def original_group : UInt32
+    `id -G`.split.first.to_u32
+  end
+
+  private def original_owner : UInt32
+    LibC.getuid.to_u32
+  end
+
+  private def groups(root : String) : Hash(String, UInt32)
+    entries = {} of String => UInt32
+    return entries unless Dir.exists?(root)
+
+    prefix = root.ends_with?("/") ? root : "#{root}/"
+    Dir.glob("#{prefix}**/*").sort!.each do |path|
+      next if File.directory?(path) && !File.symlink?(path)
+
+      entries[path[prefix.size..]] = group_of(path)
+    end
+    entries
+  end
+
+  private def group_of(path : String) : UInt32
+    stat = LibC::Stat.new
+    LibC.lstat(path, pointerof(stat))
+    stat.st_gid.to_u32
+  end
+
+  private def owner_of(path : String) : UInt32
+    stat = LibC::Stat.new
+    LibC.lstat(path, pointerof(stat))
+    stat.st_uid.to_u32
+  end
+
+  private def mode_of(path : String) : Int32
+    (File.info(path, follow_symlinks: false).permissions.value & 0o777).to_i32
+  end
+end

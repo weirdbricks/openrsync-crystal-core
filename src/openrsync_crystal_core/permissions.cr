@@ -1,3 +1,9 @@
+# Crystal's own bindings declare no `getgroups`, which is what says whether a
+# group is one this process may give a file to.
+lib LibC
+  fun getgroups(size : SizeT, list : GidT*) : Int
+end
+
 module OpenRsyncCrystalCore
   # What a landed entry's mode becomes when `-p` is off, ported from rsync's
   # `dest_mode()` (`rsync.c`), and the two questions that go with it.
@@ -91,6 +97,26 @@ module OpenRsyncCrystalCore
       else
         mode
       end
+    end
+
+    # Whether this process may set a file's group to `gid`, which is rsync's
+    # `is_in_group()`: the receiving side of a transfer only attempts a `chgrp`
+    # when it is root, when `--super` says it should try, or when the group is
+    # already one of its own. Without the test a non-root receiver would attempt
+    # a change it cannot make and report a failure the reference does not.
+    def in_group?(gid : UInt32) : Bool
+      count = LibC.getgroups(0, nil)
+      return false if count <= 0
+
+      list = Slice(LibC::GidT).new(count)
+      return false unless LibC.getgroups(count.to_u64, list.to_unsafe) == count
+
+      list.includes?(gid.to_u64)
+    end
+
+    # The same question for a uid: only root may give a file away.
+    def may_set_owner? : Bool
+      LibC.getuid.zero?
     end
 
     # A landed file's whole mode — its kind and its permission bits — from the
