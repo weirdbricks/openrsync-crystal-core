@@ -1579,7 +1579,6 @@ module OpenRsyncCrystalCore
         # A link is made before any data arrives, so a link below a link the
         # peer already made is the first half of an escape on its own.
         guard_parents!(entry.name)
-        clear_for_link(entry, path)
         if @options.fake_super
           # A link cannot carry the attribute that says what it really was: an
           # unprivileged process may not set `user.*` on a symlink at all. So a
@@ -1587,15 +1586,53 @@ module OpenRsyncCrystalCore
           # and the link's own stat in `rsync.%stat`, which is exactly what
           # stock rsync 3.5.0 leaves behind, and what its sender reads back
           # into a link (`Sender#fill_fake_super`).
-          write_placeholder(path, target)
+          #
+          # A placeholder that already holds this target is not written again:
+          # stock rsync 3.5.0 keeps the name's inode on a second run of the same
+          # transfer (measured: a rewritten one changes it, and `-i` reports
+          # `cL` for a link nothing happened to). Its metadata still goes on,
+          # because the stored stat and the stamp are what make it a link.
+          unless placeholder_settled?(path, target)
+            clear_for_link(entry, path)
+            write_placeholder(path, target)
+          end
           apply_metadata(entry, path)
         else
-          File.symlink(target, path)
+          unless link_settled?(path, target)
+            clear_for_link(entry, path)
+            File.symlink(target, path)
+          end
         end
         # Its attribute set goes on later, in `apply_reported_xattrs()`: a value
         # the list could only describe by digest only arrives with the round
         # that follows every link this list makes.
       end
+    end
+
+    # Whether the name already holds the link the entry describes, which is what
+    # makes a second run of the same transfer leave it alone: rsync's generator
+    # compares the target and calls `set_file_attrs` without making anything,
+    # and this port's own stamp for a link is applied by `apply_symlink_times`
+    # whatever this decides.
+    private def link_settled?(path : String, target : String) : Bool
+      File.symlink?(path) && File.readlink(path) == target
+    rescue File::Error
+      false
+    end
+
+    # The same question for the regular file a fake-super sink stands in for a
+    # link: the target is that file's content and the kind it really had is the
+    # reserved one in the stored stat. A name holding a file something else
+    # described — or no stored stat at all — is not settled, and a malformed
+    # value still stops the run rather than being read as "no link here".
+    private def placeholder_settled?(path : String, target : String) : Bool
+      stored = Xattrs.read_stat(path)
+      return false unless stored
+      return false unless (stored.mode & FileEntry::FORMAT_MASK) == FileEntry::FORMAT_LINK
+
+      Xattrs.placeholder_link(path) == target
+    rescue File::Error
+      false
     end
 
     # Clears the name a link is about to take. A link replaces whatever was
