@@ -196,6 +196,34 @@ connection changes, so it is the one to be careful with.
   through the same negative delta base `write_ndx`/`read_ndx` keep for
   `NDX_DEL_STATS`, and only `NDX_DONE` leaves both bases alone. **One base for
   the whole session**: resetting it per chunk desynchronises the next index.
+- **An entry is in the chunk of the directory it sits in, and a chunk belongs to
+  one directory.** The receiving side checks it on every entry — the name's
+  parent has to match the directory the chunk's marker named (`flist.c`,
+  "ABORTING due to invalid path from sender", `RERR_UNSUPPORTED`) — so the
+  first chunk can hold only names in the transfer root. A directory's *contents*
+  are one chunk (`FlistWriter#write` with that directory as the parent), and
+  under `--relative` the directories an argument implies are chunks of their
+  own: the first chunk holds the outermost implied parent, and each one below it
+  is a chunk carrying the next name down. That is the reference's split —
+  `send_implied_dirs()` with `inc_recurse` writes the outermost parent and keeps
+  the rest of the path as a relname of the directory above it, which
+  `send1extra()` turns into entries when that directory's chunk is written — and
+  `LocalTree::Walk` does it as it places each argument (`#imply`, `#queue`,
+  `#open_implied`). A named directory keeps its contents for its own chunk even
+  when a trailing slash asked for them; only the transfer root (`.`, whatever
+  the source was called) has its contents in the first chunk. A directory
+  reached both ways — implied by one argument and named by another, or named
+  outright and listed again by a walk — is one frame and one chunk
+  (`Walk#descend` and `#open_argument` share `@frames`), because a peer refuses
+  a second chunk for a directory it has already read one for.
+- **`--delete-missing-args` places a typeless entry by the same rule.** The
+  directories `--relative` implies for a name this side does not have are
+  described as an argument's parents are (`LocalTree.missing_nodes`,
+  `Walk#add_missing`), so the deletion request travels in the chunk of the
+  directory it would have sat in. Without them a stock receiver answers
+  "WARNING: parent dir is absent in the file list" and leaves the sink alone.
+  A parent that is not there either sends nothing for that argument, which is
+  what the reference's vanished `link_stat()` does.
 - **Chunks cost a round each.** Every `NDX_DONE` the receiver sends retires one
   chunk and is answered with `NDX_DONE`, and the sender's phase counter only
   advances when it retired its *last* chunk — the round that retires it doubles
@@ -1709,31 +1737,38 @@ used for everything else.
   has no daemon: stock rsync quietly forwards the `module/file` tail to the far
   end and lets it fail to open it, which is not worth copying.
 
-- **`--no-implied-dirs` cannot work against stock rsync below protocol 30.**
-  A protocol 27 receiver insists that every entry's parent directory is in the
-  file list, so a peer refuses a list whose implied directories were left out.
-  The sending walk still honours the option, which is what our own receiver
-  and a server receiver read; only the client's receiving side is
-  interop-tested against stock rsync.
+- **A single list leaves `--relative`'s implied parents out under
+  `--no-implied-dirs`; a chunked one always names them.** The option asks the
+  sink to keep its own attributes for the directories a path hangs off, and a
+  single list says so by omitting them — which a protocol 27 receiver refuses,
+  since it insists that every entry's parent is in the list. A chunked list
+  cannot omit them: a name below the transfer root has nowhere else to go, so
+  they travel marked as carrying no content (`NO_CONTENT_DIR`, rsync's
+  `FLAG_IMPLIED_DIR`), and that mark is the option's meaning at 30 and above —
+  the sink leaves the attributes of such a directory to itself. Stock rsync does
+  the same (`send_implied_dirs()` is not gated on the option while
+  `inc_recurse` is on), and the entry and chunk counts are the same with the
+  option as without it. Only the client's receiving side, and a chunked push,
+  are interop-tested against stock rsync for this option.
 
-- **A `--relative` missing argument travels without the directories it hangs
-  off.** Stock rsync sends the implied parents of a named source that is not
-  there (`send_implied_dirs()` with `MISSING_NAME`), which is how its own
-  receiving side can name the sink's copy under the relative path at all —
-  measured: `rsync -R --delete-missing-args -rt src/nope.txt host:dst/` sends
-  `src` and `src/nope.txt` and deletes `dst/src/nope.txt`. This port sends the
-  typeless entry alone, so a stock receiver answers "WARNING: parent dir is
-  absent in the file list: src" and leaves the sink alone, where its own
-  receiver would delete the name if the parents are already there. The one
-  thing to know before changing it: with a *chunked* list the same shape aborts
-  a stock receiver ("ABORTING due to invalid path from sender"), and not only
-  for a missing argument — an ordinary `-R` push of a file does it too, because
-  an argument's own entry sits in its parent's directory and this side writes
-  it into the first chunk. That is a separate, pre-existing gap in how a
-  `--relative` walk is chunked, measured at 30 and 31. Nothing here disarms
-  incremental recursion for `--relative`; a caller that asks for a chunked
-  `-R` push gets the abort, and the interop specs for `--relative` use the
-  single-list shape.
+- **The sending side never repeats a pathname; the receiving side refuses one.**
+  Stock rsync's sender can name a directory twice when one argument implies it
+  and another names it outright, and its own receiving side clears the repeat
+  (`flist.c`, `flist_sort_and_clean()`). This port's chunked walk describes such
+  a directory once — the argument's entry wins over the implied copy, whichever
+  order the two are given in — and `FileChunks` refuses a duplicate pathname
+  from a peer rather than clearing it, so a stock peer's `-R` list that names
+  both a directory and a name inside it is refused here where stock would fold
+  the repeat away (measured: a stock sender's `-R dir/ dir/file` pull at 30 and
+  31, and the same push the other way). The entries reached are the same, and
+  no list written by this side repeats a name.
+
+- **A missing named source whose parents are missing too.** Both sides send
+  nothing for the argument, but the reference reports it as vanished and settles
+  on exit 24 (`IOERR_VANISHED`), where this port counts a skipped source and
+  reaches rsync's 23 (`IOERR_GENERAL`). With `--relative` this is the shape of
+  `-R --delete-missing-args zzz/nope.txt` where `zzz` is not there either; the
+  run's result is the same — nothing travels for that argument.
 
 - **`--delete-during` deletes after the transfer.** openrsync interleaves the
   scan with the uploader's per-directory state machine. This port has no

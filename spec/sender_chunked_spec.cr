@@ -52,7 +52,8 @@ class SenderChunkedTest < Minitest::Test
   # would have agreed on.
   private def with_transfer(source : String, protocol : Int32 = 31,
                             options : OpenRsyncCrystalCore::Options? = nil,
-                            slash : Bool = true, server : Bool = false, &)
+                            slash : Bool = true, server : Bool = false,
+                            sources : Array(String)? = nil, &)
     transfer = options || sender_options
     ours_in, peer_out = IO.pipe
     peer_in, ours_out = IO.pipe
@@ -64,8 +65,8 @@ class SenderChunkedTest < Minitest::Test
                             OpenRsyncCrystalCore::CompatFlags::SAFE_FLIST)
     session.seed = SEED
 
-    sources = [slash ? "#{source}/" : source]
-    sender = OpenRsyncCrystalCore::Sender.new(session, transfer, sources,
+    named = sources || [slash ? "#{source}/" : source]
+    sender = OpenRsyncCrystalCore::Sender.new(session, transfer, named,
       server: server)
     done = Channel(Exception?).new(1)
     spawn do
@@ -427,6 +428,188 @@ class SenderChunkedTest < Minitest::Test
         assert build >= 1, "a file-list build time of zero is not a measurement"
         assert build < 60_000, "the build time reads as garbage: #{build}ms"
         assert xfer >= 0, "the transfer time cannot be negative: #{xfer}ms"
+      end
+    end
+  end
+
+  # --- a chunked `--relative` push ----------------------------------------
+
+  # The options a `--relative` push is built with.
+  private def relative_options : OpenRsyncCrystalCore::Options
+    OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
+      preserve_perms: true, relative: true)
+  end
+
+  # Every chunk of a small transfer, read back: the directory each one belongs
+  # to (`nil` for the first, which belongs to none) and the names it carries.
+  private def chunk_names(peer : OpenRsyncCrystalCore::Wire,
+                          chunks : OpenRsyncCrystalCore::FileChunks,
+                          done : Channel(Exception?),
+                          protocol : Int32 = 31) : Array({String?, Array(String)})
+    chunks.read_chunk(peer)
+    drain_chunks(peer, chunks, protocol)
+    answer_all(peer, chunks, done, MARKERS_31, protocol)
+
+    chunks.chunks.map do |chunk|
+      parent = chunk.parent.try { |ndx| chunks.directories[ndx].name }
+      {parent, chunks.entries[chunk.first, chunk.count].map(&.name).sort!}
+    end
+  end
+
+  # Every entry of a chunk sits in the directory that chunk belongs to. That is
+  # the one thing a receiving side checks about a chunked list, and a stock
+  # rsync aborts the whole run over a single name that breaks it (`flist.c`,
+  # "ABORTING due to invalid path from sender").
+  private def assert_entries_sit_in_their_directory(
+    read : Array({String?, Array(String)}),
+  ) : Nil
+    read.each do |parent, names|
+      directory = parent || ""
+      names.each do |name|
+        sits = name.includes?('/') ? name.rpartition('/').first : ""
+        assert_equal directory, sits, "#{name} does not sit in #{directory.inspect}"
+      end
+    end
+  end
+
+  # `--relative` keeps the whole named path, so the directories above an
+  # argument are implied rather than walked: the first chunk holds the
+  # outermost of them and each one below it gets a chunk of its own, carrying
+  # the next name down. A single chunk holding the argument's own entry would
+  # name a path that sits two directories below the chunk it is in.
+  def test_a_relative_push_puts_each_name_in_the_chunk_of_its_directory
+    with_tree(dirs: 1, files: 1) do |source|
+      root = File.dirname(source)
+      Dir.cd(root) do
+        transfer = relative_options
+        with_transfer(source, options: transfer,
+          sources: ["source/d0/f0.txt"]) do |sender, _transfer, peer, done|
+          read = chunk_names(peer, chunks_reader(transfer), done)
+
+          assert_equal [{nil, ["source"]},
+                        {"source", ["source/d0"]},
+                        {"source/d0", ["source/d0/f0.txt"]}], read
+          assert_entries_sit_in_their_directory(read)
+          assert_equal 3, sender.chunks_written
+        end
+      end
+    end
+  end
+
+  # The directories `--relative` implies carry no content of their own, and the
+  # mark that says so is what `--no-implied-dirs` travels as: the chunk holding
+  # one names the next name down and nothing else.
+  def test_the_implied_parents_are_marked_as_carrying_no_content
+    with_tree(dirs: 1, files: 1) do |source|
+      root = File.dirname(source)
+      Dir.cd(root) do
+        transfer = relative_options
+        with_transfer(source, options: transfer,
+          sources: ["source/d0/f0.txt"]) do |_sender, _transfer, peer, done|
+          chunks = chunks_reader(transfer)
+          read = chunk_names(peer, chunks, done)
+
+          implied = chunks.entries.find! { |entry| entry.name == "source/d0" }
+          assert implied.implied_dir?, "an implied parent lost its mark"
+          refute chunks.entries.find! { |entry| entry.name == "source/d0/f0.txt" }.implied_dir?
+          assert_equal 3, read.size
+        end
+      end
+    end
+  end
+
+  # A directory named by the command line holds its contents in its own chunk,
+  # even with a trailing slash: the slash asks for the contents, and the chunk
+  # they travel in is the directory's, not the first one.
+  def test_a_named_relative_directory_keeps_its_contents_for_its_own_chunk
+    with_tree(dirs: 1, files: 2) do |source|
+      root = File.dirname(source)
+      Dir.cd(root) do
+        transfer = relative_options
+        with_transfer(source, options: transfer,
+          sources: ["source/d0/"]) do |sender, _transfer, peer, done|
+          read = chunk_names(peer, chunks_reader(transfer), done)
+
+          assert_equal [{nil, ["source"]},
+                        {"source", ["source/d0"]},
+                        {"source/d0", ["source/d0/f0.txt", "source/d0/f1.txt"]}], read
+          assert_entries_sit_in_their_directory(read)
+          assert_equal 3, sender.chunks_written
+        end
+      end
+    end
+  end
+
+  # A named source this side does not have is a typeless entry, and it travels
+  # in the chunk of the directory it would have sat in, below the parents
+  # `--relative` implies for it.
+  def test_a_missing_relative_argument_travels_under_its_implied_parents
+    with_tree(dirs: 1, files: 1) do |source|
+      root = File.dirname(source)
+      Dir.cd(root) do
+        transfer = OpenRsyncCrystalCore::Options.new(recursive: true,
+          preserve_times: true, preserve_perms: true, relative: true,
+          delete_missing_args: true)
+        with_transfer(source, options: transfer,
+          sources: ["source/d0/ghost.txt"]) do |_sender, _transfer, peer, done|
+          chunks = chunks_reader(transfer)
+          read = chunk_names(peer, chunks, done)
+
+          assert_equal [{nil, ["source"]},
+                        {"source", ["source/d0"]},
+                        {"source/d0", ["source/d0/ghost.txt"]}], read
+          assert_entries_sit_in_their_directory(read)
+          ghost = chunks.entries.find! { |entry| entry.name == "source/d0/ghost.txt" }
+          assert ghost.mode_less?,
+            "the deletion request lost the shape that says so"
+        end
+      end
+    end
+  end
+
+  # Two arguments below one implied parent share it, and share its chunk: a
+  # receiving side refuses a second chunk for a directory it has already read
+  # one for ("refusing malicious duplicate flist").
+  def test_two_relative_arguments_below_one_parent_share_every_chunk
+    with_tree(dirs: 2, files: 1) do |source|
+      root = File.dirname(source)
+      Dir.cd(root) do
+        transfer = relative_options
+        with_transfer(source, options: transfer,
+          sources: ["source/d0/f0.txt", "source/d1/f0.txt"]) do |sender, _transfer, peer, done|
+          read = chunk_names(peer, chunks_reader(transfer), done)
+
+          assert_equal [{nil, ["source"]},
+                        {"source", ["source/d0", "source/d1"]},
+                        {"source/d0", ["source/d0/f0.txt"]},
+                        {"source/d1", ["source/d1/f0.txt"]}], read
+          assert_entries_sit_in_their_directory(read)
+          assert_equal 4, sender.chunks_written
+        end
+      end
+    end
+  end
+
+  # A directory one argument names outright and another implies is one entry and
+  # one chunk, whichever order the two are given in.
+  def test_a_directory_named_and_implied_at_once_is_one_chunk
+    with_tree(dirs: 1, files: 2) do |source|
+      root = File.dirname(source)
+      Dir.cd(root) do
+        [["source/d0/", "source/d0/f0.txt"],
+         ["source/d0/f0.txt", "source/d0/"]].each do |arguments|
+          transfer = relative_options
+          with_transfer(source, options: transfer, sources: arguments) do |sender, _transfer, peer, done|
+            read = chunk_names(peer, chunks_reader(transfer), done)
+
+            assert_equal [{nil, ["source"]},
+                          {"source", ["source/d0"]},
+                          {"source/d0", ["source/d0/f0.txt", "source/d0/f1.txt"]}], read,
+              "for #{arguments.inspect}"
+            assert_entries_sit_in_their_directory(read)
+            assert_equal 3, sender.chunks_written
+          end
+        end
       end
     end
   end

@@ -351,6 +351,29 @@ class FlistWriterTest < Minitest::Test
     assert_equal 0, writer.ahead
   end
 
+  # A directory the sender carries no content for is marked rather than left
+  # out, and that mark is what `--relative`'s implied parents travel with: the
+  # chunk naming one holds the names below it and none of the directory's own
+  # contents, and a receiving side under `--no-implied-dirs` leaves such a
+  # directory's attributes to itself (`NO_CONTENT_DIR`, rsync's
+  # `FLAG_IMPLIED_DIR`). The flag has to survive the chunked writer, which is
+  # the only place it is decided.
+  def test_an_implied_parent_travels_marked_as_carrying_no_content
+    writer, io = writer_for
+    src = directory("src")
+    src.entry.implied_dir = true
+    writer.write([src], nil)
+    writer.write([node("src/a.txt")], writer.directories[0])
+    writer.eof!
+
+    chunks = read_walk(io)
+    assert_equal 2, chunks.chunks.size
+    implied = chunks.entries.find! { |entry| entry.name == "src" }
+    assert implied.implied_dir?, "the implied parent lost its mark"
+    held = chunks.entries.find! { |entry| entry.name == "src/a.txt" }
+    refute held.implied_dir?, "a file the argument named is not an implied directory"
+  end
+
   # A chunk with no entries is still a chunk: it says the directory is empty,
   # and the receiving side reads its marker and its closing word.
   def test_an_empty_chunk_is_still_a_chunk

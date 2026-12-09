@@ -280,15 +280,7 @@ module OpenRsyncCrystalCore
       walk = @walk
       first = walk.try(&.start)
       planned = nil
-      if first
-        # A named source this side does not have travels in the first chunk,
-        # which is the chunk the command-line arguments make up: rsync adds it
-        # where it names the argument (`send_file_list()`, `missing_args == 2`),
-        # and the receiving side needs it *there* because what it asks about
-        # that argument is a deletion, not an entry of a later directory.
-        absent = missing_nodes
-        first.concat(absent) unless absent.empty?
-      else
+      unless first
         # A list already in hand breaks into chunks the same way the walk
         # produces them, so the same writer serves both.
         first, planned = plan_chunks(local_nodes)
@@ -326,34 +318,43 @@ module OpenRsyncCrystalCore
     private def chunked_walk : LocalTree::Walk?
       return if @names
 
-      # A named source this side does not have is not the walk's to describe:
-      # `--delete-missing-args` turns it into a typeless entry, and
-      # `--ignore-missing-args` drops it in silence. Handing it to the walk
-      # would count it as an unreadable source in `@skipped`, which is a
-      # different answer and one the peer never hears about.
+      # A named source this side does not have is not a directory to walk, but
+      # `--delete-missing-args` still owes an entry for it, and that entry
+      # belongs in the chunk of the directory it would have sat in — the same
+      # place any other argument's entry goes. So the names are handed to the
+      # walk to describe rather than appended to the first chunk.
+      # `--ignore-missing-args` on its own has nothing to describe, and a name
+      # nobody asked to delete is the walk's error, which is why it stays in
+      # `sources` then.
       sources, missing = present_sources
       @missing = missing
       LocalTree::Walk.new(sources, @options.recursive, @rules,
         @options.link_following, @options.one_file_system > 0,
-        relative: @options.relative, no_implied_dirs: @options.noimpdirs,
-        protocol: @session.protocol, errors: @skipped, dirs: @options.dirs,
-        prune_empty: @options.prune_empty)
+        relative: @options.relative, protocol: @session.protocol,
+        errors: @skipped, dirs: @options.dirs,
+        prune_empty: @options.prune_empty,
+        missing: @options.delete_missing_args ? missing : [] of String)
     end
 
     # The typeless entries this side owes for the named sources it does not
-    # have, one per name, in the order they were given.
+    # have, one per name, in the order they were given, each with the
+    # directories `--relative` implies for it.
     #
     # Only `--delete-missing-args` asks for one: the entry *is* the deletion
     # request, and the receiving side of a stock peer refuses a typeless entry
     # unless its own command line asked for the option too (`flist.c`:
     # `mode != 0 || missing_args != 2`, "invalid file mode 00", exit 2).
     # `--ignore-missing-args` on its own is the sender's business alone — the
-    # name is dropped in silence and nothing about it travels.
-    private def missing_nodes : Array(LocalTree::Node)
+    # name is dropped in silence and nothing about it travels. A name the walk
+    # already described is left out: two arguments that share a parent describe
+    # it once.
+    private def missing_nodes(described : Array(LocalTree::Node)) : Array(LocalTree::Node)
       missing = @missing
       return [] of LocalTree::Node if missing.nil? || !@options.delete_missing_args
 
-      missing.map { |source| missing_node(source) }
+      known = described.map(&.entry.name).to_set
+      LocalTree.missing_nodes(missing, @options.relative, @options.noimpdirs,
+        @skipped).reject { |node| known.includes?(node.entry.name) }
     end
 
     # The directory the first chunk's contents came from, which is the "."
@@ -391,20 +392,18 @@ module OpenRsyncCrystalCore
     # One chunk the transfer still owes: the next directory of the walk, or the
     # next one the plan holds, or nil when there is nothing left either way.
     private def next_chunk : LocalTree::Step?
-      walk = @walk
-      return walk.next_chunk if walk
+      if planned = @plan.shift?
+        return LocalTree::Step.new(planned.first, planned.last)
+      end
 
-      planned = @plan.shift?
-      return unless planned
-
-      LocalTree::Step.new(planned.first, planned.last)
+      @walk.try(&.next_chunk)
     end
 
     # Whether the transfer has chunks it has not written yet.
     private def unfinished?(walk : LocalTree::Walk?, planned : Array(Planned)?) : Bool
-      return !walk.finished? if walk
+      return true unless (planned || @plan).empty?
 
-      !(planned || @plan).empty?
+      walk ? !walk.finished? : false
     end
 
     # The first chunk of a list already in hand, and the chunks after it.
@@ -520,8 +519,7 @@ module OpenRsyncCrystalCore
             @options.one_file_system > 0, relative: @options.relative,
             no_implied_dirs: @options.noimpdirs, errors: skipped,
             dirs: @options.dirs, prune_empty: @options.prune_empty)
-          walked.concat(missing_nodes)
-          walked
+          walked.concat(missing_nodes(walked))
         end
 
       @errors += skipped.size
@@ -541,13 +539,6 @@ module OpenRsyncCrystalCore
       return {@sources, [] of String} unless @options.missing_args_ignored?
 
       LocalTree.split_missing(@sources)
-    end
-
-    # The entry a missing source travels as, when `--delete-missing-args` asked
-    # for one. The receiving side reads the mode as a deletion request, and its
-    # own sink decides whether there is anything to delete.
-    private def missing_node(source : String) : LocalTree::Node
-      LocalTree.missing_node(source, @options.relative)
     end
 
     # Hands the peer our rules so it can delete what they exclude, ported from
