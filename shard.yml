@@ -1,5 +1,5 @@
 name: openrsync-crystal-core
-version: 0.1.0
+version: 0.3.0
 
 description: |
   Independent Crystal port of the kristapsdz/openrsync protocol core: rsync
