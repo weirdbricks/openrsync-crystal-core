@@ -220,12 +220,16 @@ module OpenRsyncCrystalCore
     private def list_names(session : Session, options : Options) : Array(FilesFrom::Name)?
       return unless options.files_from
 
-      path = options.files_from_path
-      return read_names(session) if path.nil?
-
-      FilesFrom.read_file(path, options.from_delimiter)
-    rescue error : File::Error
-      raise Error.new("--files-from: #{path}: #{error.message}")
+      case path = options.files_from_path
+      when nil
+        read_names(session)
+      else
+        begin
+          FilesFrom.read_file(path, options.from_delimiter)
+        rescue error : File::Error
+          raise Error.new("--files-from: #{path}: #{error.message}")
+        end
+      end
     end
 
     # The names a `--files-from` list carries, read from the connection the
