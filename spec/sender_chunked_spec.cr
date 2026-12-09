@@ -312,6 +312,26 @@ class SenderChunkedTest < Minitest::Test
     end
   end
 
+  # The round count is the same whichever side writes the list: a *server*
+  # sender's phase counter also moves only when its last chunk is retired, so
+  # the transfer costs `(chunks - 1) + MARKERS` rounds and its closing totals
+  # ride between the last round and the goodbye.
+  def test_a_server_sender_costs_one_round_per_chunk_and_then_its_phases
+    with_tree do |source|
+      with_transfer(source, server: true) do |sender, transfer, peer, done|
+        chunks = chunks_reader(transfer)
+        chunks.read_chunk(peer)
+
+        rounds = answer_all(peer, chunks, done, MARKERS_31)
+        assert_equal 4, chunks.chunks.size
+        assert_equal 4, sender.chunks_written
+        # Three retirements that leave the phase alone, the one that moves it
+        # on, and the three phases left.
+        assert_equal 7, rounds
+      end
+    end
+  end
+
   # A single file is one chunk of one entry, and the walk is over with it: the
   # receiving side reads one more message to learn that, and this side says so
   # before it asks for anything.
