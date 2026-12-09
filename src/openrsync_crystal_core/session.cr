@@ -185,12 +185,40 @@ module OpenRsyncCrystalCore
     @zstd_encoder : ZstdEncoder?
     @zstd_decoder : ZstdDecoder?
 
+    # Whether this session was built to read a *recorded* stream rather than a
+    # live peer, which is the one case where a flag a live server is refused for
+    # is honoured: a stock recorder sets the id-0-name flag on every batch it
+    # writes with `-o` or `-g`, and the one byte it changes is a terminator the
+    # list reader has to know about.
+    getter? batch : Bool = false
+
+    # Whether this session records its transfer into a batch file, which pins
+    # the two methods a batch cannot negotiate: rsync's own writer settles on
+    # `md5` (or `md4` below 30) and `zlib` whatever the caller asked for
+    # (`compat.c`: `getenv_nstr()` hands a batch writer those two lists), because
+    # the file has no field to record a method in. A recording that negotiated
+    # anything else would replay its digests and its literals against a method
+    # the reader cannot learn.
+    getter? recording : Bool = false
+
+    # The checksum list a recording offers: one name, which is the digest the
+    # protocol itself dictates. Both ends take the first name they share, so a
+    # peer whose menu is longer settles on this one.
+    def recorded_checksum_menu : String
+      Checksum::Algorithm.for(@protocol).name
+    end
+
+    # The compression list a recording offers, for the same reason.
+    RECORDED_COMPRESSION_MENU = "zlib"
+
     def initialize(@wire : Wire, @local_version : Int32 = DEFAULT_PROTOCOL,
                    wants_compression : Bool = false,
                    @compression_choice : Compression? = nil,
                    @compression_level_request : Int32? = nil,
                    @inc_recurse_requested : Bool = false,
-                   @checksum_choice : Checksum::Algorithm? = nil)
+                   @checksum_choice : Checksum::Algorithm? = nil,
+                   @batch : Bool = false,
+                   @recording : Bool = false)
       if @inc_recurse_requested && @local_version < 30
         raise ArgumentError.new(
           "incremental recursion needs protocol 30 or higher, asked for #{@local_version}")
@@ -296,9 +324,16 @@ module OpenRsyncCrystalCore
     # the whole file list into the transfer phase; on every other session the
     # flag still names a stream layout this side would misread and is refused.
     private def supported_flags : UInt32
-      return CompatFlags::SUPPORTED unless @inc_recurse_requested
+      flags = CompatFlags::SUPPORTED
+      flags |= CompatFlags::INCREMENTAL if @inc_recurse_requested
+      flags |= CompatFlags::ID0_NAMES if @batch
+      flags
+    end
 
-      CompatFlags::SUPPORTED | CompatFlags::INCREMENTAL
+    # Whether an id list ends with the name of id 0 instead of a bare zero,
+    # which protocol 30 added and a stock recorder always asks for.
+    def id0_names? : Bool
+      !(@compat_flags & CompatFlags::ID0_NAMES).zero?
     end
 
     # Records the compatibility flags a protocol-30 server announced. A flag
@@ -650,9 +685,15 @@ module OpenRsyncCrystalCore
       return unless session.varint_flist_flags?
 
       wire = session.wire
-      wire.write_vstring(CHECKSUM_MENU) if session.negotiates_checksum?
+      if session.negotiates_checksum?
+        wire.write_vstring(session.recording? ? session.recorded_checksum_menu : CHECKSUM_MENU)
+      end
       negotiated = session.wants_compression? && session.compression_choice.nil?
-      wire.write_vstring(offered_menu) if negotiated
+      if negotiated
+        wire.write_vstring(session.recording? ? Session::RECORDED_COMPRESSION_MENU : offered_menu)
+      end
+
+      return settle_recorded_methods(session, negotiated) if session.recording?
 
       settle_checksum(session) if session.negotiates_checksum?
 
@@ -672,6 +713,21 @@ module OpenRsyncCrystalCore
       end
 
       session.compression = method
+    end
+
+    # The methods a recording runs with, which are pinned rather than
+    # negotiated: the two lists above hold one name each, so the peer settles on
+    # that name, and this side has to settle on it too rather than on its own
+    # first preference. The peer's lists are still read, because they are on the
+    # wire whatever this side does with them.
+    private def settle_recorded_methods(session : Session, negotiating : Bool) : Nil
+      wire = session.wire
+      offered(wire, "checksum") if session.negotiates_checksum?
+      offered(wire, "compression") if negotiating
+      if session.negotiates_checksum?
+        session.settle_checksum(Checksum::Algorithm.for(session.protocol))
+      end
+      session.settle_compression(Compression::Zlib) if negotiating
     end
 
     # Reads the peer's checksum list and settles on the first name in this

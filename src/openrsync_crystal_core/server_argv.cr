@@ -91,6 +91,10 @@ module OpenRsyncCrystalCore
       "fsync",
       "preallocate",
       "open-noatime",
+      "delay-updates",
+      "no-delay-updates",
+      "append",
+      "append-verify",
       "from0",
       "msgs2stderr",
       "no-msgs2stderr",
@@ -136,6 +140,9 @@ module OpenRsyncCrystalCore
       "link-dest",
       "checksum-choice",
       "max-alloc",
+      "only-write-batch",
+      "write-batch",
+      "read-batch",
     }
 
     # The options rsync's own server command line may spell as a value word of
@@ -174,7 +181,6 @@ module OpenRsyncCrystalCore
     # names the option and says why is a diagnosis; a flag dropped without a
     # word is a transfer that did something other than what was asked for.
     REFUSED = {
-      "append" => "an appended transfer is not implemented",
       "atimes" => "access times are not preserved",
       # Measured: stock rsync 3.5.0 describes a device as a regular file whose
       # contents are read from the node (`rsync -a --copy-devices /dev/null
@@ -192,23 +198,20 @@ module OpenRsyncCrystalCore
       # exits 1 — so a command line carrying it was not written by a stock
       # client.
       "delay-symlinks"                => "rsync 3.5.0 has no such option (measured: it answers \"unknown option\" and exits 1)",
-      "delay-updates"                 => "a delay-updates directory is not implemented",
       "executability"                 => "executability-only permission handling is not implemented",
       "groupmap"                      => "id mapping by name is not implemented",
       "iconv"                         => "name conversion is not implemented",
       "ignore-non-existing-directory" => "stock rsync 3.5.0 has no such option (measured: exit 1, \"unknown option\"), and a missing name is skipped by --ignore-missing-args instead",
       "modify-window"                 => "the modification-time window is not implemented",
-      "only-write-batch"              => "batch files are not implemented",
-      "read-batch"                    => "batch files are not implemented",
       "remove-sent-files"             => "removing source files is not implemented",
       "remove-source-files"           => "removing source files is not implemented",
-      "stream-source"                 => "a stream source is not implemented",
-      "super"                         => "super-user behaviour is the caller's",
+      "stream-source"                 => "a stream source is not implemented, and " \
+                         "stock rsync 3.5.0 does not know the option either",
+      "super" => "super-user behaviour is the caller's",
       # Measured: rsync 3.5.0 has no such option either — `rsync --update-links`
       # answers "unknown option" and exits 1.
       "update-links" => "rsync 3.5.0 has no such option (measured: it answers \"unknown option\" and exits 1)",
       "usermap"      => "id mapping by name is not implemented",
-      "write-batch"  => "batch files are not implemented",
       # Measured: a stock client writes `--inplace --write-devices` for a push.
       # The write itself is what is refused, because an in-place write here
       # refuses a destination that is not a regular file — that refusal is what
@@ -344,6 +347,14 @@ module OpenRsyncCrystalCore
       # names arrive over the connection (the `-` form) or there is no list.
       @files_from_path : String?
 
+      # How many `--append` words the command line carried, and whether one of
+      # them was the explicit `--append-verify` spelling. rsync writes the
+      # former and counts it (one word is `--append`, two are
+      # `--append-verify`, `options.c`), so the count is what the mode is; the
+      # long spelling is read because a caller can pass one through `-M`.
+      @append_words : Int32
+      @append_verify : Bool
+
       def initialize(@words : Array(String), @arguments : IO? = nil)
         @sender = false
         @protect_args = false
@@ -360,6 +371,8 @@ module OpenRsyncCrystalCore
         @files_from_path = nil
         @max_alloc = nil
         @max_alloc_arg = nil
+        @append_words = 0
+        @append_verify = false
       end
 
       # The invocation the words describe, once every one has been read.
@@ -565,22 +578,31 @@ module OpenRsyncCrystalCore
 
         return index + 1 if compression_option(name, word, separator, value)
         return index + 1 if fuzzy_option(name, word, separator)
+        return index + 1 if append_option(name, word, separator)
 
-        # A value that arrives as a word of its own rather than after `=`: see
-        # `VALUE_WORD_OPTIONS`. The two words are one option, so both come off
-        # the command line together and the value never reaches `path`.
-        if separator.empty? && VALUE_WORD_OPTIONS.includes?(name)
-          taken = @words[index + 1]?
-          if taken.nil? || taken.empty?
-            raise Error.new("--#{name} needs a value: #{word.inspect} ends the command line")
-          end
-
-          store_value(name, taken)
-          return index + 2
-        end
+        taken = value_word(name, word, separator, index)
+        return taken if taken
 
         plain_option(name, word, separator, value)
         index + 1
+      end
+
+      # A value that arrives as a word of its own rather than after `=`: see
+      # `VALUE_WORD_OPTIONS`. The two words are one option, so both come off
+      # the command line together and the value never reaches `path`. Nil when
+      # the option took its value after an `=` or is not one of these at all,
+      # which is the index of the word after it otherwise.
+      private def value_word(name : String, word : String, separator : String,
+                             index : Int32) : Int32?
+        return unless separator.empty? && VALUE_WORD_OPTIONS.includes?(name)
+
+        taken = @words[index + 1]?
+        if taken.nil? || taken.empty?
+          raise Error.new("--#{name} needs a value: #{word.inspect} ends the command line")
+        end
+
+        store_value(name, taken)
+        index + 2
       end
 
       # Everything that is not compression: a switch this side acts on, a
@@ -653,6 +675,19 @@ module OpenRsyncCrystalCore
           @values["out-format"] = value
           return
         end
+        # A batch option on a *server's* command line is the recording side's
+        # own business, and rsync's server ignores one rather than acting on it
+        # ("ignoring --write-batch option sent to server"). `--only-write-batch`
+        # is refused instead: the peer would be asking this side to run a
+        # transfer it must not write, which this port has no way to do without
+        # leaving the sender's data unread.
+        if name == "only-write-batch"
+          raise Error.new("refusing --only-write-batch=#{value.inspect}: a " \
+                          "recording peer writes this side's files or it does " \
+                          "not, and a transfer that reads the bytes and drops " \
+                          "them is the recording side's own option")
+        end
+        return if name == "write-batch" || name == "read-batch"
 
         @values[name] = value
       end
@@ -796,6 +831,29 @@ module OpenRsyncCrystalCore
       # siblings, not an argument of its own.
       #
       # Returns whether the word was one of these, so the plain option tables
+      # `--append` and `--append-verify`, which are one option in two strengths.
+      # rsync's own server counts the words rather than reading a name
+      # (`case OPT_APPEND: if (am_server) append_mode++;`), which is why the
+      # count is kept here; the named form sets the same bit, so a command line
+      # that carries either arrives at the same mode.
+      private def append_option(name : String, word : String,
+                                separator : String) : Bool
+        case name
+        when "append"
+          raise Error.new("--append takes no value: #{word.inspect}") unless separator.empty?
+
+          @append_words += 1
+          true
+        when "append-verify"
+          raise Error.new("--append-verify takes no value: #{word.inspect}") unless separator.empty?
+
+          @append_verify = true
+          true
+        else
+          false
+        end
+      end
+
       # are only consulted for the rest.
       private def fuzzy_option(name : String, word : String, separator : String) : Bool
         case name
@@ -1079,6 +1137,10 @@ module OpenRsyncCrystalCore
           mkpath: switch?("mkpath") && !switch?("no-mkpath"),
           fuzzy: @letters['y'],
           partial: switch?("partial"),
+          # `--delay-updates` is written only onto a receiving peer's command
+          # line, which is the side that stages the files; a sending end keeps
+          # the flag and has nothing to do with it, as with `--inplace`.
+          delay_updates: switch?("delay-updates") && !switch?("no-delay-updates"),
           # The two directories the receiving side builds its scratch and
           # partial copies in. A stock client only writes them for a push,
           # where this side is the receiver; a client that wrote them for a
@@ -1110,6 +1172,7 @@ module OpenRsyncCrystalCore
           out_format: @values["out-format"]?,
           preallocate: switch?("preallocate"),
           open_noatime: switch?("open-noatime"),
+          append: append_mode,
           preserve_gids: letter?('g'),
           preserve_links: letter?('l'),
           preserve_perms: letter?('p'),
@@ -1170,6 +1233,18 @@ module OpenRsyncCrystalCore
           delete_missing_args: switch?("delete-missing-args"),
           force_delete:        switch?("force"),
         }
+      end
+
+      # The append mode the words name: one `--append` is the trusting form,
+      # two are the verifying one (which is how rsync spells `--append-verify`
+      # on a peer's command line), and the named form is the verifying one
+      # outright.
+      private def append_mode : AppendMode
+        return AppendMode::Verify if @append_verify
+        return AppendMode::Verify if @append_words > 1
+        return AppendMode::Append if @append_words > 0
+
+        AppendMode::Off
       end
 
       # Whether special files travel. `-D` is `--devices --specials` in one

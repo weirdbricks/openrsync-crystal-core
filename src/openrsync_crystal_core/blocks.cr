@@ -78,9 +78,12 @@ module OpenRsyncCrystalCore
   # `struct blkset`, which is what `blk_recv()` fills in and what the
   # sender's matcher consumes.
   #
-  # There is no append mode: a set built from an ack carries no blocks only
-  # because the list has not been read yet, so the C's branches for "no blocks
-  # because we are appending" have no counterpart.
+  # An append transfer sends the same prologue with **no block list behind it**:
+  # the destination's length is cut into blocks the way a plain offer would cut
+  # it, and only the geometry crosses the wire, which is how the sender learns
+  # where the file it can trust ends (`sender.c`: `s->flength = count * blength -
+  # (remainder ? blength - remainder : 0)`). #append_prefix is that length; it is
+  # zero for every other set.
   class BlkSet
     # Length of the block prologue and ack, in bytes: block count, block
     # length, checksum length, remainder, each a 32-bit integer.
@@ -133,8 +136,14 @@ module OpenRsyncCrystalCore
     # Total size of the data the blocks describe.
     getter size : Int64
 
+    # The length of the prefix an append transfer trusts: the destination's own
+    # length, rebuilt from the prologue rather than carried beside it, because
+    # that is the only place the reference sends it. Zero for a plain set.
+    getter append_prefix : Int64
+
     def initialize(@blksz : Int32, @len : Int32, @csum : Int32, @rem : Int32,
-                   @blks : Array(Blk) = [] of Blk, size : Int64? = nil)
+                   @blks : Array(Blk) = [] of Blk, size : Int64? = nil,
+                   @append_prefix : Int64 = 0_i64)
       raise ArgumentError.new("negative block count #{@blksz}") if @blksz < 0
       raise ArgumentError.new("negative block length #{@len}") if @len < 0
       raise ArgumentError.new("negative remainder #{@rem}") if @rem < 0
@@ -160,6 +169,36 @@ module OpenRsyncCrystalCore
       end
 
       @size = size || @blks.sum(0_i64, &.len.to_i64)
+    end
+
+    # The set an append transfer offers: the prologue a plain offer for the same
+    # length would carry, with no block behind it and the length kept as
+    # #append_prefix.
+    #
+    # The geometry is `BlockBuilder.block_length`'s, so a destination that is
+    # being grown produces the same block length it would have produced as a
+    # delta basis, and the sender rebuilds the length from it: `count * blength`
+    # less the unused tail of the last block when the length is not a multiple
+    # of it (`receive_sums()` in `sender.c`).
+    def self.append_head(size : Int64, block_size : Int32 = 0, csum : Int32 = 2,
+                         protocol : Int32 = Session::DEFAULT_PROTOCOL) : BlkSet
+      length = BlockBuilder.block_length(size, block_size, protocol)
+      total = BlockCutter.block_count(size, length)
+      check_bounds(total, length, "append: ")
+      new(total.to_i32, length, csum, BlockCutter.remainder(size, length),
+        [] of Blk, size, size)
+    end
+
+    # The length an append prologue describes, rebuilt from its geometry alone:
+    # `count * blength` less the unused tail of the last block. Both sides of an
+    # append need it and neither is sent it as a field of its own, which is why
+    # it is a prologue the receiver computes rather than a length it writes
+    # (`receive_sums()` in `sender.c` recomputes it exactly this way).
+    def self.prefix_length(count : Int32, length : Int32, remainder : Int32) : Int64
+      total = count.to_i64 * length
+      return total if remainder.zero?
+
+      total - (length - remainder)
     end
 
     # Builds the 16-byte prologue the sender prefixes a file's data with:
@@ -370,7 +409,15 @@ module OpenRsyncCrystalCore
     # digest this side would read out of fields that are not there.
     @digest_length : Int32
 
-    def initialize(@wire : Wire, @path = "", @digest_length : Int32 = BlkSet::MAX_CSUM)
+    # Whether the peer is appending, which is the one case where the prologue
+    # stands alone: an append request carries the geometry of the destination's
+    # existing bytes and no checksum for any of them, so there is no block list
+    # to read and the prefix it describes is where the file starts
+    # (`receive_sums()` in `sender.c` returns straight from the prologue).
+    @append : Bool
+
+    def initialize(@wire : Wire, @path = "", @digest_length : Int32 = BlkSet::MAX_CSUM,
+                   @append : Bool = false)
       @state = State::Meta
       @blksz = 0
       @len = 0
@@ -388,6 +435,23 @@ module OpenRsyncCrystalCore
       read_prologue
       @state = State::Blocks
       @idx = 0
+      if @append
+        # The prefix the prologue describes is the whole list: the sender
+        # neither reads nor is sent a block checksum, and the file it sends
+        # starts past those bytes.
+        @offs = append_prefix
+        @idx = @blksz
+        @state = State::Done
+      end
+    end
+
+    # The destination's own length, rebuilt from the prologue the way the
+    # reference rebuilds it: `count * blength`, less the unused tail of the last
+    # block when the length is not a multiple of the block length. Only
+    # meaningful for an append request, where it is the offset the file is sent
+    # from, and zero otherwise.
+    def append_prefix : Int64
+      BlkSet.prefix_length(@blksz, @len, @rem)
     end
 
     # Reads the next block, or returns nil when the list is complete. This is
@@ -424,7 +488,7 @@ module OpenRsyncCrystalCore
     # every call, with the total size only set once the list is complete.
     def block_set : BlkSet
       BlkSet.new(@blksz, @len, @csum, @rem, @blks.dup,
-        @state.done? ? @offs : 0_i64)
+        @state.done? ? @offs : 0_i64, @append ? append_prefix : 0_i64)
     end
 
     private def read_prologue : Nil

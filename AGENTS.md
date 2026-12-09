@@ -383,6 +383,14 @@ round, so `Sender#markers_needed` is the number of markers answered and the
 goodbye is the one read after them. One marker too few leaves stock rsync
 waiting and one too many loses the goodbye in its statistics frame.
 
+`--delay-updates` is the option that round exists for, and it adds none of its
+own: the round is already exchanged at 29 and above on every transfer, and what
+the option changes is what the *receiving* side does at the end of the first
+phase — the renames — rather than how many markers cross. `--append`,
+`--append-verify` and a batch recording cost no round either: they change what
+a request carries and where the bytes it answers with start, not how many times
+the ends take turns.
+
 ### Extended attributes (`-X`)
 
 `-X` is the first feature whose wire format has no openrsync counterpart, so
@@ -948,6 +956,94 @@ tree its runs leave behind — and each has a spec of its own in
 - **A directory with neither `-r` nor `-d` is skipped**, entry included, which
   is rsync's "skipping directory": `LocalTree.scan` lists nothing of it. Every
   internal caller that wants a directory entry passes `dirs:` now.
+### Batch files (`--write-batch`, `--only-write-batch`, `--read-batch`)
+
+openrsync has no batch mode, so this is rsync's format read off files stock 3.5.0
+wrote (`batch.c` is the only specification, and every field below was checked
+against a real recording). A batch is *a sender's stream in a file*: recording it
+and replaying it is the same thing as capturing a peer's bytes and then being the
+receiver of a peer that is a file. `src/openrsync_crystal_core/batch.cr` is the
+whole of it.
+
+- **What the file holds**, in order: a 32-bit **stream-flags word** with one bit
+  per option that shaped the stream (`-r`, `-o`, `-g`, `-l`, `-D`, `-H`, `-c`,
+  `-d`, `-z`, iconv, `-A`, `-X`, `--inplace`, `--append`, `--append-verify`, in
+  rsync's own order); the **preamble the recording settled on** (the protocol as
+  a 32-bit word, the protocol-30 compatibility flags as a byte-reduced integer,
+  and the checksum seed as a 32-bit word); the **stream itself**, unframed and
+  starting with the file list; and the **closing totals** (three byte-reduced
+  integers, five from 29). A recording is armed after the filter list — which is
+  where rsync's own sender and receiver arm it — so the filter list is not in the
+  file and neither is the handshake.
+- **Who writes the totals.** Only a *sending* recorder appends them, and it must:
+  a client sender never puts them on a wire, so a replay would otherwise have no
+  statistics at all (rsync's `handle_stats()` writes them to the batch file for
+  exactly this case). A *receiving* recorder copies the sending peer's own totals,
+  which are already in the stream, and must not add a second set.
+- **A recording pins the two methods the file cannot carry.** The header has no
+  field for a checksum or a compression name, so rsync forces both on a writer
+  (`compat.c`: `getenv_nstr()` hands a batch writer `md5` — or `md4` below 30 —
+  and `zlib`). This port does the same by narrowing the two name lists to that one
+  name each (`Session#recorded_checksum_menu`, `RECORDED_COMPRESSION_MENU`) and
+  settling on it, and `Session.new(recording: true)` is how a caller asks for it.
+  A session that settled on anything else is refused at the point the recording
+  starts, because its digests would replay against a method the reader never
+  learns.
+- **A replay is a receiver whose peer is a file.** `Batch.replay` builds a
+  `Session` from the header (no handshake: the protocol, the flags and the seed
+  are read, not negotiated), points a `Wire` at a stream that reads the file and
+  writes into nothing, and runs `Receiver` against it. The requests a replay
+  makes go nowhere and need not: the answers in the file were drawn by the
+  original run's requests, and a replay that asks for the same files reads the
+  same answers. That is rsync's own arrangement (`*f_out_p = from_gen_pipe[1]`, a
+  pipe nobody reads), and it is why a replay must start from the destination the
+  recording started from: a delta token names a block of *that* basis.
+- **The flags say the layout.** A recorded run may have chunked its list
+  (`CF_INC_RECURSE`), which the replay arms its session for, and may have
+  announced the id-0 name form (`CF_ID0_NAMES`), which a *batch* session accepts
+  even though a live peer that announces it is refused: stock sets it on every
+  recording made with `-o` or `-g` (its `-e` string carries `u`), and the one
+  place it changes a byte is the id list's terminator, which
+  `FileList::Options#id0_names` reads. `CF_INPLACE_PARTIAL_DIR` is dropped
+  because it names a behaviour and not a byte.
+- **Nothing else travels with the file.** The flag word covers thirteen options;
+  everything else that shapes the stream — `--numeric-ids`, the rules a delete
+  transfer needs, a `--files-from` list — is the caller's to pass again, which is
+  exactly why stock rsync writes a `FILE.sh` replay script beside the batch. This
+  shard writes no script (there is no command line here to replay) and does not
+  read one.
+- **`--only-write-batch` is a receiving side's option here.** A recording that
+  may not touch the destination is a receiver that reads the bytes and drops them
+  (this port's transfer-only dry run). A *sending* side cannot honour it: stock
+  tells its far end with a dummy `--only-write-batch=X` and that end then reads
+  none of the bytes, which a one-process sender would wait for ever. It is
+  refused where the role is known (`ServerArgs.build`, and `Sender#run` behind
+  it), and a stock client that puts one on this side's server command line is
+  refused by name for the same reason.
+- **The file is hostile input.** It is a recorded peer stream: the header is read
+  field by field with its own bounds, the protocol has to be one this port speaks
+  (`27..33`, refused by name otherwise), the path has to be a regular file, and
+  every name in the stream goes through the same `validate_path!` and
+  `guard_parents!` a wire name does. `--read-batch` with `--files-from` is
+  refused, and so is naming both a writer and a reader (rsync refuses both).
+- **What is not implemented, and why.** A batch *recorded* below protocol 30 is
+  refused by name: its answers carry no change-flag word, so a report the
+  recording's own generator asked for — a directory's metadata, which rsync's
+  generator does ask for — cannot be told from a file this side asked for.
+  Measured: such a batch replays to nothing here, because its first answer is for
+  the transfer root. A *live* 27 transfer is unaffected, since there this side
+  asks and a peer answers only what it was asked. Also left out: a stream
+  compressed with anything but the legacy `zlib` stream (refused where the
+  methods are settled), and the `FILE.sh` replay script. A recording is written
+  with mode `0600`, refuses a symlink at its own name, and is replayed from a
+  regular file only.
+
+Tested against stock rsync 3.5.0 at protocols 30 and 31
+(`spec/interop_batch_spec.cr`): a batch this side's sender writes on a push and
+stock replays, a batch this side's receiver records on a pull and stock replays, a
+batch stock writes and this side replays (both protocols), the round trip through
+this side alone, `--only-write-batch` on a pull, the header and flag decoding, the
+refusals, and the layouts a recorded flag word selects.
 
 ### The server role
 
@@ -1643,6 +1739,18 @@ used for everything else.
   `--partial-dir`, `--fake-super`, `-XX`, `--inplace`, `--mkpath`, `--fuzzy`,
   `--fsync`, `--preallocate`, `--open-noatime`, `--max-alloc`, `--log-file`,
   `--log-file-format`, `--out-format`, `--secluded-args`/`-s`
+  `ServerArgv` names every rsync option the roles cannot carry out — iconv,
+  `--protect-args`, `--dirs`, a client-supplied rule file, and a compression
+  method this port does not write (an unknown name, `auto`, or `lz4` where its
+  library is absent) — and refuses the command line with the reason,
+  because a dropped flag runs a different transfer than the one that was asked
+  for. `--stream-source` stays on that list and is *not* a gap: measured, stock
+  rsync 3.5.0 has no such option (it is absent from its `options.c`, its manual
+  and its `--help`), and a server command line carrying one is refused by its own
+  parser as an unknown option with exit 1, so nothing a stock client writes can
+  name it. Backups (`-b`, `--backup-dir`, `--suffix`), `--temp-dir`, `--partial`,
+  `--partial-dir`, `--fake-super`, `-XX`, `--inplace`, `--mkpath`, `--fuzzy`,
+  `--append`, `--append-verify`, `--delay-updates`
   and the alternate basis directories
   (`--compare-dest`, `--copy-dest`, `--link-dest`) were on that list and are
   carried in both roles now, and so are `-d`/`--dirs`, `-m`/`--prune-empty-dirs`,
@@ -1806,6 +1914,44 @@ price of not having a mmap.
   made; every other shape makes the whole path; a dry run makes nothing. The
   server role makes its own resolved sink and the client role the sink it
   resolved, and no component ever comes from a name the peer chose.
+
+- **`--append` grows the destination and trusts what is already there.** A
+  destination shorter than the source is updated by writing only what the source
+  has past the destination's end; a destination at least as long is skipped
+  outright — not transferred, not shortened, and (measured against stock rsync
+  3.5.0) not even given the sender's attributes. The wire is the interesting
+  part: the receiver's offer is the *prologue alone*, with no block checksum
+  behind it, and the length it describes is the geometry
+  `count * blength - (remainder ? blength - remainder : 0)` that both ends
+  rebuild from it (`BlkSet.append_head`, `BlkSet.prefix_length`,
+  `BlkSetReader` with `append: true`). The sender starts its literal run at that
+  offset and hashes the file from there, which is where the two spellings part:
+  `--append` hashes only what it sent, and `--append-verify` hashes the
+  destination's prefix as well, so a destination whose leading bytes are not the
+  source's fails its digest and is asked for again as a whole file (the redo
+  round turns the mode off, rsync's `append_mode = -append_mode`). Both roles
+  carry it: rsync writes `--append` once for the trusting form and twice for the
+  verifying one, which is how its own server counts them. Two divergences, both
+  measured and both on the receiving side: a failed verification earns one `-i`
+  line here where stock prints two (`-i` is computed once, up front), and
+  `--append-verify` asks for one whole file list rather than chunks, because a
+  redo has to name an index the peer still holds and a retired chunk's list is
+  gone (stock refuses such a request: "File-list index 3 not in 0 - -1").
+
+- **`--delay-updates` stages files and renames them at the end.** Every received
+  file is written into a holding directory — `--partial-dir` when the caller
+  named one, and `.~tmp~` in the file's own directory otherwise — and renamed
+  into place once the first phase's data is in, before the redo phase and before
+  this side's own deletions, which is the moment rsync's receiving side does the
+  same thing. The backup of a replaced name is taken at the rename rather than
+  during the transfer, so a file that never lands moves nothing. It is spelled
+  as a partial directory because that is what it is: rsync's own parser settles
+  `partial_dir = tmp_partialdir` for it, which is why it conflicts with
+  `--inplace` and `--append` (neither keeps a copy to hold back), and why it
+  disarms incremental recursion here as it does there (the whole list has to be
+  in hand before a rename is owed). Its round cost is none: the end-of-phase
+  round protocol 29 added is exchanged by every transfer at 29 and above, and
+  this option only decides what the receiving side does with it.
 
 - **A part file outlives the run that made it.** An aborted transfer keeps its
   temp file at the destination's own name under `--partial` or inside

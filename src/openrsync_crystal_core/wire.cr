@@ -185,6 +185,16 @@ module OpenRsyncCrystalCore
     @ndx_read : NdxState
     @ndx_write : NdxState
 
+    # The file a batch recording copies this side's writes into, or nil. It is
+    # armed and disarmed by the role that records (`--write-batch`), and only
+    # data is copied: a non-data message is out of band and has no place in a
+    # stream a peer replays.
+    property batch_sink : IO?
+
+    # The same, for the other direction: the file a batch recording copies what
+    # this side *reads* into. A receiving recorder arms this one.
+    property batch_record : IO?
+
     def initialize(@io : IO, multiplexed = false)
       @multiplex_reads = multiplexed
       @multiplex_writes = multiplexed
@@ -204,6 +214,8 @@ module OpenRsyncCrystalCore
       @timeout = nil
       @ndx_read = NdxState.new
       @ndx_write = NdxState.new
+      @batch_sink = nil
+      @batch_record = nil
     end
 
     # Applies #timeout to the underlying stream now, if it understands one.
@@ -301,6 +313,9 @@ module OpenRsyncCrystalCore
     # Writes `data` with `tag`. Only data may be written before multiplexing
     # starts, since untagged output has nowhere to carry a tag.
     def write_bytes(data : Bytes, tag : IOTag = IOTag::Data) : Nil
+      # A recording copies the raw stream, before any framing: that is what a
+      # batch file holds, and what its reader expects.
+      @batch_sink.try(&.write(data)) if tag.data?
       if @multiplex_writes
         Mplex.write(@io, tag, data)
       else
@@ -483,7 +498,11 @@ module OpenRsyncCrystalCore
       while offset < count
         if @pending_pos < @pending.size
           taken = Math.min(@pending.size - @pending_pos, count - offset)
-          (buffer.to_unsafe + offset).copy_from(@pending.to_unsafe + @pending_pos, taken)
+          piece = @pending[@pending_pos, taken]
+          (buffer.to_unsafe + offset).copy_from(piece.to_unsafe, taken)
+          # A recording receiving side copies what it reads, unframed: the
+          # stream a peer wrote, not the frames it was sent in.
+          @batch_record.try(&.write(piece))
           @pending_pos += taken
           offset += taken
           next
@@ -498,7 +517,9 @@ module OpenRsyncCrystalCore
             record_peer_message(frame)
           end
         else
-          read_fully(buffer[offset, count - offset])
+          piece = buffer[offset, count - offset]
+          read_fully(piece)
+          @batch_record.try(&.write(piece))
           offset = count
         end
       end

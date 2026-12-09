@@ -246,12 +246,19 @@ class ServerArgvTest < Minitest::Test
   def test_options_this_port_cannot_act_on_are_refused
     {
       "-F"                  => "unknown option",
-      "--append"            => "appended",
+      "-U"                  => "access times",
+      "-E"                  => "executability-only",
       "--iconv=UTF-8,UTF-8" => "name conversion",
       "--usermap=*:nobody"  => "id mapping",
+      "--groupmap=*:nobody" => "id mapping",
       "--super"             => "super-user",
       "--modify-window=2"   => "modification-time window",
-      "--read-batch=x"      => "batch files",
+      "--debug=ALL"         => "diagnostics are the caller's",
+      "--delay-symlinks"    => "unknown option",
+      "--update-links"      => "unknown option",
+      "--stream-source"     => "stream source",
+      "--copy-devices"      => "reading a device's contents",
+      "--write-devices"     => "writing a peer's bytes into a device node",
       # Not an option stock rsync 3.5.0 has at all (measured: exit 1,
       # "--ignore-non-existing-directory: unknown option"), so this side names
       # that rather than pretending to act on it.

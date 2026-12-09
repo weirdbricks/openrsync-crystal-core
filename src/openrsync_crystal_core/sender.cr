@@ -114,6 +114,16 @@ module OpenRsyncCrystalCore
     # it holds, and those contents.
     alias Planned = Tuple(LocalTree::Node, Array(LocalTree::Node))
 
+    # The batch recording this run writes, or nil.
+    @batch : Batch::Writer?
+
+    # Whether the round being served is the redo phase's. It is the one thing an
+    # append changes back: a file whose digest failed is asked for again as a
+    # whole copy, so the second round offers the destination as an ordinary
+    # delta basis and sends the file from its start (rsync flips its own mode
+    # for the same reason, `receiver.c`: `append_mode = -append_mode`).
+    @redo_phase : Bool
+
     def initialize(@session : Session, @options : Options, @sources : Array(String),
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil,
                    *, @server : Bool = false)
@@ -127,6 +137,8 @@ module OpenRsyncCrystalCore
       @nodes = nil
       @skipped = [] of String
       @plan = [] of Planned
+      @redo_phase = false
+      @batch = nil
     end
 
     # Sends the file list and serves requests until the peer is done.
@@ -153,6 +165,22 @@ module OpenRsyncCrystalCore
       # dir-merge on the wire, which is the same answer openrsync gives.
       @rules.add_cvs_exclude if @options.cvs_exclude && !@server
       send_rules unless @server
+      # A push that only records has to keep its bytes off the wire, and the
+      # receiving peer is the side that holds them back (stock rsync tells it
+      # with `--only-write-batch`, and its receiver then reads nothing). This
+      # side is one process: it would ask for the file and wait for bytes nobody
+      # sends, so the combination is refused rather than run.
+      unless @options.only_write_batch.nil?
+        raise Error.new("--only-write-batch cannot be used by a sending side " \
+                        "here: the bytes it holds back are the peer's to read, " \
+                        "and a receiving server that read none of them would " \
+                        "leave this side waiting")
+      end
+      # `--write-batch` records from here on, which is where rsync's own sender
+      # starts: after the filter list, so the recording begins with the file
+      # list a replay reads first.
+      @batch = Batch::Writer.for(@options, @session, sender: true)
+      @session.wire.batch_sink = @batch.try(&.io)
       # A push whose list lives on the far end is the one shape with no names
       # yet: the peer reads the file and forwards them, and nobody else can.
       @names = forwarded_names if @names.nil? && @options.remote_list?
@@ -165,6 +193,13 @@ module OpenRsyncCrystalCore
         run_single
       end
       @stats.count_wire(@session.wire)
+      # The recording ends with the totals a replay reads its statistics from,
+      # which a client sender never puts on a wire (`handle_stats()` writes them
+      # for a server sender alone).
+      unless @batch.nil?
+        @session.wire.batch_sink = nil
+        @batch.try(&.close(@session.wire, @stats))
+      end
     end
 
     # The names of a `--files-from` list that lives on the *far* end of a push,
@@ -807,6 +842,10 @@ module OpenRsyncCrystalCore
 
           markers += 1
           close_round(markers, stats_at)
+          # The first round is the transfer's own; everything after it is a
+          # redo, where a file that failed verification is asked for as a whole
+          # copy even under `--append`.
+          @redo_phase = true
           break if markers >= needed
           next
         end
@@ -973,7 +1012,7 @@ module OpenRsyncCrystalCore
       # The request is a block prologue followed by one checksum per block;
       # the echo must be byte-identical, so it is rebuilt from what was read.
       blocks = BlkSetReader.new(@session.wire, node.path,
-        @session.checksum_length).read
+        @session.checksum_length, append_request?).read
 
       # Opened before the answer begins, so a source this side cannot read is
       # still a skip rather than half an answer on the wire.
@@ -1035,10 +1074,58 @@ module OpenRsyncCrystalCore
     # would put the hash of a literal run into a scan that has not found the
     # run yet. The pass streams, so the second read is the same bounded cost
     # as the first.
-    private def file_digest(path : String) : Bytes
+    private def file_digest(path : String, from : Int64 = 0_i64) : Bytes
       digest = Checksum.file_stream(@session.checksum_seed, checksum_algorithm)
-      Chunks.each(path, noatime: @options.open_noatime) { |piece| digest.update(piece) }
+      if from <= 0
+        Chunks.each(path, noatime: @options.open_noatime) { |piece| digest.update(piece) }
+        return digest.final
+      end
+
+      # An append that trusts its prefix hashes only the bytes it sent, so the
+      # walk starts where the file it is sending starts.
+      Chunks::Reader.open(path) do |reader|
+        buffer = Bytes.new(Chunks::SIZE)
+        offset = from
+        while offset < reader.size
+          want = Math.min(buffer.size.to_i64, reader.size - offset).to_i32
+          read = reader.read(offset, buffer[0, want])
+          break if read <= 0
+
+          digest.update(buffer[0, read])
+          offset += read
+          Fiber.yield
+        end
+      end
       digest.final
+    end
+
+    # What the digest that closes an answer covers: the whole file, or — for an
+    # append that trusts the destination's own bytes — only the part this side
+    # sent. `--append-verify` is the other way round and hashes the prefix too,
+    # which is what makes a destination whose leading bytes are not the
+    # source's fail verification instead of being silently kept
+    # (`match_sums()` in `match.c`).
+    private def digest_from(blocks : BlkSet) : Int64
+      return 0_i64 unless append_request?
+      return 0_i64 if append_verifies?
+
+      blocks.append_prefix
+    end
+
+    # Whether the destination's own prefix joins the digest. Below protocol 30
+    # either spelling means the verifying one, which is rsync's own rule: its
+    # manual says the trusting `--append` is a 3.0.0 change and a protocol-30
+    # peer is what tells the two apart, so an older peer's sender hashes the
+    # prefix whatever its command line said.
+    private def append_verifies? : Bool
+      @options.append.verifies? || @session.protocol < 30
+    end
+
+    # Whether this answer grows the destination instead of rebuilding it. The
+    # question is about the *round*: an append's redo asks for the whole file,
+    # so the mode is not a property of the run alone.
+    private def append_request? : Bool
+      @options.appending? && !@redo_phase
     end
 
     # The strong checksum this session speaks: MD4 below protocol 30, MD5
@@ -1055,7 +1142,7 @@ module OpenRsyncCrystalCore
                                 path : String) : Bytes
       if send_tokens(blocks, reader, path)
         begin
-          return file_digest(path)
+          return file_digest(path, digest_from(blocks))
         rescue File::Error
           # The file vanished for the digest pass, after its data had gone.
         end
@@ -1081,6 +1168,20 @@ module OpenRsyncCrystalCore
                        end
 
       begin
+        if append_request?
+          # An append has no blocks to match: the destination's prefix is
+          # trusted, and everything past it goes as literals. rsync does the
+          # same thing by clearing the block count and starting its literal walk
+          # at the prefix (`match_sums()` in `match.c`), which is also what keeps
+          # the prefix out of the token stream and out of the digest unless the
+          # run verifies it.
+          prefix = Math.min(blocks.append_prefix, reader.size)
+          @stats.unmatched += reader.size - prefix
+          write_literals(reader, prefix, reader.size - prefix, buffer, writer)
+          end_stream(writer)
+          return true
+        end
+
         if blocks.blksz.zero?
           # Nothing to match against: the whole file goes as one literal run.
           @stats.unmatched += reader.size

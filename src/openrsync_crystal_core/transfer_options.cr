@@ -14,7 +14,8 @@ module OpenRsyncCrystalCore
                       safe_flist : Bool = false,
                       varint_flags : Bool = false,
                       checksum_length : Int32 = FileEntry::DIGEST_SIZE,
-                      rules : Rules? = nil) : FileList::Options
+                      rules : Rules? = nil,
+                      id0_names : Bool = false) : FileList::Options
       # Both roles come through here before they touch a file list, so the two
       # combinations a transfer cannot mean are settled here rather than in
       # each of them.
@@ -37,6 +38,7 @@ module OpenRsyncCrystalCore
       # built: `--inplace` spends the destination itself, so an option naming a
       # place for a temporary copy contradicts it.
       refuse_inplace_conflicts!
+      refuse_batch_conflicts!
 
       FileList::Options.new(
         preserve_uids: preserve_uids,
@@ -55,6 +57,9 @@ module OpenRsyncCrystalCore
         preserve_acls: acls,
         checksum_length: checksum_length,
         xattr_policy: xattr_policy(rules),
+        # Only a recorded stream carries the id-0 name form: a live peer that
+        # announces the flag is refused, because this side never asked for it.
+        id0_names: id0_names,
       )
     end
 
@@ -135,9 +140,10 @@ module OpenRsyncCrystalCore
     #
     # * `--partial-dir` is refused outright, below every protocol this port
     #   speaks, even with `--partial` beside it;
-    # * `--delay-updates` is refused too. This port has no such option at all —
-    #   `ServerArgv` refuses the name — so there is nothing here to pair it
-    #   with, and the check below has no term for it.
+    # * `--delay-updates` is refused too, and for the same reason: it is
+    #   spelled as a hold-to-the-end `--partial-dir` (`.~tmp~`, which rsync's
+    #   own parser settles on), so it names a temporary copy an in-place write
+    #   does not have.
     #
     # `--partial` and `--temp-dir` are *not* refused: rsync reads the first as
     # already true (an interrupted in-place transfer leaves the file at its own
@@ -146,17 +152,103 @@ module OpenRsyncCrystalCore
     # change what the delta is read from, which `Receiver#receive_in_place`
     # honours.
     #
+    # `--append` is judged here too, because it *is* an in-place write: rsync's
+    # parser sets `inplace = 1` for it (`options.c`, before the checks below),
+    # so it inherits both refusals and adds one of its own — `--whole-file`,
+    # which would throw away the block list the prefix is measured against
+    # ("--append cannot be used with --whole-file", measured: exit 1). The two
+    # sides of the append pair are refused together as well, since one trusts
+    # the prefix and the other verifies it.
+    #
     # Both roles come through `#flist_options`, so calling this from there is
     # what keeps a client and a server refusing the same command lines; the two
     # command-line parsers call it as well so the refusal arrives before a peer
     # is spawned, which is where rsync makes it.
     def refuse_inplace_conflicts! : Nil
+      if appending?
+        if whole_file
+          raise Error.new("--append cannot be used with --whole-file: the " \
+                          "destination's own bytes are what the update is " \
+                          "measured against")
+        end
+        if delay_updates
+          raise Error.new("--append cannot be used with --delay-updates: an " \
+                          "appended write has no copy to hold back, since the " \
+                          "bytes it writes are the destination's own")
+        end
+        if partial_dir
+          raise Error.new("--append cannot be used with --partial-dir: an " \
+                          "appended write has no temporary file to keep a part " \
+                          "of, and the destination's own bytes are the part " \
+                          "that is kept")
+        end
+      end
+
+      if inplace && delay_updates
+        raise Error.new("--inplace cannot be used with --delay-updates: an " \
+                        "in-place write has no copy to hold back and rename")
+      end
+
       return unless inplace
       return if partial_dir.nil?
 
       raise Error.new("--inplace cannot be used with --partial-dir: an in-place " \
                       "write has no temporary file to keep a part of, and the " \
                       "destination's own bytes are the part that is kept")
+    end
+
+    # Refuses the batch combinations that cannot mean anything, by name and with
+    # the reason. Stock rsync refuses the first two from its own parser
+    # ("--write-batch and --read-batch can not be used together", "--read-batch
+    # cannot be used with --files-from"), and the third is this port's own: a
+    # batch records one stream, and the method is not part of the record.
+    def refuse_batch_conflicts! : Nil
+      if recording? && replaying?
+        raise Error.new("--write-batch and --read-batch cannot be used together: " \
+                        "one records a transfer and the other replays one")
+      end
+      if replaying? && files_from
+        raise Error.new("--read-batch cannot be used with --files-from: the " \
+                        "recording already holds the list the transfer used")
+      end
+      return unless recording?
+      return unless compression?
+      return if compress_choice == Compression::Zlib
+
+      raise Error.new("--write-batch records the legacy zlib stream, which is the " \
+                      "one method a replay can settle on without being told; a " \
+                      "named method would be recorded as a stream this side " \
+                      "cannot read back")
+    end
+
+    # Whether this run grows the destination rather than rebuilding it.
+    def appending? : Bool
+      append.appending?
+    end
+
+    # Whether this run records a transfer into a batch file.
+    def recording? : Bool
+      !write_batch.nil? || !only_write_batch.nil?
+    end
+
+    # The batch file this run writes, or nil.
+    def batch_file : String?
+      write_batch || only_write_batch
+    end
+
+    # Whether this run replays a recording instead of talking to a peer.
+    def replaying? : Bool
+      !read_batch.nil?
+    end
+
+    # The directory a delayed update holds its files in: the caller's
+    # `--partial-dir` when one was named, and the `.~tmp~` rsync's own parser
+    # settles on otherwise (`options.c`: `if (delay_updates && !partial_dir)
+    # partial_dir = tmp_partialdir;`).
+    def delay_holding_dir : String?
+      return unless delay_updates
+
+      partial_dir || Receiver::DELAY_DIR
     end
 
     private def nids_mode : NidsMode
