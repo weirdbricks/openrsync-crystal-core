@@ -571,10 +571,12 @@ class ServerArgsTest < Minitest::Test
   # From protocol 30 the remote command line carries the `-e` capability string,
   # which is the only thing the server reads to learn which of the newer
   # features it may announce. Below 30 rsync sends none, and neither does this.
+  # `v` asks for the negotiated checksum and compression names, so a run with no
+  # named digest has a list to trade and asks for it.
   def test_the_capability_string_rides_from_protocol_30
     argv = ServerArgs.build(Options.new, :sender, host: REMOTE, sink: "dest",
       protocol: 30)
-    assert_includes argv, "-e.fxC"
+    assert_includes argv, "-e.fxCv"
 
     older = ServerArgs.build(Options.new, :sender, host: REMOTE, sink: "dest",
       protocol: 29)

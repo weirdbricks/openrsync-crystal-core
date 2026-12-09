@@ -80,6 +80,7 @@ module OpenRsyncCrystalCore
       "no-implied-dirs",
       "no-r",
       "partial",
+      "inplace",
       "from0",
       "msgs2stderr",
       "no-msgs2stderr",
@@ -88,6 +89,8 @@ module OpenRsyncCrystalCore
       "xattrs",
       "fake-super",
       "backup",
+      "mkpath",
+      "no-mkpath",
     }
 
     # Long switches that carry their value in `--name=value`.
@@ -110,6 +113,7 @@ module OpenRsyncCrystalCore
       "compare-dest",
       "copy-dest",
       "link-dest",
+      "checksum-choice",
     }
 
     # The options rsync's own server command line may spell as a value word of
@@ -121,7 +125,12 @@ module OpenRsyncCrystalCore
     # that way, and its own parser (`popt`) accepts either for either option,
     # which is why this side does too.
     VALUE_WORD_OPTIONS = Set{"backup-dir", "suffix", "temp-dir", "partial-dir",
-                             "compare-dest", "copy-dest", "link-dest"}
+                             "compare-dest", "copy-dest", "link-dest",
+                             "checksum-choice"}
+
+    # The checksum names this port has a digest for, in rsync's own spelling,
+    # as a diagnostic lists them.
+    CHECKSUM_NAMES = "md4, md5, xxh64, xxh3, xxh128"
 
     # The compression methods `--compress-choice` may name, in the spelling
     # rsync's own table uses. `auto` is deliberately absent: it means "let the
@@ -140,7 +149,6 @@ module OpenRsyncCrystalCore
     REFUSED = {
       "append"                        => "an appended transfer is not implemented",
       "atimes"                        => "access times are not preserved",
-      "checksum-choice"               => "only the digest the protocol dictates is implemented",
       "copy-devices"                  => "copying a device's contents is not implemented",
       "crtimes"                       => "creation times are not preserved",
       "cvs-exclude"                   => "the .cvsignore rules are not implemented",
@@ -152,16 +160,13 @@ module OpenRsyncCrystalCore
       "executability"                 => "executability-only permission handling is not implemented",
       "force"                         => "forcing a deletion inside an excluded directory is not implemented",
       "fsync"                         => "fsync is not implemented",
-      "fuzzy"                         => "fuzzy basis matching is not implemented",
       "groupmap"                      => "id mapping by name is not implemented",
       "iconv"                         => "name conversion is not implemented",
       "ignore-missing-args"           => "missing arguments are not implemented",
       "ignore-non-existing-directory" => "implied-directory filtering is not implemented",
-      "inplace"                       => "an in-place transfer is not implemented",
       "list-only"                     => "a listing-only run is not implemented",
       "log-file"                      => "a remote log file is not implemented",
       "max-alloc"                     => "the allocation ceiling is not implemented",
-      "mkpath"                        => "making the destination's parents is not implemented",
       "modify-window"                 => "the modification-time window is not implemented",
       "only-write-batch"              => "batch files are not implemented",
       "open-noatime"                  => "opening without atime is not implemented",
@@ -183,13 +188,12 @@ module OpenRsyncCrystalCore
 
     # Short flags this side can act on, apart from `-e` and `-B`, which take
     # the rest of their cluster as a value and are read on their own.
-    ACCEPTED_LETTERS = "ABDbHIJKLORSWXcegklnoprtuxz"
+    ACCEPTED_LETTERS = "ABDbHIJKLORSWXcegklnoprtuxzy"
 
     # Short flags this port cannot act on, with the reason.
     REFUSED_LETTERS = {
       'd' => "a transfer has to be recursive",
       'm' => "pruning empty directories is not implemented",
-      'y' => "fuzzy basis matching is not implemented",
       'U' => "access times are not preserved",
       'N' => "creation times are not preserved",
       'E' => "executability-only permission handling is not implemented",
@@ -271,6 +275,12 @@ module OpenRsyncCrystalCore
       @compress_choice : Compression?
       @compress_level : Int32?
 
+      # The digest a `--checksum-choice` named, or nil when the client left the
+      # choice to the protocol. A named one is what both ends run with, and it
+      # is the client's own `--checksum-choice` forwarded verbatim on this
+      # command line.
+      @checksum_choice : Checksum::Algorithm?
+
       # The alternate basis directories, in the order they were given, and the
       # family they belong to. They are the one thing on this command line that
       # repeats, so they do not live in `@values` with the single-valued ones:
@@ -287,6 +297,7 @@ module OpenRsyncCrystalCore
         @paths = [] of String
         @compress_choice = nil
         @compress_level = nil
+        @checksum_choice = nil
         @basedirs = [] of String
         @base_mode = BaseMode::Off
       end
@@ -412,6 +423,7 @@ module OpenRsyncCrystalCore
         end
 
         return index + 1 if compression_option(name, word, separator, value)
+        return index + 1 if fuzzy_option(name, word, separator)
 
         # A value that arrives as a word of its own rather than after `=`: see
         # `VALUE_WORD_OPTIONS`. The two words are one option, so both come off
@@ -467,6 +479,11 @@ module OpenRsyncCrystalCore
 
         if mode = BaseMode.from_option(name)
           store_basedir(mode, name, value)
+          return
+        end
+
+        if name == "checksum-choice"
+          @checksum_choice = checksum_method(value)
           return
         end
 
@@ -571,6 +588,34 @@ module OpenRsyncCrystalCore
         true
       end
 
+      # `--fuzzy` and its negatives. rsync counts the option rather than
+      # setting it — one searches the destination's own directory, a second one
+      # adds each alternate basis directory — so the long spelling goes through
+      # the same count as the letter does, and `--no-fuzzy`/`--no-y` clear it
+      # wherever they appear. A value is refused, which is also what stock rsync
+      # does ("--fuzzy=/tmp/x: option does not take an argument"); the
+      # directory form is the repeated option beside `--compare-dest` and its
+      # siblings, not an argument of its own.
+      #
+      # Returns whether the word was one of these, so the plain option tables
+      # are only consulted for the rest.
+      private def fuzzy_option(name : String, word : String, separator : String) : Bool
+        case name
+        when "fuzzy"
+          raise Error.new("--fuzzy takes no value: #{word.inspect}") unless separator.empty?
+
+          enable('y')
+        when "no-fuzzy", "no-y"
+          raise Error.new("--#{name} takes no value: #{word.inspect}") unless separator.empty?
+
+          @letters['y'] = 0
+        else
+          return false
+        end
+
+        true
+      end
+
       # `--compress`, the long spelling of `-z`. Like the short flag it counts:
       # rsync reads one `z` as the legacy `zlib` method and a doubled `-zz` as
       # `zlibx`, which is where `compression` below takes the count from.
@@ -660,6 +705,29 @@ module OpenRsyncCrystalCore
         method
       end
 
+      # The digest a `--checksum-choice` named, in rsync's own spelling. A name
+      # this port has no digest for is refused by name rather than replaced by
+      # the protocol default: the client would then verify bytes against a
+      # digest this side never computed. `auto` is refused too, because it means
+      # "let the name lists pick" and this side announces no list to pick from.
+      #
+      # rsync also accepts a comma to name the transfer digest and the
+      # `--checksum` digest apart (`--cc=xxh64,md5`). This port has one digest
+      # for both, so the pair is refused rather than half-honoured.
+      private def checksum_method(value : String) : Checksum::Algorithm
+        if algorithm = Checksum::Algorithm.parse(value)
+          return algorithm
+        end
+
+        if value.downcase == "auto"
+          raise Error.new("refusing --checksum-choice=auto: this side does not " \
+                          "negotiate a digest, so one has to be named")
+        end
+
+        raise Error.new("refusing --checksum-choice=#{value.inspect}: this port " \
+                        "has no such digest (it knows #{CHECKSUM_NAMES})")
+      end
+
       # The compression the command line asks for, in rsync's own order: a
       # named method wins, a doubled `-zz` is its own spelling of `zlibx`, and
       # one flag or a level on its own is the legacy `zlib` stream that rsync's
@@ -742,7 +810,12 @@ module OpenRsyncCrystalCore
           raise Error.new("--fake-super conflicts with -XX")
         end
 
-        Options.new(
+        # A pair of options that cannot both mean anything is refused here, the
+        # way stock rsync's own parser refuses it, so the peer hears a syntax
+        # error instead of a handshake followed by a refusal: rsync runs this
+        # check on its server command line too (`--inplace cannot be used with
+        # --partial-dir`, exit 1).
+        settled = Options.new(
           del: delete_mode,
           del_excl: switch?("delete-excluded"),
           # The alternate basis directories and the family they belong to, in
@@ -766,6 +839,7 @@ module OpenRsyncCrystalCore
           bwlimit: bwlimit,
           block_size: block_size,
           checksum: letter?('c'),
+          checksum_choice: @checksum_choice,
           copy_dirlinks: letter?('k'),
           copy_links: letter?('L'),
           copy_unsafe_links: switch?("copy-unsafe-links"),
@@ -780,6 +854,15 @@ module OpenRsyncCrystalCore
           noimpdirs: switch?("no-implied-dirs"),
           omit_dir_times: letter?('O'),
           omit_link_times: letter?('J'),
+          # `--mkpath` and `--fuzzy` are the receiving side's, and a stock
+          # client writes both only onto a receiving peer's command line — but
+          # either can reach a sending end through `-M`, and rsync's own sender
+          # accepts them there and does nothing with them, because it has no
+          # destination to make and no basis to look for. This side reads them
+          # in both roles for the same reason: the flag is not dropped, it
+          # simply has nothing to act on.
+          mkpath: switch?("mkpath") && !switch?("no-mkpath"),
+          fuzzy: @letters['y'],
           partial: switch?("partial"),
           # The two directories the receiving side builds its scratch and
           # partial copies in. A stock client only writes them for a push,
@@ -787,6 +870,11 @@ module OpenRsyncCrystalCore
           # pull would be asking a sender to keep files it never writes.
           temp_dir: @values["temp-dir"]?,
           partial_dir: @values["partial-dir"]?,
+          # `--inplace` is written onto either end's command line by a stock
+          # client, and only a receiving end acts on it. A sending end keeps the
+          # flag and does nothing with it, which is what rsync's own sender does
+          # with the one its pull carries.
+          inplace: switch?("inplace"),
           preserve_gids: letter?('g'),
           preserve_links: letter?('l'),
           preserve_perms: letter?('p'),
@@ -810,6 +898,9 @@ module OpenRsyncCrystalCore
           update: letter?('u'),
           whole_file: letter?('W'),
         )
+
+        settled.refuse_inplace_conflicts!
+        settled
       end
 
       # Whether special files travel. `-D` is `--devices --specials` in one

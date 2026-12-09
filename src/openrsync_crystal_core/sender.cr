@@ -37,8 +37,14 @@ module OpenRsyncCrystalCore
     # end it was listed with. No received file can match it, so the peer asks
     # for that file again in the redo phase instead of writing a short copy.
     # openrsync's `sender_terminate_file()` sends the same zero word with its
-    # first byte bumped to one for the same reason.
-    MISMATCH_DIGEST = Bytes[1_u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    # first byte bumped to one for the same reason. It is as long as the
+    # session's digest - eight bytes for `xxh64` and `xxh3` - because a fixed
+    # sixteen would shift the next answer by the half of the field it overran.
+    def self.mismatch_digest(length : Int32) : Bytes
+      digest = Bytes.new(length)
+      digest[0] = 1_u8 unless digest.empty?
+      digest
+    end
 
     # The rules that shape the file list. A client sender only has to forward
     # them when the peer will delete, because otherwise it never sees them.
@@ -567,7 +573,7 @@ module OpenRsyncCrystalCore
     # for the closing marker and the varint flag word when it was negotiated.
     private def flist_options : FileList::Options
       @options.flist_options(@session.protocol, @session.safe_flist?,
-        @session.varint_flist_flags?)
+        @session.varint_flist_flags?, @session.checksum_length)
     end
 
     # Answers one end-of-phase marker, and reports the totals when this is the
@@ -848,7 +854,8 @@ module OpenRsyncCrystalCore
 
       # The request is a block prologue followed by one checksum per block;
       # the echo must be byte-identical, so it is rebuilt from what was read.
-      blocks = BlkSetReader.new(@session.wire, node.path).read
+      blocks = BlkSetReader.new(@session.wire, node.path,
+        @session.checksum_length).read
 
       # Opened before the answer begins, so a source this side cannot read is
       # still a skip rather than half an answer on the wire.
@@ -937,7 +944,7 @@ module OpenRsyncCrystalCore
       end
 
       @errors += 1
-      MISMATCH_DIGEST
+      Sender.mismatch_digest(@session.checksum_length)
     end
 
     # Writes the token stream that rebuilds the file, and reports whether the

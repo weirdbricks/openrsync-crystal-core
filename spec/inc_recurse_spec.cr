@@ -505,7 +505,7 @@ class IncRecurseTest < Minitest::Test
   # side wants one, in whichever direction.
   def test_the_capability_string_asks_for_a_chunked_list_on_request
     assert_equal "e.ifxC", OpenRsyncCrystalCore::Session.capability_string(30, inc_recurse: true)
-    assert_equal "e.ifxCv", OpenRsyncCrystalCore::Session.capability_string(30, compress: true, inc_recurse: true)
+    assert_equal "e.ifxCv", OpenRsyncCrystalCore::Session.capability_string(30, negotiate: true, inc_recurse: true)
     # Without the request the letters are exactly what they were.
     assert_equal "e.fxC", OpenRsyncCrystalCore::Session.capability_string(30)
     assert_nil OpenRsyncCrystalCore::Session.capability_string(29, inc_recurse: true)
@@ -553,13 +553,13 @@ class IncRecurseTest < Minitest::Test
   def test_the_command_line_asks_for_a_chunked_list_in_both_directions
     options = OpenRsyncCrystalCore::Options.new(recursive: true)
     assert_includes OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
-      sources: ["host/"], protocol: 31, inc_recurse: true), "-e.ifxC"
+      sources: ["host/"], protocol: 31, inc_recurse: true), "-e.ifxCv"
     refute_includes OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
       sources: ["host/"], protocol: 31), "-e.ifxC"
     # A push asks its receiving peer whether it can read chunks, and writes
     # them when it says it can.
     assert_includes OpenRsyncCrystalCore::ServerArgs.build(options, :sender,
-      sink: "dest/", protocol: 31, inc_recurse: true), "-e.ifxC"
+      sink: "dest/", protocol: 31, inc_recurse: true), "-e.ifxCv"
     refute_includes OpenRsyncCrystalCore::ServerArgs.build(options, :sender,
       sink: "dest/", protocol: 31), "-e.ifxC"
     # Below protocol 30 there is no letter to send at all.

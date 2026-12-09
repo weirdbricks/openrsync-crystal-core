@@ -8,9 +8,12 @@ module OpenRsyncCrystalCore
     # layout difference between 27 and 30 hangs off it. `safe_flist` is the
     # negotiated capability for the closing word that can carry an I/O error
     # count, and `varint_flags` the negotiated shape of the flag word itself.
+    # `checksum_length` is the settled algorithm's digest width, which sizes
+    # every entry's digest field (`Checksum::Algorithm#length`).
     def flist_options(protocol : Int32 = Session::DEFAULT_PROTOCOL,
                       safe_flist : Bool = false,
-                      varint_flags : Bool = false) : FileList::Options
+                      varint_flags : Bool = false,
+                      checksum_length : Int32 = FileEntry::DIGEST_SIZE) : FileList::Options
       # Both roles come through here before they touch a file list, so the two
       # combinations a transfer cannot mean are settled here rather than in
       # each of them.
@@ -29,6 +32,10 @@ module OpenRsyncCrystalCore
         raise Error.new("--fake-super conflicts with -XX: one keeps metadata " \
                         "in attributes, the other copies attributes as data")
       end
+      # The same reason, for the pair that decides where a received file is
+      # built: `--inplace` spends the destination itself, so an option naming a
+      # place for a temporary copy contradicts it.
+      refuse_inplace_conflicts!
 
       FileList::Options.new(
         preserve_uids: preserve_uids,
@@ -45,6 +52,7 @@ module OpenRsyncCrystalCore
         varint_flags: varint_flags,
         preserve_xattrs: carries_attributes?,
         preserve_acls: acls,
+        checksum_length: checksum_length,
       )
     end
 
@@ -87,6 +95,52 @@ module OpenRsyncCrystalCore
     # is `partial_dir`'s business, not this method's.
     def keeps_partial? : Bool
       partial || !partial_dir.nil?
+    end
+
+    # Whether the receiving side looks for a delta basis under a name near the
+    # destination's own when the destination holds no copy of an arriving file.
+    # The count is rsync's `fuzzy_basis`: one `-y` searches the destination's
+    # own directory, and a second adds the caller's alternate basis
+    # directories. A repeated option with no such directory named searches the
+    # same one directory, which is why the count alone is what `FuzzyBasis`
+    # needs.
+    def fuzzy? : Bool
+      fuzzy > 0
+    end
+
+    # Refuses the combinations an in-place transfer cannot be given, by name and
+    # with the reason.
+    #
+    # Stock rsync 3.5.0 refuses two of its options beside `--inplace`, and both
+    # refusals are about the same thing: they name a place for a *temporary*
+    # file, and an in-place write has no temporary file to put there. Measured
+    # on the command line rather than taken from its table (each exits 1 before
+    # anything is transferred, "rsync: --inplace cannot be used with …"):
+    #
+    # * `--partial-dir` is refused outright, below every protocol this port
+    #   speaks, even with `--partial` beside it;
+    # * `--delay-updates` is refused too. This port has no such option at all —
+    #   `ServerArgv` refuses the name — so there is nothing here to pair it
+    #   with, and the check below has no term for it.
+    #
+    # `--partial` and `--temp-dir` are *not* refused: rsync reads the first as
+    # already true (an interrupted in-place transfer leaves the file at its own
+    # name) and ignores the second, and this port does the same by having
+    # nothing to place either way. `--backup` is not refused either, but it does
+    # change what the delta is read from, which `Receiver#receive_in_place`
+    # honours.
+    #
+    # Both roles come through `#flist_options`, so calling this from there is
+    # what keeps a client and a server refusing the same command lines; the two
+    # command-line parsers call it as well so the refusal arrives before a peer
+    # is spawned, which is where rsync makes it.
+    def refuse_inplace_conflicts! : Nil
+      return unless inplace
+      return if partial_dir.nil?
+
+      raise Error.new("--inplace cannot be used with --partial-dir: an in-place " \
+                      "write has no temporary file to keep a part of, and the " \
+                      "destination's own bytes are the part that is kept")
     end
 
     private def nids_mode : NidsMode

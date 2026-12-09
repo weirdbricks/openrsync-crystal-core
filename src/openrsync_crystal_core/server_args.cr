@@ -195,6 +195,13 @@ module OpenRsyncCrystalCore
     # the protocol-30 name lists pick one.
     compress_choice : Compression? = nil,
 
+    # `--checksum-choice`, when the caller named a digest instead of letting
+    # the protocol-30 name lists pick one. Like a named compression method it
+    # travels to the peer's command line, because both ends have to skip the
+    # same list: a peer that wrote one while this side did not would leave the
+    # list in the stream unread.
+    checksum_choice : Checksum::Algorithm? = nil,
+
     # `--compress-level`, or nil when no number was named. rsync's own value
     # for that absence is `CLVL_NOT_SPECIFIED`, which it never forwards.
     compress_level : Int32? = nil,
@@ -220,6 +227,22 @@ module OpenRsyncCrystalCore
     omit_dir_times : Bool = false,
     omit_link_times : Bool = false,
 
+    # `--mkpath`: make the destination path's missing components instead of
+    # failing when the directory the caller named is not there. It applies to
+    # the destination the caller named and to nothing inside the transfer, so
+    # only a receiving side has anything to do with it; stock rsync writes it
+    # onto a receiving peer's command line and never onto a sender's, which is
+    # why `ServerArgs` spells it out for a push only.
+    mkpath : Bool = false,
+
+    # `--fuzzy`, rsync's `-y`, counted rather than flagged: one asks the
+    # receiving side for a delta basis under a near name in the destination's
+    # own directory, and a second one adds each alternate basis directory
+    # (`--compare-dest` and its siblings) to that search. `Options#fuzzy?`
+    # reads it and `FuzzyBasis` is what acts on it; a sending side has no
+    # destination to look in, so the count changes nothing there.
+    fuzzy : Int32 = 0,
+
     # `--partial`: keep the part of a file a transfer got through when it is
     # interrupted, at the destination's own name, so the next run has a copy
     # to resume from.
@@ -231,6 +254,18 @@ module OpenRsyncCrystalCore
     # is what rsync's parser settles on and what `Options#keeps_partial?`
     # reads.
     partial_dir : String? = nil,
+
+    # `--inplace`: write a received file into the destination itself instead of
+    # building a temporary copy and renaming that into place. The destination's
+    # own bytes stay the delta basis, so a name that already holds a copy of the
+    # file is updated where it lies rather than replaced.
+    #
+    # Stock rsync 3.5.0 writes this option onto the remote command line in both
+    # directions of a transfer (`--server --sender … --inplace . src/` for a
+    # pull, measured through a logging stand-in for ssh), even though only the
+    # receiving end acts on it, which is why `ServerArgs` writes it for both and
+    # `ServerArgv` accepts it for either role.
+    inplace : Bool = false,
     preserve_gids : Bool = false,
     preserve_links : Bool = false,
     preserve_perms : Bool = false,
@@ -413,10 +448,25 @@ module OpenRsyncCrystalCore
           "access control lists need protocol 30 or higher, and this run announces #{protocol}")
       end
 
+      # `--fuzzy` needs a change-flag word in every request, which is protocol
+      # 29's, so rsync refuses the option below it ("--fuzzy requires protocol
+      # 29 or higher") and this side does the same. It refuses in both
+      # directions, which is rsync's own behaviour: the check sits in its
+      # handshake, so a pull that keeps the option to itself is refused too.
+      if options.fuzzy? && protocol < 29
+        raise Error.new(
+          "--fuzzy needs protocol 29 or higher, and this run announces #{protocol}")
+      end
+
       # `Options#ipf` holds only 0 (unspecified), 4 (`-4`) or 6 (`-6`); another
       # value would put a nonsense `-N` on the remote command line. Checked
       # here so no caller reaches argv with an out-of-range field.
       validate_ipf!(options)
+
+      # A combination the transfer cannot mean is refused before a peer is
+      # spawned, which is where stock rsync 3.5.0 makes the same refusals: it
+      # parses its own command line first and exits 1 without connecting.
+      options.refuse_inplace_conflicts!
 
       receiver = receiver?(mode)
       args = [] of String
@@ -433,7 +483,11 @@ module OpenRsyncCrystalCore
       append_update_flags(args, options, receiver)
       append_size_flags(args, options)
       append_wire_flags(args, options, receiver, verbose)
-      append_capabilities(args, protocol, options.compression?, inc_recurse)
+      # `v` asks for the negotiated strings, so it travels whenever this side
+      # has a name to agree on: a checksum method nobody named, or any
+      # compression at all.
+      append_capabilities(args, protocol,
+        options.compression? || options.checksum_choice.nil?, inc_recurse)
       append_direction_flags(args, options, receiver)
       append_list_flags(args, options, receiver)
 
@@ -646,6 +700,13 @@ module OpenRsyncCrystalCore
     private def append_transfer_flags(args : Array(String), options : Options, receiver : Bool) : Nil
       args << "-c" if options.checksum
       args << "--delete-excluded" if options.del_excl
+      # `--inplace` is the one receiving-side option that travels in both
+      # directions. Stock rsync 3.5.0 writes it whichever end it is on (measured
+      # with a logging stand-in for ssh: a pull's sender is started as
+      # `--server --sender -logDtpre.iLsfxCIvu --inplace . src/`), because the
+      # flag describes the transfer rather than the side, so it goes on the
+      # peer's command line here too.
+      args << "--inplace" if options.inplace
       args << "--numeric-ids" if options.numeric_ids.full?
       args << "-g" if options.preserve_gids
       args << "-l" if options.preserve_links
@@ -736,6 +797,11 @@ module OpenRsyncCrystalCore
       args << "-x" if options.one_file_system > 1
       args << "-x" if options.one_file_system > 0
 
+      # A digest the caller named skips the checksum name lists, exactly as a
+      # named compression method skips its own: the peer is told which one to
+      # use instead of the two ends trading lists.
+      append_checksum(args, options)
+
       # `-z` alone asks the peer to compress and lets the name lists pick the
       # method, which is exactly what this side does with it. A named method
       # travels instead, the way rsync spells it: `--new-compress` for zlibx and
@@ -792,10 +858,21 @@ module OpenRsyncCrystalCore
     # its sending peer to write the list in chunks, and a push asks its
     # receiving peer whether it can read them.
     private def append_capabilities(args : Array(String), protocol : Int32,
-                                    compress : Bool, inc_recurse : Bool) : Nil
-      return unless capabilities = Session.capability_string(protocol, compress, inc_recurse)
+                                    negotiate : Bool, inc_recurse : Bool) : Nil
+      return unless capabilities = Session.capability_string(protocol, negotiate, inc_recurse)
 
       args << "-#{capabilities}"
+    end
+
+    # `--checksum-choice` and the name it takes, written the way rsync's own
+    # `server_options()` writes them: two words, so the peer's parser reads the
+    # name as the option's value and never as a path. A name this port has no
+    # digest for cannot reach here, since the option is a `Checksum::Algorithm`.
+    private def append_checksum(args : Array(String), options : Options) : Nil
+      return unless algorithm = options.checksum_choice
+
+      args << "--checksum-choice"
+      args << algorithm.name
     end
 
     # The compression request, in the form that tells the peer which stream to
@@ -840,8 +917,15 @@ module OpenRsyncCrystalCore
       append_word(args, "temporary directory", dir)
     end
 
-    # Options only the receiving side may send: link times, size-only
-    # matching, basis directories and directory-symlink handling.
+    # Options only a *receiving* side acts on: link times, size-only matching,
+    # basis directories, the fuzzy scan, the destination path and
+    # directory-symlink handling.
+    #
+    # A push sends them to its peer, which is the side that keeps the
+    # destination; a pull keeps them here, because its peer sends and never
+    # writes. That is rsync's own split — `server_options()` writes all of
+    # these only when this side is the sender — and getting it backwards would
+    # ask a sending peer to look for a basis in a directory it does not have.
     private def append_direction_flags(args : Array(String), options : Options, receiver : Bool) : Nil
       if receiver
         args << "-L" if options.copy_links
@@ -852,7 +936,20 @@ module OpenRsyncCrystalCore
       args << "-J" if options.omit_link_times
       args << "--size-only" if options.size_only
       append_basedirs(args, options)
+      append_fuzzy(args, options)
+      args << "--mkpath" if options.mkpath
       args << "-K" if options.keep_dirlinks
+    end
+
+    # `-y`, twice when the option was given twice.
+    #
+    # rsync counts the flag rather than setting it, and packs the repeats into
+    # its option cluster (`-yyre.iLsfxCIvu`); one element per flag is this
+    # builder's spelling of the same thing, and a peer reads either. The count
+    # is what says whether the alternate basis directories are searched as
+    # well, so the repeats have to survive the trip.
+    private def append_fuzzy(args : Array(String), options : Options) : Nil
+      options.fuzzy.times { args << "-y" }
     end
 
     # `--compare-dest=`, `--copy-dest=` or `--link-dest=`, one per directory,

@@ -38,7 +38,8 @@ class XattrRoundPeerTest < Minitest::Test
     def initialize(@wire : OpenRsyncCrystalCore::Wire,
                    @entry : OpenRsyncCrystalCore::FileEntry,
                    @options : OpenRsyncCrystalCore::FileList::Options,
-                   @seed : Int32, @behaviour : Behaviour)
+                   @session : OpenRsyncCrystalCore::Session,
+                   @behaviour : Behaviour)
       @flags = 0_u16
       @positions = [] of Int32
     end
@@ -97,9 +98,10 @@ class XattrRoundPeerTest < Minitest::Test
       @wire.write_int(5)
       @wire.write_bytes("hello".to_slice)
       @wire.write_int(0)
-      # Protocol 31 speaks MD5, so the digest that closes the answer is one.
-      @wire.write_bytes(OpenRsyncCrystalCore::Checksum.file("hello".to_slice, @seed,
-        OpenRsyncCrystalCore::Checksum::Algorithm::MD5))
+      # The digest that closes the answer is the session's own: the algorithm
+      # the two ends settled on, seeded only where the session seeds one.
+      @wire.write_bytes(OpenRsyncCrystalCore::Checksum.file("hello".to_slice,
+        @session.checksum_seed, @session.checksum_algorithm))
     end
 
     # The rounds a protocol-31 transfer closes with: a marker answered for each
@@ -223,7 +225,7 @@ class XattrRoundPeerTest < Minitest::Test
       Digest::MD5.digest(BIG))]
 
     peer = ScriptedPeer.new(OpenRsyncCrystalCore::Wire.new(
-      SpecDuplex.new(peer_in, peer_out)), entry, options.flist_options(31), seed,
+      SpecDuplex.new(peer_in, peer_out)), entry, options.flist_options(31), session,
       behaviour)
     {OpenRsyncCrystalCore::Receiver.new(session, options, dest), peer}
   end

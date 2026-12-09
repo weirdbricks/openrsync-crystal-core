@@ -121,7 +121,16 @@ module OpenRsyncCrystalCore
     # that is not there is nothing to keep. Anything the filesystem refuses
     # raises, which is what keeps the caller from removing the original it
     # could not copy.
-    def keep(name : String, path : String) : Bool
+    #
+    # *in_place* is `--inplace`'s form of the same request, and it is a copy
+    # rather than a move: an in-place write keeps the destination's own inode,
+    # so a copy renamed away from it would leave the transfer writing a file
+    # nobody asked about (measured against stock rsync 3.5.0: `-b --inplace`
+    # leaves the destination's inode in place and `name<suffix>` holding the
+    # bytes it had, with its mode and its stamp). The copy is also what the
+    # delta is read out of afterwards, which is rsync's own reason for taking
+    # it before the first byte is written.
+    def keep(name : String, path : String, in_place : Bool = false) : Bool
       info = File.info?(path, follow_symlinks: false)
       return false unless info
       return false if info.directory?
@@ -132,7 +141,11 @@ module OpenRsyncCrystalCore
       parent = File.dirname(target)
       guard_directories(parent)
       Dir.mkdir_p(parent)
-      move(path, target, info)
+      if in_place
+        duplicate(path, target, info)
+      else
+        move(path, target, info)
+      end
       true
     end
 
@@ -224,6 +237,27 @@ module OpenRsyncCrystalCore
         raise error
       end
       File.delete(from)
+    end
+
+    # The same copy without the removal, for `--inplace`: the name stays where
+    # it is because the transfer is about to write it, and only its old bytes
+    # have to be kept. A link is recreated — a link is not a file to copy, and
+    # the transfer replaces the one in the way with a regular file — and a
+    # regular file is copied byte for byte, since the inode it lives in is the
+    # one the transfer keeps writing.
+    #
+    # A name that is neither (a fifo, a socket, a device) is hard-linked
+    # instead: nothing on an in-place path writes those, so the two names
+    # sharing one inode is a copy as good as rsync's own. A filesystem that
+    # refuses the link lets the error out, as every other refusal here does.
+    private def duplicate(from : String, to : String, info : File::Info) : Nil
+      if info.symlink?
+        File.symlink(File.readlink(from), to)
+      elsif info.file?
+        copy_across(from, to, info)
+      else
+        File.link(from, to)
+      end
     end
 
     # A regular file's bytes and the two things a copy has to keep beyond them,

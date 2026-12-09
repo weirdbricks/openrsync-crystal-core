@@ -269,6 +269,10 @@ module OpenRsyncCrystalCore
                         protocol : Int32 = Session::DEFAULT_PROTOCOL,
                         seed_first : Bool = false) : BlkSet
       Chunks::Reader.open(path) do |reader|
+        # A redo asks for the whole digest, and the whole digest of `xxh64` or
+        # `xxh3` is eight bytes: rsync caps the count the same way, with
+        # `MIN(SUM_LENGTH, xfer_sum_len)`.
+        csum = Math.min(csum, algorithm.length)
         length = BlockBuilder.block_length(reader.size, block_size, protocol)
         total = BlockCutter.block_count(reader.size, length)
         # The count is bounded before it becomes the Int32 the set stores, so
@@ -361,7 +365,12 @@ module OpenRsyncCrystalCore
     @wire : Wire
     @idx : Int32
 
-    def initialize(@wire : Wire, @path = "")
+    # Longest strong checksum this side can compare against, which is the
+    # session's digest width. A peer that declares a longer one is describing a
+    # digest this side would read out of fields that are not there.
+    @digest_length : Int32
+
+    def initialize(@wire : Wire, @path = "", @digest_length : Int32 = BlkSet::MAX_CSUM)
       @state = State::Meta
       @blksz = 0
       @len = 0
@@ -425,6 +434,15 @@ module OpenRsyncCrystalCore
       @rem = @wire.read_size
 
       BlkSet.validate_prologue(@blksz, @len, @csum, @rem, "#{@path}: ")
+      # A block checksum longer than the digest this session settled on would
+      # be compared against bytes the sender never computes: rsync caps the
+      # length at `MIN(SUM_LENGTH, xfer_sum_len)` for the same reason, and a
+      # peer that ignores the cap has to be refused rather than read out of a
+      # buffer it overruns.
+      if @csum > @digest_length
+        raise ProtocolError.new("#{@path}: block checksums of #{@csum} bytes are " \
+                                "longer than this session's #{@digest_length}-byte digest")
+      end
     rescue IO::EOFError
       raise ProtocolError.new("#{@path}: hangup awaiting block prologue")
     end
@@ -628,7 +646,6 @@ module OpenRsyncCrystalCore
     @path : String
     @lengths : Set({UInt32, Int32})
     @digests : Hash({UInt32, Int32, UInt128}, Blk)
-    @seed_bytes : Bytes
     @rolling : RollingChecksum
     @hint : Int32
     @done : Bool
@@ -659,7 +676,6 @@ module OpenRsyncCrystalCore
       @matched = 0_i64
       @lengths = Set({UInt32, Int32}).new
       @digests = Hash({UInt32, Int32, UInt128}, Blk).new
-      @seed_bytes = (seed = @seed) ? Checksum.seed_bytes(seed) : Bytes.empty
       @blocks.blks.each do |blk|
         @lengths.add({blk.chksum_short, blk.len})
         key = {blk.chksum_short, blk.len, digest_key(blk.chksum_long, @blocks.csum)}
@@ -793,14 +809,14 @@ module OpenRsyncCrystalCore
       @digests[{sum, size, digest_key(digest, @blocks.csum)}]?
     end
 
-    # The seed-suffixed strong digest of the window at #offs. Built directly
-    # from the cached seed bytes so the hot path does not allocate a fresh
-    # seed buffer per call; the result is identical to `Checksum.block`.
+    # The seeded strong digest of the window at #offs, identical to
+    # `Checksum.block` over the same bytes. The seed is the stream's to place:
+    # MD4 and MD5 hash its four bytes into the message on the side
+    # `@seed_first` names, while the xxhash digests were created with it as
+    # their own seed and have nothing to add here.
     private def window_digest(size : Int32) : Bytes
-      digest = Checksum.stream(@algorithm)
-      digest.update(@seed_bytes) if @seed_first
+      digest = Checksum.stream(@algorithm, @seed, @seed_first)
       digest.update(@source.at(@offs, size))
-      digest.update(@seed_bytes) unless @seed_first
       digest.final
     end
 

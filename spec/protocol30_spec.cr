@@ -265,8 +265,8 @@ class Protocol30SessionTest < Minitest::Test
   # `v` is what opens the checksum and compression name lists, so it only
   # travels when this side has a method to negotiate.
   def test_the_capability_string_asks_for_the_name_lists_when_compressing
-    assert_equal "e.fxCv", OpenRsyncCrystalCore::Session.capability_string(30, compress: true)
-    assert_nil OpenRsyncCrystalCore::Session.capability_string(29, compress: true)
+    assert_equal "e.fxCv", OpenRsyncCrystalCore::Session.capability_string(30, negotiate: true)
+    assert_nil OpenRsyncCrystalCore::Session.capability_string(29, negotiate: true)
   end
 end
 

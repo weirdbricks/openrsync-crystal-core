@@ -25,77 +25,235 @@ module OpenRsyncCrystalCore
   # C does, so the digests match stock rsync.
   #
   # The strong digest is MD4 at protocol 29 and below and MD5 from 30, where
-  # rsync's own default changed. Both are 16 bytes, so nothing about the wire
-  # length changes; only which bytes they are. A session picks one with
-  # Algorithm.for, and every transfer path takes the choice as an argument
-  # rather than reading a global.
+  # rsync's own default changed. From 3.2 it can also be one of the xxhash
+  # family, which the two ends name to each other through the `v` capability's
+  # name lists (`--checksum-choice`, or the strongest name both offer). **The
+  # digest length is part of the wire contract**: MD4, MD5 and `xxh128` are
+  # sixteen bytes and `xxh64` and `xxh3` are eight, so a field sized from
+  # `MAX_DIGEST_SIZE` instead of from the algorithm desynchronises the list.
+  #
+  # The algorithms fall into two families by how the seed reaches them, and
+  # getting that wrong is invisible to a unit test and fatal to a transfer. MD4
+  # and MD5 hash the seed's four bytes *into the message*, before or after the
+  # data as `Session#block_seed_first?` settled. The xxhash digests take it as
+  # the hash's own seed instead, so a block checksum is one seeded hash of the
+  # block and no seed bytes appear in it at all. A session picks one with
+  # Algorithm.for or by negotiating, and every transfer path takes the choice
+  # as an argument rather than reading a global.
   module Checksum
     extend self
 
-    # Length of a strong checksum in bytes. Both algorithms are 16 bytes, which
-    # is why the file-list digest field needs no protocol-dependent length.
-    DIGEST_SIZE = MD4::DIGEST_SIZE
+    # Length of the longest strong checksum in bytes, which is what every
+    # buffer that has to hold one is sized at. The *session's* digest may be
+    # shorter (`Algorithm#length`), and anything on the wire is sized from
+    # that rather than from this.
+    MAX_DIGEST_SIZE = MD4::DIGEST_SIZE
 
     # Which strong checksum a session speaks. rsync made MD5 the default in
-    # protocol 30 and kept MD4 below it; a peer at 30 can negotiate a newer
-    # algorithm through the `v` capability, which this port does not offer.
+    # protocol 30 and kept MD4 below it; from 3.2 the two ends exchange name
+    # lists through the `v` capability and settle on the strongest name they
+    # both offer, which is where the three xxhash digests come from.
     enum Algorithm
       MD4
       MD5
+      # XXH64, eight bytes, rsync's `xxh64` (and its `xxhash` alias).
+      XXH64
+      # XXH3's 64-bit form, eight bytes, rsync's `xxh3`.
+      XXH3
+      # XXH3's 128-bit form, sixteen bytes, rsync's `xxh128`.
+      XXH128
 
-      # The algorithm a negotiated protocol uses.
+      # The algorithm a negotiated protocol uses when neither end named one:
+      # MD5 from protocol 30, MD4 below it. This is rsync's own
+      # `parse_csum_name(NULL, 0)`, and it is what a peer that never asks for
+      # the name lists settles on.
       def self.for(protocol : Int32) : Algorithm
         protocol >= 30 ? MD5 : MD4
+      end
+
+      # The digest length in bytes, which is what every wire field that holds
+      # one is sized at.
+      def length : Int32
+        case self
+        when .xxh64?, .xxh3? then 8
+        else                      16
+        end
+      end
+
+      # rsync's own spelling of the name, as `--checksum-choice` takes it and
+      # as the two ends write it in their lists.
+      def name : String
+        case self
+        when .md4?   then "md4"
+        when .md5?   then "md5"
+        when .xxh64? then "xxh64"
+        when .xxh3?  then "xxh3"
+        else              "xxh128"
+        end
+      end
+
+      # Whether the seed is this hash's own seed rather than four bytes mixed
+      # into the message. It decides both how `Checksum.stream` seeds itself and
+      # whether a whole-file digest carries a seed at all: rsync's `sum_init()`
+      # hashes the seed in for the pre-30 MD4 form only, and passes these
+      # digests a zero.
+      def hash_seeded? : Bool
+        case self
+        when .xxh64?, .xxh3?, .xxh128? then true
+        else                                false
+        end
+      end
+
+      # Whether a block checksum of this digest can put the seed *first*, which
+      # is what rsync's `proper_seed_order` capability (`CF_CHKSUM_SEED_FIX`)
+      # asks for. Only MD5 follows that flag: its `get_checksum2()` has an MD4
+      # branch that appends the seed whatever the flag says, and the xxhash
+      # family takes it as the hash's own seed with nothing to order.
+      def seed_order_matters? : Bool
+        md5?
+      end
+
+      # The algorithm a name picks out, or nil when the name is one this port
+      # has no digest for. `xxhash` is rsync's alias for `xxh64`, which its own
+      # list never offers and its parser accepts.
+      def self.parse(text : String) : Algorithm?
+        case text.downcase
+        when "md4"             then MD4
+        when "md5"             then MD5
+        when "xxh64", "xxhash" then XXH64
+        when "xxh3"            then XXH3
+        when "xxh128"          then XXH128
+        end
       end
     end
 
     # One running strong checksum, whichever algorithm the session settled on.
     # The transfer paths hold this rather than an MD4, so the algorithm stays a
-    # runtime choice made once per session.
+    # runtime choice made once per session, and the seed is part of the
+    # construction because it is not the same thing for every algorithm.
     abstract class Stream
       abstract def update(data : Bytes) : Nil
 
       abstract def final : Bytes
     end
 
-    # MD4, the digest below protocol 30.
-    class MD4Stream < Stream
-      @md4 = MD4.new
+    # The digests that hash the seed's four bytes into the message. Which end
+    # of the message the seed goes on is the session's `block_seed_first?`:
+    # rsync's `proper_seed_order`, set by a peer that announced
+    # `CF_CHKSUM_SEED_FIX`.
+    abstract class MessageDigest < Stream
+      # The seed bytes still to be hashed after the data, or nil.
+      @trailing : Bytes?
+
+      def initialize(seed : Int32?, seed_first : Bool)
+        @trailing = nil
+        return unless seed
+
+        encoded = Checksum.seed_bytes(seed)
+        if seed_first
+          absorb(encoded)
+        else
+          @trailing = encoded
+        end
+      end
 
       def update(data : Bytes) : Nil
-        @md4.update(data)
+        absorb(data)
       end
 
       def final : Bytes
+        if trailing = @trailing
+          @trailing = nil
+          absorb(trailing)
+        end
+        finish
+      end
+
+      protected abstract def absorb(data : Bytes) : Nil
+
+      protected abstract def finish : Bytes
+    end
+
+    # MD4, the digest below protocol 30.
+    class MD4Stream < MessageDigest
+      @md4 = MD4.new
+
+      protected def absorb(data : Bytes) : Nil
+        @md4.update(data)
+      end
+
+      protected def finish : Bytes
         @md4.final
       end
     end
 
     # MD5, the digest from protocol 30.
-    class MD5Stream < Stream
+    class MD5Stream < MessageDigest
       @md5 = Digest::MD5.new
 
-      def update(data : Bytes) : Nil
+      protected def absorb(data : Bytes) : Nil
         @md5.update(data)
       end
 
-      def final : Bytes
+      protected def finish : Bytes
         @md5.final
       end
     end
 
-    # A fresh digest context for `algorithm`.
-    def stream(algorithm : Algorithm = Algorithm::MD4) : Stream
+    # XXH64, eight bytes, the digest rsync names `xxh64`. The seed is the
+    # hash's own, so there is nothing to hash in before or after the data.
+    class XXH64Stream < Stream
+      @state : XXHash::XXH64
+
+      def initialize(seed : Int32?)
+        @state = XXHash::XXH64.new(Checksum.hash_seed(seed))
+      end
+
+      def update(data : Bytes) : Nil
+        @state.update(data)
+      end
+
+      def final : Bytes
+        @state.final_bytes
+      end
+    end
+
+    # XXH3, in both the 64-bit and the 128-bit form: one state, and a final
+    # that reads as many bytes as the algorithm's digest has.
+    class XXH3Stream < Stream
+      @state : XXHash::XXH3
+
+      def initialize(@algorithm : Algorithm, seed : Int32?)
+        @state = XXHash::XXH3.new(Checksum.hash_seed(seed))
+      end
+
+      def update(data : Bytes) : Nil
+        @state.update(data)
+      end
+
+      def final : Bytes
+        @algorithm.length == 8 ? @state.digest64_bytes : @state.digest128_bytes
+      end
+    end
+
+    # A fresh digest context for `algorithm`, seeded the way the session
+    # settled on. A nil seed is the seedless form `--checksum` puts in the file
+    # list, where neither hash of the seed can matter.
+    def stream(algorithm : Algorithm = Algorithm::MD4, seed : Int32? = nil,
+               seed_first : Bool = true) : Stream
       case algorithm
-      when Algorithm::MD5 then MD5Stream.new
-      else                     MD4Stream.new
+      when .md5?            then MD5Stream.new(seed, seed_first)
+      when .xxh64?          then XXH64Stream.new(seed)
+      when .xxh3?, .xxh128? then XXH3Stream.new(algorithm, seed)
+      else                       MD4Stream.new(seed, seed_first)
       end
     end
 
     # A fast 32-bit checksum, as described in Tridgell's "Efficient Algorithms
     # for Sorting and Synchronization". The low half is the byte sum and the
     # high half is the weighted sum, which is what lets it roll one byte at a
-    # time.
+    # time. It is the same sum whatever strong checksum the session settled on:
+    # rsync's `get_checksum1()` does not change with the choice.
     #
     # The C carries both sums in a `uint32`, so they wrap modulo 2^32 on
     # every step. Accumulating in a checked `Int64` instead would raise as
@@ -135,49 +293,49 @@ module OpenRsyncCrystalCore
       Bytes.new(4) { |i| ((value >> (8 * i)) & 0xff).to_u8 }
     end
 
-    # Strong per-block checksum. Below protocol 30 the digest is over the block
-    # and then the seed; a protocol-30 peer with `CF_CHKSUM_SEED_FIX` puts the
-    # seed first, which is what rsync 3.5's own generator was seen to send. A
-    # nil seed (the seedless form a fixed peer uses for a whole-file digest)
-    # hashes only the data.
+    # The 64-bit seed an xxhash digest is created with. rsync passes its `int`
+    # checksum seed straight to the library, so a negative seed sign-extends
+    # into the 64-bit value exactly as C's `int`-to-`uint64` conversion does.
+    def hash_seed(seed : Int32?) : UInt64
+      return 0_u64 unless seed
+
+      seed.to_i64!.to_u64!
+    end
+
+    # Strong per-block checksum. Below protocol 30 an MD4 or MD5 digest is over
+    # the block and then the seed, while a protocol-30 peer with
+    # `CF_CHKSUM_SEED_FIX` puts the seed first, which is what rsync 3.5's own
+    # generator was seen to send. The xxhash digests take the seed as the
+    # hash's own seed instead, so `seed_first` says nothing to them. A nil seed
+    # (the seedless form a fixed peer uses for a whole-file digest) hashes only
+    # the data.
     def block(data : Bytes, seed : Int32?, algorithm : Algorithm = Algorithm::MD4,
               seed_first : Bool = false) : Bytes
-      stream = self.stream(algorithm)
-      stream.update(seed_bytes(seed)) if seed && seed_first
-      stream.update(data)
-      stream.update(seed_bytes(seed)) if seed && !seed_first
-      stream.final
+      digest = stream(algorithm, seed, seed_first)
+      digest.update(data)
+      digest.final
     end
 
-    # Whole-file digest context. `seed_first` is what the reference calls the
-    # "proper seed order", and it is a negotiated capability rather than a
-    # protocol rule: below 30 the seed is hashed first, and at 30 with
-    # `CF_CHKSUM_SEED_FIX` it goes last. A `nil` seed is the seedless form
-    # `--checksum` puts in the file list, where the order cannot matter.
+    # Whole-file digest context. For MD4 and MD5, `seed_first` is what the
+    # reference calls the "proper seed order", and it is a negotiated
+    # capability rather than a protocol rule: below 30 the seed is hashed
+    # first, and at 30 with `CF_CHKSUM_SEED_FIX` it goes last. The xxhash
+    # family takes the seed as its own and has nothing to put at either end. A
+    # `nil` seed is the seedless form `--checksum` puts in the file list, where
+    # the order cannot matter.
     def file_stream(seed : Int32?, algorithm : Algorithm = Algorithm::MD4,
                     seed_first : Bool = true) : Stream
-      stream = self.stream(algorithm)
-      if seed && seed_first
-        stream.update(seed_bytes(seed))
-      end
-      stream
+      stream(algorithm, seed, seed_first)
     end
 
-    # Appends the seed to a digest already fed its data, when the negotiated
-    # order puts it last, and finishes it. A transfer path that streams a file
-    # hashes the data through #file_stream and then calls this once the last
-    # chunk is in.
-    def finish_file(stream : Stream, seed : Int32?, seed_first : Bool) : Bytes
-      stream.update(seed_bytes(seed)) if seed && !seed_first
-      stream.final
-    end
-
-    # Whole-file digest of `data`, via #file_stream.
+    # Whole-file digest of `data`, via #file_stream. A transfer path that
+    # streams a file hashes it through #file_stream and calls `final` once the
+    # last chunk is in.
     def file(data : Bytes, seed : Int32?, algorithm : Algorithm = Algorithm::MD4,
              seed_first : Bool = true) : Bytes
-      stream = file_stream(seed, algorithm, seed_first)
-      stream.update(data)
-      finish_file(stream, seed, seed_first)
+      digest = file_stream(seed, algorithm, seed_first)
+      digest.update(data)
+      digest.final
     end
 
     private def signed(byte : UInt8) : Int64

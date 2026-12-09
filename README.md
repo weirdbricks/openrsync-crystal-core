@@ -67,17 +67,25 @@ the wire:
   which is what makes `--relative --no-implied-dirs` work;
 - file-list indexes are byte-reduced, with `NDX_DONE` as a lone zero byte, and
   both sides frame their writes, not just the server;
-- the strong checksum is MD5. A file's transfer digest hashes the seed first
-  below 30 and is seedless at 30 with `CF_CHKSUM_SEED_FIX`, while block
-  checksums hash the seed first there and last below, which stock rsync's own
-  generator was seen to send;
+- the strong checksum is negotiated over the name lists in rsync's own order,
+  `xxh128 xxh3 xxh64 md5 md4`, and both ends take the first name the peer
+  offered, so `--checksum-choice` is a shortcut around the lists rather than a
+  different protocol. The settled algorithm sizes every digest — 16 bytes for
+  md5, md4 and xxh128, 8 for xxh64 and xxh3 — in the file list, the block sums,
+  the redo request and the sender's own digest. A file's transfer digest hashes
+  the seed first below 30 and is seedless at 30 with `CF_CHKSUM_SEED_FIX`, while
+  block checksums hash the seed first there and last below, which stock rsync's
+  own generator was seen to send;
 - the word that closes the list can carry an `IOERR_*` count instead of a
   bare zero.
 
 iconv is not carried, so its capability letter is not advertised and a peer
 that announces it is refused. The
-negotiated strings are advertised only when `-z` asks for a compression method;
-the list carries `md5 md4` and `zstd lz4 zlibx zlib` (`lz4` left out when its
+negotiated strings are advertised whenever this side has a checksum name to
+trade, which is every run without a named `--checksum-choice`, and whenever `-z`
+asks for a compression method;
+the lists carry `xxh128 xxh3 xxh64 md5 md4` and `zstd lz4 zlibx zlib` (`lz4`
+left out when its
 library is missing), and a peer that shares none of them is refused.
 
 Phase 4 adds protocols 31 and 33, still opt-in. What changes on the wire:
@@ -108,8 +116,9 @@ the legacy `zlib` stream. `--compress-choice` names one of them explicitly,
 compression off entirely, as rsync reads it), and `--skip-compress` is passed
 to a sending peer. What it changes on the wire:
 
-- a client that compresses adds `v` to its capability string, and the server
-  answers by announcing the byte-reduced file-list flag word;
+- a client that compresses, or that has a checksum name to trade, adds `v` to
+  its capability string, and the server answers by announcing the byte-reduced
+  file-list flag word;
 - each side writes its own checksum and compression name lists before reading
   the peer's, and a method the two do not share is refused;
 - the flag word of every file-list entry then travels as one varint, and the
@@ -286,12 +295,13 @@ What a server has to do that a client does not:
   three answers from the list it gets — an existing directory is the sink, a
   path that has to become one is made, and a transfer of one entry takes the
   name it was given.
-- **Refuse what it cannot act on**: `--inplace`,
-  `--append`, batch files, iconv, `--protect-args`, `--dirs` and the rest
+- **Refuse what it cannot act on**: `--append`, batch files, iconv,
+  `--protect-args`, `--dirs` and the rest
   of rsync's options that change what a transfer does are refused with the
   reason, rather than dropped. `-X`/`--xattrs`, `-A`/`--acls`, `--fake-super`,
   `-XX`, backups (`-b`, `--backup-dir`, `--suffix`), `--temp-dir`, `--partial`,
-  `--partial-dir`, the alternate basis directories (`--compare-dest`,
+  `--partial-dir`, `--inplace`, `--mkpath`, `--fuzzy`, the alternate basis
+  directories (`--compare-dest`,
   `--copy-dest`, `--link-dest`) and the
   compression options (`-z`, `--compress-choice`, `--compress-level`,
   `--skip-compress`) are accepted, since both roles here carry them: the
@@ -329,6 +339,9 @@ Covered, in brief:
   modifier included, and travel before the file list; dir-merge needs protocol 29.
 - **`--files-from` and `--delete`** keep a name's place under the source and
   remove what the sender stopped offering, timed as asked.
+- **Checksum choices.** `--checksum-choice` names `xxh128`, `xxh3`, `xxh64`,
+  `md5` or `md4` and skips the negotiation lists, in both roles; without it the
+  two ends settle on the strongest name they share.
 - **`-H`, `--checksum` and the skip switches.** Identities group followers, a
   matching digest skips a copy, and `--update` or a dry run rules a file out whole.
 - **Paths and owners.** `--relative` keeps the named path, `-o`/`-g` send names
@@ -342,7 +355,11 @@ Covered, in brief:
   directory and renames it in (a cross-filesystem rename is refused, not
   copied); `--partial` keeps an interrupted transfer's bytes at the
   destination's name, `--partial-dir` in the named directory, and the next run
-  offers them as the delta basis.
+  offers them as the delta basis. `--inplace` skips all of that and writes into
+  the destination itself, keeping its inode, and `--mkpath` makes a missing
+  destination path first.
+- **`--fuzzy`** offers a similarly named file already in the destination's
+  directory as a last-resort delta basis, ranked by rsync's own distance rule.
 - **Backups.** `-b` keeps a replaced or deleted name as `name<suffix>` or, with
   `--backup-dir`, as the same path under it; `--suffix` names the suffix and
   `--backup-dir` implies `-b`.

@@ -80,7 +80,8 @@ class ServerArgvTest < Minitest::Test
 
     assert invocation.sender?
     assert_equal ["src/"], invocation.paths
-    assert_equal ".fxC", invocation.capabilities
+    # `v` asks for the negotiated names, which a run with no named digest has.
+    assert_equal ".fxCv", invocation.capabilities
   end
 
   def test_the_capability_string_travels_however_rsync_packs_it
@@ -245,9 +246,7 @@ class ServerArgvTest < Minitest::Test
       "-dr"                      => "recursive",
       "-sr"                      => "protected arguments",
       "-Cr"                      => "cvsignore",
-      "--inplace"                => "in-place",
       "--append"                 => "appended",
-      "--checksum-choice=md5"    => "digest",
       "--iconv=UTF-8,UTF-8"      => "name conversion",
       "--usermap=*:nobody"       => "id mapping",
       "--super"                  => "super-user",

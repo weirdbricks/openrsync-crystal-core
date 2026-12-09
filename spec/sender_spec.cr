@@ -243,7 +243,7 @@ class SenderTest < Minitest::Test
       assert_equal 1, owner.errors
       assert_equal 1, peer.answered
       assert_equal 0, peer.tokens.last
-      assert_equal OpenRsyncCrystalCore::Sender::MISMATCH_DIGEST, peer.digest
+      assert_equal OpenRsyncCrystalCore::Sender.mismatch_digest(16), peer.digest
     end
   end
 

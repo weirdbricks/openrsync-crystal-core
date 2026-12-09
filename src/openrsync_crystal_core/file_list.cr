@@ -39,7 +39,11 @@ module OpenRsyncCrystalCore
     FORMAT_FIFO   = 0o010000_u32
     FORMAT_SOCKET = 0o140000_u32
 
-    # Length of a whole-file checksum.
+    # Length of the longest whole-file checksum, which is what a digest nothing
+    # filled in is allocated at. The field itself is as long as the session's
+    # algorithm (`Checksum::Algorithm#length`), so this is a buffer size and
+    # never a wire length: `FileList::Options#checksum_length` is what both
+    # directions read and write.
     DIGEST_SIZE = 16
 
     # Path as written on the wire, relative to the transfer root.
@@ -327,7 +331,14 @@ module OpenRsyncCrystalCore
       # every directory its default ACL as well (`-A`). Like the attribute set
       # it is a field of its own in every entry, so both command lines have to
       # ask for it, and it is refused below protocol 30 for the same reason.
-      preserve_acls : Bool = false
+      preserve_acls : Bool = false,
+      # How many bytes an entry's whole-file digest field holds, which is the
+      # session's `Checksum::Algorithm#length`: sixteen for MD4, MD5 and
+      # `xxh128`, eight for `xxh64` and `xxh3`. It is not a free choice - the
+      # digest is written into the middle of every entry, so a reader that
+      # sizes it by anything but the negotiated algorithm reads the next entry
+      # out of its tail.
+      checksum_length : Int32 = FileEntry::DIGEST_SIZE
 
     # What one direction of a list repeats from the entry before it: the
     # previous name, the previous entry, and the device numbers this side or
@@ -565,7 +576,7 @@ module OpenRsyncCrystalCore
       FileList.write_rdev(wire, entry, flag, options)
       FileList.write_link(wire, entry, options) if entry.symlink? && options.preserve_links
       FileList.write_identity(wire, entry, flag, options)
-      wire.write_bytes(entry.digest) if FileList.sends_digest?(entry, options)
+      wire.write_bytes(FileList.digest_field(entry, options)) if FileList.sends_digest?(entry, options)
     end
 
     # The two owner fields, and the names a chunk carries after them.
@@ -841,7 +852,7 @@ module OpenRsyncCrystalCore
     private def self.read_tail(wire : Wire, flag : UInt32, options : Options,
                                entry : FileEntry, xattrs : Array(Array(Xattr)),
                                acls : AclCaches) : Nil
-      entry.digest = wire.read_bytes(FileEntry::DIGEST_SIZE) if sends_digest?(entry, options)
+      entry.digest = wire.read_bytes(options.checksum_length) if sends_digest?(entry, options)
       read_acls(wire, options, entry, acls)
       entry.xattrs = Xattrs.read(wire, xattrs) if options.preserve_xattrs
       return unless options.protocol >= 30 && (flag & HARDLINKED) != 0
@@ -1195,6 +1206,23 @@ module OpenRsyncCrystalCore
     # the shape a peer there reads; from 28 only a regular file carries one.
     def self.sends_digest?(entry : FileEntry, options : Options) : Bool
       options.checksum && (entry.regular? || options.protocol < 28)
+    end
+
+    # The bytes of the digest field this entry sends, cut or zeroed to the
+    # length the negotiated algorithm gives. A digest the sending side computed
+    # is already that long; the shorter case is the all-zero digest an entry
+    # that carries nothing holds, which below protocol 28 travels for
+    # directories, links and special files too. A real digest of the wrong
+    # length would mean the entry was built for another session's algorithm,
+    # and writing it would shift every field after it.
+    def self.digest_field(entry : FileEntry, options : Options) : Bytes
+      digest = entry.digest
+      return digest if digest.size == options.checksum_length
+      return Bytes.new(options.checksum_length) if digest.all?(&.zero?)
+
+      raise ProtocolError.new(
+        "a #{digest.size}-byte digest cannot travel as the " \
+        "#{options.checksum_length} bytes this session's algorithm sends")
     end
 
     # Whether the entry carries a device number. A real device always does when

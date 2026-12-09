@@ -13,8 +13,11 @@ module OpenRsyncCrystalCore
   # answered file from the sender's token stream and checks it against the
   # digest that follows.
   class Receiver
-    # Largest strong checksum the protocol carries.
-    DIGEST_SIZE = FileEntry::DIGEST_SIZE
+    # Longest strong checksum any algorithm in the list has. The session's own
+    # digest may be shorter - `xxh64` and `xxh3` are eight bytes - so every
+    # field that travels is sized from `Session#checksum_length` and this is
+    # only the buffer ceiling.
+    DIGEST_SIZE = Checksum::MAX_DIGEST_SIZE
 
     # The "leave this owner as it is" id, `(uid_t)-1` in the reference.
     NO_ID = UInt32::MAX
@@ -106,6 +109,14 @@ module OpenRsyncCrystalCore
     # one growing index space a chunked transfer accumulates.
     @list : FileList?
 
+    # The list the peer described, or nil before it starts arriving. A caller
+    # that wants to report on what was sent - the digests `-c` carried, the
+    # entries this side skipped - reads it here rather than re-reading the
+    # wire, which is no longer in a state to be read twice.
+    def file_list : FileList?
+      @list
+    end
+
     # The chunk reader of an incremental-recursion pull, or nil when the whole
     # list arrived at once.
     @chunks : FileChunks?
@@ -121,6 +132,11 @@ module OpenRsyncCrystalCore
     # the destination, which a server receiver only learns once the list is in.
     @basis : BasisDirs?
 
+    # The fuzzy basis scan (`--fuzzy`, `-y`), or nil when the caller asked for
+    # none. Built with the basis directories and for the same reason: a repeated
+    # option searches those directories too, so they have to be resolved first.
+    @fuzzy : FuzzyBasis?
+
     # `--temp-dir`, as it will be used, or nil to build each file beside its
     # target. Validated once here rather than per file: the value decides where
     # every received file is built, so a value this side cannot use is a
@@ -134,6 +150,13 @@ module OpenRsyncCrystalCore
     # transfer may never reach.
     @partial_dir : String?
 
+    # The names an in-place transfer has already copied aside for `--backup`.
+    # The copy is taken before the first byte of an in-place write, so unlike
+    # the rename path it cannot be taken again by the redo of a file that failed
+    # its digest: the second copy would hold the bytes the first attempt wrote
+    # over the copy the caller asked to keep.
+    @in_place_backups : Set(String)
+
     def initialize(@session : Session, @options : Options, @sink : String,
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil,
                    *, @server : Bool = false, @dest : String? = nil)
@@ -143,12 +166,18 @@ module OpenRsyncCrystalCore
       @errors = 0_i64
       @marker_seen = false
       @xattr_values_received = 0
+      @in_place_backups = Set(String).new
       # The entries whose request carried `ITEM_REPORT_XATTR`, so an answer's
       # own flag can be checked against a report this side really sent, and the
       # ones that asked for attributes alone, whose set is applied once the
       # round's answers are in.
       @xattr_reported = Set(Int32).new
       @xattr_deferred = Set(Int32).new
+      # Both are settled once the destination has, because a repeated
+      # `--fuzzy` searches the alternate basis directories and a relative one
+      # of those hangs off the sink.
+      @basis = nil
+      @fuzzy = nil
       # The list this transfer walks, and - for a transfer that arrives in
       # chunks - the reader that accumulates it. Which one a run uses is what
       # the handshake settled on, so both are set once the transfer starts.
@@ -223,7 +252,8 @@ module OpenRsyncCrystalCore
       # match the sender's before any request goes out.
       list.sort_by_name!(@session.protocol)
       list.assign_idents(@options.flist_options(@session.protocol,
-        @session.safe_flist?, @session.varint_flist_flags?))
+        @session.safe_flist?, @session.varint_flist_flags?,
+        @session.checksum_length))
       # A server receiver reads its destination from the peer's command line,
       # and what that argument means depends on the list that just arrived.
       # This runs before anything is created, so every path below is resolved
@@ -237,6 +267,10 @@ module OpenRsyncCrystalCore
       # and one that is not a directory this side can read is refused before the
       # first name is written rather than at the first file that would need it.
       @basis = BasisDirs.for(@options, @sink)
+      # And the fuzzy scan, which a repeated option points at those same
+      # directories: one that cannot be run is refused here for the third time
+      # in the same way, before anything is written.
+      @fuzzy = FuzzyBasis.for(@options, @basis, @session.protocol)
 
       # With -H the list says which names are one file: neither copy of the
       # bytes crosses the wire, and the rest of the group is linked to the
@@ -344,6 +378,7 @@ module OpenRsyncCrystalCore
       resolve_destination(chunks.list)
       @backup = build_backup
       @basis = BasisDirs.for(@options, @sink)
+      @fuzzy = FuzzyBasis.for(@options, @basis, @session.protocol)
       failed = [] of Int32
       transfer_chunks(chunks, failed)
 
@@ -669,19 +704,26 @@ module OpenRsyncCrystalCore
     # * anything else is a name for a transfer of one entry, so its directory
     #   is the sink and the entry takes the name.
     #
+    # `--mkpath` is the one thing that runs before any of that: a destination
+    # that is not there has its missing components made first, so the three
+    # answers above are reached with a destination that exists.
+    #
     # A peer that named a file where the list needs a directory is refused
     # rather than having its entries scattered over a name it called a file.
     private def resolve_destination(list : FileList) : Nil
       dest = @dest
-      return unless dest
+      unless dest
+        # A client receiver was handed a sink by its caller, so the only
+        # destination path `--mkpath` may make in this role is that sink: this
+        # side named it, and a pull into a directory nobody made would
+        # otherwise fail at the first write. rsync's own client makes the same
+        # directory from the same option.
+        make_caller_sink
+        return
+      end
 
       path = dest.empty? ? ServerArgv::DOT : dest
       trailing = path.ends_with?('/')
-      info = File.info?(path)
-      if info.try(&.directory?)
-        @sink = fold_sink(path)
-        return
-      end
 
       # A single entry with no directory part of its own is the one shape a
       # destination can name: a longer name describes a tree the destination
@@ -690,21 +732,101 @@ module OpenRsyncCrystalCore
       # shape; a directory under a name the peer called a file is refused
       # instead of being scattered over it.
       single = list.entries.size == 1 && !list.entries.first.name.includes?('/')
-      if single && !trailing
-        entry = list.entries.first
-        if info && entry.directory?
-          raise ProtocolError.new("#{path}: cannot overwrite a non-directory with a directory")
-        end
+      # `--mkpath` runs before any of that, because whether the destination is
+      # a directory is exactly what the three answers below ask: making it is
+      # what turns a missing name into the sink. Which components it makes is
+      # the reference's own rule — a list of one entry whose argument does not
+      # end in a slash names a *file*, so only the directories above it are
+      # made, and every other shape is a directory of the transfer.
+      make_destination_path(path,
+        whole: list.entries.size > 1 || trailing) if File.info?(path).nil?
 
-        @sink = fold_sink(parent_of(path))
-        name_single_entry(list, File.basename(path))
-        return
+      info = File.info?(path)
+      if info.try(&.directory?)
+        @sink = fold_sink(path)
+      elsif single && !trailing
+        name_the_single_entry(list, path, info)
+      else
+        make_sink_directory(path, info)
+      end
+    end
+
+    # The destination names the one entry the list holds, so its directory is
+    # the sink and the entry takes the name it was given. A directory arriving
+    # under a name that is an existing file is refused rather than written
+    # over it.
+    private def name_the_single_entry(list : FileList, path : String, info : File::Info?) : Nil
+      if info && list.entries.first.directory?
+        raise ProtocolError.new("#{path}: cannot overwrite a non-directory with a directory")
       end
 
+      @sink = fold_sink(parent_of(path))
+      name_single_entry(list, File.basename(path))
+    end
+
+    # The destination has to become a directory of the transfer: more than one
+    # entry arrives, or the argument ended in a slash. A path that is already
+    # something else is a list this side cannot lay out.
+    #
+    # Only the last component is made — a longer path is what `--mkpath` is for,
+    # and without it rsync refuses the run rather than inventing the directories
+    # above the one it was given (`mkdir … failed: No such file or directory`,
+    # its exit 11). A dry run makes nothing, which is rsync's own `do_mkdir`.
+    private def make_sink_directory(path : String, info : File::Info?) : Nil
       raise ProtocolError.new("#{path}: the destination is not a directory") if info
 
-      Dir.mkdir(fold_sink(path)) unless @options.dry_run.disabled?
+      Dir.mkdir(fold_sink(path)) if @options.dry_run.disabled?
       @sink = fold_sink(path)
+    end
+
+    # `--mkpath`: makes the destination a caller named, and nothing else.
+    #
+    # The components made are the ones between an existing directory and that
+    # path — `mkdir -p` over the caller's own destination — so no name a peer
+    # chose inside the transfer ever becomes a path component of this side's.
+    # Two rules come from stock rsync 3.5.0's `get_local_name()`, measured:
+    #
+    # * with a single entry and no trailing slash the destination *is* the
+    #   file, so only the directories above it are made (`--mkpath` of
+    #   `host:a/b/c` makes `a/b` and leaves `c` to the transfer);
+    # * otherwise the path is a directory of the transfer, so the whole of it
+    #   is made.
+    #
+    # A destination with no directory part at all is left alone: there is
+    # nothing to make, which is rsync's own condition on the same argument, and
+    # a dry run makes nothing either — rsync's `do_mkdir` is a no-op there. A
+    # component that exists as something other than a directory is an error
+    # rather than something to replace, so `Dir.mkdir_p`'s refusal stands and
+    # reaches the caller as the local file error it is (rsync's exit 11).
+    private def make_destination_path(path : String, whole : Bool) : Nil
+      return unless @options.mkpath
+      return unless @options.dry_run.disabled?
+
+      target = fold_sink(whole ? path : parent_of(path))
+      return if target.empty? || target == ServerArgv::DOT || File.directory?(target)
+
+      Dir.mkdir_p(target)
+    end
+
+    # The destination for the client role, where the sink is the one the caller
+    # resolved rather than a path a peer named.
+    #
+    # `--mkpath` makes it. Without the option a sink that is not there is a
+    # destination this run cannot write into, and the refusal is rsync's own:
+    # its client stat-walks the destination it was given and gives up before a
+    # byte crosses ("change_dir#3 … failed", `RERR_FILESELECT`, for a transfer of
+    # one name; `mkdir … failed` for a directory), rather than letting the first
+    # write fail halfway through the tree.
+    private def make_caller_sink : Nil
+      return if @sink.empty? || @sink == ServerArgv::DOT || File.directory?(@sink)
+
+      unless @options.mkpath
+        raise Error.new("#{@sink}: the destination is not a directory, and " \
+                        "--mkpath was not given")
+      end
+      return unless @options.dry_run.disabled?
+
+      Dir.mkdir_p(@sink)
     end
 
     # The one entry a destination can name, renamed to the name it was given.
@@ -927,7 +1049,7 @@ module OpenRsyncCrystalCore
         # file, which is what a redo of an entry the peer skipped entirely
         # needs; one it did answer is no longer abbreviated, so nothing is
         # named and no message goes out.
-        request(index, entry, FULL_CSUM_SIZE, xattr_requests(entry, path_for(entry)))
+        request(index, entry, full_csum_size, xattr_requests(entry, path_for(entry)))
       end
       @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
 
@@ -1599,9 +1721,13 @@ module OpenRsyncCrystalCore
     # Strong-checksum bytes the first phase keeps, `CSUM_LENGTH_PHASE1`.
     PHASE_CSUM_SIZE = 2
 
-    # Strong-checksum bytes the redo phase keeps, rsync's `SUM_LENGTH`. A
-    # file that failed is checked against the whole thing, not a prefix.
-    FULL_CSUM_SIZE = DIGEST_SIZE
+    # Strong-checksum bytes a redo asks for: the whole digest, not a prefix, so
+    # a file that failed the short checksums is checked against all of it. rsync
+    # caps the count at `MIN(SUM_LENGTH, xfer_sum_len)`, which is what lets this
+    # be the session's digest length rather than a fixed sixteen.
+    private def full_csum_size : Int32
+      @session.checksum_length
+    end
 
     # The blocks of the copy already at the destination, or an empty set when
     # there is nothing to build on.
@@ -1647,6 +1773,13 @@ module OpenRsyncCrystalCore
     # have planted as a link) would offer a file outside the transfer back to
     # the sender as block checksums. A basis directory's copy is guarded the
     # same way, once per candidate (see `BasisDirs#candidate`).
+    #
+    # `--fuzzy` is the last chance, and it only ever answers with a *near* name
+    # — it never stands in for a copy that agrees, so a file is still
+    # transferred and still lands at the destination's own name (see
+    # `FuzzyBasis`). It comes after the caller's basis directories because
+    # rsync looks for a copy of the arriving name there first, and only then
+    # asks which name in the directory comes closest.
     private def basis_path(entry : FileEntry, path : String) : String
       return path if usable_copy?(path)
 
@@ -1655,7 +1788,11 @@ module OpenRsyncCrystalCore
         return partial
       end
 
-      @basis.try(&.first_copy(entry.name)) || path
+      if basis = @basis.try(&.first_copy(entry.name))
+        return basis
+      end
+
+      @fuzzy.try(&.find(entry, path)) || path
     end
 
     # Whether a copy in an alternate basis directory is the file the sender
@@ -2072,15 +2209,21 @@ module OpenRsyncCrystalCore
     # was negotiated.
     private def flist_options : FileList::Options
       @options.flist_options(@session.protocol, @session.safe_flist?,
-        @session.varint_flist_flags?)
+        @session.varint_flist_flags?, @session.checksum_length)
     end
 
     # Rebuilds one file from the sender's token stream and reports whether it
     # arrived intact. A file that fails its checksum is dropped rather than
     # written: the redo phase asks for it again.
+    #
+    # Where the bytes go is the one decision `--inplace` changes: a temporary
+    # copy renamed into place by default, the destination itself when the option
+    # is given. Everything else — the delta, the digest, the attributes and what
+    # the numbers say afterwards — is the same on both paths, which is why the
+    # second half of this method is shared.
     private def receive_file(entry : FileEntry) : Bool
-      # The temporary file and the rename into place both open the name
-      # again, so the parent path is checked once more here rather than
+      # The temporary file, the destination and the rename into place all open
+      # the name again, so the parent path is checked once more here rather than
       # trusted from the request that asked for the file.
       guard_parents!(entry.name)
 
@@ -2090,19 +2233,54 @@ module OpenRsyncCrystalCore
       path = path_for(entry)
       digest = Checksum.file_stream(@session.checksum_seed, checksum_algorithm)
 
+      # A dry run reads the data so the stream stays in step and then drops it:
+      # nothing on disk changes, and neither writer below runs.
+      unless @options.dry_run.disabled?
+        basis = Basis.new(basis_path(entry, path), blocks)
+        begin
+          write_tokens(Discard.new, blocks, basis, digest, entry.name)
+          return matches_digest?(finished_digest(digest))
+        ensure
+          basis.close
+        end
+      end
+
+      intact =
+        if @options.inplace
+          receive_in_place(entry, path, blocks, digest)
+        else
+          receive_by_rename(entry, path, blocks, digest)
+        end
+      return false unless intact
+
+      @stats.files_transferred += 1
+      @stats.transferred_size += entry.size
+      # The ACL and the attribute set already went on through the file's own
+      # descriptor (the temporary one, or the destination's under `--inplace`),
+      # so this pass is the owner, the mode and the stamp alone.
+      apply_metadata(entry, path, acls: false)
+      # A partial copy that has served its purpose goes now the file is in
+      # place, which is what rsync's `handle_partial_dir(PDIR_DELETE)` does
+      # once a transfer finishes.
+      clear_partial(entry, path)
+      left = @stats.total_files - @stats.files_transferred
+      @progress.try(&.update(entry.size, entry.size, true, left))
+      true
+    end
+
+    # Rebuilds one file in a temporary copy beside its target (or inside
+    # `--temp-dir`) and renames that into place, which is how every transfer
+    # without `--inplace` lands a file. Returns whether the bytes arrived
+    # intact.
+    private def receive_by_rename(entry : FileEntry, path : String,
+                                  blocks : BlkSet,
+                                  digest : Checksum::Stream) : Bool
       # The copy the tokens copy from is read a block at a time and closed with
       # the answer, however the answer ends. It is the same file the checksums
       # went out for: the destination's own copy when there is one, and a
       # partial copy a previous run kept otherwise.
       basis = Basis.new(basis_path(entry, path), blocks)
       begin
-        # A dry run reads the data so the stream stays in step and then drops
-        # it: nothing on disk changes.
-        unless @options.dry_run.disabled?
-          write_tokens(Discard.new, blocks, basis, digest, entry.name)
-          return matches_digest?(finished_digest(digest))
-        end
-
         temp, file = open_temp(entry, path)
         # What became of the temp file, for the settling below: `landed` says
         # the rename already put it in place, and `redo` that its bytes were
@@ -2141,24 +2319,196 @@ module OpenRsyncCrystalCore
           settle_temp(temp, entry, path, landed: landed, discard: redo)
         end
 
-        if intact
-          @stats.files_transferred += 1
-          @stats.transferred_size += entry.size
-          # The ACL and the attribute set already went on through the temp
-          # file's descriptor, so this pass is the owner, the mode and the
-          # stamp alone.
-          apply_metadata(entry, path, acls: false)
-          # A partial copy that has served its purpose goes now the file is in
-          # place, which is what rsync's `handle_partial_dir(PDIR_DELETE)` does
-          # once a transfer finishes.
-          clear_partial(entry, path)
-          left = @stats.total_files - @stats.files_transferred
-          @progress.try(&.update(entry.size, entry.size, true, left))
-        end
         intact
       ensure
         basis.close
       end
+    end
+
+    # Rebuilds one file inside the destination itself, `--inplace`, and returns
+    # whether its bytes arrived intact.
+    #
+    # The destination is not replaced: it is opened, written through and left at
+    # the length the sender described, so the inode every hard link and every
+    # open descriptor already names keeps naming this file. That is the whole
+    # point of the option and also its price, and both halves are deliberate:
+    #
+    # * the file is in an inconsistent state for as long as the transfer runs,
+    #   and anything else reading it sees that state, since there is no second
+    #   copy to rename over it;
+    # * a transfer that is cut short, or whose digest fails, leaves the
+    #   destination half updated. Nothing here repairs that: the sender's
+    #   attributes are not applied and the length is not set unless the digest
+    #   matched, so the interruption stays visible (the file is not sized and
+    #   stamped like the sender's) instead of passing for success, and the file
+    #   that failed is counted as a failure and asked for again by the redo
+    #   phase, exactly as a temporary copy would be.
+    #
+    # Stock rsync 3.5.0's manual says the same two things about the option, and
+    # adds the rule the basis below follows: it is not a mode to use on a file
+    # other things are reading.
+    private def receive_in_place(entry : FileEntry, path : String, blocks : BlkSet,
+                                 digest : Checksum::Stream) : Bool
+      # What the destination held is copied aside before the first byte, and
+      # with a backup scheme that copy is what the matched blocks are read back
+      # out of. Both are measured from stock rsync 3.5.0: `-b --inplace` leaves
+      # the destination's inode where it was with `name<suffix>` holding its old
+      # bytes, and a delta whose blocks move backwards then matches the whole
+      # file instead of falling back to literals. Without a copy the basis is the
+      # destination itself, which is what the block checksums already described.
+      backup = @backup
+      source = basis_path(entry, path)
+      if backup && !@in_place_backups.includes?(entry.name)
+        if backup.keep(entry.name, path, in_place: true)
+          @in_place_backups << entry.name
+          source = backup.path_for(entry.name)
+        end
+      end
+
+      # A link at the name is replaced rather than written through, and it goes
+      # before the basis is opened: a link is never a copy to describe, and the
+      # write below would otherwise follow it out of the sink.
+      File.delete(path) if File.symlink?(path)
+
+      basis = Basis.new(source, blocks)
+      begin
+        file = open_in_place(entry, path)
+        begin
+          # A zero run is written out rather than seeked over: the destination
+          # already holds bytes where the hole would go, and a seek would leave
+          # them there. rsync punches a hole in the file it is overwriting, which
+          # needs `fallocate`; writing the zeros says the same thing in the
+          # destination's bytes, at the cost of a hole this port does not leave.
+          writer = SparseWriter.new(file, 0_i64)
+          write_tokens(writer, blocks, basis, digest, entry.name)
+          writer.finish(entry.size)
+          intact = matches_digest?(finished_digest(digest))
+          if intact
+            # The attributes and the length go on only once the bytes are known
+            # to be the sender's, which is what keeps a half-written destination
+            # from carrying the sender's stamp: a file that looked like the
+            # sender's by size and time would be called up to date by the next
+            # run's quick check.
+            #
+            # The copy a long attribute value is resolved against is the one the
+            # blocks came from, not the destination's path: an in-place write has
+            # already spent the destination's bytes by now, where the rename path
+            # still has the old copy under its own name.
+            apply_temp_xattrs(entry, file, source)
+            apply_temp_acls(entry, file)
+            set_length(file, entry.size, entry)
+          end
+          intact
+        ensure
+          file.close unless file.closed?
+        end
+      ensure
+        basis.close
+      end
+    end
+
+    # The destination itself, opened for an in-place write.
+    #
+    # Three things about the open are deliberate, and each of them is a way the
+    # temporary-file path is cheaper than this one:
+    #
+    # * `O_NOFOLLOW`, because the temporary path closes the window between its
+    #   `create` and its rename with `O_EXCL` and there is no create here: a link
+    #   planted at the destination would take the peer's bytes, and this side's
+    #   attributes, somewhere the sink never described. A link that is really
+    #   there is cleared and the open retried, the way stock rsync 3.5.0 clears
+    #   one (measured: `--inplace` over a link to a file outside the sink leaves
+    #   that file alone and puts a regular file at the name);
+    # * `O_NONBLOCK`, and a descriptor that is checked for being a regular file
+    #   before it is kept. Writing in place opens the name the *peer* chose, and
+    #   an `open(O_WRONLY)` on a fifo waits for a reader nobody has to start —
+    #   a peer that lists a name the sink holds as a fifo could otherwise wedge
+    #   the transfer for ever. A device is the same story in a different
+    #   direction: its bytes would leave the sink. Nothing about a regular file
+    #   is changed by the flag;
+    # * the mode the create asks for is the temporary file's `0600`, so a file
+    #   this side makes is not readable by anyone else before the sender's own
+    #   mode goes on at the end. An existing file keeps the mode it had
+    #   throughout, which is also what rsync leaves behind (measured on a
+    #   throttled transfer: `0640` until the chmod at the end).
+    #
+    # The retry is bounded: a name that keeps turning into something else is a
+    # peer that must not be able to spin this side.
+    private def open_in_place(entry : FileEntry, path : String) : IO::FileDescriptor
+      2.times do
+        # A name that is not a regular file goes first: a fifo would block the
+        # open, a device would take the bytes out of the sink, and a directory
+        # is never a file. Stock rsync 3.5.0 replaces such a name too
+        # (measured: a fifo at the destination holds a regular file afterwards).
+        clear_in_place_destination(entry, path)
+
+        fd = LibC.open(path, LibC::O_WRONLY | LibC::O_CREAT | LibC::O_NOFOLLOW |
+                             LibC::O_NONBLOCK, 0o600)
+        if fd >= 0
+          return IO::FileDescriptor.new(fd) if regular_file?(fd)
+
+          # Something that is not a regular file appeared between the check and
+          # the open: it is cleared like the one above, by the next round.
+          LibC.close(fd)
+          next
+        end
+
+        case Errno.value
+        when Errno::ELOOP, Errno::EISDIR, Errno::ENXIO, Errno::ENODEV
+          # The name changed under the check: the next round clears it.
+          next
+        else
+          raise File::Error.new("Cannot open #{path} (errno #{Errno.value})", file: path)
+        end
+      end
+
+      raise Error.new("#{entry.name}: the destination kept turning into something else")
+    end
+
+    # Makes way for an in-place write at `path`: a name that is not a regular
+    # file cannot have bytes written through it in place, so it is removed and
+    # the write creates a regular file in its place. A directory goes only when
+    # it is empty, which is stock rsync's own answer ("cannot delete non-empty
+    # directory").
+    private def clear_in_place_destination(entry : FileEntry, path : String) : Nil
+      info = File.info?(path, follow_symlinks: false)
+      return unless info
+      return if info.file?
+
+      if info.directory?
+        begin
+          Dir.delete(path)
+        rescue File::Error
+          raise Error.new("#{entry.name}: cannot make way for the new regular file: " \
+                          "the destination is a directory holding something else")
+        end
+      else
+        File.delete?(path)
+      end
+    end
+
+    # Whether an open descriptor is a regular file, which is the only kind of
+    # name an in-place write can be given without changing what the option
+    # means: the type bits are the ones a file-list entry carries.
+    private def regular_file?(fd : Int32) : Bool
+      stat = LibC::Stat.new
+      return false unless LibC.fstat(fd, pointerof(stat)).zero?
+
+      (stat.st_mode & FileEntry::FORMAT_MASK) == FileEntry::FORMAT_FILE
+    end
+
+    # Ends an in-place write at the length the sender described, `ftruncate`.
+    #
+    # An in-place write only ever writes the bytes that arrived, so a destination
+    # that was longer still holds its old tail until this runs. The
+    # temporary-file path gets the same result for free: the file it renames into
+    # place was created empty and only ever grew to the sender's size.
+    private def set_length(file : IO::FileDescriptor, size : Int64,
+                           entry : FileEntry) : Nil
+      return if LibC.ftruncate(file.fd, size).zero?
+
+      raise Error.new("#{entry.name}: cannot set the length to #{size} bytes " \
+                      "(errno #{Errno.value})")
     end
 
     # Puts a received file in place.
@@ -2252,7 +2602,7 @@ module OpenRsyncCrystalCore
     end
 
     private def matches_digest?(actual : Bytes) : Bool
-      actual == @session.wire.read_bytes(DIGEST_SIZE)
+      actual == @session.wire.read_bytes(@session.checksum_length)
     end
 
     # The digest of the bytes that just arrived. The seed context was chosen

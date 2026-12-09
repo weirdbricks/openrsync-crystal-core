@@ -120,7 +120,40 @@ module OpenRsyncCrystalCore
       Handshake.server(session, invocation.seed || Server.pick_seed,
         invocation.capabilities)
       apply_compression(session, invocation)
+      apply_checksum(session, invocation)
+      refuse_fuzzy(session, invocation)
       session
+    end
+
+    # The digest the command line named, as the session's. This side announces
+    # no `v` capability, so no checksum name list crosses the connection and the
+    # peer has already decided for itself: a `--checksum-choice` the client named
+    # is forwarded on this command line for exactly that reason, and it is what
+    # both ends then digest with. No name means the protocol's own default, which
+    # is what a client that named none expects.
+    private def apply_checksum(session : Session,
+                               invocation : ServerArgv::Invocation) : Nil
+      algorithm = invocation.options.checksum_choice
+      return unless algorithm
+
+      session.settle_checksum(algorithm)
+    end
+
+    # `--fuzzy` is refused below protocol 29, which is stock rsync 3.5.0's own
+    # rule ("--fuzzy requires protocol 29 or higher"). Its check sits in the
+    # handshake, so a pull that keeps the option to itself is refused as well as
+    # a push that hands it to the peer, and this side settles the same question
+    # here, where the negotiated version is known. A receiving server reaches it
+    # a second time through `FuzzyBasis.for`; this is what covers a *sending*
+    # server, which has no basis to look for but a command line that asked for
+    # one regardless.
+    private def refuse_fuzzy(session : Session,
+                             invocation : ServerArgv::Invocation) : Nil
+      return unless invocation.options.fuzzy?
+      return if session.protocol >= 29
+
+      raise Error.new("refusing --fuzzy: it needs protocol 29 or higher, and " \
+                      "this run settled on #{session.protocol}")
     end
 
     # The compression the argv asked for, as the session's stream. A `-z` and a

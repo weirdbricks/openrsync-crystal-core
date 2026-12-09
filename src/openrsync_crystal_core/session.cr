@@ -139,6 +139,18 @@ module OpenRsyncCrystalCore
     # did not ask refuses it when a peer announces it anyway.
     getter? inc_recurse_requested : Bool = false
 
+    # The strong checksum the caller named with `--checksum-choice`, or nil when
+    # the name lists are to pick one. rsync passes an explicit choice to the peer
+    # on its command line and then skips the checksum list on both ends, so an
+    # explicit choice is never negotiated.
+    getter checksum_choice : Checksum::Algorithm? = nil
+
+    # The strong checksum the session settled on, or nil while it is only
+    # whatever the protocol dictates. It is set by the negotiation when the two
+    # ends traded name lists, and by the server role from the command line a
+    # client forwarded.
+    @checksum : Checksum::Algorithm?
+
     # The zstd codec state, created on first use and shared by every file of
     # the transfer: rsync's zstd stream is one frame across files, so it cannot
     # be recreated per file the way the zlib one is reset.
@@ -149,7 +161,8 @@ module OpenRsyncCrystalCore
                    wants_compression : Bool = false,
                    @compression_choice : Compression? = nil,
                    @compression_level_request : Int32? = nil,
-                   @inc_recurse_requested : Bool = false)
+                   @inc_recurse_requested : Bool = false,
+                   @checksum_choice : Checksum::Algorithm? = nil)
       if @inc_recurse_requested && @local_version < 30
         raise ArgumentError.new(
           "incremental recursion needs protocol 30 or higher, asked for #{@local_version}")
@@ -172,6 +185,9 @@ module OpenRsyncCrystalCore
       @remote_version = 0
       @seed = 0
       @compat_flags = 0_u32
+      # A name the caller gave is the digest from the first byte: it travels on
+      # the peer's command line, so no list can change it.
+      @checksum = @checksum_choice
     end
 
     # The zstd compressor, created on first use and owned by the session. It
@@ -284,9 +300,33 @@ module OpenRsyncCrystalCore
       @seed
     end
 
-    # The strong checksum this session speaks.
+    # The strong checksum this session speaks: the one the two ends settled on,
+    # or the one the protocol dictates when neither named a preference.
     def checksum_algorithm : Checksum::Algorithm
-      Checksum::Algorithm.for(@protocol)
+      @checksum || Checksum::Algorithm.for(@protocol)
+    end
+
+    # The number of bytes one strong checksum of this session holds, which is
+    # what every wire field that carries one is sized at. It is 16 for MD4, MD5
+    # and `xxh128` and 8 for `xxh64` and `xxh3`.
+    def checksum_length : Int32
+      checksum_algorithm.length
+    end
+
+    # Whether this side has a checksum method to agree on, which is what asks
+    # the peer for its list: a name given with `--checksum-choice` travels on
+    # the peer's command line instead, so neither end writes a list and there is
+    # nothing to pick between.
+    def negotiates_checksum? : Bool
+      @checksum_choice.nil?
+    end
+
+    # Records the strong checksum the two ends settled on. A session that names
+    # one sends and reads no list, which is how an explicit choice - or the
+    # choice the server role read off the client's command line - reaches every
+    # transfer path.
+    def settle_checksum(algorithm : Checksum::Algorithm) : Checksum::Algorithm
+      @checksum = algorithm
     end
 
     # Whether the seed is hashed after a file's data rather than before it,
@@ -295,14 +335,24 @@ module OpenRsyncCrystalCore
       !(@compat_flags & CompatFlags::CHKSUM_SEED_FIX).zero?
     end
 
-    # The seed a transfer's strong checksums mix in, or nil. Below protocol 30
-    # it is the handshake's seed, hashed before the data as the MD4
-    # implementation always did. A protocol-30 peer that announced
-    # `CF_CHKSUM_SEED_FIX` drops it entirely: rsync 3.5's own sender showed a
-    # file's digest to be its bare hash there, with no seed in front or behind.
-    # Without the flag the old order stays.
+    # The seed a transfer's strong checksums mix in, or nil.
+    #
+    # rsync's `sum_init()` hashes the seed into a transferred file's digest for
+    # exactly one form: the MD4 that a protocol below 30 implies when neither end
+    # names a digest (`CSUM_MD4_OLD`). Every other digest it can settle on at 27
+    # and above is seedless - MD5 hashes no seed there, the xxhash family takes
+    # the seed as its own hash seed rather than as message bytes, and a named
+    # `--checksum-choice=md4` is the modern MD4, which carries none either. That
+    # is also why a protocol-30 peer with `CF_CHKSUM_SEED_FIX` needs no seed
+    # here: rsync 3.5's own sender showed a file's digest to be its bare hash,
+    # with no seed in front or behind.
     def checksum_seed : Int32?
-      proper_seed_order? ? nil : @seed
+      return unless checksum_algorithm.md4?
+      # A digest either end named is the modern one, whatever the protocol is.
+      return if @checksum || @checksum_choice
+      return if proper_seed_order?
+
+      @seed
     end
 
     # The seed a block checksum mixes in. Blocks always carry it, unlike the
@@ -312,10 +362,11 @@ module OpenRsyncCrystalCore
     end
 
     # Whether a block checksum hashes the seed before the block. That is the
-    # order a protocol-30 peer with `CF_CHKSUM_SEED_FIX` uses; below 30 the
-    # seed follows the block.
+    # order a protocol-30 peer with `CF_CHKSUM_SEED_FIX` uses, and only MD5
+    # follows it: rsync's `get_checksum2()` appends the seed to an MD4 block
+    # whatever the flag says, and an xxhash digest takes it as its own seed.
     def block_seed_first? : Bool
-      proper_seed_order?
+      proper_seed_order? && checksum_algorithm.seed_order_matters?
     end
 
     # Whether the file list closes with the end-of-list marker that can carry
@@ -379,22 +430,20 @@ module OpenRsyncCrystalCore
 
     # The `-e` capability string for the remote command line, or nil below
     # protocol 30 where rsync does not send one. `v` asks for the negotiated
-    # strings that carry the checksum and compression names, so it only travels
-    # when this side has a compression method to negotiate. `i` asks for a
-    # chunked file list, in either direction: a peer that answers
-    # `CF_INC_RECURSE` moves the list into the transfer phase, so a pull reads
-    # the chunks and a push writes them.
-    #
-    # The letters follow rsync's own order (`maybe_add_e_option()`), so `i`
-    # leads and `v` trails.
-    def self.capability_string(protocol : Int32, compress : Bool = false,
+    # strings that carry the checksum and compression names, so it travels
+    # whenever this side has a name to agree on: a checksum method the caller
+    # did not name, or any compression at all. `i` asks for a chunked file list,
+    # in either direction: a peer that answers `CF_INC_RECURSE` moves the list
+    # into the transfer phase, so a pull reads the chunks and a push writes
+    # them.
+    def self.capability_string(protocol : Int32, negotiate : Bool = false,
                                inc_recurse : Bool = false) : String?
       return if protocol < 30
 
       letters = String.build do |io|
         io << 'i' if inc_recurse
         io << CompatFlags::CAPABILITIES
-        io << 'v' if compress
+        io << 'v' if negotiate
       end
       "e.#{letters}"
     end
@@ -487,11 +536,14 @@ module OpenRsyncCrystalCore
       flags
     end
 
-    # The checksum names this side offers, strongest first. Every protocol-30
-    # rsync knows md5, so the pick is md5; md4 stays in the list so a peer with
-    # an unusual build still has one name in common, and the digest a transfer
-    # uses stays what the protocol version already dictates.
-    CHECKSUM_MENU = "md5 md4"
+    # The checksum names this side offers, strongest first, in the order rsync's
+    # own table lists them. The order is the whole protocol: both ends pick the
+    # first name in *their own* list that the peer also offered, so two lists
+    # in different orders settle on different digests and the transfer
+    # desynchronises at the first checksum. rsync's table also carries `sha1`
+    # and `none`, which this port has no digest for and never offers, and
+    # `xxhash`, an alias for `xxh64` that its own list never writes.
+    CHECKSUM_MENU = "xxh128 xxh3 xxh64 md5 md4"
 
     # The compression names this side offers, most preferred first, in the
     # order rsync lists its own. lz4 is only offered when the shared library is
@@ -520,19 +572,21 @@ module OpenRsyncCrystalCore
     # each side writes its own list first and then reads the peer's, so neither
     # waits on the other's write. The lists only travel when the peer announced
     # the varint flag word, which is what the `v` capability turns on.
+    #
+    # Which of the two lists this side writes depends on what it has to agree
+    # on: a named `--checksum-choice` or `--compress-choice` skips its list,
+    # because rsync forwards the name on the peer's command line and both ends
+    # then already know. Reading follows the same rule, since the peer skipped
+    # the same list for the same reason.
     private def negotiate_strings(session : Session) : Nil
       return unless session.varint_flist_flags?
 
       wire = session.wire
-      wire.write_vstring(CHECKSUM_MENU)
+      wire.write_vstring(CHECKSUM_MENU) if session.negotiates_checksum?
       negotiated = session.wants_compression? && session.compression_choice.nil?
       wire.write_vstring(offered_menu) if negotiated
 
-      checksums = offered(wire, "checksum")
-      unless names?(checksums, "md5")
-        raise ProtocolError.new(
-          "peer and this port share no checksum (peer offered #{checksums.inspect})")
-      end
+      settle_checksum(session) if session.negotiates_checksum?
 
       if choice = session.compression_choice
         session.compression = choice
@@ -550,6 +604,29 @@ module OpenRsyncCrystalCore
       end
 
       session.compression = method
+    end
+
+    # Reads the peer's checksum list and settles on the first name in this
+    # side's menu that also appears in it, which is rsync's rule for both
+    # directions: each end picks its own most-preferred name the other offered,
+    # so two lists in the table's order converge. A peer that shares no name
+    # with this side describes a digest neither can compute the other's way, so
+    # the run stops before a byte of file data is written.
+    private def settle_checksum(session : Session) : Nil
+      checksums = offered(session.wire, "checksum")
+      CHECKSUM_MENU.split(/\s+/).each do |name|
+        next unless offers?(checksums, name)
+
+        algorithm = Checksum::Algorithm.parse(name)
+        next unless algorithm
+
+        session.settle_checksum(algorithm)
+        return
+      end
+
+      raise ProtocolError.new(
+        "peer and this port share no checksum (this side offers " \
+        "#{CHECKSUM_MENU.inspect}, the peer offered #{checksums.inspect})")
     end
 
     # rsync's rule: both sides take the first name in the *client's* list that
@@ -589,6 +666,18 @@ module OpenRsyncCrystalCore
 
     private def names?(menu : String, name : String) : Bool
       menu.split(/\s+/).includes?(name)
+    end
+
+    # Whether the peer's list offers `name`. rsync resolves its own aliases
+    # while it parses a list, so `xxhash` counts as `xxh64`: its own lists
+    # write the primary name, but a peer that writes the alias is offering the
+    # same digest and refusing it would settle on a weaker one than both ends
+    # can compute.
+    private def offers?(menu : String, name : String) : Bool
+      return true if names?(menu, name)
+      return names?(menu, "xxhash") if name == "xxh64"
+
+      false
     end
   end
 end

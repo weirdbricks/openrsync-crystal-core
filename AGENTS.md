@@ -120,12 +120,24 @@ What 30 changes, in the order a transfer meets it:
   That is what makes `--relative --no-implied-dirs` work against stock rsync:
   the implied parents are in the list, and `Receiver#apply_directory_metadata`
   leaves their attributes to the sink.
-- **The strong checksum is MD5** (`Checksum::Algorithm.for`), 16 bytes like
-  MD4, so nothing about the field lengths changes. Two seeds, and they are not
-  the same: below 30 a file's transfer digest hashes the seed first, and at 30
-  with `CF_CHKSUM_SEED_FIX` it is seedless (`Session#checksum_seed`), while
-  block checksums always keep the seed and hash it *first* at 30 and last below
-  (`Session#block_seed`/`#block_seed_first?`). rsync 3.5's own generator was
+- **The strong checksum is negotiated, and its length is part of the wire.**
+  The menu is rsync's own order, `xxh128 xxh3 xxh64 md5 md4`, and both ends
+  take the first name the peer offered, so the order is the protocol
+  (`Handshake::CHECKSUM_MENU`, `Session#settle_checksum`); a peer sharing none
+  is refused. A name given with `--checksum-choice` (or read off the server's
+  argv) skips both lists, because rsync forwards it on the peer's command line
+  instead. The settled algorithm sizes every digest: 16 bytes for md5, md4 and
+  xxh128, 8 for xxh64 and xxh3 (`Session#checksum_length`), which is what the
+  file-list field, the block sums, the redo request and the sender's whole-file
+  digest all follow — a wrong-width digest from a peer is refused rather than
+  padded. `xxh64` and `xxh3`/`xxh128` are `XXHash` in this repo, written from
+  the algorithm spec. Two seeds, and they are not
+  the same: `Session#checksum_seed` is non-nil only for the protocol-implied
+  pre-30 MD4, and at 30 with `CF_CHKSUM_SEED_FIX` a file's digest is seedless,
+  while block checksums always keep the seed and hash it *first* at 30 and last
+  below (`Session#block_seed`/`#block_seed_first?`, which only an algorithm that
+  honours the flag follows — MD4 appends the seed whatever the flag says).
+  rsync 3.5's own generator was
   captured for both.
 - **The closing word can carry an error count.** With the `f` capability a
   non-zero `IOERR_*` count rides in an end-of-list marker
@@ -139,9 +151,10 @@ What 30 changes, in the order a transfer meets it:
 Incremental recursion is carried in both directions; see the section below.
 Not carried at 30, and therefore not advertised: iconv, id-0 names,
 inplace-partial handling, and hard links sent by anything other than reference.
-The negotiated checksum and compression strings travel only from a client that
-compresses, because `v` is the letter that asks for them
-(`Session.capability_string`); the server role never asks for them, for the
+The negotiated checksum and compression strings travel from a client that has a
+name to trade — which is every run without a named `--checksum-choice`, since
+`v` is what asks for the lists (`Session.capability_string`) — and from a
+client that compresses; the server role never asks for them, for the
 reason under "The server role". A server that sets `ID0_NAMES` or
 `INPLACE_PARTIAL_DIR` is refused, `INC_RECURSE` only when this side never asked
 for it, and `VARINT_FLIST_FLAGS` only arrives when this side's own `v` asked for
@@ -1012,14 +1025,15 @@ used for everything else.
   pair with `lstat()`, because Crystal's `File::Info` keeps it private.
 
 - **The server refuses what it cannot act on instead of dropping it.**
-  `ServerArgv` names every rsync option the roles cannot carry out — `--inplace`,
-  `--append`, batch files, iconv,
+  `ServerArgv` names every rsync option the roles cannot carry out — `--append`,
+  batch files, iconv,
   `--protect-args`, `--dirs`, a client-supplied rule file, and a compression
   method this port does not write (an unknown name, `auto`, or `lz4` where its
   library is absent) — and refuses the command line with the reason,
   because a dropped flag runs a different transfer than the one that was asked
   for. Backups (`-b`, `--backup-dir`, `--suffix`), `--temp-dir`, `--partial`,
-  `--partial-dir`, `--fake-super`, `-XX` and the alternate basis directories
+  `--partial-dir`, `--fake-super`, `-XX`, `--inplace`, `--mkpath`, `--fuzzy`
+  and the alternate basis directories
   (`--compare-dest`, `--copy-dest`, `--link-dest`) were on that list and are
   carried in both roles now. The options that are read and act on nothing are the ones
   where doing nothing *is* the faithful answer: `--skip-compress`, whose per-file
@@ -1099,12 +1113,14 @@ price of not having a mmap.
   frames cannot pin memory by frame count alone. Data frames are never
   truncated.
 
-- **`v` is what makes compression a negotiation.** A client that compresses
-  puts the flag (or the method it named) and the `v` capability on the peer's
-  command line: `v` opens the checksum and compression name lists, and the two
+- **`v` is what makes checksums and compression a negotiation.** A client that
+  has a checksum name to trade, or that compresses, puts the `v` capability on
+  the peer's command line: `v` opens the checksum and compression name lists,
+  and the two
   ends then agree on a method between them. The server role names no capability
   and exchanges no list, so a stock client driving it settles on the legacy
-  `zlib` stream the flag alone means (see "The server role").
+  `zlib` stream the flag alone means (see "The server role") and on the digest
+  its own command line named, or on `xxh128` when it named none.
 
 - **Specials are made on pull, honestly.** Fifos are created with `mkfifo`,
   and device nodes and sockets with `mknod` when the process is root and the
@@ -1123,6 +1139,50 @@ price of not having a mmap.
   directories are checked once before the list is read (`Receiver.work_dir`: an
   empty name, a `/`, a control byte or a `..` component is refused, and the
   caller's `--temp-dir` must exist).
+
+- **A file written in place is the destination itself.** `--inplace` skips the
+  temp file and the rename: the receiver opens the destination
+  (`O_WRONLY|O_CREAT|O_NOFOLLOW|O_NONBLOCK`, mode `0600`) after `guard_parents!`,
+  clears a link or a fifo standing at the name first (a fifo would otherwise
+  block the open forever), writes the tokens into it with the destination's own
+  bytes as the delta basis, verifies the digest and only then applies the
+  attributes and `ftruncate`s to the final length, so an interrupted write
+  cannot pass the next run's size-and-time check. The inode survives, which is
+  what distinguishes it from every other path here. Three things follow and are
+  accepted: the destination is visible and inconsistent for the whole transfer,
+  `--sparse` writes zero runs rather than punching holes (that needs
+  `fallocate`, which this port does not bind), and a redo re-opens the
+  destination rather than a pristine copy. `--partial-dir` is refused with it
+  as rsync refuses it, `--partial` and `--temp-dir` are accepted and inert, and
+  `--backup` copies the old bytes aside first, which makes that copy the basis.
+
+- **`--fuzzy` is the receiver's last resort for a basis.** When neither the
+  destination, nor a `--partial-dir` copy, nor an alternate basis directory
+  holds a basis, `FuzzyBasis` scans the arriving file's own directory (and,
+  with a repeated `-y`, each alternate basis directory at the same relative
+  path) for a similarly named regular file and offers it. The rules were
+  measured off rsync's own `--debug=FUZZY2`: a candidate of the same size and
+  stamp wins outright whatever its name; otherwise a weighted Levenshtein
+  distance in 1/65536 units (substitution costs the unit plus the byte
+  difference, insertion and deletion the unit plus the byte's value), with the
+  two names' filename suffixes weighted ten times; a ceiling of 25 whole units
+  and rsync's length-difference shortcut bound the scan; a tie goes to the
+  later name in byte order. A candidate is only ever read, never written, and a
+  name that no longer resolves inside its own directory is refused like any
+  other basis. Divergences: rsync's `FLAG_FILE_SENT` bookkeeping is not ported
+  (a file this run is rewriting cannot become a later basis here, because every
+  received file is built elsewhere and renamed), `--fuzzy=DIR` is refused
+  because stock rsync has no such form (the directory form is a repeated `-y`),
+  and there is no diagnostic output.
+
+- **`--mkpath` makes the caller's destination, and only that.** Without it a
+  destination whose parent directories are missing is refused the way rsync
+  refuses one (exit 11 from protocol 31, 12 below), instead of the tree being
+  invented by the first received directory. A list of one entry whose argument
+  carries no trailing slash names a *file*, so only the directories above it are
+  made; every other shape makes the whole path; a dry run makes nothing. The
+  server role makes its own resolved sink and the client role the sink it
+  resolved, and no component ever comes from a name the peer chose.
 
 - **A part file outlives the run that made it.** An aborted transfer keeps its
   temp file at the destination's own name under `--partial` or inside

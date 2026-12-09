@@ -186,9 +186,13 @@ class SessionTest < Minitest::Test
     refute session.wants_compression?
     assert_equal OpenRsyncCrystalCore::Compression::None, session.compression
     assert session.varint_flist_flags?
-    # The version, then the checksum list alone.
-    assert_equal 4 + 1 + 7, output.to_slice.size
-    assert_equal "md5 md4", String.new(output.to_slice[5, 7])
+    # The version, then the checksum list alone: every name this port has a
+    # digest for, strongest first, so the two ends converge on the best mutual
+    # one.
+    menu = "xxh128 xxh3 xxh64 md5 md4"
+    assert_equal 4 + 1 + menu.bytesize, output.to_slice.size
+    assert_equal menu, String.new(output.to_slice[5, menu.bytesize])
+    assert_equal OpenRsyncCrystalCore::Checksum::Algorithm::MD5, session.checksum_algorithm
     peer.close
   end
 
@@ -209,11 +213,13 @@ class SessionTest < Minitest::Test
     bytes = output.to_slice
     assert_equal 31, IO::ByteFormat::LittleEndian.decode(Int32, bytes[0, 4])
     menu = OpenRsyncCrystalCore::Lz4.available? ? "zstd lz4 zlibx zlib" : "zstd zlibx zlib"
-    assert_equal 7, bytes[4]
-    assert_equal "md5 md4", String.new(bytes[5, 7])
-    assert_equal menu.bytesize, bytes[12]
-    assert_equal menu, String.new(bytes[13, menu.bytesize])
-    assert_equal 13 + menu.bytesize, bytes.size
+    checksums = "xxh128 xxh3 xxh64 md5 md4"
+    assert_equal checksums.bytesize, bytes[4]
+    assert_equal checksums, String.new(bytes[5, checksums.bytesize])
+    assert_equal menu.bytesize, bytes[5 + checksums.bytesize]
+    assert_equal menu, String.new(bytes[6 + checksums.bytesize, menu.bytesize])
+    assert_equal 6 + checksums.bytesize + menu.bytesize, bytes.size
+    assert_equal OpenRsyncCrystalCore::Checksum::Algorithm::XXH128, session.checksum_algorithm
     assert session.wire.peer_messages.empty?
     peer.close
   end
@@ -270,8 +276,9 @@ class SessionTest < Minitest::Test
     assert_equal OpenRsyncCrystalCore::Compression::Zstd, session.compression
     assert session.wants_compression?
     # The version and the checksum list alone: no compression list was sent.
-    assert_equal "md5 md4", String.new(output.to_slice[5, 7])
-    assert_equal 12, output.to_slice.size
+    menu = "xxh128 xxh3 xxh64 md5 md4"
+    assert_equal menu, String.new(output.to_slice[5, menu.bytesize])
+    assert_equal 5 + menu.bytesize, output.to_slice.size
     peer.close
   end
 

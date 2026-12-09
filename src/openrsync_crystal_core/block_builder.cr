@@ -36,12 +36,17 @@ module OpenRsyncCrystalCore
     # Cuts `data` into blocks and checksums every one, as the reference does
     # before it asks the sender for what it is missing. `csum` is how many
     # strong-checksum bytes travel per block: two in the first phase.
+    #
+    # That count is capped at the digest's own length, which is what rsync does
+    # with `MIN(SUM_LENGTH, xfer_sum_len)`: a redo asks for the whole digest,
+    # and the whole digest of `xxh64` or `xxh3` is eight bytes.
     def build(data : Bytes, seed : Int32?, block_size : Int32 = 0,
               csum : Int32 = BlkSet::MAX_CSUM,
               algorithm : Checksum::Algorithm = Checksum::Algorithm::MD4,
               protocol : Int32 = Session::DEFAULT_PROTOCOL,
               seed_first : Bool = false) : BlkSet
       size = data.size.to_i64
+      csum = Math.min(csum, algorithm.length)
       length = block_length(size, block_size, protocol)
       count = BlockCutter.block_count(size, length)
       BlkSet.check_bounds(count, length)
