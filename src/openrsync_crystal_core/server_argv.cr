@@ -33,6 +33,19 @@ module OpenRsyncCrystalCore
   module ServerArgv
     extend self
 
+    # Why `--crtimes` and its `-N` are refused, which is the same answer stock
+    # rsync 3.5.0 gives on Linux: it is built without creation-time support
+    # (`SUPPORT_CRTIMES` is a Darwin and Cygwin feature), so `rsync --crtimes`
+    # refuses on the client's own command line with "This rsync does not support
+    # --crtimes (-N)" and exit 1, and `rsync --server … -N` refuses with "The
+    # server does not support --crtimes (-N)". Measured, both spellings, exit 1,
+    # before a byte moves. This port has no creation time anywhere — Linux keeps
+    # one in no `stat` field it publishes — so the honest answer is the same
+    # refusal, and no wire field is invented for it.
+    CRTIMES_REFUSAL = "a creation time has no wire field here, and stock rsync " \
+                      "3.5.0 on Linux has no creation times either (it refuses " \
+                      "--crtimes with exit 1)"
+
     # The word every server command line opens with. rsync opens with it
     # ("This should always remain first on the server's command-line"), so a
     # word in front of it is not a command line this port recognises.
@@ -155,7 +168,7 @@ module OpenRsyncCrystalCore
     REFUSED = {
       "append"                        => "an appended transfer is not implemented",
       "copy-devices"                  => "copying a device's contents is not implemented",
-      "crtimes"                       => "creation times are not preserved",
+      "crtimes"                       => CRTIMES_REFUSAL,
       "cvs-exclude"                   => "the .cvsignore rules are not implemented",
       "debug"                         => "diagnostics are the caller's, not the peer's",
       "delete-missing-args"           => "missing arguments are not implemented",
@@ -199,7 +212,7 @@ module OpenRsyncCrystalCore
     REFUSED_LETTERS = {
       'd' => "a transfer has to be recursive",
       'm' => "pruning empty directories is not implemented",
-      'N' => "creation times are not preserved",
+      'N' => CRTIMES_REFUSAL,
       'E' => "executability-only permission handling is not implemented",
       'C' => "the .cvsignore rules are not implemented",
       's' => "protected arguments arrive over the connection, which this port does not read",

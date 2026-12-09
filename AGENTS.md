@@ -731,6 +731,22 @@ left.
   attributes-only update print `.f.......a.` or `.f........x` instead of
   nothing.
 
+### Creation times (`-N`) are refused, and that is the whole contract
+
+Linux keeps a creation time in no `stat` field it publishes, and stock rsync
+3.5.0 is built without creation-time support there (`SUPPORT_CRTIMES` is a
+Darwin and Cygwin feature). Measured, both spellings, before a byte moves:
+`rsync --crtimes` answers "This rsync does not support --crtimes (-N)" and exits
+1 on the client's own command line, `rsync --server … -N` answers "The server
+does not support --crtimes (-N)" and exits 1, and a remote transfer never spawns
+its peer at all. So this port refuses `--crtimes` and `-N` with the same status,
+`ServerArgv::CRTIMES_REFUSAL` is the reason it gives, and **no wire field is
+invented for it** — `Options` has no `crtimes` field, so `ServerArgs.build`
+writes no word for it either, which is what rsync's own `server_options()` does
+when every `-N` in its `#ifdef SUPPORT_CRTIMES` is compiled out. A peer that
+sends `--no-crtimes` gets the unknown-option answer, because this side has no
+such option to turn off.
+
 ### Access times (`-U`)
 
 Like `-A` and `-X`, an access time has no openrsync counterpart, so the wire
