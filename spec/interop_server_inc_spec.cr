@@ -154,6 +154,92 @@ class InteropServerIncRecurseTest < Minitest::Test
     end
   end
 
+  # The rest of the reference's asymmetric rule, in the server role: `-m` and
+  # `--delay-updates` narrow a *receiving* side only, so a stock client's push
+  # still sends the `i` letter and this side, which is the receiving half,
+  # answers without the flag. The client reads one whole list.
+  def test_a_push_that_asks_for_pruning_or_delayed_updates_keeps_the_list_whole
+    [["-m"], ["--delay-updates"], ["--delete-after"]].each do |words|
+      with_named_tree("push narrowed") do |source, dest, program|
+        stale = File.join(dest, "stale.txt")
+        File.write(stale, "old\n")
+
+        stats = push(source, dest, program, 31, words)
+
+        assert_equal 1, stats["chunks"].to_i,
+          "#{words.first}: the flag was announced for a receiving side that cannot chunk"
+        assert_stale(words.first == "--delete-after", stale, words.first)
+        assert_same_tree source, dest
+      end
+    end
+  end
+
+  # A bare `--delete` is the other side of the same clause: from protocol 30 the
+  # client's own predicate reads it as a during-run, so it stays narrowed
+  # neither way and this receiving server announces the flag. The deletions then
+  # happen once the whole tree is known, which is all a pull can promise here.
+  def test_a_push_with_a_bare_delete_is_chunked_at_protocol_31
+    with_named_tree("push bare delete") do |source, dest, program|
+      Dir.mkdir_p(File.join(dest, "a"))
+      File.write(File.join(dest, "a", "stale.txt"), "old\n")
+      File.write(File.join(dest, "stale.txt"), "old\n")
+
+      stats = push(source, dest, program, 31, ["--delete"])
+
+      refute File.exists?(File.join(dest, "stale.txt")), "the push left a stale name"
+      refute File.exists?(File.join(dest, "a", "stale.txt")), "the push left a stale name"
+      assert_same_tree source, dest
+      assert stats["chunks"].to_i > 1, "the flag was withheld for a during-run"
+    end
+  end
+
+  # And the same option below protocol 30, where rsync reads a bare `--delete`
+  # as a before-run and there is no flag word to carry an answer at all: one
+  # list, and the deletions still happen.
+  def test_a_push_with_a_bare_delete_below_protocol_30_reads_one_list
+    with_named_tree("push bare delete 27") do |source, dest, program|
+      File.write(File.join(dest, "stale.txt"), "old\n")
+
+      stats = push(source, dest, program, 27, ["--delete"])
+
+      refute File.exists?(File.join(dest, "stale.txt")), "the push left a stale name"
+      assert_same_tree source, dest
+      assert_equal 1, stats["chunks"].to_i
+    end
+  end
+
+  # A pull is the other role: the client is the receiving side, so *its* own
+  # predicate drops the letter under a delete timing, `-m` and `--delay-updates`
+  # and this sending server is never asked. It answers with one list, and it
+  # would write the chunks if it were asked.
+  def test_a_pull_under_a_narrowing_option_is_never_asked_to_chunk
+    [["--delete-before"], ["--delete-after"], ["-m"]].each do |words|
+      with_named_tree("pull narrowed") do |source, dest, program|
+        stale = File.join(dest, "stale.txt")
+        File.write(stale, "old\n")
+
+        stats = pull(source, dest, program, 31, words)
+
+        assert_equal 1, stats["chunks"].to_i,
+          "#{words.first}: the sending server chunked a pull that did not ask"
+        assert_stale(words.first != "-m", stale, words.first)
+        assert_same_tree source, dest
+      end
+    end
+  end
+
+  # The name this spec wrote into the sink: gone when the run asked for a
+  # deletion, and taken back out by hand when it did not, so the tree comparison
+  # that follows is about the transfer.
+  private def assert_stale(deleted : Bool, path : String, what : String) : Nil
+    if deleted
+      refute File.exists?(path), "#{what}: the stale name survived"
+    else
+      assert File.exists?(path), "#{what}: it deleted without being asked"
+      File.delete(path)
+    end
+  end
+
   # The one-entry case: a single file, and a single empty directory, both leave
   # the first chunk holding exactly one entry, which is the shape the receiving
   # side reads one more message for.

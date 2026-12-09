@@ -329,7 +329,8 @@ class InteropFilesFromRemoteTest < Minitest::Test
 
   private def push(source : String, dest : String, transfer : Options,
                    protocol : Int32, inc_recurse : Bool = false) : Sender
-    asks = inc_recurse && ServerArgs.asks_for_inc_recurse?(transfer, protocol)
+    asks = inc_recurse && ServerArgs.asks_for_inc_recurse?(transfer, protocol,
+      TransferRole::Sender)
     argv = ServerArgs.build(transfer, :sender, sources: ["#{source}/"], sink: dest,
       host: FAKE_HOST, protocol: protocol, inc_recurse: asks)
     child = Transport::Child.new(argv)
@@ -345,7 +346,8 @@ class InteropFilesFromRemoteTest < Minitest::Test
 
   private def pull(source : String, dest : String, transfer : Options,
                    protocol : Int32, inc_recurse : Bool = false) : Receiver
-    asks = inc_recurse && ServerArgs.asks_for_inc_recurse?(transfer, protocol)
+    asks = inc_recurse && ServerArgs.asks_for_inc_recurse?(transfer, protocol,
+      TransferRole::Receiver)
     argv = ServerArgs.build(transfer, :receiver, sources: ["#{source}/"],
       host: FAKE_HOST, protocol: protocol, inc_recurse: asks)
     child = Transport::Child.new(argv)

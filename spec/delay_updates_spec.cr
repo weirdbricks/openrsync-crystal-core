@@ -48,11 +48,14 @@ class DelayUpdatesSpecTest < Minitest::Test
   end
 
   # A delayed update needs the whole list in hand before it can rename anything,
-  # which is rsync's own reason for disarming incremental recursion here
-  # (`set_allow_inc_recurse()`).
-  def test_a_delayed_update_does_not_chunk
-    refute Options.new(recursive: true, delay_updates: true).inc_recurse?(31)
-    assert Options.new(recursive: true).inc_recurse?(31)
+  # which is rsync's own reason for narrowing a *receiving* side here
+  # (`set_allow_inc_recurse()` reads `!am_sender` with `delay_updates`). A push
+  # keeps the letter and reads the peer's answer instead: the receiving peer is
+  # the one that stages and renames, so it is the one that cannot chunk.
+  def test_a_delayed_update_does_not_chunk_a_pull
+    refute Options.new(recursive: true, delay_updates: true).inc_recurse?(31, TransferRole::Receiver)
+    assert Options.new(recursive: true, delay_updates: true).inc_recurse?(31, TransferRole::Sender)
+    assert Options.new(recursive: true).inc_recurse?(31, TransferRole::Receiver)
   end
 
   # The flag travels to a receiving peer and never to a sending one: the staging

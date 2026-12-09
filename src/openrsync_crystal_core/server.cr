@@ -133,13 +133,15 @@ module OpenRsyncCrystalCore
     # Incremental recursion is the one capability this side answers rather than
     # asks for, and two halves of one question decide it: the client's `i`
     # letter (rsync's own test in `set_allow_inc_recurse()`) and the options on
-    # this side's own command line, since a receiving server cannot carry a list
-    # that arrives mid-transfer under a delete timing that needs the sink
-    # settled first. The session is built from that answer, because it is what
-    # lets it honour `CF_INC_RECURSE` (`Session#supported_flags`), and
-    # `Handshake.server_flags` announces the flag from the same field. A client
-    # that did not ask — or that asked for a timing this side cannot chunk — is
-    # answered with one whole list, in either role.
+    # this side's own command line, measured with the role this side performs.
+    # A *receiving* server cannot carry a list that arrives mid-transfer under a
+    # delete timing that needs the sink settled first, `-m` or
+    # `--delay-updates`; a sending server is not narrowed by any of them. The
+    # session is built from that answer, because it is what lets it honour
+    # `CF_INC_RECURSE` (`Session#supported_flags`), and `Handshake.server_flags`
+    # announces the flag from the same field. A client that did not ask — or
+    # that asked for something this side cannot chunk — is answered with one
+    # whole list, in either role.
     private def open_session(invocation : ServerArgv::Invocation) : Session
       session = Session.new(Wire.new(@streams), local_version: @protocol,
         inc_recurse_requested: announces_inc_recurse?(invocation),
@@ -156,18 +158,24 @@ module OpenRsyncCrystalCore
     end
 
     # Whether this side may speak a chunked file list: the client's `i` letter
-    # *and* the options on this command line. rsync's server reads the same two
-    # halves — `set_allow_inc_recurse()` narrows `allow_inc_recurse` to zero when
-    # the client's letters hold no `i`, when the run is not recursive, and when a
-    # receiving side's delete timing needs the whole list before the first byte —
-    # and announces `CF_INC_RECURSE` from that one value.
+    # *and* the options on this command line, measured with the role this side
+    # is about to perform. rsync's server reads the same halves —
+    # `set_allow_inc_recurse()` narrows `allow_inc_recurse` to zero when the
+    # client's letters hold no `i`, when the run is not recursive, when the sort
+    # routine is `--use-qsort`, and when a *receiving* side's delete timing,
+    # `-m` or `--delay-updates` needs the whole list before the first byte — and
+    # announces `CF_INC_RECURSE` from that one value. A sending server is not
+    # narrowed by the last of those: a stock client that pulls with
+    # `--delete-before` keeps its own letter, and this side writes the chunks it
+    # asked for.
     private def announces_inc_recurse?(invocation : ServerArgv::Invocation) : Bool
       # A chunked list is a protocol-30 layout, and a client below that version
       # writes no capability string at all.
       return false if @protocol < 30
       return false unless CompatFlags.asks_inc_recurse?(invocation.capabilities)
 
-      invocation.options.inc_recurse?(@protocol)
+      role = invocation.sender? ? TransferRole::Sender : TransferRole::Receiver
+      invocation.options.inc_recurse?(@protocol, role)
     end
 
     # Whether the peer's writes are framed below protocol 30, which only happens

@@ -108,7 +108,8 @@ class InteropRelativeChunkedTest < Minitest::Test
     PROTOCOLS.each do |protocol|
       with_big_tree do |root, _source|
         dest = prepare(root, "single-#{protocol}")
-        assert ServerArgs.asks_for_inc_recurse?(options, protocol),
+        assert ServerArgs.asks_for_inc_recurse?(options, protocol,
+          TransferRole::Sender),
           "every ordinary push asks for the letter; the peer is asked without it here"
 
         sender = push(root, dest, ["source/src/sub/"], protocol, chunked: false)
@@ -298,7 +299,8 @@ class InteropRelativeChunkedTest < Minitest::Test
                    transfer : Options = options,
                    chunked : Bool = true,
                    names : Array(FilesFrom::Name)? = nil) : Sender
-    asks = chunked && ServerArgs.asks_for_inc_recurse?(transfer, protocol)
+    asks = chunked && ServerArgs.asks_for_inc_recurse?(transfer, protocol,
+      TransferRole::Sender)
     sender : Sender? = nil
     Dir.cd(cwd) do
       argv = ServerArgs.build(transfer, :sender, sources: sources, sink: dest,

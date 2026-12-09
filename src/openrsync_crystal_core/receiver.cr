@@ -358,7 +358,9 @@ module OpenRsyncCrystalCore
     # any sorting — and leaves the destination exactly as it was, exit 0.
     #
     # A chunked list is never asked for under the option (`Options#inc_recurse?`
-    # says so), so a listing is always one list.
+    # withholds the letter here in both roles, which is narrower than the
+    # reference — rsync chunks a listing), so a listing is always one list and
+    # this reader is the only shape it has to handle.
     private def run_listing(forwarding : Channel(Exception?)?) : Nil
       before = @session.wire.total_read
       list = FileList.read(@session.wire, flist_options)
@@ -567,11 +569,22 @@ module OpenRsyncCrystalCore
       @stats.file_list_size = @session.wire.total_read - before
       @stats.count_list(chunks.entries)
 
-      # Every chunk is in, so the scan sees the whole tree. It is the one
-      # delete timing a chunked transfer can honour: rsync disarms incremental
-      # recursion for `--delete-before` and `--delete-after`, and this side
-      # never asks for it in the first place, which is what keeps the two ends
-      # from disagreeing about what the sink holds.
+      # Every chunk is in, so the scan sees the whole tree, and it is the last
+      # moment a chunked transfer has a whole list in hand. `--delete-before`
+      # and `--delete-after` never reach here on a *receiving* side: rsync's
+      # `set_allow_inc_recurse()` narrows those away, and `Options#inc_recurse?`
+      # asks the same question of this side's own command line, so the two ends
+      # cannot disagree about what the sink holds.
+      #
+      # A bare `--delete` does reach here at protocol 30 and above, which is
+      # where rsync reads it as a during-run rather than a before-run
+      # (`compat.c:683`). This side's `deletes_first?` spelling is then only a
+      # statement about a single list — the scan sits in front of everything it
+      # makes — and a chunked pull has already made most of the tree by the time
+      # the last chunk is in, so the deletions are applied here whichever
+      # spelling brought them. Nothing a chunk describes is up for deletion
+      # (`Delete.scan` skips what the list names), so the entries reached and
+      # the tree left behind are the same ones the earlier scan would have taken.
       #
       # `--delete-during` on the receiving side of a *push* is the exception:
       # there the deletions happen as each chunk retires (see #process_chunk),
@@ -582,9 +595,7 @@ module OpenRsyncCrystalCore
       # a window cannot promise.
       apply_delayed_updates
       deletions = deleting? && !deletes_per_chunk? ? Delete.scan(@sink, chunks.list, @rules, @options, backup: backup_protect) : nil
-      if deletions && !@options.del.deletes_first?
-        @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io, backup: @backup))
-      end
+      @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io, backup: @backup)) if deletions
 
       apply_reported_xattrs(chunks.list)
       # With -H the whole list says which names are one file, including the

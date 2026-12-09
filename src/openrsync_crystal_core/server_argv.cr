@@ -1222,6 +1222,7 @@ module OpenRsyncCrystalCore
           prune_empty: shape[:prune_empty],
           cvs_exclude: shape[:cvs_exclude],
           list_only: shape[:list_only],
+          use_qsort: shape[:use_qsort],
           ignore_missing_args: shape[:ignore_missing_args],
           delete_missing_args: shape[:delete_missing_args],
           force_delete: shape[:force_delete],
@@ -1280,8 +1281,16 @@ module OpenRsyncCrystalCore
       # forgive and the receiving side's to act on, and
       # `--delete-missing-args` implies `--ignore-missing-args` ("takes the
       # behavior of the (implied) --ignore-missing-args option a step farther").
+      #
+      # `--use-qsort` acts on nothing this side does — its list is always in the
+      # protocol's own order — but it is read rather than dropped because it is
+      # one of the two things that rule a chunked list out in *both* roles
+      # (`Options#inc_recurse?`): rsync's own client writes it onto a server's
+      # command line when the user asked for `--qsort`, and a server that
+      # answered with `CF_INC_RECURSE` would then be chunking a list it was told
+      # to build the other way.
       private def shape_options : NamedTuple(dirs: Bool, prune_empty: Bool,
-        cvs_exclude: Bool, list_only: Bool,
+        cvs_exclude: Bool, list_only: Bool, use_qsort: Bool,
         ignore_missing_args: Bool,
         delete_missing_args: Bool,
         force_delete: Bool)
@@ -1290,6 +1299,7 @@ module OpenRsyncCrystalCore
           prune_empty:         letter?('m') || switch?("prune-empty-dirs"),
           cvs_exclude:         letter?('C') || switch?("cvs-exclude"),
           list_only:           switch?("list-only"),
+          use_qsort:           switch?("use-qsort"),
           ignore_missing_args: switch?("ignore-missing-args") || switch?("delete-missing-args"),
           delete_missing_args: switch?("delete-missing-args"),
           force_delete:        switch?("force"),
