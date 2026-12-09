@@ -160,13 +160,45 @@ module OpenRsyncCrystalCore
         size: entry.regular? && stat.size != entry.size,
         time: mtime_of(stat) != entry.mtime,
         perms: @options.preserve_perms? &&
-               (entry.mode & 0o7777).to_i != stat.permissions.value.to_i,
-        owner: @options.preserve_uids && stat.owner_id.to_u32 != entry.uid,
-        group: @options.preserve_gids && stat.group_id.to_u32 != entry.gid,
+               (entry.mode & 0o7777).to_i != held_mode(path, stat),
+        owner: @options.preserve_uids && held_owner(path, stat) != entry.uid,
+        group: @options.preserve_gids && held_group(path, stat) != entry.gid,
         acl: acl_moved?(entry, path, stat),
         xattr: xattr_moved?(entry, path),
         preserving_times: times,
       )
+    end
+
+    # What the sink says the name's mode, owner and group are, which is not
+    # always what the name itself holds: a `--fake-super` sink keeps an owner,
+    # a mode or a device number it could not apply in `user.rsync.%stat`, and
+    # rsync's generator reads that attribute back before it itemizes
+    # (`get_stat_xattr()`). Comparing the name's own stat instead reports a
+    # change on every run of a sink that already agrees — measured: a setuid
+    # file a fake-super sink holds as `0755` plus `104755` in the attribute
+    # earned a `p` on every run, where stock rsync 3.5.0 prints nothing.
+    private def held_mode(path : String, stat : File::Info) : Int32
+      stored = stored_stat(path)
+      return stat.permissions.value.to_i unless stored
+
+      (stored.mode & 0o7777).to_i
+    end
+
+    private def held_owner(path : String, stat : File::Info) : UInt32
+      stored_stat(path).try(&.uid) || stat.owner_id.to_u32
+    end
+
+    private def held_group(path : String, stat : File::Info) : UInt32
+      stored_stat(path).try(&.gid) || stat.group_id.to_u32
+    end
+
+    # The stat the name describes in an attribute, or nil when it holds none —
+    # or when this run is not a fake-super one, where the attribute says nothing
+    # about the file.
+    private def stored_stat(path : String) : Xattrs::Stat?
+      return unless @options.fake_super
+
+      Xattrs.read_stat(path)
     end
 
     # The report's ACL slot: whether the sink's own `system.posix_acl_access`
@@ -253,12 +285,30 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # Whether the link at `path` has to be replaced to name the sender's
-    # target.
+    # Whether the link at `path` has to be made again to name the sender's
+    # target, which is the same question `prepare_links` asks before it writes.
+    #
+    # A `--fake-super` sink holds a link as a regular file whose content is the
+    # target, so a name that is not a symlink is not a missing link there: the
+    # stored stat says what the placeholder stands for, and reading the name's
+    # own kind instead reported `cL` on every run of a sink that already held
+    # the link (measured: stock rsync 3.5.0 prints nothing).
     private def link_moved?(path : String, entry : FileEntry) : Bool
+      return link_placeholder_moved?(path, entry) if @options.fake_super
+
       return true unless File.symlink?(path)
 
       File.readlink(path) != entry.link
+    rescue File::Error
+      true
+    end
+
+    private def link_placeholder_moved?(path : String, entry : FileEntry) : Bool
+      stored = stored_stat(path)
+      return true unless stored
+      return true unless (stored.mode & FileEntry::FORMAT_MASK) == FileEntry::FORMAT_LINK
+
+      Xattrs.placeholder_link(path) != entry.link
     rescue File::Error
       true
     end

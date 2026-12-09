@@ -16,6 +16,9 @@ class InteropFakeSuperTest < Minitest::Test
   # renamed attribute from a changed one.
   STAT = "user.rsync.%stat"
 
+  # The ACL half of the same encoding, also spelled out.
+  AACL = "user.rsync.%aacl"
+
   # An owner no unprivileged receiver can give a file away to, with a setuid
   # bit beside it: the one combination a fake-super sink must keep.
   STORED_STAT = "104755 0,0 5000:6000"
@@ -27,6 +30,21 @@ class InteropFakeSuperTest < Minitest::Test
   # The protocols the attribute block exists at, which is also the spread the
   # plan pins every feature to.
   PROTOCOLS = [30, 31]
+
+  # The remote shell the reference runs use. rsync splits it into words itself,
+  # runs `sh -c 'exec sh -c "$*"'` with the remote command as the arguments, and
+  # the inner `sh -c` joins them back into the command line `--rsync-path`
+  # asked for — so the far side really is a separate `rsync --fake-super`.
+  REMOTE_SHELL = "sh -c 'exec sh -c \"$*\"'"
+
+  # A stock client reaches this shard through `--rsync-path` and a stand-in for
+  # ssh that joins the remote words and hands them to a shell.
+  STAND_IN = "#!/bin/sh\nhost=\"$1\"; shift\nexec /bin/sh -c \"$*\"\n"
+
+  @@server : String?
+
+  private record RunOutcome, status : Process::Status, stdout : String,
+    diagnostics : String
 
   # Our sender pushing to a stock receiver: what the walk described is what the
   # peer's sink stored. The two entries whose stat only the attribute knows —
@@ -196,12 +214,232 @@ class InteropFakeSuperTest < Minitest::Test
     end
   end
 
-  private def options(fake_super : Bool = false,
-                      xattrs : Bool = false) : OpenRsyncCrystalCore::Options
+  # An in-place write spends the destination itself, so the attributes a
+  # fake-super sink already carries are the ones the run has to *correct*: a
+  # rename would have thrown them away with the old inode. Stock rsync 3.5.0 is
+  # the reference for what is left there — the `%stat` the sender's description
+  # no longer agrees with is replaced, and a `%aacl` that differs becomes the
+  # blob the run would store — and the two sinks are compared name by name.
+  def test_an_inplace_pull_corrects_the_stored_attributes_like_stock_rsync
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, reference|
+        # Both sinks hold the file's previous content under a stale owner, a
+        # stale mode and an access ACL with a named entry: an in-place write has
+        # data, a stat and an ACL to put right.
+        stale(File.join(dest, "setuid.txt"))
+        stale(File.join(reference, "setuid.txt"))
+        inode = OpenRsyncCrystalCore::FileIdentity.of(File.join(dest, "setuid.txt"))
+
+        # This side: a pull into the sink, with both options local to it.
+        options = options(fake_super: true, xattrs: true, acls: true, inplace: true)
+        argv = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
+          sources: ["#{source}/"], protocol: protocol)
+        run_client(argv, protocol) do |session|
+          OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
+        end
+
+        # The reference: stock's client receiving with the same two options,
+        # from a stock sender that was told neither of them.
+        status = Process.run("rsync",
+          ["-aAX", "--inplace", "--fake-super", "--protocol=#{protocol}",
+           "--rsh", REMOTE_SHELL, "host:#{source}/", "#{reference}/"],
+          output: Process::Redirect::Close, error: Process::Redirect::Close)
+        assert status.success?, "the reference in-place run failed"
+
+        assert_equal inode, OpenRsyncCrystalCore::FileIdentity.of(File.join(dest, "setuid.txt")),
+          "the in-place write replaced the destination instead of spending it"
+        assert_equal "setuid content\n", File.read(File.join(dest, "setuid.txt"))
+        assert_equal "104755 0,0 #{our_uid(dest)}:#{our_gid(dest)}",
+          spec_xattr_text(File.join(dest, "setuid.txt"), STAT)
+        assert_equal spec_xattr_text(File.join(reference, "setuid.txt"), STAT),
+          spec_xattr_text(File.join(dest, "setuid.txt"), STAT),
+          "the stored stat is not the one a stock fake-super sink holds"
+        assert_equal hex("80000000800000008000000080000000"),
+          spec_xattr(File.join(dest, "setuid.txt"), AACL)
+        assert_equal spec_xattr(File.join(reference, "setuid.txt"), AACL),
+          spec_xattr(File.join(dest, "setuid.txt"), AACL),
+          "the stored access ACL is not the one a stock fake-super sink holds"
+        assert_equal perms(File.join(reference, "setuid.txt")),
+          perms(File.join(dest, "setuid.txt"))
+      end
+    end
+  end
+
+  # A second run of the same in-place transfer changes nothing and reports
+  # nothing, which is what makes the attributes above a record rather than a
+  # rewrite: stock rsync 3.5.0 prints no `-i` line for a sink that already says
+  # the right thing, and the placeholder it keeps for a link stays the file it
+  # was.
+  def test_a_second_inplace_run_reports_nothing_and_keeps_the_inode
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, _reference|
+        options = options(fake_super: true, xattrs: true, acls: true, inplace: true)
+        argv = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
+          sources: ["#{source}/"], protocol: protocol)
+        pull_with_report(argv, options, dest, protocol)
+        link = OpenRsyncCrystalCore::FileIdentity.of(File.join(dest, "link"))
+        setuid = OpenRsyncCrystalCore::FileIdentity.of(File.join(dest, "setuid.txt"))
+
+        report = pull_with_report(argv, options, dest, protocol)
+
+        assert_empty report.to_s.lines,
+          "a second in-place run reported #{report.to_s.lines.inspect}"
+        assert_equal link, OpenRsyncCrystalCore::FileIdentity.of(File.join(dest, "link")),
+          "a second run rewrote the fake-super link placeholder"
+        assert_equal setuid, OpenRsyncCrystalCore::FileIdentity.of(File.join(dest, "setuid.txt"))
+      end
+    end
+  end
+
+  # The server role meets `--fake-super` only through the `-M--fake-super` a
+  # client passes: this port never writes the option onto a peer's command line,
+  # so no other spec reaches a fake-super *server*. The same push against a
+  # stock rsync running `--fake-super` on its receiving side is the reference.
+  def test_a_stock_client_pushing_at_a_fake_super_server_matches_a_stock_sink
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, reference|
+        outcome = stock_push(source, dest, protocol, ["-aX", "-M--fake-super"])
+        assert outcome.status.success?, outcome.diagnostics
+        assert_equal "", outcome.diagnostics
+
+        mirror = stock_push(source, reference, protocol, ["-aX"],
+          rsync_path: "rsync --fake-super")
+        assert mirror.status.success?, mirror.diagnostics
+
+        %w[plain.txt setuid.txt owned.txt dev sticky].each do |name|
+          assert_equal spec_xattr(File.join(reference, name), STAT),
+            spec_xattr(File.join(dest, name), STAT),
+            "#{name} holds a different #{STAT} than a stock fake-super sink"
+          assert_equal perms(File.join(reference, name)), perms(File.join(dest, name)),
+            "#{name} landed with different permission bits"
+        end
+        assert_equal "120777 0,0 #{our_uid(dest)}:#{our_gid(dest)}",
+          spec_xattr_text(File.join(dest, "link"), STAT)
+        assert_equal "content\n", File.read(File.join(dest, "plain.txt"))
+      end
+    end
+  end
+
+  # The `-i` report is the receiving side's, so a stock rsync's own lines under
+  # `--fake-super` are the only thing that can say this port's agree with
+  # anything but themselves. Compared for the first run and for a second one
+  # over the tree above: every change string and name is the same, and a name
+  # stock rsync says nothing about is one this side says nothing about.
+  def test_the_itemized_report_matches_a_stock_fake_super_client
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, reference|
+        options = options(fake_super: true, xattrs: true, acls: true)
+        ours = pull_with_report(
+          OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
+            sources: ["#{source}/"], protocol: protocol), options, dest, protocol)
+
+        status, stock = itemized_reference(source, reference, protocol)
+        assert status.success?, "the reference run failed: #{stock}"
+
+        assert_equal itemized_names(stock), itemized_names(ours.to_s),
+          "the first run's report differs from stock rsync's"
+        assert_equal itemized_flags(stock), itemized_flags(ours.to_s),
+          "the first run's change strings differ from stock rsync's"
+
+        # And a second run, where stock rsync prints nothing at all.
+        again = pull_with_report(
+          OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
+            sources: ["#{source}/"], protocol: protocol), options, dest, protocol)
+        status, stock_again = itemized_reference(source, reference, protocol)
+        assert status.success?, "the second reference run failed: #{stock_again}"
+
+        assert_empty itemized_names(stock_again)
+        assert_empty again.to_s.lines,
+          "a second run reported #{again.to_s.lines.inspect} where stock rsync reported nothing"
+      end
+    end
+  end
+
+  private def options(fake_super : Bool = false, xattrs : Bool = false,
+                      acls : Bool = false, inplace : Bool = false) : OpenRsyncCrystalCore::Options
     OpenRsyncCrystalCore::Options.new(
       preserve_uids: true, preserve_gids: true, preserve_perms: true,
       preserve_times: true, preserve_links: true, devices: true,
-      specials: true, recursive: true, fake_super: fake_super, xattrs: xattrs)
+      specials: true, recursive: true, fake_super: fake_super, xattrs: xattrs,
+      acls: acls, inplace: inplace)
+  end
+
+  # One pull into a sink with `-i`'s report handed back.
+  private def pull_with_report(argv : Array(String),
+                               options : OpenRsyncCrystalCore::Options,
+                               sink : String, protocol : Int32) : IO::Memory
+    report = IO::Memory.new
+    run_client(argv, protocol) do |session|
+      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, sink)
+      receiver.itemize_io = report
+      receiver.run
+    end
+    report
+  end
+
+  # The stale state an in-place write has to correct: the file's previous
+  # content, an owner and a mode the sender will not describe, and an access
+  # ACL with a named entry in it.
+  private def stale(path : String) : Nil
+    File.write(path, "old content\n")
+    File.chmod(path, 0o600)
+    old = Time.unix(1_500_000_000)
+    File.utime(old, old, path)
+    spec_set_xattr(path, STAT, "100644 0,0 5000:6000")
+    # user_obj 7, one named user (5000) at read|execute, mask 5, other 4.
+    spec_set_xattr(path, AACL, hex("07000000050000000500000004000000" \
+                                   "8813000004000080"))
+  end
+
+  # A stock client pushing at a receiving *server*: this library's own entry
+  # point by default, or whatever command the caller names, which is how the
+  # same push reaches a stock `rsync --fake-super` for the reference.
+  private def stock_push(source : String, dest : String, protocol : Int32,
+                         flags : Array(String),
+                         rsync_path : String? = nil) : RunOutcome
+    argv = flags + ["--protocol=#{protocol}", "-e", stand_in,
+                    "--rsync-path=#{rsync_path || server_binary}",
+                    "#{source}/", "host:#{dest}/"]
+    run_rsync(argv)
+  end
+
+  # One `-i` run of stock's own client receiving into `dest` from the same
+  # source, with `--fake-super` on its receiving side alone.
+  private def itemized_reference(source : String, dest : String,
+                                 protocol : Int32) : {Process::Status, String}
+    output = IO::Memory.new
+    process = Process.new("rsync",
+      ["-aXA", "--fake-super", "-i", "--protocol=#{protocol}",
+       "--rsh", REMOTE_SHELL, "host:#{source}/", "#{dest}/"],
+      output: output, error: Process::Redirect::Close)
+    {process.wait, output.to_s}
+  end
+
+  # The change strings of an `-i` report, one per line that has one.
+  private def itemized_flags(report : String) : Array(String)
+    itemized_lines(report).map(&.split(' ').first)
+  end
+
+  # The names of an `-i` report, with a link's ` -> target` suffix dropped: this
+  # port's own default format is `%i %n` where rsync's is `%i %n%L`, which is a
+  # difference in the format rather than in what the run did.
+  #
+  # The transfer root's own line is dropped for a reason of the same kind: stock
+  # rsync prints `.d..t...... ./` in its `-i` report, and this port's has never
+  # printed the root there (it is a line of the `--log-file` output, which does
+  # carry it). Every other name is compared exactly.
+  private def itemized_names(report : String) : Array(String)
+    itemized_lines(report).map do |line|
+      rest = line.split(' ', 2).last? || ""
+      rest.split(" -> ").first
+    end
+  end
+
+  private def itemized_lines(report : String) : Array(String)
+    report.lines.map(&.chomp).reject(&.empty?).reject do |line|
+      name = (line.split(' ', 2).last? || "").split(" -> ").first
+      name == "." || name == "./"
+    end
   end
 
   # The source tree every spec starts from: one file per thing the encoding has
@@ -280,5 +518,62 @@ class InteropFakeSuperTest < Minitest::Test
 
   private def perms(path : String) : Int32
     (File.info(path).permissions.value & 0o7777).to_i32
+  end
+
+  private def hex(text : String) : Bytes
+    bytes = Bytes.new(text.size // 2)
+    text.scan(/../).each_with_index do |match, index|
+      bytes[index] = match[0].to_u8(16)
+    end
+    bytes
+  end
+
+  private def stand_in : String
+    build_script("stand-in", STAND_IN)
+  end
+
+  # This library's own server entry point, built once for the whole class.
+  private def server_binary : String
+    @@server ||= begin
+      root = File.join(Dir.tempdir, "openrsync-fake-super-bin-#{Random::Secure.hex(6)}")
+      Dir.mkdir_p(root)
+      binary = File.join(root, "rsync-server")
+      source = File.expand_path("support/rsync_server.cr", __DIR__)
+      output = IO::Memory.new
+      status = Process.run("crystal", ["build", "--no-debug", source, "-o", binary],
+        output: output, error: output, chdir: File.expand_path("..", __DIR__))
+      raise "could not build #{source}:\n#{output}" unless status.success?
+
+      at_exit { FileUtils.rm_rf(root) }
+      binary
+    end
+  end
+
+  private def build_script(name : String, body : String) : String
+    root = File.join(Dir.tempdir, "openrsync-fake-super-#{name}-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    program = File.join(root, name)
+    File.write(program, body)
+    File.chmod(program, 0o755)
+    at_exit { FileUtils.rm_rf(root) }
+    program
+  end
+
+  private def run_rsync(argv : Array(String)) : RunOutcome
+    output = IO::Memory.new
+    diagnostics = IO::Memory.new
+    process = Process.new("rsync", argv, output: output, error: diagnostics)
+    finished = Channel(Process::Status).new(1)
+    spawn { finished.send(process.wait) }
+
+    status = select
+    when result = finished.receive
+      result
+    when timeout(2.minutes)
+      process.terminate(graceful: false)
+      raise "rsync did not finish: #{argv}"
+    end
+
+    RunOutcome.new(status, output.to_s, diagnostics.to_s)
   end
 end

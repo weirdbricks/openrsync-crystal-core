@@ -948,11 +948,25 @@ tree its runs leave behind — and each has a spec of its own in
   side refuses a typeless entry unless its own options asked for one. The
   deletion honours rsync's own limits: a non-empty directory goes only under
   `--force` or a delete timing, and a dry run removes nothing.
-  **Known gap:** the entry this side *writes* for a push is not yet accepted by
-  a stock receiver (measured: exit 2, no diagnostics, for a list holding one
-  missing argument), while the same entry from a stock sender *is* honoured by
-  this side's receiver in both roles. The wire form is right for reading and
-  not yet right for writing.
+  **The writing half is carried in both roles and both list shapes.** A push's
+  typeless entry is the one stock rsync's receiving server reads as a deletion
+  request, and the two things it needs are the option on the peer's *command
+  line* (`flist.c` only accepts a mode-0 entry when its own
+  `missing_args == 2`, and without the word the peer answers "invalid file mode
+  00 ... protocol incompatibility (code 2)") and, for a chunked list, the entry
+  *in the first chunk*: a walk never describes a name that is not there, so the
+  sender appends it to the chunk the command-line arguments make up
+  (`Sender#missing_nodes`, `#run_chunked`). Both were broken and both are
+  measured now (`spec/interop_walkshape_spec.cr`: a single list at 27/30/31, a
+  chunked one at 30/31, `--force`, both delete timings, a dry run, and
+  `--ignore-missing-args` on its own, where nothing may travel at all — the
+  first version sent a typeless entry there too, which is exactly the shape
+  stock refuses). Three things follow from the same measurement: the entry
+  travels with **no ACL block read from the disk** (`-A` used to raise `ENOENT`
+  asking a name that is not there for its `system.posix_acl_access`; the empty
+  block stock sends is what it becomes), it takes the **empty attribute set**
+  the same way, and `--relative` is the one shape where this side's list is
+  smaller than stock's — see "Deliberate divergences".
 - **A directory with neither `-r` nor `-d` is skipped**, entry included, which
   is rsync's "skipping directory": `LocalTree.scan` lists nothing of it. Every
   internal caller that wants a directory entry passes `dirs:` now.
@@ -1209,7 +1223,14 @@ used for everything else.
 - **`-i` is the receiving side's report, and it computes its flags.** Only
   the generator can compare the sink as it was against what the sender
   described, so `Itemized` is filled by `Receiver`; a pushing sender knows
-  nothing but that a file was asked for. That includes the two attribute slots
+  nothing but that a file was asked for. Two measured differences from stock
+  rsync's own report remain, and both are the format rather than the run: its
+  default appends `%L`, so it prints a link's ` -> target` where this port
+  prints the name alone, and it prints the transfer root's own line
+  (`.d..t...... ./`) in `-i` where this port writes that line only into a
+  `--log-file`. Every other line under `--fake-super` is stock's, column for
+  column (`spec/interop_fake_super_spec.cr`, which compares a stock client's
+  own `-i` output with this side's for the same transfer). That includes the two attribute slots
   at the end of the string (`a` for an access control list, `x` for an
   attribute set), because only the receiver can read the sink's own
   `system.posix_acl_*` bytes and attribute names and say whether they are what
@@ -1376,6 +1397,25 @@ used for everything else.
   and a server receiver read; only the client's receiving side is
   interop-tested against stock rsync.
 
+- **A `--relative` missing argument travels without the directories it hangs
+  off.** Stock rsync sends the implied parents of a named source that is not
+  there (`send_implied_dirs()` with `MISSING_NAME`), which is how its own
+  receiving side can name the sink's copy under the relative path at all —
+  measured: `rsync -R --delete-missing-args -rt src/nope.txt host:dst/` sends
+  `src` and `src/nope.txt` and deletes `dst/src/nope.txt`. This port sends the
+  typeless entry alone, so a stock receiver answers "WARNING: parent dir is
+  absent in the file list: src" and leaves the sink alone, where its own
+  receiver would delete the name if the parents are already there. The one
+  thing to know before changing it: with a *chunked* list the same shape aborts
+  a stock receiver ("ABORTING due to invalid path from sender"), and not only
+  for a missing argument — an ordinary `-R` push of a file does it too, because
+  an argument's own entry sits in its parent's directory and this side writes
+  it into the first chunk. That is a separate, pre-existing gap in how a
+  `--relative` walk is chunked, measured at 30 and 31. Nothing here disarms
+  incremental recursion for `--relative`; a caller that asks for a chunked
+  `-R` push gets the abort, and the interop specs for `--relative` use the
+  single-list shape.
+
 - **`--delete-during` deletes after the transfer.** openrsync interleaves the
   scan with the uploader's per-directory state machine. This port has no
   uploader, so the scan runs up front and the deletions land at the end; the
@@ -1535,6 +1575,54 @@ used for everything else.
   the option on both ends of one command line, so its sender reads the stored
   ACL instead of the kernel and an ordinary source's ACLs never travel at all.
   A reference sink therefore needs `--fake-super` on its receiving side alone.
+
+- **A fake-super sink is measured against stock rsync from four more sides.**
+  Each was verified at 30 and 31 in `spec/interop_fake_super_spec.cr`, and two
+  of them closed a defect.
+  - **An in-place write corrects the attributes it finds rather than losing
+    them.** `--inplace` spends the destination, so the `%stat` and `%aacl` a
+    fake-super sink already carries survive the write and are what the run has
+    to put right: stock rsync 3.5.0 replaces a `%stat` its sender's description
+    disagrees with, replaces a `%aacl` that differs with the blob the run would
+    store, and keeps the inode. Measured over a sink planted with a stale
+    owner, a stale mode and an ACL with a named entry, this side's sink and
+    stock's are the same bytes and the same permission bits afterwards.
+  - **A second run writes nothing and reports nothing.** rsync's generator
+    compares a link's target and calls `set_file_attrs`; this port used to
+    delete and rewrite a fake-super link's placeholder on every run, which gave
+    the sink a fresh inode each time and printed `cL.........` in `-i` for a
+    link nothing had happened to. `Receiver#placeholder_settled?` (and
+    `#link_settled?` for a real link, which had the same churn) skips the
+    creation while the metadata still goes on.
+  - **The `-i` report compares what the sink *describes*.** A fake-super sink
+    keeps an owner, a mode or a device it could not apply in `%stat`, and
+    rsync's `itemize()` reads that attribute back (`get_stat_xattr()`) before
+    it compares. Comparing the name's own stat instead reported `p` on every
+    run of a key setuid file and on a sticky directory, which is three lines
+    stock never prints. `receiver_itemize.cr#held_mode`/`#held_owner`
+    /`#held_group` ask the stored stat first. Measured, `-i` and stock's own
+    `-i` agree column for column and name for name on the first run and on the
+    second (the transfer root's own line excepted, which is a `-i` divergence
+    recorded below).
+  - **The server role is a fake-super receiver when a client says
+    `-M--fake-super`.** No spec reached that route before, because the option
+    never travels on a command line this port builds. Measured: a stock client
+    pushing `-aX -M--fake-super` at this side's server leaves the same names,
+    attributes and permission bits as a stock `rsync --fake-super` receiving
+    server of the same source.
+  - **One removal difference is deliberate, and narrow.** rsync's `-X` pass
+    removes every attribute name the sender did not send, and the only name it
+    spares under fake-super is `%stat` (`xattrs.c`: `am_root < 0 && name ==
+    XSTAT_ATTR`); this port protects `%aacl` and `%dacl` as well, through
+    `Xattrs::Policy#removable?`. It shows only where the ACL pass then writes
+    nothing: a *transferred* name whose stored `%aacl` already equals the value
+    the run would store (the inert four-`NO_ENTRY` blob) has that attribute
+    removed by stock rsync and kept here. Measured both ways at 31
+    (`--fake-super --inplace` over a planted sink); where the stored blob really
+    differs both sides end with the same re-written blob, and a name the run
+    does not write keeps both attributes on both sides. The ACL the file has is
+    the same either way — only the attribute's presence differs, and a
+    fake-super backup is better for keeping it.
 
 - **`--fsync`, `--preallocate` and `--open-noatime` are three flags on the
   write, and only the first two are the receiving side's.** A stock client
