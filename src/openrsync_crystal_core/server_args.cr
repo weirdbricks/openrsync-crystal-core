@@ -266,6 +266,26 @@ module OpenRsyncCrystalCore
     # receiving end acts on it, which is why `ServerArgs` writes it for both and
     # `ServerArgv` accepts it for either role.
     inplace : Bool = false,
+
+    # `--fsync`: flush every written file to the disk before it is renamed into
+    # place, or before an in-place write is finished. Only a receiving side
+    # writes a file, and stock rsync 3.5.0 writes this option onto a peer's
+    # command line for a push only — measured: a push carries `--fsync`, a pull
+    # does not, because a pull's peer sends and never writes.
+    fsync : Bool = false,
+
+    # `--preallocate`: reserve the destination file's eventual length before
+    # writing into it, with `fallocate(2)` and `FALLOC_FL_KEEP_SIZE`. The
+    # receiving side's, and forwarded for a push only, for the same reason as
+    # `--fsync`.
+    preallocate : Bool = false,
+
+    # `--open-noatime`: open files with `O_NOATIME`, so a transfer does not move
+    # an access time. Both ends open files — a sender reads its sources and a
+    # receiver writes the destination — and stock rsync 3.5.0 writes the option
+    # onto either end's command line (measured in both directions).
+    open_noatime : Bool = false,
+
     preserve_gids : Bool = false,
     preserve_links : Bool = false,
     preserve_perms : Bool = false,
@@ -483,6 +503,7 @@ module OpenRsyncCrystalCore
       append_update_flags(args, options, receiver)
       append_size_flags(args, options)
       append_wire_flags(args, options, receiver, verbose)
+      append_file_writing(args, options, receiver)
       # `v` asks for the negotiated strings, so it travels whenever this side
       # has a name to agree on: a checksum method nobody named, or any
       # compression at all.
@@ -845,6 +866,26 @@ module OpenRsyncCrystalCore
       args << "-B#{options.block_size}" if options.block_size > 0
       args << "--force" if options.force_delete
       args << "--ignore-errors" if options.ignore_errors
+    end
+
+    # The options that describe how a received file is written: whether it is
+    # flushed to the disk, and whether its length is reserved before the bytes
+    # arrive.
+    #
+    # Both are the *receiving* side's, so both are written for a push only —
+    # measured against stock rsync 3.5.0's own remote command line through a
+    # logging stand-in for ssh: `rsync -a --fsync --preallocate src/ host:dst/`
+    # asks its peer for `--fsync` and `--preallocate` and a pull asks for
+    # neither, because a pull's peer sends and never writes a file.
+    # `--open-noatime` is not one of those: a sender opens its sources too, so
+    # rsync writes it whichever end it is on, and so does this.
+    private def append_file_writing(args : Array(String), options : Options,
+                                    receiver : Bool) : Nil
+      unless receiver
+        args << "--fsync" if options.fsync
+        args << "--preallocate" if options.preallocate
+      end
+      args << "--open-noatime" if options.open_noatime
     end
 
     # The `-e` capability string, from protocol 30 on. rsync packs it onto the

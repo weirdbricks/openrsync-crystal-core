@@ -1039,6 +1039,53 @@ used for everything else.
   ACL instead of the kernel and an ordinary source's ACLs never travel at all.
   A reference sink therefore needs `--fake-super` on its receiving side alone.
 
+- **`--fsync`, `--preallocate` and `--open-noatime` are three flags on the
+  write, and only the first two are the receiving side's.** A stock client
+  writes `--fsync` and `--preallocate` onto a *receiving* peer's command line
+  and onto nothing else (measured through a logging stand-in for ssh: a push
+  carries both, a pull neither), because a pull's peer sends and never writes a
+  file; `--open-noatime` is written onto either end's, because a sender opens
+  its sources too. `ServerArgs` follows that split and `ServerArgv` reads all
+  three in both roles, since a sending end that keeps a flag and does nothing
+  with it is what rsync's own sender does. `--fsync` is not swallowed: a failed
+  flush raises `File::Error`, which the server role answers with rsync's exit
+  11 (`rsync: fsync failed on ...`, `exit_cleanup(RERR_FILEIO)`) rather than
+  with the syntax code every other refusal gets. The flush sits where rsync's
+  own `receive_data()` puts it — after the length is settled and *before* the
+  digest is compared, so the attribute and ACL writes that follow are not
+  covered — and the in-place path is the one exception: there is no rename
+  there and the length is settled last, so that flush comes after
+  `ftruncate()`.
+- **A reservation is measured, not guessed.** `Preallocation` is
+  `fallocate(2)`, which Crystal binds none of, so the call is declared in
+  `preallocation.cr`. Two numbers come from rsync's own `do_fallocate()`
+  (`syscall.c`) and were checked with `strace`: the mode is
+  `FALLOC_FL_KEEP_SIZE` (so the file's length does not move until data is
+  written) and the length asked for is **never the file's own length** — a
+  100000-byte file is reserved with 99999 bytes, a 3-byte one with 4 — because
+  a reservation of exactly the final size would make the later `ftruncate()` to
+  that size a no-op. A filesystem that refuses the call is not fatal: measured
+  with an `LD_PRELOAD` shim failing `fallocate()` with `EOPNOTSUPP`, stock rsync
+  prints `do_fallocate "<path>": Operation not supported (95)` and writes the
+  file anyway, exit 0. This port does the same and then tries the *extending*
+  form (`mode` 0, which is what rsync itself uses when `--sparse` also asks for
+  holes to be punched) and trims the file back: a warning has no sink here, so
+  a reservation that silently did nothing would be a cost paid for nothing.
+  `--preallocate` reserves nothing for an in-place write whose destination is
+  already the longer of the two, which is rsync's own condition
+  (`!inplace_sizing || total_size > size_r`).
+- **`--open-noatime` falls back where stock rsync gives up.** The flag only
+  belongs to the file's owner or a holder of `CAP_FOWNER`: measured,
+  `rsync -a --open-noatime /etc/passwd dst/` as a non-root user answers
+  `[sender] send_files failed to open "/etc/passwd": Operation not permitted`
+  and exits 23, losing the entry. That is a deliberate divergence here:
+  `Chunks.open_descriptor` retries the open without the flag on `EPERM`, so a
+  file this side may read is read. The flag reaches every open of the transfer
+  paths — the receiver's temporary file and its in-place destination,
+  `Chunks.each` and `Chunks::Reader` for a basis, a source read and a digest —
+  and it is a flag on the open, not a policy: a descriptor opened without it
+  reads exactly the same bytes.
+
 - **Backups are rsync's too, and the rules were measured off it.** `Backup`
   owns the scheme: in place a replaced name becomes `name<suffix>` (default
   `~`), inside `--backup-dir` it becomes `dir/<same path>` with an empty default
@@ -1090,7 +1137,8 @@ used for everything else.
   library is absent) — and refuses the command line with the reason,
   because a dropped flag runs a different transfer than the one that was asked
   for. Backups (`-b`, `--backup-dir`, `--suffix`), `--temp-dir`, `--partial`,
-  `--partial-dir`, `--fake-super`, `-XX`, `--inplace`, `--mkpath`, `--fuzzy`
+  `--partial-dir`, `--fake-super`, `-XX`, `--inplace`, `--mkpath`, `--fuzzy`,
+  `--fsync`, `--preallocate`, `--open-noatime`
   and the alternate basis directories
   (`--compare-dest`, `--copy-dest`, `--link-dest`) were on that list and are
   carried in both roles now. The options that are read and act on nothing are the ones

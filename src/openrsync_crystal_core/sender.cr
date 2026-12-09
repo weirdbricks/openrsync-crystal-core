@@ -444,7 +444,7 @@ module OpenRsyncCrystalCore
         next unless node.entry.regular?
 
         digest = Checksum.file_stream(nil, checksum_algorithm)
-        Chunks.each(node.path) { |piece| digest.update(piece) }
+        Chunks.each(node.path, noatime: @options.open_noatime) { |piece| digest.update(piece) }
         node.entry.digest = digest.final
       end
     end
@@ -920,7 +920,7 @@ module OpenRsyncCrystalCore
     # that, which describes an entry the peer was never offered; here the
     # entry is counted instead.
     private def open_source(node : LocalTree::Node) : Chunks::Reader?
-      reader = Chunks::Reader.new(node.path)
+      reader = Chunks::Reader.new(node.path, @options.open_noatime)
       return reader if reader.size == node.entry.size
 
       reader.close
@@ -940,7 +940,7 @@ module OpenRsyncCrystalCore
     # as the first.
     private def file_digest(path : String) : Bytes
       digest = Checksum.file_stream(@session.checksum_seed, checksum_algorithm)
-      Chunks.each(path) { |piece| digest.update(piece) }
+      Chunks.each(path, noatime: @options.open_noatime) { |piece| digest.update(piece) }
       digest.final
     end
 

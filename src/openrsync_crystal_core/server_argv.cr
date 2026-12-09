@@ -81,6 +81,9 @@ module OpenRsyncCrystalCore
       "no-r",
       "partial",
       "inplace",
+      "fsync",
+      "preallocate",
+      "open-noatime",
       "from0",
       "msgs2stderr",
       "no-msgs2stderr",
@@ -159,7 +162,6 @@ module OpenRsyncCrystalCore
       "dirs"                          => "a transfer has to be recursive",
       "executability"                 => "executability-only permission handling is not implemented",
       "force"                         => "forcing a deletion inside an excluded directory is not implemented",
-      "fsync"                         => "fsync is not implemented",
       "groupmap"                      => "id mapping by name is not implemented",
       "iconv"                         => "name conversion is not implemented",
       "ignore-missing-args"           => "missing arguments are not implemented",
@@ -169,9 +171,7 @@ module OpenRsyncCrystalCore
       "max-alloc"                     => "the allocation ceiling is not implemented",
       "modify-window"                 => "the modification-time window is not implemented",
       "only-write-batch"              => "batch files are not implemented",
-      "open-noatime"                  => "opening without atime is not implemented",
       "out-format"                    => "the peer's log format is not ours to honour",
-      "preallocate"                   => "preallocation is not implemented",
       "protect-args"                  => "protected arguments arrive over the connection, which this port does not read",
       "prune-empty-dirs"              => "pruning empty directories is not implemented",
       "read-batch"                    => "batch files are not implemented",
@@ -875,6 +875,15 @@ module OpenRsyncCrystalCore
           # flag and does nothing with it, which is what rsync's own sender does
           # with the one its pull carries.
           inplace: switch?("inplace"),
+          # The three options that shape how a received file is written. A
+          # stock client writes `--fsync` and `--preallocate` onto a receiving
+          # peer's command line only, and `--open-noatime` onto either end's,
+          # but all three are read in both roles: a sending end keeps the flag
+          # and has nothing to write, exactly as rsync's own sender does with
+          # the ones a pull hands it.
+          fsync: switch?("fsync"),
+          preallocate: switch?("preallocate"),
+          open_noatime: switch?("open-noatime"),
           preserve_gids: letter?('g'),
           preserve_links: letter?('l'),
           preserve_perms: letter?('p'),
