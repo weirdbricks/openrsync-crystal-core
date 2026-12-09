@@ -41,7 +41,7 @@ class FilterRuleTest < Minitest::Test
   def test_rejects_unknown_commands_and_modifiers
     assert_equal(RuleType::None, FilterRule.parse_command("".to_slice)[0])
     assert_equal(RuleType::None, FilterRule.parse_command("bogus".to_slice)[0])
-    assert_equal(RuleType::None, FilterRule.parse_command("-x".to_slice)[0])
+    assert_equal(RuleType::None, FilterRule.parse_command("-z".to_slice)[0])
     assert_equal(RuleType::None, FilterRule.parse_command("hide,z".to_slice)[0])
   end
 
@@ -49,9 +49,27 @@ class FilterRuleTest < Minitest::Test
     assert_equal({RuleModifier::Sending | RuleModifier::Receiving | RuleModifier::Perishable, 0},
       FilterRule.parse_modifiers("srp".to_slice))
     assert_equal({RuleModifier::Sending, 1},
-      FilterRule.parse_modifiers("sx".to_slice))
+      FilterRule.parse_modifiers("sz".to_slice))
     assert_equal({RuleModifier::None, 0},
       FilterRule.parse_modifiers("".to_slice))
+  end
+
+  # `x` is stock rsync's xattr modifier and has no openrsync counterpart, so it
+  # is the one letter openrsync's `parse_command` reads as part of a pattern and
+  # this port reads as a modifier. Every other letter keeps openrsync's answer,
+  # which is why the two expectations above name `z` instead.
+  def test_the_x_modifier_is_rsyncs
+    assert_equal({RuleType::Exclude, RuleModifier::Xattr},
+      FilterRule.parse_command("-x".to_slice))
+    assert_equal({RuleType::Exclude, RuleModifier::Negate | RuleModifier::Xattr},
+      FilterRule.parse_command("-x!".to_slice))
+    assert_equal({RuleType::Protect, RuleModifier::Xattr | RuleModifier::Perishable},
+      FilterRule.parse_command("Pxp".to_slice))
+    # A long command spells its modifiers after a comma, as the reference does.
+    assert_equal({RuleType::Include, RuleModifier::Xattr},
+      FilterRule.parse_command("include,x".to_slice))
+    assert_equal({RuleModifier::Sending | RuleModifier::Xattr | RuleModifier::Perishable, 0},
+      FilterRule.parse_modifiers("sxp".to_slice))
   end
 
   def test_restrict_modifiers_drops_what_a_rule_cannot_use

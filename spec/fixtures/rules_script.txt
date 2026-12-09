@@ -158,7 +158,7 @@ M d.o|0|1|0
 #SECTION bad_rules
 B /root
 R -C patterned
-R -x bad
+R -z bad
 R
 R - 
 M anything|0|1|0

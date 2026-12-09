@@ -109,6 +109,7 @@ module OpenRsyncCrystalCore
 
         rule, pos = parse_one(line, pos, default_type, inherited, word_split)
         @clear_index = @rules.size if rule.type.clear?
+        @state.saw_xattr_filter = true if rule.original_modifiers.xattr?
         @rules << rule
 
         # A directive changes what the rest of the list holds, and does so
@@ -163,8 +164,18 @@ module OpenRsyncCrystalCore
     end
 
     # Reads a merge file into this list, ported from `ruleset_do_merge`.
+    #
+    # The `x` modifier is left behind: stock rsync inherits a directive's
+    # modifiers into the rules its file holds through `FILTRULES_FROM_CONTAINER`,
+    # which does not list `FILTRULE_XATTR`, so a file a `.x` (or `:x`) directive
+    # reads holds path rules whatever the directive says. Measured: with
+    # `--filter='.x- <file>'` whose file holds `user.b`, the file's *name* is
+    # filtered and its attribute of the same name is not. What the directive's
+    # `x` does do is switch the built-in namespace filtering off, which is why
+    # the flag is set where the rule is parsed rather than where it matches.
     private def load_merge(rule : FilterRule, delimiter : Char) : Nil
-      load_file(rule.pattern, rule.original_modifiers, delimiter)
+      load_file(rule.pattern, rule.original_modifiers & ~RuleModifier::Xattr,
+        delimiter)
     end
 
     # Reads a rules file whose exclude or include modifier says what a line
@@ -222,17 +233,22 @@ module OpenRsyncCrystalCore
                     modifiers & ~RuleModifier::MergeCvsCompat
                   end
 
+      pattern_end = word_split ? blank_start(line, pattern_start) : line.bytesize
+      pattern = line.byte_slice(pattern_start, pattern_end - pattern_start)
+      # The refusals an xattr rule brings are made on the modifiers as written,
+      # before `restrict_modifiers` would mask away the merge letters that make
+      # the rule nonsense.
+      refuse_xattr_rule(type, modifiers, pattern, line) if modifiers.xattr?
+
       restricted = FilterRule.restrict_modifiers(type, modifiers)
       raise FilterError.new("bad modifiers for #{type} in #{line.inspect}") unless restricted
       modifiers = restricted
 
-      pattern_end = word_split ? blank_start(line, pattern_start) : line.bytesize
-      pattern = line.byte_slice(pattern_start, pattern_end - pattern_start)
       # A dir-merge,C with no pattern reads the file CVS users expect.
       pattern = ".cvsignore" if pattern.empty? && type.dir_merge? &&
                                 modifiers.merge_cvs_compat?
       unless FilterRule.pattern_valid?(type, modifiers, pattern)
-        raise FilterError.new("bad pattern for #{type} in #{line.inspect}")
+        raise FilterError.new(xattr_pattern_error(type, modifiers, pattern, line))
       end
 
       # The CVS compat modifier turns on 'n', 'w' and '-'.
@@ -244,6 +260,69 @@ module OpenRsyncCrystalCore
 
       type, modifiers = FilterRule.promote(type, modifiers | inherited)
       {FilterRule.build(type, pattern, modifiers), pattern_end}
+    end
+
+    # The refusals a rule about attribute names brings: the two shapes that are
+    # nonsense rather than merely unusual. A rule the parser could not mean is
+    # turned away before it joins the list, so neither ends up half-read.
+    private def refuse_xattr_rule(type : RuleType, modifiers : RuleModifier,
+                                  pattern : String, line : String) : Nil
+      refuse_xattr_modifiers(type, modifiers, line.inspect)
+      refuse_xattr_pattern(pattern)
+    end
+
+    # Refuses the modifiers an xattr rule cannot mean, naming each one.
+    #
+    # Stock rsync turns a merge-only letter away on any rule of its own
+    # ("invalid modifier 'e' at position 2 in filter rule: -xe foo"), and this
+    # port drops such a modifier silently for a path rule, which is openrsync's
+    # leniency. Only the `x` modifier earns the refusal here: a rule that names
+    # attribute names must not be half-read, while the path grammar stays
+    # exactly as it was.
+    private def refuse_xattr_modifiers(type : RuleType, modifiers : RuleModifier,
+                                       text : String) : Nil
+      return if type.merge? || type.dir_merge?
+
+      invalid = modifiers & FilterRule::MERGE_ONLY
+      return if invalid == RuleModifier::None
+
+      letters = FilterRule.modifier_letters(invalid)
+      kind = letters.size > 1 ? "modifiers" : "modifier"
+      raise FilterError.new(
+        "an xattr rule cannot carry the merge #{kind} #{letters.inspect}, " \
+        "which only a merge or dir-merge directive understands: #{text}")
+    end
+
+    # The pattern refusal a rule is reported with. An xattr rule says what it is
+    # missing, because "bad pattern" of a rule about attribute names reads like
+    # a complaint about a path.
+    private def xattr_pattern_error(type : RuleType, modifiers : RuleModifier,
+                                    pattern : String, line : String) : String
+      if modifiers.xattr? && pattern.empty?
+        return "an xattr rule needs a pattern, since it names attribute names: #{line.inspect}"
+      end
+
+      "bad pattern for #{type} in #{line.inspect}"
+    end
+
+    # Refuses a control byte in an xattr rule's pattern, naming the byte.
+    #
+    # A pattern is matched byte for byte, so this is not about what can match:
+    # it is about what a rule that fails to parse is reported with. Every
+    # refusal here carries the offending line, and a pattern holding a byte a
+    # terminal acts on would be replayed with it. Stock rsync 3.5.0 accepts such
+    # a pattern; this port answers with the byte's number instead, which is what
+    # a caller needs to find it. Attribute names may not hold a NUL either,
+    # which the reader refuses on its own (see `Xattrs.read_name`).
+    private def refuse_xattr_pattern(pattern : String) : Nil
+      pattern.each_byte do |byte|
+        next unless byte < 0x20 || byte == 0x7f
+
+        shown = byte.to_s(16).rjust(2, '0')
+        raise FilterError.new(
+          "an xattr rule's pattern holds the control byte 0x#{shown}, " \
+          "which no attribute name is written with")
+      end
     end
 
     # Splits the command off the rule at `pos`, falling back to the default
@@ -277,7 +356,53 @@ module OpenRsyncCrystalCore
       # The transfer root itself is never filtered.
       return 0 if is_dir && (path == "." || path == "./")
 
-      context = MatchContext.new(path, is_dir, side, perishing)
+      evaluate(path, is_dir, side, perishing, xattr: false)
+    end
+
+    # Whether a rule carrying the `x` modifier hides the extended-attribute
+    # `name` on `side`, which is the question rsync's `xattrs.c` asks at every
+    # place it lists or removes a name (`name_is_excluded(name, NAME_IS_XATTR,
+    # ALL_FILTERS)`): on the sending side it decides what the file list carries,
+    # and on the receiving side both what is applied and what may be taken away.
+    # The exclusion list and the deletion policy are one set of rules, seen from
+    # two sides.
+    #
+    # Only an `x` rule answers about an attribute name and only an attribute
+    # name is offered to one, which is rsync's own test in `rule_matches`; a
+    # rule without the modifier therefore cannot affect an attribute and an `x`
+    # rule cannot affect a path (see #match).
+    #
+    # `side` is the side the answer is wanted for, and a rule promoted to a
+    # one-sided type answers only there: `-xr *` is a protect rule and so
+    # protects names from removal while hiding nothing from a sender.
+    def xattr_excluded?(name : String, side : Side) : Bool
+      return false if name.empty? || !saw_xattr_filter?
+
+      evaluate(name, false, side, false, xattr: true) < 0
+    end
+
+    # Whether the caller has supplied any rule at all carrying the `x`
+    # modifier, which is rsync's `saw_xattr_filter`: one such rule switches off
+    # the built-in namespace filtering a transfer otherwise applies, leaving the
+    # namespaces to the caller (`Xattrs::Policy`).
+    #
+    # The flag is set where a rule is parsed, not where it matches, so a rule a
+    # merge directive carries, a one-sided rule that decides nothing here and a
+    # rule that a clear rule later retires all count — which is what the
+    # reference does with the same flag. The lists a dir-merge pulls in share the
+    # state that holds it, so a file can raise it for the whole transfer.
+    def saw_xattr_filter? : Bool
+      @state.saw_xattr_filter?
+    end
+
+    # The walk both questions share. `xattr` says which kind of rule may answer:
+    # only one carrying the `x` modifier for an attribute name, and only one
+    # without it for a path. A rule of the other kind is passed over without
+    # stopping the walk, and a directive's merged lists are still walked, since
+    # an `x` there decides nothing but the rules its file holds may.
+    private def evaluate(subject : String, is_dir : Bool, side : Side,
+                         perishing : Bool, xattr : Bool) : Int32
+      context = MatchContext.new(subject, is_dir, side, perishing)
       result = 0
 
       walk(nil, post_order: false) do |ruleset, rule, index|
@@ -285,6 +410,7 @@ module OpenRsyncCrystalCore
         # in from being merged any further; it never decides anything itself.
         next Iteration::Skip if ruleset.cleared?(index)
         next Iteration::HaltChain if rule.type.clear?
+        next Iteration::Continue unless rule.original_modifiers.xattr? == xattr
         next Iteration::Continue unless actionable?(rule, side, perishing)
 
         result = match_action(rule, context)
@@ -908,9 +1034,16 @@ module OpenRsyncCrystalCore
     inherited : Bool
 
   # What every list in one tree of merged rules shares, openrsync's
-  # `rule_dir_depth`.
+  # `rule_dir_depth` and stock rsync's `saw_xattr_filter`.
+  #
+  # The xattr flag lives here rather than on one list because it is a fact about
+  # the transfer, not about a list: rsync keeps it as a file-scope variable, set
+  # by its parser and read by `xattrs.c`. A dir-merge file that holds an `x`
+  # rule therefore switches the built-in namespace filtering off for the whole
+  # transfer, exactly as the reference does.
   private class RulesState
     property depth : Int32 = 0
+    property? saw_xattr_filter : Bool = false
   end
 
   # The path under test with the pieces every rule needs, from `struct
