@@ -731,6 +731,62 @@ left.
   attributes-only update print `.f.......a.` or `.f........x` instead of
   nothing.
 
+### Removing source files (`--remove-source-files`)
+
+The only wire element here that travels *backwards*: a sending side removes a
+source file once the receiving side has reported that file as landed, and that
+report is `MSG_SUCCESS` (tag 100). Measured off stock rsync 3.5.0 at protocols
+27, 30 and 31 — a push and a pull, a fresh sink and a settled one.
+
+- **`MSG_SUCCESS` carries a four-byte index**, and — only when the peer is a
+  *local* rsync rather than a remote one — the device and inode of the file it
+  landed (twelve bytes). `Wire#confirmed` is the queue and
+  `Wire::Confirmation` the record; a length that is neither of the two is
+  refused as a protocol error, which is what the reference does with it
+  (`invalid multi-message`). The pair exists for one reason: a transfer from a
+  directory into a subdirectory of itself would otherwise delete what it just
+  wrote, so a sender compares the two numbers before it unlinks anything.
+- **A receiving side below protocol 30 has to frame its writes.**
+  `Session#generator_messages?` is rsync's `need_messages_from_generator`: a
+  client receiver that reports per-file success frames everything it writes at
+  *every* protocol, and the peer's sending side reads frames at every protocol
+  for the same reason (`Handshake.client` and `Handshake.server` both read the
+  one field). This is the single exception to "only the server multiplexes its
+  writes" at protocol 27, and it is measured: a stock client pulling with the
+  option writes a framed filter list, framed requests and framed success reports
+  at 27. Only a *sending* server is told about it
+  (`Server#reports_per_file?`); a receiving one's peer is a stock client's
+  sender, which writes raw until 30 whatever its options say, and a server's own
+  writes are framed at every version anyway.
+- **What is reported.** Every file that landed: a transferred file under either
+  spelling, and — only under the *modern* spelling — a file that needed no
+  transfer at all (already right, or settled by an alternate basis), a symlink
+  whose target is the sender's, and a special file that is there and of the
+  right kind. A directory is never reported, so a source tree keeps its shape;
+  a dry run reports nothing, because nothing landed. The split is rsync's own:
+  its receiver reports a received file whatever `remove_source_files` is, while
+  its generator's "no need to send" reports are guarded by
+  `remove_source_files == 1`.
+- **The two spellings are different values, not a repeat.**
+  `--remove-source-files` is 1 and `--remove-sent-files` is 2
+  (`Options#remove_source_files`), which is how rsync's own table encodes them,
+  and the difference is visible: with the old spelling a source whose copy the
+  sink already held is *kept*. Both travel in both directions, and
+  `ServerArgs` writes each in rsync's spelling.
+- **What a sending side does with a report** (`Sender#remove_confirmed_sources`,
+  the port of `successful_send()`): it is drained wherever the sender next reads
+  from the wire — after each round's marker and once the goodbye has gone by,
+  which is the one point every report is certainly in hand. An index the list
+  never held is refused rather than looked up, so a hostile peer cannot name a
+  path of its choosing and Crystal cannot read a negative index from the end of
+  the array. A removal is skipped — and counted as an error, which is what makes
+  the run end at rsync's 23 — when the source no longer matches what the list
+  described (its size or its stamp moved under the transfer), when a local peer
+  reported the source's own device and inode, or when the unlink itself fails. A
+  path a followed link describes (`-L`) is compared through the link, as the
+  reference does. Because nothing in this shard prints, a refusal leaves a line
+  in `Sender#removal_diagnostics` and one more in `Sender#errors`.
+
 ### The modification-time window (`--modify-window` / `-@`)
 
 Two stamps are "the same" as `--modify-window` says, and that one question is

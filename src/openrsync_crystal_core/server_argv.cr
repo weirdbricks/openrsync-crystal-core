@@ -100,6 +100,8 @@ module OpenRsyncCrystalCore
       "stats",
       "acls",
       "atimes",
+      "remove-source-files",
+      "remove-sent-files",
       "executability",
       "xattrs",
       "fake-super",
@@ -193,8 +195,6 @@ module OpenRsyncCrystalCore
       "protect-args"                  => "protected arguments arrive over the connection, which this port does not read",
       "prune-empty-dirs"              => "pruning empty directories is not implemented",
       "read-batch"                    => "batch files are not implemented",
-      "remove-sent-files"             => "removing source files is not implemented",
-      "remove-source-files"           => "removing source files is not implemented",
       "stream-source"                 => "a stream source is not implemented",
       "super"                         => "super-user behaviour is the caller's",
       "update-links"                  => "updating links is not implemented",
@@ -996,6 +996,11 @@ module OpenRsyncCrystalCore
           # `--modify-window=N` and `-@N` are one number, and only a receiving
           # peer is ever written one: it is the side that compares stamps.
           modify_window: @modify_window,
+          # `--remove-source-files` is 1 and its deprecated spelling is 2,
+          # which is rsync's own encoding: the two differ in what a sending
+          # side is told about a file the sink already held, so the value has
+          # to survive the trip.
+          remove_source_files: removal,
           # `-U` is counted, because a doubled `-UU` is a different request
           # (`--open-noatime`, which this side refuses). A stock client writes
           # the letter in both directions, since the field travels in every
@@ -1022,6 +1027,14 @@ module OpenRsyncCrystalCore
         return false if switch?("no-specials")
 
         switch?("specials") || devices
+      end
+
+      # `--remove-source-files` and its deprecated spelling, as rsync's own
+      # parser numbers them.
+      private def removal : Int32
+        return 2 if switch?("remove-sent-files")
+
+        switch?("remove-source-files") ? 1 : 0
       end
 
       # `--delete` and how it is timed. A client that names no timing sends

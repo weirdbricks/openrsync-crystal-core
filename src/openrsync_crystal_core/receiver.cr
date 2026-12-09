@@ -507,6 +507,7 @@ module OpenRsyncCrystalCore
         if entry.regular?
           request_file(entry.wire_index, entry, requested)
         else
+          report_placed(entry.wire_index, entry)
           request_entry_xattrs(entry.wire_index, entry)
         end
       end
@@ -960,7 +961,11 @@ module OpenRsyncCrystalCore
           raise ProtocolError.new("peer answered #{entry.name}, which was not asked for")
         end
 
-        failed << index unless receive_file(entry)
+        if receive_file(entry)
+          report_success(index, entry)
+        else
+          failed << index
+        end
       end
     end
 
@@ -1589,10 +1594,57 @@ module OpenRsyncCrystalCore
         if entry.regular?
           request_file(index, entry, requested)
         else
+          report_placed(index, entry)
           request_entry_xattrs(index, entry)
         end
       end
       requested
+    end
+
+    # The per-file report `--remove-source-files` is built on: the index of a
+    # file this side has landed, as `MSG_SUCCESS`. It is the one message of the
+    # protocol that travels *from* a receiving side to a sending one, and the
+    # only thing that lets a sender remove a source file it has sent.
+    #
+    # Nothing is reported for a directory (a source tree keeps its shape), in
+    # a dry run (nothing landed), for an entry a skip option ruled out, or when
+    # the option was not asked for at all. *confirmed* is the wider case — a
+    # file that was already right, or that an alternate basis settled — which
+    # only the modern spelling acts on: rsync's own generator reports those
+    # under `remove_source_files == 1` alone, so `--remove-sent-files` removes
+    # only what really travelled.
+    private def report_success(index : Int32, entry : FileEntry,
+                               confirmed : Bool = false) : Nil
+      return unless @options.removes_sources?
+      return unless @options.dry_run.disabled?
+      return if entry.directory?
+      return if confirmed && !@options.modern_removal?
+
+      @session.wire.write_int(index, IOTag::Success)
+    end
+
+    # The report for an entry that carries no data at all: a link whose target
+    # is the sender's, and a special file that is there and is the right kind.
+    # Both are "already landed" in the only sense the sender can check, and a
+    # directory is neither — a source tree keeps its shape, so no report of a
+    # directory ever removes one.
+    private def report_placed(index : Int32, entry : FileEntry) : Nil
+      return unless @options.removes_sources?
+
+      path = path_for(entry)
+      info = File.info?(path, follow_symlinks: false)
+      return unless info
+
+      if entry.symlink?
+        report_confirmed(index, entry) unless link_moved?(path, entry)
+      elsif special?(entry)
+        report_confirmed(index, entry) if same_special?(entry, info)
+      end
+    end
+
+    # The wider report: this file is in place without a byte having crossed.
+    private def report_confirmed(index : Int32, entry : FileEntry) : Nil
+      report_success(index, entry, confirmed: true)
     end
 
     # One regular file's request: the data when the sink does not hold it, or
@@ -1617,6 +1669,12 @@ module OpenRsyncCrystalCore
         # list could only describe by digest is asked for on its own, which is
         # a report and not a transfer.
         positions = xattr_requests(entry, path)
+        # A file the sink already holds as the sender describes it has landed in
+        # every sense the sender cares about, so `--remove-source-files` is told
+        # about it too — which is what makes the option clean up a source whose
+        # copy never had to travel. The deprecated spelling hears only about
+        # files that really crossed (`Options#modern_removal?`).
+        report_confirmed(index, entry)
         # A partial copy of a file the sink already holds in full has served
         # its purpose without being used, and rsync drops it here too.
         clear_partial(entry, path)
@@ -1633,7 +1691,10 @@ module OpenRsyncCrystalCore
         # without the name, given a copy of it or given a link to it, by the
         # family the caller named. A copy that does not agree is only the basis
         # of the delta below, which is what `basis_path` finds.
-        return if settle_from_basis(entry, path)
+        if settle_from_basis(entry, path)
+          report_confirmed(index, entry)
+          return
+        end
 
         # A dry run still works out what it would do, but asks for nothing:
         # there is no file to write, and the sender is told -n too.

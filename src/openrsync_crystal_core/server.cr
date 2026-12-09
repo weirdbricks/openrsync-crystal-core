@@ -139,7 +139,8 @@ module OpenRsyncCrystalCore
     # answered with one whole list, in either role.
     private def open_session(invocation : ServerArgv::Invocation) : Session
       session = Session.new(Wire.new(@streams), local_version: @protocol,
-        inc_recurse_requested: announces_inc_recurse?(invocation))
+        inc_recurse_requested: announces_inc_recurse?(invocation),
+        generator_messages: reports_per_file?(invocation))
       @session = session
       session.wire.timeout = invocation.timeout
       Handshake.server(session, invocation.seed || Server.pick_seed,
@@ -164,6 +165,19 @@ module OpenRsyncCrystalCore
       return false unless CompatFlags.asks_inc_recurse?(invocation.capabilities)
 
       invocation.options.inc_recurse?(@protocol)
+    end
+
+    # Whether the peer's writes are framed below protocol 30, which only happens
+    # when this side *sends* to a client that has to report per-file success
+    # (`--remove-source-files`): that client frames everything it writes, so a
+    # raw read here would take the first frame header as an index.
+    #
+    # A *receiving* server is the other way round and must not ask: its peer is
+    # a stock client's sender, which writes raw until protocol 30 whatever its
+    # options say, and this side's own writes are framed at every version
+    # anyway, so the success reports it sends need no agreement at all.
+    private def reports_per_file?(invocation : ServerArgv::Invocation) : Bool
+      invocation.sender? && invocation.options.removes_sources?
     end
 
     # The digest the command line named, as the session's. This side announces

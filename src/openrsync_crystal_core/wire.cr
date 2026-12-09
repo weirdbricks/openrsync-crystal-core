@@ -61,6 +61,13 @@ module OpenRsyncCrystalCore
     # to grow it without bound. The most recent frames are kept.
     getter peer_messages : Array(Mplex::Frame)
 
+    # The files the peer has reported as landed (`MSG_SUCCESS`), in the order it
+    # reported them, drained by the sending side once it has written what they
+    # name. This is the one per-file acknowledgement the protocol has, and the
+    # only thing that ever tells a sender it may remove a source file
+    # (`--remove-source-files`).
+    getter confirmed : Array(Confirmation)
+
     # Bytes per second this side keeps its writes below, or 0 for no limit.
     # openrsync sleeps in the sender's data loop once the average rate passes
     # the cap; stock rsync's `sleep_for_bwlimit()` sits in the buffered write
@@ -183,6 +190,7 @@ module OpenRsyncCrystalCore
       @total_write = 0_i64
       @total_read = 0_i64
       @peer_messages = [] of Mplex::Frame
+      @confirmed = [] of Confirmation
       @pending = Bytes.empty
       @pending_pos = 0
       @bwlimit = 0_i64
@@ -499,17 +507,60 @@ module OpenRsyncCrystalCore
       raise StreamError.new("timed out reading #{slice.size} bytes from the peer", cause: ex)
     end
 
+    # One `MSG_SUCCESS`: the file-list index a receiving side reports as landed,
+    # and — only when its peer is a local rsync rather than a remote one — the
+    # device and inode of the file it landed there.
+    #
+    # The pair is the sender's guard against removing a source that *is* the
+    # sink: a transfer from a directory into a subdirectory of itself would
+    # otherwise delete what it just wrote, and the reference compares the two
+    # numbers before it unlinks anything (`successful_send()`'s `local_server`
+    # test). A remote peer sends the index alone, so the length of the message
+    # is what says which form arrived.
+    record Confirmation, index : Int32, device : Int64? = nil, inode : Int64? = nil
+
+    # The two lengths a `MSG_SUCCESS` may have: the index, or the index and the
+    # pair.
+    CONFIRMATION_SIZE       = 4
+    LOCAL_CONFIRMATION_SIZE = 4 + 8 + 8
+
     # Keeps the most recent non-data frames, each truncated to
     # #PEER_MESSAGE_MAX bytes, dropping the oldest until both the frame count
     # of #PEER_MESSAGES and the byte budget of #PEER_MESSAGE_BUDGET are
     # respected, so a chatty peer cannot exhaust memory.
+    #
+    # A success report is not one of those: it is the one message the transfer
+    # acts on, so it is decoded and queued instead of stashed. A length that is
+    # neither of the two the reference sends is refused the way rsync refuses
+    # it, because guessing would mean reading somebody else's bytes as an
+    # index.
     private def record_peer_message(frame : Mplex::Frame) : Nil
+      if frame.tag.success?
+        @confirmed << decode_confirmation(frame.payload)
+        return
+      end
+
       frame = truncated(frame)
       @peer_messages << frame
       @peer_bytes += frame.payload.size
       while @peer_messages.size > 1 &&
             (@peer_messages.size > PEER_MESSAGES || @peer_bytes > PEER_MESSAGE_BUDGET)
         @peer_bytes -= @peer_messages.shift.payload.size
+      end
+    end
+
+    private def decode_confirmation(payload : Bytes) : Confirmation
+      case payload.size
+      when CONFIRMATION_SIZE
+        Confirmation.new(IO::ByteFormat::LittleEndian.decode(Int32, payload))
+      when LOCAL_CONFIRMATION_SIZE
+        Confirmation.new(
+          IO::ByteFormat::LittleEndian.decode(Int32, payload[0, 4]),
+          IO::ByteFormat::LittleEndian.decode(Int64, payload[4, 8]),
+          IO::ByteFormat::LittleEndian.decode(Int64, payload[12, 8]))
+      else
+        raise ProtocolError.new(
+          "a success report of #{payload.size} bytes is not one this protocol sends")
       end
     end
 

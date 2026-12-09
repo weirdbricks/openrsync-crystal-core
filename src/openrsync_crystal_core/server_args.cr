@@ -285,6 +285,14 @@ module OpenRsyncCrystalCore
     preserve_times : Bool = false,
     preserve_uids : Bool = false,
 
+    # `--remove-source-files`, counted rather than flagged: 1 is that option and
+    # 2 is its deprecated spelling `--remove-sent-files`, which rsync keeps as a
+    # distinct *value* and not as a repeat. The two differ in more than a name —
+    # the modern one is also told about a file the sink already had, so a source
+    # whose copy was up to date is removed as well, where the old one only hears
+    # about files that really travelled (measured).
+    remove_source_files : Int32 = 0,
+
     # `--modify-window` / `-@`: how many seconds two stamps may differ by and
     # still count as the same file. nil when the caller named none, which is a
     # different thing from naming zero — a named number travels on the peer's
@@ -375,6 +383,19 @@ module OpenRsyncCrystalCore
     # `if (preserve_perms)`).
     def executability? : Bool
       executability && !preserve_perms?
+    end
+
+    # Whether a sending side removes each source file once the receiving side
+    # has confirmed it landed.
+    def removes_sources? : Bool
+      remove_source_files > 0
+    end
+
+    # Whether the modern spelling was asked for, which is the one that also
+    # removes a source the sink already held (rsync's `remove_source_files == 1`
+    # tests are exactly that).
+    def modern_removal? : Bool
+      remove_source_files == 1
     end
 
     # The stamp window every comparison of two times reads, 0 when the caller
@@ -831,12 +852,24 @@ module OpenRsyncCrystalCore
       # flag describes the transfer rather than the side, so it goes on the
       # peer's command line here too.
       args << "--inplace" if options.inplace
+      append_removal(args, options)
       args << "--numeric-ids" if options.numeric_ids.full?
       args << "-g" if options.preserve_gids
       args << "-l" if options.preserve_links
       args << "-n" if options.dry_run.full?
       args << "--partial" if options.partial && !receiver
       append_partial_dir(args, options) unless receiver
+    end
+
+    # `--remove-source-files`, in rsync's own two spellings: the modern name for
+    # its value 1 and the deprecated `--remove-sent-files` for anything else,
+    # which is what its `server_options()` writes. It travels in *both*
+    # directions — the side that removes the sources is the sender, which is the
+    # peer of a pull and this side on a push.
+    private def append_removal(args : Array(String), options : Options) : Nil
+      return unless options.removes_sources?
+
+      args << (options.modern_removal? ? "--remove-source-files" : "--remove-sent-files")
     end
 
     # `--partial-dir`, which only a receiving peer acts on.
