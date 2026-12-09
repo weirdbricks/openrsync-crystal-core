@@ -109,6 +109,10 @@ module OpenRsyncCrystalCore
     # The named sources this side does not have, when a chunked transfer is the
     # one carrying them: they are not the walk's to describe.
     @missing : Array(String)?
+    # The removals this side refused, for a caller that reports them. Nothing in
+    # this shard prints, so what a refused removal leaves is the count in
+    # #errors and a line here.
+    getter removal_diagnostics : Array(String)
 
     # The chunks a list already in hand still owes, when the transfer is
     # chunked without a walk (`--files-from`).
@@ -141,6 +145,7 @@ module OpenRsyncCrystalCore
       @nodes = nil
       @skipped = [] of String
       @missing = nil
+      @removal_diagnostics = [] of String
       @plan = [] of Planned
       @redo_phase = false
       @batch = nil
@@ -486,6 +491,7 @@ module OpenRsyncCrystalCore
       fill_digests(entries)
       fill_xattrs(entries)
       fill_acls(entries)
+      fill_atimes(entries)
     end
 
     # What this side has to offer: an explicit name list is resolved against
@@ -672,6 +678,29 @@ module OpenRsyncCrystalCore
 
       nodes.each do |node|
         node.entry.xattrs = Xattrs.collect(node.path, @options.copy_all_xattrs, @rules)
+      end
+    end
+
+    # `-U` puts each name's access time in the list, and only a name that is
+    # not a directory: rsync spends no wire field on a directory's access time,
+    # because writing a child puts its parent's back anyway.
+    #
+    # The value is read here rather than in the walk because it takes its own
+    # `lstat()` — `File::Info` publishes a file's modification time and not its
+    # access time — and only a run that asked for the field should pay for it.
+    # It is read *before* the file is read for its digest or its delta, which is
+    # what makes the value the sender describes the one the file had when the
+    # list was built; reading a file for the transfer sets its access time to
+    # the moment of the read, so the source's own stamp does not survive (rsync
+    # needs `--open-noatime` for that, which this port refuses by name).
+    private def fill_atimes(nodes : Array(LocalTree::Node)) : Nil
+      return unless @options.preserve_atimes?
+
+      follow = @options.link_following.enabled?
+      nodes.each do |node|
+        next if node.entry.directory?
+
+        node.entry.atime = Timestamps.atime(node.path, follow: follow)
       end
     end
 
@@ -892,6 +921,7 @@ module OpenRsyncCrystalCore
           # redo, where a file that failed verification is asked for as a whole
           # copy even under `--append`.
           @redo_phase = true
+          remove_confirmed_sources
           break if markers >= needed
           next
         end
@@ -908,6 +938,100 @@ module OpenRsyncCrystalCore
         raise ProtocolError.new("expected the end of the transfer, got #{tail}")
       end
       read_block_stats
+      # The last files' reports had to be read before the peer could write its
+      # goodbye, so this is the one place every one of them is certainly in
+      # hand.
+      remove_confirmed_sources
+    end
+
+    # `--remove-source-files`: every source file the peer has reported as
+    # landed is unlinked here, ported from rsync's `successful_send()`.
+    #
+    # Only the reports that have arrived are acted on, and the peer sends one
+    # per file as it writes them, so this is called wherever the sender next
+    # reads from the wire: after each round's marker and once the goodbye has
+    # gone by. A file the peer is still working on is not removed until its own
+    # report arrives.
+    #
+    # Three things stop a removal, and each is measured off the reference:
+    #
+    # * the source no longer matches the entry the list described (its size or
+    #   its stamp moved), because removing a file that changed under the
+    #   transfer would destroy data nobody received;
+    # * a *local* peer reported the device and inode of the file it landed and
+    #   they are this path's own, which means the sink and the source are one
+    #   file — a transfer from a directory into a subdirectory of itself — and
+    #   removing it would take what was just written;
+    # * the unlink itself failed.
+    #
+    # All three count an error, which is what makes the run end at rsync's 23
+    # rather than claiming a clean transfer of files it is keeping.
+    private def remove_confirmed_sources : Nil
+      return unless @options.removes_sources?
+
+      wire = @session.wire
+      return if wire.confirmed.empty?
+
+      pending = wire.confirmed.dup
+      wire.confirmed.clear
+      pending.each { |confirmation| remove_source(confirmation) }
+    end
+
+    # One confirmed file. A report that names an index this side never put on
+    # the wire is the peer's mistake rather than this side's, and refusing it
+    # keeps a hostile peer from naming a path of its choosing: only an entry of
+    # the list this side built can be removed.
+    private def remove_source(confirmation : Wire::Confirmation) : Nil
+      node = request_node(confirmation.index)
+      unless node
+        raise ProtocolError.new(
+          "peer confirmed file index #{confirmation.index}, which was never sent")
+      end
+      # A directory is never removed: the transfer keeps the source tree's
+      # shape, and a conforming peer reports only the entries that have a
+      # content to land.
+      return if node.entry.directory?
+      return if dry_run?
+
+      path = node.path
+      # A followed link (`-L`) is described by its target, so that is what the
+      # entry's stamp and length are compared against — the reference makes the
+      # same choice (`copy_links ? do_stat : do_lstat`).
+      stat = File.info?(path, follow_symlinks: @options.copy_links)
+      # Already gone is not an error: the reference reports it as information
+      # ("sender file already removed") and carries on.
+      return unless stat
+
+      if (device = confirmation.device) && (inode = confirmation.inode)
+        actual = FileIdentity.of(path, follow: @options.copy_links)
+        if actual == {device, inode}
+          warn_removal("sink and source are the same file", path)
+          return
+        end
+      end
+
+      unless stat.size == node.entry.size && stat.modification_time.to_unix == node.entry.mtime.to_i64
+        warn_removal("the source changed during the transfer", path)
+        return
+      end
+
+      begin
+        File.delete(path)
+      rescue error : File::Error
+        warn_removal("could not be removed: #{error.message}", path)
+      end
+    end
+
+    # A removal this side refused, counted as a transfer error the way rsync's
+    # `FERROR_XFER` is: the run is not clean, and its status says so.
+    private def warn_removal(reason : String, path : String) : Nil
+      @errors += 1
+      @removal_diagnostics << "sender skipped removing #{path}: #{reason}"
+    end
+
+    # Whether a dry run wrote nothing, so there is nothing to remove.
+    private def dry_run? : Bool
+      !@options.dry_run.disabled?
     end
 
     # The closing totals a server sender reports, ported from

@@ -246,13 +246,9 @@ class ServerArgvTest < Minitest::Test
   def test_options_this_port_cannot_act_on_are_refused
     {
       "-F"                  => "unknown option",
-      "-U"                  => "access times",
-      "-E"                  => "executability-only",
+      "-N"                  => "creation time",
       "--iconv=UTF-8,UTF-8" => "name conversion",
-      "--usermap=*:nobody"  => "id mapping",
-      "--groupmap=*:nobody" => "id mapping",
-      "--super"             => "super-user",
-      "--modify-window=2"   => "modification-time window",
+      "--chown=root:root"   => "--usermap=*:USER",
       "--debug=ALL"         => "diagnostics are the caller's",
       "--delay-symlinks"    => "unknown option",
       "--update-links"      => "unknown option",

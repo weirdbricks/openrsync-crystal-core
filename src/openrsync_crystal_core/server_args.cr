@@ -409,6 +409,64 @@ module OpenRsyncCrystalCore
     preserve_times : Bool = false,
     preserve_uids : Bool = false,
 
+    # `--usermap` and `--groupmap`: the id mappings a *receiving* side applies,
+    # as written. They imply `-o` and `-g` (rsync's own parser turns each on
+    # because the mapping needs the ids to be preserved at all), and they travel
+    # to a receiving peer only — a pull keeps them here, where this side is the
+    # one that applies them.
+    #
+    # A value naming an id or a name this host does not know is refused by
+    # `IdMap.parse`, which is where the whole grammar lives.
+    usermap : String? = nil,
+    groupmap : String? = nil,
+
+    # `--super`: the receiving side really is the super-user, so it attempts the
+    # work a super-user does — `-o`'s chown and `--devices`' `mknod` — even when
+    # the process is not root, and reports the work it cannot do instead of
+    # quietly leaving the sink's own values. `--no-super` turns it back off,
+    # which is the one form a super-user has to undo it with.
+    #
+    # It travels only to a *receiving* peer, and only from a client that is root
+    # or that asked for it (rsync's `am_root > 1`), which is why a plain root run
+    # writes nothing.
+    super_user : Bool = false,
+
+    # `--remove-source-files`, counted rather than flagged: 1 is that option and
+    # 2 is its deprecated spelling `--remove-sent-files`, which rsync keeps as a
+    # distinct *value* and not as a repeat. The two differ in more than a name —
+    # the modern one is also told about a file the sink already had, so a source
+    # whose copy was up to date is removed as well, where the old one only hears
+    # about files that really travelled (measured).
+    remove_source_files : Int32 = 0,
+
+    # `--modify-window` / `-@`: how many seconds two stamps may differ by and
+    # still count as the same file. nil when the caller named none, which is a
+    # different thing from naming zero — a named number travels on the peer's
+    # command line and the default does not — and `stamp_window` is the value
+    # every comparison reads.
+    #
+    # A negative window is not a smaller window but the opposite extreme: it
+    # asks for the nanoseconds to be equal as well, which is how a file system
+    # with sub-second stamps is compared at that accuracy.
+    modify_window : Int32? = nil,
+
+    # `-E`: with `-p` off, let a regular file's execute bits follow the sender
+    # while every other permission bit stays the sink's. It is the receiving
+    # side's option, so stock rsync 3.5.0 writes the letter only when the side
+    # holding it is the *sender* — a push, where the peer receives — and never
+    # for a pull, whose receiver is this side and reads its own options.
+    executability : Bool = false,
+
+    # `-U`: carry and preserve access times. An access time is a field of every
+    # entry that is not a directory, so both command lines have to ask for it,
+    # and it needs protocol 28: below that the flag word is one byte and the bit
+    # that abbreviates a repeated access time has nowhere to go.
+    #
+    # The count is kept rather than a flag because a doubled `-UU` is stock
+    # rsync's other half — "open files without reading their access time"
+    # (`--open-noatime`) — which this port refuses by name.
+    atimes : Int32 = 0,
+
     # `-X`: carry extended attributes. It changes the file list itself, so
     # both command lines have to ask for it.
     xattrs : Bool = false,
@@ -509,6 +567,78 @@ module OpenRsyncCrystalCore
     # value rather than from what was typed.
     def preserve_perms? : Bool
       preserve_perms || acls
+    end
+
+    # Whether executability alone is preserved, which only means anything while
+    # the whole mode is not: `-p` and the `-p` that `-A` implies both win, which
+    # is rsync's own rule (`options.c` reads `-E` only in the `else` branch of
+    # `if (preserve_perms)`).
+    def executability? : Bool
+      executability && !preserve_perms?
+    end
+
+    # The compiled id maps, or nil when the caller named none. Both are built
+    # once per run: parsing resolves every target name against this host, which
+    # is work no per-entry path should repeat.
+    def user_map : IdMap?
+      usermap.try { |spec| IdMap.parse(spec, usernames: true) }
+    end
+
+    def group_map : IdMap?
+      groupmap.try { |spec| IdMap.parse(spec, usernames: false) }
+    end
+
+    # Compiles both maps and throws them away, so a spelling this side cannot
+    # act on is refused where the command line is read rather than in the middle
+    # of a transfer. `IdMap.parse` is the one place the grammar lives, so this
+    # cannot drift from what the roles actually use.
+    def validate_id_maps! : Nil
+      user_map
+      group_map
+    end
+
+    # Whether the owners travel and are applied: `-o`, which a user map implies.
+    def preserve_uids? : Bool
+      preserve_uids || !usermap.nil?
+    end
+
+    # Whether the groups travel and are applied: `-g`, which a group map
+    # implies.
+    def preserve_gids? : Bool
+      preserve_gids || !groupmap.nil?
+    end
+
+    # Whether this side should attempt super-user work, which is `--super` or a
+    # process that really is root: rsync's `am_root` is one value for both, and
+    # every reader of it asks this question.
+    def super_work? : Bool
+      super_user || LibC.getuid.zero?
+    end
+
+    # Whether a sending side removes each source file once the receiving side
+    # has confirmed it landed.
+    def removes_sources? : Bool
+      remove_source_files > 0
+    end
+
+    # Whether the modern spelling was asked for, which is the one that also
+    # removes a source the sink already held (rsync's `remove_source_files == 1`
+    # tests are exactly that).
+    def modern_removal? : Bool
+      remove_source_files == 1
+    end
+
+    # The stamp window every comparison of two times reads, 0 when the caller
+    # named none: equal seconds, and nothing said about the nanoseconds.
+    def stamp_window : Int32
+      modify_window || 0
+    end
+
+    # Whether access times are carried and preserved (`-U`), which is one
+    # decision with two halves — the file-list field and the stamp the
+    # receiving side puts on a landed file — so nothing else asks `atimes`.
+    def preserve_atimes? : Bool
+      atimes > 0
     end
 
     # Whether the name list lives on the far end of the transfer, so that the
@@ -677,6 +807,7 @@ module OpenRsyncCrystalCore
               inc_recurse : Bool = false,
               protect_args : Bool = false) : Array(String)
       validate!(options, protocol)
+      options.validate_id_maps!
       options.refuse_batch_conflicts!
       validate_batch_role!(options, mode)
 
@@ -697,7 +828,7 @@ module OpenRsyncCrystalCore
 
       append_delete(args, options)
       append_transfer_flags(args, options, receiver)
-      append_attribute_flags(args, options)
+      append_attribute_flags(args, options, receiver)
       append_verbosity(args, verbose)
       append_limits(args, options)
       append_update_flags(args, options, receiver)
@@ -1007,8 +1138,9 @@ module OpenRsyncCrystalCore
       # flag describes the transfer rather than the side, so it goes on the
       # peer's command line here too.
       append_write_mode(args, options)
+      append_removal(args, options)
       args << "--numeric-ids" if options.numeric_ids.full?
-      args << "-g" if options.preserve_gids
+      args << "-g" if options.preserve_gids?
       args << "-l" if options.preserve_links
       args << "-n" if options.dry_run.full?
       append_shape_flags(args, options)
@@ -1045,6 +1177,17 @@ module OpenRsyncCrystalCore
       args << "-C" if options.cvs_exclude
     end
 
+    # `--remove-source-files`, in rsync's own two spellings: the modern name for
+    # its value 1 and the deprecated `--remove-sent-files` for anything else,
+    # which is what its `server_options()` writes. It travels in *both*
+    # directions — the side that removes the sources is the sender, which is the
+    # peer of a pull and this side on a push.
+    private def append_removal(args : Array(String), options : Options) : Nil
+      return unless options.removes_sources?
+
+      args << (options.modern_removal? ? "--remove-source-files" : "--remove-sent-files")
+    end
+
     # `--partial-dir`, which only a receiving peer acts on.
     private def append_partial_dir(args : Array(String), options : Options) : Nil
       return unless dir = options.partial_dir
@@ -1054,17 +1197,20 @@ module OpenRsyncCrystalCore
     end
 
     # Preservation and metadata flags, in openrsync's order: uids, perms,
-    # devices, recursion, times, directory times, sparse, hard links,
-    # updates. `-p` is asked of `preserve_perms?`, so a run that carries access
-    # control lists sends it too: an ACL's mask is the mode's group bits, and a
-    # peer that keeps its own mode ends up with the two disagreeing.
-    private def append_attribute_flags(args : Array(String), options : Options) : Nil
-      args << "-o" if options.preserve_uids
+    # devices, recursion, times, access times, directory times, sparse, hard
+    # links, updates. `-p` is asked of `preserve_perms?`, so a run that carries
+    # access control lists sends it too: an ACL's mask is the mode's group bits,
+    # and a peer that keeps its own mode ends up with the two disagreeing.
+    private def append_attribute_flags(args : Array(String), options : Options,
+                                       receiver : Bool) : Nil
+      args << "-o" if options.preserve_uids?
       args << "-p" if options.preserve_perms?
+      append_executability(args, options, receiver)
       args << "-D" if options.devices
       args << "-r" if options.recursive
       append_dirs_flag(args, options)
       args << "-t" if options.preserve_times
+      append_atimes(args, options)
       args << "-O" if options.omit_dir_times
       args << "-S" if options.sparse
       args << "-H" if options.hard_links
@@ -1077,6 +1223,30 @@ module OpenRsyncCrystalCore
     # and `-r` is the stronger request ("--recursive takes precedence").
     private def append_dirs_flag(args : Array(String), options : Options) : Nil
       args << "-d" if options.dirs && !options.recursive
+    end
+
+    # `-E`, in rsync's own place and only in its own direction.
+    #
+    # `server_options()` writes the letter when this side is the *sender* and
+    # the whole mode is not preserved (`preserve_executability && am_sender`),
+    # because the side that has to act on it is the peer, which is then the
+    # receiver. Measured with a logging stand-in for ssh: `rsync -rE src/ host:dst/`
+    # hands over `-Ere.iLsfxCIvu` and `rsync -rE host:src/ dst/` hands over
+    # `-re.iLsfxCIvu`, with no letter at all, because this side is the one that
+    # acts on it. `-a` beside it writes nothing either, since `-p` is what wins.
+    private def append_executability(args : Array(String), options : Options,
+                                     receiver : Bool) : Nil
+      # *receiver* is "the far end sends" — a pull — so the receiving end whose
+      # mode this option shapes is this side's own and nothing travels.
+      args << "-E" if !receiver && options.executability?
+    end
+
+    # `-U`, once per occurrence and right after `-t`, which is the place stock
+    # rsync 3.5.0 writes it in its own cluster (`-logDtUpre.iLsfxCIvu`). The
+    # count matters to the peer the same way it does to rsync's parser, so a
+    # doubled request travels doubled rather than as one flag.
+    private def append_atimes(args : Array(String), options : Options) : Nil
+      options.atimes.times { args << "-U" }
     end
 
     # The two attribute switches, in the order rsync writes them. The doubled
@@ -1138,6 +1308,7 @@ module OpenRsyncCrystalCore
       # named compression method skips its own: the peer is told which one to
       # use instead of the two ends trading lists.
       append_checksum(args, options)
+      append_modify_window(args, options, receiver)
 
       # `-z` alone asks the peer to compress and lets the name lists pick the
       # method, which is exactly what this side does with it. A named method
@@ -1199,6 +1370,8 @@ module OpenRsyncCrystalCore
       append_temp_dir(args, options) unless receiver
       args << "-B#{options.block_size}" if options.block_size > 0
       append_receiver_flags(args, options, receiver)
+      append_super(args, options, receiver)
+      append_id_maps(args, options, receiver)
       args << "--ignore-errors" if options.ignore_errors
     end
 
@@ -1229,6 +1402,19 @@ module OpenRsyncCrystalCore
       if options.acls && protocol < 30
         raise Error.new(
           "access control lists need protocol 30 or higher, and this run announces #{protocol}")
+      end
+
+      # An access time is a file-list field like the digest, but the bit that
+      # abbreviates a repeated one lives in the *high* byte of the flag word,
+      # which only protocol 28 has. Below that the bit is written away while the
+      # value it abbreviated is still left out, and the reader — seeing no bit —
+      # reads a value that was never written: measured at 27, two entries that
+      # share an access time desynchronise the list ("rejecting unrequested
+      # file-list name") and a host can hang. This port refuses rather than
+      # copy that.
+      if options.preserve_atimes? && protocol < 28
+        raise Error.new(
+          "access times need protocol 28 or higher, and this run announces #{protocol}")
       end
 
       # `--fuzzy` needs a change-flag word in every request, which is protocol
@@ -1307,6 +1493,41 @@ module OpenRsyncCrystalCore
       args << "--force" if options.force_delete
     end
 
+    # `--super`, which tells a *receiving* peer that this side expects it to
+    # behave as the super-user. rsync's own `server_options()` writes it for
+    # `am_root > 1` and `am_sender`, which is a client that is root or that asked
+    # for the option; measured, a push from a non-root client that asked for it
+    # still writes the word, and a plain root run writes nothing.
+    private def append_super(args : Array(String), options : Options,
+                             receiver : Bool) : Nil
+      args << "--super" if !receiver && options.super_user
+    end
+
+    # `--usermap` and `--groupmap`, which only a *receiving* peer is given: it
+    # is the side that applies them, so a pull keeps them here and writes
+    # nothing. Stock rsync 3.5.0 writes them with the value attached
+    # (`--usermap=0-99:nobody,wayne:admin,*:normal`), and a value with a
+    # wildcard in it is shell-quoted on the way out like any other word.
+    private def append_id_maps(args : Array(String), options : Options,
+                               receiver : Bool) : Nil
+      return if receiver
+
+      if spec = options.usermap
+        args << "--usermap=#{checked_value("--usermap", spec)}"
+      end
+      if spec = options.groupmap
+        args << "--groupmap=#{checked_value("--groupmap", spec)}"
+      end
+    end
+
+    # A one-word option value: it lands on the remote command line as one word,
+    # so a control byte in it is refused the way every other value is.
+    private def checked_value(label : String, value : String) : String
+      reject_control!("#{label} value", value)
+      reject_leading_dash!(label, value)
+      value
+    end
+
     # The `-e` capability string, from protocol 30 on. rsync packs it onto the
     # end of its short-option cluster; this builder keeps one element per
     # option, so it travels as an element of its own. The letters are what the
@@ -1333,6 +1554,21 @@ module OpenRsyncCrystalCore
 
       args << "--checksum-choice"
       args << algorithm.name
+    end
+
+    # `--modify-window`, in the two spellings rsync's own `server_options()`
+    # writes and in its own direction: a *receiving* peer is the side that has
+    # to compare stamps, so a push writes the number and a pull keeps it.
+    # Measured with a logging stand-in for ssh: `--modify-window=5` for a
+    # positive number and `-@-3` for a negative one, and nothing at all for a
+    # pull. A named zero travels, because the peer's own default is not this
+    # side's answer.
+    private def append_modify_window(args : Array(String), options : Options,
+                                     receiver : Bool) : Nil
+      window = options.modify_window
+      return if receiver || window.nil?
+
+      args << (window.negative? ? "-@#{window}" : "--modify-window=#{window}")
     end
 
     # The compression request, in the form that tells the peer which stream to

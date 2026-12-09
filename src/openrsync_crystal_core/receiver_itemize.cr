@@ -158,11 +158,11 @@ module OpenRsyncCrystalCore
         transfer: moved,
         checksum: moved && @options.checksum,
         size: entry.regular? && stat.size != entry.size,
-        time: mtime_of(stat) != entry.mtime,
-        perms: @options.preserve_perms? &&
-               (entry.mode & 0o7777).to_i != held_mode(path, stat),
-        owner: @options.preserve_uids && held_owner(path, stat) != entry.uid,
-        group: @options.preserve_gids && held_group(path, stat) != entry.gid,
+        time: !same_stamp?(entry, stat),
+        perms: perms_moved?(entry, stat, path),
+        owner: @options.preserve_uids? && held_owner(path, stat) != entry.uid,
+        group: @options.preserve_gids? && held_group(path, stat) != entry.gid,
+        atime: atime_moved?(entry, path),
         acl: acl_moved?(entry, path, stat),
         xattr: xattr_moved?(entry, path),
         preserving_times: times,
@@ -199,6 +199,40 @@ module OpenRsyncCrystalCore
       return unless @options.fake_super
 
       Xattrs.read_stat(path)
+    end
+
+    # The report's perms slot, which `-p` fills with the whole mode and `-E`
+    # with executability alone.
+    #
+    # The two are exclusive in rsync's own parser as well, since `-E` only
+    # means anything when `-p` is off, so a run that asked for both reports the
+    # whole mode. A file whose *other* bits differ is not reported by `-E` at
+    # all, because nothing is going to move them: measured, a sink of `0640`
+    # against a sender's `0600` earns no line.
+    private def perms_moved?(entry : FileEntry, stat : File::Info, path : String) : Bool
+      held = held_mode(path, stat).to_u32
+      if @options.preserve_perms?
+        return (entry.mode & 0o7777) != held
+      end
+      return false unless @options.executability && entry.regular?
+
+      !Permissions.same_executability?(entry.mode, held)
+    end
+
+    # The report's access-time slot, which `-U` fills.
+    #
+    # A directory has no access time on the wire and a symlink's is never
+    # reported, which is the reference's own pair of tests: a link carries one
+    # and this side stamps it, but rsync's generator only ever sets
+    # `ITEM_REPORT_ATIME` for a name that is neither. So a link whose stamp this
+    # run puts right earns no line, exactly as it does there.
+    private def atime_moved?(entry : FileEntry, path : String) : Bool
+      return false unless @options.preserve_atimes?
+      return false if entry.directory? || entry.symlink?
+
+      Timestamps.atime(path, follow: false) != entry.atime
+    rescue File::Error
+      true
     end
 
     # The report's ACL slot: whether the sink's own `system.posix_acl_access`

@@ -60,6 +60,15 @@ module OpenRsyncCrystalCore
     # always zero and nothing on the wire fills it.
     property mtime_nsec : UInt32
 
+    # Access time, in seconds since the epoch, which `-U` makes travel.
+    #
+    # Only an entry that is not a directory carries one: rsync spends no wire
+    # field on a directory's access time, so this stays zero for one and
+    # nothing may stamp it. There is no nanosecond half either, because the
+    # reference sets the sub-second count to zero whenever it writes an access
+    # time; the seconds are the whole value.
+    property atime : UInt32 = 0_u32
+
     # Permission and file type bits.
     property mode : UInt32
 
@@ -143,6 +152,16 @@ module OpenRsyncCrystalCore
     # that the index space the peer numbered stays the one this side asks in.
     property? pruned : Bool = false
 
+    # The mode the sink held for this name *before* this run touched it, or nil
+    # when it held nothing under that name.
+    #
+    # Nothing on the wire carries it: it is the receiving side's own record of
+    # what it found, filled in where the run decides whether a file has to
+    # travel (`Receiver#request_file`), and it is what tells a landed file's
+    # mode whether it comes from the sender or from the sink when `-p` is off
+    # (`Permissions.dest_mode`). A sending side never sets it.
+    property sink_mode : UInt32? = nil
+
     # The index this entry holds in the *peer's* index space, or -1 when the
     # list it came from has no index of its own yet.
     #
@@ -159,6 +178,7 @@ module OpenRsyncCrystalCore
       @size : Int64 = 0_i64,
       @mtime : UInt32 = 0_u32,
       @mtime_nsec : UInt32 = 0_u32,
+      @atime : UInt32 = 0_u32,
       @mode : UInt32 = 0_u32,
       @uid : UInt32 = 0_u32,
       @gid : UInt32 = 0_u32,
@@ -297,6 +317,15 @@ module OpenRsyncCrystalCore
     # Protocol 31 puts the nanoseconds of a modification time in a varint right
     # after its seconds, and spends this bit to say so.
     MOD_NSEC = 0x2000_u32
+    # `-U` puts an access time in the entry, right after its mode, and spends
+    # this bit to say the value repeats the previous entry's. That bit is in the
+    # *high* byte of the flag word, which only exists from protocol 28: below
+    # that the word is one byte, the writer drops the bit on the floor and skips
+    # the field while the reader, seeing no bit, reads one anyway. rsync 3.5.0
+    # therefore desynchronises the moment two entries share an access time
+    # (measured: "rejecting unrequested file-list name", and a hang), which is
+    # why this port refuses `-U` below 28 rather than copying the bug.
+    ATIME_SAME = 0x4000_u32
 
     # Longest path the receiver accepts.
     MAX_PATH = 4096
@@ -357,6 +386,24 @@ module OpenRsyncCrystalCore
       # it is a field of its own in every entry, so both command lines have to
       # ask for it, and it is refused below protocol 30 for the same reason.
       preserve_acls : Bool = false,
+      # Whether every entry that is not a directory carries its access time
+      # (`-U`). Like the digest it is a field of the same entry, so both
+      # command lines have to ask for it; unlike the two blocks above it needs
+      # only protocol 28, where the flag word grows the high byte that says the
+      # value repeats.
+      preserve_atimes : Bool = false,
+      # Whether an owner is resolved where it is read, which only a chunked list
+      # does: it carries the sender's names inline instead of an id list, so the
+      # id map and the name lookup have to happen there. A single list sets
+      # nothing here and is resolved afterwards, from its id lists.
+      inline_ids : Bool = false,
+      # The id maps a *receiving* side applies, one per kind: `--usermap` and
+      # `--groupmap`. They are compiled from the command line by `IdMap.parse`
+      # and reach the list through this, because the mapping happens where the
+      # ids are resolved (`Idents.assign`) and nothing else knows the names the
+      # sender gave them.
+      user_map : IdMap? = nil,
+      group_map : IdMap? = nil,
       # How many bytes an entry's whole-file digest field holds, which is the
       # session's `Checksum::Algorithm#length`: sixteen for MD4, MD5 and
       # `xxh128`, eight for `xxh64` and `xxh3`. It is not a free choice - the
@@ -375,7 +422,22 @@ module OpenRsyncCrystalCore
       # The name is read and bounded and resolves to nothing: id 0 is this
       # host's root whichever name the peer used, and the only other thing the
       # form changes is the bytes the list occupies.
-      id0_names : Bool = false
+      id0_names : Bool = false do
+      # The same options with an owner resolved where it is read, which only a
+      # chunked list asks for (`Options#inline_ids`).
+      def with_inline_ids : Options
+        Options.new(
+          preserve_uids: preserve_uids, preserve_gids: preserve_gids,
+          preserve_links: preserve_links, devices: devices, specials: specials,
+          hard_links: hard_links, checksum: checksum, relative: relative,
+          numeric_ids: numeric_ids, protocol: protocol, safe_flist: safe_flist,
+          varint_flags: varint_flags, preserve_xattrs: preserve_xattrs,
+          preserve_acls: preserve_acls, preserve_atimes: preserve_atimes,
+          user_map: user_map, group_map: group_map,
+          checksum_length: checksum_length, xattr_policy: xattr_policy,
+          id0_names: id0_names, inline_ids: true)
+      end
+    end
 
     # What one direction of a list repeats from the entry before it: the
     # previous name, the previous entry, and the device numbers this side or
@@ -387,8 +449,15 @@ module OpenRsyncCrystalCore
       property last_major : Int32
       property last_dev : Int64
 
+      # The last access time that went out, or the last one that came in, which
+      # is what the `ATIME_SAME` bit abbreviates. It is a fact about the last
+      # entry that carried an access time and not about the previous entry:
+      # a directory carries none, so it leaves this value where it was, exactly
+      # as the reference's static does.
+      property last_atime : UInt32
+
       def initialize(@last_name = "", @previous = nil, @last_major = 0,
-                     @last_dev = 0_i64)
+                     @last_dev = 0_i64, @last_atime = 0_u32)
       end
     end
 
@@ -462,13 +531,19 @@ module OpenRsyncCrystalCore
     # an ACL that grants a user by the sender's number grants the wrong user
     # here unless the lists are applied to it too.
     def assign_idents(options : Options = Options.new) : Nil
-      return unless options.numeric_ids.off?
+      # Under `--numeric-ids` no name travels, so there is nothing to look up —
+      # but a map still applies, and the reference treats every id as nameless
+      # so a numeric rule (or `*`) matches it. With neither a list nor a map
+      # there is nothing to do at all.
+      return unless options.numeric_ids.off? || options.user_map || options.group_map
 
-      if options.preserve_uids || options.preserve_acls
-        Idents.assign(@entries, @uids, acls: options.preserve_acls)
+      if options.preserve_uids || options.preserve_acls || options.user_map
+        Idents.assign(@entries, @uids, acls: options.preserve_acls,
+          map: options.user_map, names_sent: options.numeric_ids.off?)
       end
-      if options.preserve_gids || options.preserve_acls
-        Idents.assign(@entries, @gids, is_gid: true, acls: options.preserve_acls)
+      if options.preserve_gids || options.preserve_acls || options.group_map
+        Idents.assign(@entries, @gids, is_gid: true, acls: options.preserve_acls,
+          map: options.group_map, names_sent: options.numeric_ids.off?)
       end
     end
 
@@ -595,9 +670,10 @@ module OpenRsyncCrystalCore
     end
 
     # Every field an entry carries after its name: its size, its stamp, its
-    # mode, its owners, its device number, its link target, its hard-link
-    # identity and the digest `--checksum` puts in the list. A follower of an
-    # earlier chunk reaches this too, which is what makes it a full entry.
+    # mode, its access time, its owners, its device number, its link target, its
+    # hard-link identity and the digest `--checksum` puts in the list. A
+    # follower of an earlier chunk reaches this too, which is what makes it a
+    # full entry.
     protected def self.write_fields(wire : Wire, options : Options, entry : FileEntry,
                                     flag : UInt32, chunk : ChunkState,
                                     names_inline : Bool) : Nil
@@ -609,11 +685,48 @@ module OpenRsyncCrystalCore
       end
       wire.write_varint(entry.mtime_nsec.to_i32) if (flag & MOD_NSEC) != 0
       wire.write_uint(entry.mode)
+      FileList.write_atime(wire, entry, flag, options)
       FileList.write_owner_fields(wire, options, entry, flag, chunk, names_inline)
       FileList.write_rdev(wire, entry, flag, options)
       FileList.write_link(wire, entry, options) if entry.symlink? && options.preserve_links
       FileList.write_identity(wire, entry, flag, options)
       wire.write_bytes(FileList.digest_field(entry, options)) if FileList.sends_digest?(entry, options)
+    end
+
+    # The access time `-U` puts in the entry: a byte-reduced integer with a
+    # four-byte floor right after the mode, and nothing at all when the
+    # `ATIME_SAME` bit says it repeats the last one that went out. A directory
+    # carries neither the value nor the bit, because it has no access time on
+    # the wire at all.
+    #
+    # The reference writes the field with the same `write_varlong(…, 4)` at
+    # every protocol, so a four-byte floor is the whole of it and the value is
+    # never the fixed integer a below-30 modification time is.
+    protected def self.write_atime(wire : Wire, entry : FileEntry, flag : UInt32,
+                                   options : Options) : Nil
+      return unless FileList.carries_atime?(entry, options)
+      return if (flag & ATIME_SAME) != 0
+
+      wire.write_varlong(entry.atime.to_i64, 4)
+    end
+
+    # Whether this entry carries an access time: `-U` is on, and the entry is
+    # not a directory.
+    protected def self.carries_atime?(entry : FileEntry, options : Options) : Bool
+      options.preserve_atimes && !entry.directory?
+    end
+
+    # The bit that says this entry's access time repeats the last one written.
+    # It is computed *before* the entry goes out, and it updates the value it
+    # compares against as it goes, which is what the reference's static does:
+    # an entry that carries its own value becomes the new value.
+    protected def self.atime_flag(entry : FileEntry, state : ListState,
+                                  options : Options) : UInt32
+      return 0_u32 unless FileList.carries_atime?(entry, options)
+
+      same = entry.atime == state.last_atime
+      state.last_atime = entry.atime unless same
+      same ? ATIME_SAME : 0_u32
     end
 
     # The two owner fields, and the names a chunk carries after them.
@@ -870,9 +983,36 @@ module OpenRsyncCrystalCore
       check_name_shape!(entry)
       entry.top_level = entry.directory? && flag?(flag, TOP_LEVEL)
       entry.implied_dir = options.protocol >= 30 && (flag & NO_CONTENT_DIR) != 0
+      read_atime(wire, flag, state, options, entry)
       refuse_stray_owner_name!(flag, options)
       read_ownership(wire, flag, previous, options, entry)
       read_linkage(wire, flag, state, options, entry)
+    end
+
+    # The access time `-U` puts right after the mode, or the last one read when
+    # the `ATIME_SAME` bit says this entry repeats it. A directory carries
+    # neither, so the value stays zero for one and no bit is consulted: a flag
+    # belonging to a directory's entry means something else entirely.
+    #
+    # A peer's value that does not fit the 32-bit field is refused rather than
+    # truncated into a time in the wrong century, which is the same rule the
+    # modification time follows.
+    private def self.read_atime(wire : Wire, flag : UInt32, state : ListState,
+                                options : Options, entry : FileEntry) : Nil
+      return unless carries_atime?(entry, options)
+
+      if flag?(flag, ATIME_SAME)
+        entry.atime = state.last_atime
+        return
+      end
+
+      value = wire.read_varlong(4)
+      if value < 0 || value > UInt32::MAX.to_i64
+        raise ProtocolError.new("access time #{value} is out of range")
+      end
+
+      entry.atime = value.to_u32
+      state.last_atime = entry.atime
     end
 
     # A name that follows an owner this side does not read has nowhere to go,
@@ -972,6 +1112,7 @@ module OpenRsyncCrystalCore
       entry.size = leader.size
       entry.mtime = leader.mtime
       entry.mtime_nsec = leader.mtime_nsec
+      entry.atime = leader.atime
       entry.mode = leader.mode
       entry.uid = leader.uid
       entry.gid = leader.gid
@@ -1051,9 +1192,32 @@ module OpenRsyncCrystalCore
       return previous_id || 0_u32 if flag?(flag, same_bit)
 
       id = read_owner(wire, options)
-      return id unless options.protocol >= 30 && flag?(flag, name_bit)
+      name = ""
+      if options.protocol >= 30 && flag?(flag, name_bit)
+        name = read_owner_name(wire, id)
+      end
 
-      read_owner_name(wire, id, options, is_gid)
+      resolve_owner(wire, id, name, options, is_gid)
+    end
+
+    # The id an owner takes here. A *chunked* list is the only one that carries
+    # the sender's name in the entry itself, so it is the only place an owner is
+    # resolved as it is read: the id map first, then this host's number for the
+    # name, then the number that was sent. A single list carries no names inline
+    # and resolves its owners from the id lists afterwards
+    # (`FileList#assign_idents`), which is where the map reaches that path — and
+    # applying it twice would map a rule's own output again.
+    private def self.resolve_owner(wire : Wire, id : UInt32, name : String,
+                                   options : Options, is_gid : Bool) : UInt32
+      return id unless options.inline_ids
+
+      map = is_gid ? options.group_map : options.user_map
+      mapped = map.try(&.map(id, name))
+      return mapped if mapped
+      return id unless options.numeric_ids.off?
+      return id if name.empty?
+
+      Idents.resolve_name(name, is_gid) || id
     end
 
     # The owner's name, which a chunked list carries inline because there are no
@@ -1065,16 +1229,14 @@ module OpenRsyncCrystalCore
     # The bytes are always consumed, whatever `--numeric-ids` says: a peer that
     # sent the flag wrote them, and stopping short would read the next entry's
     # flags out of the middle of a name.
-    private def self.read_owner_name(wire : Wire, id : UInt32, options : Options,
-                                     is_gid : Bool) : UInt32
+    private def self.read_owner_name(wire : Wire, id : UInt32) : String
       length = wire.read_byte.to_i32
-      return id if length.zero?
+      return "" if length.zero?
 
       name = wire.read_bytes(length)
       raise ProtocolError.new("identifier #{id} name contains a NUL byte") if name.index(0_u8)
-      return id unless options.numeric_ids.off?
 
-      Idents.resolve_name(String.new(name), is_gid) || id
+      String.new(name)
     end
 
     # Reads the device number, symlink target and hard-link identity, each
@@ -1342,7 +1504,8 @@ module OpenRsyncCrystalCore
       return EntryFlag.new(flag, nil) if options.protocol < 28
 
       identity = FileList.identity_flag(entry, state, options, groups, index)
-      EntryFlag.new(flag | FileList.rdev_flag(entry, state, options) | identity.flag, identity.leader)
+      EntryFlag.new(flag | FileList.rdev_flag(entry, state, options) | identity.flag |
+                    FileList.atime_flag(entry, state, options), identity.leader)
     end
 
     # The bits that describe the entry itself: its name is long, a top-level

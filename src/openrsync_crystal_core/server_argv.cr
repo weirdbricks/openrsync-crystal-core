@@ -33,6 +33,19 @@ module OpenRsyncCrystalCore
   module ServerArgv
     extend self
 
+    # Why `--crtimes` and its `-N` are refused, which is the same answer stock
+    # rsync 3.5.0 gives on Linux: it is built without creation-time support
+    # (`SUPPORT_CRTIMES` is a Darwin and Cygwin feature), so `rsync --crtimes`
+    # refuses on the client's own command line with "This rsync does not support
+    # --crtimes (-N)" and exit 1, and `rsync --server … -N` refuses with "The
+    # server does not support --crtimes (-N)". Measured, both spellings, exit 1,
+    # before a byte moves. This port has no creation time anywhere — Linux keeps
+    # one in no `stat` field it publishes — so the honest answer is the same
+    # refusal, and no wire field is invented for it.
+    CRTIMES_REFUSAL = "a creation time has no wire field here, and stock rsync " \
+                      "3.5.0 on Linux has no creation times either (it refuses " \
+                      "--crtimes with exit 1)"
+
     # The word every server command line opens with. rsync opens with it
     # ("This should always remain first on the server's command-line"), so a
     # word in front of it is not a command line this port recognises.
@@ -100,6 +113,12 @@ module OpenRsyncCrystalCore
       "no-msgs2stderr",
       "stats",
       "acls",
+      "atimes",
+      "remove-source-files",
+      "remove-sent-files",
+      "executability",
+      "super",
+      "no-super",
       "xattrs",
       "fake-super",
       "backup",
@@ -118,6 +137,9 @@ module OpenRsyncCrystalCore
     # Long switches that carry their value in `--name=value`.
     ACCEPTED_VALUES = Set{
       "bwlimit",
+      "modify-window",
+      "usermap",
+      "groupmap",
       "checksum-seed",
       "timeout",
       "max-delete",
@@ -181,7 +203,6 @@ module OpenRsyncCrystalCore
     # names the option and says why is a diagnosis; a flag dropped without a
     # word is a transfer that did something other than what was asked for.
     REFUSED = {
-      "atimes" => "access times are not preserved",
       # Measured: stock rsync 3.5.0 describes a device as a regular file whose
       # contents are read from the node (`rsync -a --copy-devices /dev/null
       # dst/` leaves an empty regular file with the device's own permission bits
@@ -191,49 +212,41 @@ module OpenRsyncCrystalCore
       # half-done: sending a device's contents is a read of a node the *peer*
       # named.
       "copy-devices" => "reading a device's contents out for a peer is not something a server here may be asked to do (stock rsync refuses it in a daemon too)",
-      "crtimes"      => "creation times are not preserved",
+      "crtimes"      => CRTIMES_REFUSAL,
+      "chown"        => "write the two maps it stands for: --usermap=*:USER --groupmap=*:GROUP",
       "debug"        => "diagnostics are the caller's, not the peer's",
       # Measured: rsync 3.5.0 has no such option at all — `rsync
       # --delay-symlinks` answers "rsync: --delay-symlinks: unknown option" and
       # exits 1 — so a command line carrying it was not written by a stock
       # client.
       "delay-symlinks"                => "rsync 3.5.0 has no such option (measured: it answers \"unknown option\" and exits 1)",
-      "executability"                 => "executability-only permission handling is not implemented",
-      "groupmap"                      => "id mapping by name is not implemented",
       "iconv"                         => "name conversion is not implemented",
       "ignore-non-existing-directory" => "stock rsync 3.5.0 has no such option (measured: exit 1, \"unknown option\"), and a missing name is skipped by --ignore-missing-args instead",
-      "modify-window"                 => "the modification-time window is not implemented",
-      "remove-sent-files"             => "removing source files is not implemented",
-      "remove-source-files"           => "removing source files is not implemented",
       "stream-source"                 => "a stream source is not implemented, and " \
                          "stock rsync 3.5.0 does not know the option either",
-      "super" => "super-user behaviour is the caller's",
       # Measured: rsync 3.5.0 has no such option either — `rsync --update-links`
       # answers "unknown option" and exits 1.
       "update-links" => "rsync 3.5.0 has no such option (measured: it answers \"unknown option\" and exits 1)",
-      "usermap"      => "id mapping by name is not implemented",
       # Measured: a stock client writes `--inplace --write-devices` for a push.
       # The write itself is what is refused, because an in-place write here
       # refuses a destination that is not a regular file — that refusal is what
       # keeps a peer's bytes from leaving the sink — and rsync's own manual warns
       # that "you should know what devices are present on the receiving side ...
-      # especially when running rsync as root".
+      # especially when running as root".
       "write-devices" => "writing a peer's bytes into a device node is not safe here: an in-place write refuses a destination that is not a regular file",
     }
 
     # Short flags this side can act on, apart from `-e` and `-B`, which take
     # the rest of their cluster as a value and are read on their own. `-d`, `-m`
     # and `-C` are here because the roles carry them; `-s` because the words it
-    # protects arrive over the connection; `-F` is not, because its
-    # per-directory rule file is a local expansion this port does not spell.
-    ACCEPTED_LETTERS = "ABCDHIJKLOsRSWXbcdegklmnoprtuxzy"
+    # protects arrive over the connection; `-E`, `-U` and `@` because the
+    # metadata options they spell do; `-F` is not, because its per-directory
+    # rule file is a local expansion this port does not spell.
+    ACCEPTED_LETTERS = "ABCDEHIJKLOsRSUWXbcdegklmnoprtuxzy@"
 
     # Short flags this port cannot act on, with the reason.
     REFUSED_LETTERS = {
-      'U' => "access times are not preserved",
-      'N' => "creation times are not preserved",
-      'E' => "executability-only permission handling is not implemented",
-      '@' => "the modification-time window is not implemented",
+      'N' => CRTIMES_REFUSAL,
     }
 
     # One parsed command line: the role this side was started in, the options
@@ -321,6 +334,9 @@ module OpenRsyncCrystalCore
       # The compression request, kept in rsync's own two pieces: the method a
       # name named, and the level a number asked for, with the `-z` count in
       # `@letters` beside them.
+      # The `--modify-window` number, or nil when the command line named none.
+      @modify_window : Int32?
+
       @compress_choice : Compression?
       @compress_level : Int32?
 
@@ -363,6 +379,7 @@ module OpenRsyncCrystalCore
         @values = Hash(String, String).new
         @capabilities = ""
         @paths = [] of String
+        @modify_window = nil
         @compress_choice = nil
         @compress_level = nil
         @checksum_choice = nil
@@ -689,6 +706,11 @@ module OpenRsyncCrystalCore
         end
         return if name == "write-batch" || name == "read-batch"
 
+        if name == "modify-window"
+          @modify_window = modify_window(value, "--modify-window")
+          return
+        end
+
         @values[name] = value
       end
 
@@ -751,7 +773,7 @@ module OpenRsyncCrystalCore
         while index < cluster.size
           letter = cluster[index]
           case letter
-          when 'e', 'B'
+          when 'e', 'B', '@'
             rest = cluster[(index + 1)..]
             argument = rest.empty? ? next_word : rest
             if argument.nil? || argument.empty?
@@ -759,10 +781,10 @@ module OpenRsyncCrystalCore
             end
 
             reject_control!("-#{letter} value", argument)
-            if letter == 'e'
-              capabilities(argument)
-            else
-              @values["block-size"] = argument
+            case letter
+            when 'e' then capabilities(argument)
+            when '@' then @modify_window = modify_window(argument, "-#{letter}")
+            else          @values["block-size"] = argument
             end
             return rest.empty?
           when 'v', 'q', '8'
@@ -961,6 +983,23 @@ module OpenRsyncCrystalCore
         method
       end
 
+      # The number `--modify-window` or `-@` carries. Any 32-bit value is kept:
+      # a positive one is a window in seconds and a negative one asks for the
+      # nanoseconds to be compared as well, which is why the sign is the whole
+      # of its meaning. A value that is not a number, or one that does not fit,
+      # is refused by name rather than clamped into a window nobody asked for.
+      private def modify_window(value : String, label : String) : Int32
+        parsed = value.to_i64?
+        unless parsed
+          raise Error.new("#{label} is not a number: #{value.inspect}")
+        end
+        unless Int32::MIN <= parsed <= Int32::MAX
+          raise Error.new("#{label} is out of range: #{value.inspect}")
+        end
+
+        parsed.to_i32
+      end
+
       # The digest a `--checksum-choice` named, in rsync's own spelling. A name
       # this port has no digest for is refused by name rather than replaced by
       # the protocol default: the client would then verify bytes against a
@@ -1070,14 +1109,7 @@ module OpenRsyncCrystalCore
       private def options : Options
         devices = letter?('D')
 
-        # A command line that asks for both halves of the attribute story is
-        # refused, with stock rsync's own reason ("--fake-super conflicts with
-        # -XX"): one keeps privileged metadata in attributes, the other copies
-        # attributes as the sender's data, and a run that named both would have
-        # no single meaning.
-        if switch?("fake-super") && @letters['X'] > 1
-          raise Error.new("--fake-super conflicts with -XX")
-        end
+        refuse_conflicts!
 
         # A pair of options that cannot both mean anything is refused here, the
         # way stock rsync's own parser refuses it, so the peer hears a syntax
@@ -1193,6 +1225,34 @@ module OpenRsyncCrystalCore
           ignore_missing_args: shape[:ignore_missing_args],
           delete_missing_args: shape[:delete_missing_args],
           force_delete: shape[:force_delete],
+          # `-E` is written by a stock client only onto a *receiving* peer's
+          # command line, because that is the side that acts on it, so it is
+          # read here whichever role this side turned out to be: rsync's own
+          # parser does the same, and a sending end simply finds nothing to do
+          # with it.
+          executability: letter?('E') || switch?("executability"),
+          # `--super` is written onto a receiving peer's command line by a
+          # client that is root or that asked for it, and `--no-super` is how a
+          # super-user turns it back off. It is read in either role and acted on
+          # by the receiving one alone.
+          super_user: switch?("super") && !switch?("no-super"),
+          # The two id maps travel to a receiving peer as one word each, and are
+          # applied there — which is here when this side is the receiver.
+          usermap: @values["usermap"]?,
+          groupmap: @values["groupmap"]?,
+          # `--modify-window=N` and `-@N` are one number, and only a receiving
+          # peer is ever written one: it is the side that compares stamps.
+          modify_window: @modify_window,
+          # `--remove-source-files` is 1 and its deprecated spelling is 2,
+          # which is rsync's own encoding: the two differ in what a sending
+          # side is told about a file the sink already held, so the value has
+          # to survive the trip.
+          remove_source_files: removal,
+          # `-U` is counted, because a doubled `-UU` is a different request
+          # (`--open-noatime`, which this side refuses). A stock client writes
+          # the letter in both directions, since the field travels in every
+          # entry either way, so both roles read it here.
+          atimes: @letters['U'],
           recursive: letter?('r'),
           relative: relative?,
           safe_links: switch?("safe-links"),
@@ -1205,6 +1265,7 @@ module OpenRsyncCrystalCore
         )
 
         settled.refuse_inplace_conflicts!
+        settled.validate_id_maps!
         settled
       end
 
@@ -1253,6 +1314,32 @@ module OpenRsyncCrystalCore
         return false if switch?("no-specials")
 
         switch?("specials") || devices
+      end
+
+      # `--remove-source-files` and its deprecated spelling, as rsync's own
+      # parser numbers them.
+      private def removal : Int32
+        return 2 if switch?("remove-sent-files")
+
+        switch?("remove-source-files") ? 1 : 0
+      end
+
+      # The pairs of options this side cannot give one meaning. They are refused
+      # where the command line is read, so the peer hears a syntax error instead
+      # of a handshake followed by a refusal.
+      #
+      # Both are conflicts stock rsync names itself: "-XX" keeps privileged
+      # metadata in attributes where "--fake-super" *copies* attributes as data,
+      # and "--super" and "--fake-super" are one value in its parser (`am_root`,
+      # 2 and -1), so a command line carrying both means whichever came last.
+      private def refuse_conflicts! : Nil
+        if switch?("fake-super") && @letters['X'] > 1
+          raise Error.new("--fake-super conflicts with -XX")
+        end
+        if switch?("super") && !switch?("no-super") && switch?("fake-super")
+          raise Error.new("--super conflicts with --fake-super: one applies " \
+                          "privileged metadata, the other keeps it in attributes")
+        end
       end
 
       # `--delete` and how it is timed. A client that names no timing sends

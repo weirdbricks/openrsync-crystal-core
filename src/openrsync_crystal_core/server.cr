@@ -142,7 +142,8 @@ module OpenRsyncCrystalCore
     # answered with one whole list, in either role.
     private def open_session(invocation : ServerArgv::Invocation) : Session
       session = Session.new(Wire.new(@streams), local_version: @protocol,
-        inc_recurse_requested: announces_inc_recurse?(invocation))
+        inc_recurse_requested: announces_inc_recurse?(invocation),
+        generator_messages: reports_per_file?(invocation))
       @session = session
       session.wire.timeout = invocation.timeout
       Handshake.server(session, invocation.seed || Server.pick_seed,
@@ -150,6 +151,7 @@ module OpenRsyncCrystalCore
       apply_compression(session, invocation)
       apply_checksum(session, invocation)
       refuse_fuzzy(session, invocation)
+      refuse_atimes(session, invocation)
       session
     end
 
@@ -166,6 +168,19 @@ module OpenRsyncCrystalCore
       return false unless CompatFlags.asks_inc_recurse?(invocation.capabilities)
 
       invocation.options.inc_recurse?(@protocol)
+    end
+
+    # Whether the peer's writes are framed below protocol 30, which only happens
+    # when this side *sends* to a client that has to report per-file success
+    # (`--remove-source-files`): that client frames everything it writes, so a
+    # raw read here would take the first frame header as an index.
+    #
+    # A *receiving* server is the other way round and must not ask: its peer is
+    # a stock client's sender, which writes raw until protocol 30 whatever its
+    # options say, and this side's own writes are framed at every version
+    # anyway, so the success reports it sends need no agreement at all.
+    private def reports_per_file?(invocation : ServerArgv::Invocation) : Bool
+      invocation.sender? && invocation.options.removes_sources?
     end
 
     # The digest the command line named, as the session's. This side announces
@@ -197,6 +212,22 @@ module OpenRsyncCrystalCore
 
       raise Error.new("refusing --fuzzy: it needs protocol 29 or higher, and " \
                       "this run settled on #{session.protocol}")
+    end
+
+    # `-U` is refused below protocol 28, where the flag word is one byte and the
+    # bit that abbreviates a repeated access time has nowhere to go, so the
+    # writer would leave out a value its reader still looks for. Stock rsync
+    # 3.5.0 writes that broken list rather than refusing (measured at 27: the
+    # peer's list desynchronises), which is why this side settles the question
+    # here, once the negotiated version is known, instead of trusting the
+    # client's command line.
+    private def refuse_atimes(session : Session,
+                              invocation : ServerArgv::Invocation) : Nil
+      return unless invocation.options.preserve_atimes?
+      return if session.protocol >= 28
+
+      raise Error.new("refusing --atimes: access times need protocol 28 or " \
+                      "higher, and this run settled on #{session.protocol}")
     end
 
     # The compression the argv asked for, as the session's stream. A `-z` and a

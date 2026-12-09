@@ -22,6 +22,12 @@ module OpenRsyncCrystalCore
     # The "leave this owner as it is" id, `(uid_t)-1` in the reference.
     NO_ID = UInt32::MAX
 
+    # `utimensat`'s "do not touch this one" sub-second marker, which the C
+    # library spells `UTIME_OMIT` and Crystal's bindings do not declare. The
+    # value is the `stat` ABI's: `(1 << 30) - 2`, next to `UTIME_NOW`'s
+    # `(1 << 30) - 1`.
+    UTIME_OMIT = 0x3ffffffe_i64
+
     # Longest literal run a single token may name. A sender reads a file in
     # chunks of this size, so it never writes a longer one; a bigger token is
     # a peer asking this side for a buffer the transfer could not need, and
@@ -208,6 +214,9 @@ module OpenRsyncCrystalCore
       @progress = nil
       @itemize_io = nil
       @listing_io = nil
+      # The receiving process's default permissions, which is what a name the
+      # sink did not hold is given when `-p` is off (`Permissions.dest_mode`).
+      @default_perms = Permissions.default_perms
       @errors = 0_i64
       @marker_seen = false
       @xattr_values_received = 0
@@ -526,7 +535,7 @@ module OpenRsyncCrystalCore
     # order instead of one list.
     private def run_chunked(forwarding : Channel(Exception?)?) : Nil
       before = @session.wire.total_read
-      chunks = FileChunks.new(flist_options)
+      chunks = FileChunks.new(flist_options(inline_ids: true))
       @chunks = chunks
       @list = chunks.list
       chunks.read_chunk(@session.wire)
@@ -656,6 +665,7 @@ module OpenRsyncCrystalCore
         if entry.regular?
           request_file(entry.wire_index, entry, requested)
         else
+          report_placed(entry.wire_index, entry)
           request_entry_xattrs(entry.wire_index, entry)
         end
       end
@@ -1260,7 +1270,11 @@ module OpenRsyncCrystalCore
           raise ProtocolError.new("peer answered #{entry.name}, which was not asked for")
         end
 
-        failed << index unless receive_file(entry)
+        if receive_file(entry)
+          report_success(index, entry)
+        else
+          failed << index
+        end
       end
     end
 
@@ -1798,13 +1812,18 @@ module OpenRsyncCrystalCore
     private def skipped_special?(entry : FileEntry) : Bool
       return false unless special?(entry)
       return !@options.specials if entry.fifo?
-      # A fake-super transfer always has somewhere to put a special it may not
-      # create: the placeholder `create_special` makes, which needs no
-      # privilege at all.
-      return !@options.specials || (!@options.fake_super && !LibC.geteuid.zero?) if entry.socket?
+
+      # A socket and a device node are `mknod()` calls only a super-user may
+      # make, which is the test `--super` is for: with it this side attempts
+      # them anyway and reports what it could not do, instead of leaving the
+      # peer's entry silently missing. A fake-super transfer always has
+      # somewhere to put a special it may not create — the placeholder
+      # `create_special` makes — so that one never needs the privilege.
+      privileged = @options.super_work?
+      return !@options.specials || (!@options.fake_super && !privileged) if entry.socket?
       return true unless @options.devices
 
-      !@options.fake_super && !LibC.geteuid.zero?
+      !@options.fake_super && !privileged
     end
 
     # One special entry made where it belongs, with the attributes the sender
@@ -1939,6 +1958,7 @@ module OpenRsyncCrystalCore
         if entry.regular?
           request_file(index, entry, requested)
         else
+          report_placed(index, entry)
           request_entry_xattrs(index, entry)
         end
       end
@@ -1992,13 +2012,65 @@ module OpenRsyncCrystalCore
       false
     end
 
+    # The per-file report `--remove-source-files` is built on: the index of a
+    # file this side has landed, as `MSG_SUCCESS`. It is the one message of the
+    # protocol that travels *from* a receiving side to a sending one, and the
+    # only thing that lets a sender remove a source file it has sent.
+    #
+    # Nothing is reported for a directory (a source tree keeps its shape), in
+    # a dry run (nothing landed), for an entry a skip option ruled out, or when
+    # the option was not asked for at all. *confirmed* is the wider case — a
+    # file that was already right, or that an alternate basis settled — which
+    # only the modern spelling acts on: rsync's own generator reports those
+    # under `remove_source_files == 1` alone, so `--remove-sent-files` removes
+    # only what really travelled.
+    private def report_success(index : Int32, entry : FileEntry,
+                               confirmed : Bool = false) : Nil
+      return unless @options.removes_sources?
+      return unless @options.dry_run.disabled?
+      return if entry.directory?
+      return if confirmed && !@options.modern_removal?
+
+      @session.wire.write_int(index, IOTag::Success)
+    end
+
+    # The report for an entry that carries no data at all: a link whose target
+    # is the sender's, and a special file that is there and is the right kind.
+    # Both are "already landed" in the only sense the sender can check, and a
+    # directory is neither — a source tree keeps its shape, so no report of a
+    # directory ever removes one.
+    private def report_placed(index : Int32, entry : FileEntry) : Nil
+      return unless @options.removes_sources?
+
+      path = path_for(entry)
+      info = File.info?(path, follow_symlinks: false)
+      return unless info
+
+      if entry.symlink?
+        report_confirmed(index, entry) unless link_moved?(path, entry)
+      elsif special?(entry)
+        report_confirmed(index, entry) if same_special?(entry, info)
+      end
+    end
+
+    # The wider report: this file is in place without a byte having crossed.
+    private def report_confirmed(index : Int32, entry : FileEntry) : Nil
+      report_success(index, entry, confirmed: true)
+    end
+
     # One regular file's request: the data when the sink does not hold it, or
     # the attribute values alone when it does. A dry run asks for neither, and
     # the attributes still follow locally when nothing has to be fetched.
     private def request_file(index : Int32, entry : FileEntry,
                              requested : Array(Int32)) : Nil
       path = path_for(entry)
-      case verdict(entry, File.info?(path, follow_symlinks: false))
+      stat = File.info?(path, follow_symlinks: false)
+      # What the sink held under this name before this run wrote to it, which
+      # is what decides the mode a landed file gets when `-p` is off: the sink's
+      # own bits for a name that was there, the sender's masked by the default
+      # permissions for one that was not.
+      entry.sink_mode = stat.try { |info| Permissions.mode_of(info) }
+      case verdict(entry, stat)
       when Verdict::Skip
         nil
       when Verdict::Same
@@ -2008,6 +2080,12 @@ module OpenRsyncCrystalCore
         # list could only describe by digest is asked for on its own, which is
         # a report and not a transfer.
         positions = xattr_requests(entry, path)
+        # A file the sink already holds as the sender describes it has landed in
+        # every sense the sender cares about, so `--remove-source-files` is told
+        # about it too — which is what makes the option clean up a source whose
+        # copy never had to travel. The deprecated spelling hears only about
+        # files that really crossed (`Options#modern_removal?`).
+        report_confirmed(index, entry)
         # A partial copy of a file the sink already holds in full has served
         # its purpose without being used, and rsync drops it here too.
         clear_partial(entry, path)
@@ -2035,7 +2113,10 @@ module OpenRsyncCrystalCore
         # without the name, given a copy of it or given a link to it, by the
         # family the caller named. A copy that does not agree is only the basis
         # of the delta below, which is what `basis_path` finds.
-        return if settle_from_basis(entry, path)
+        if settle_from_basis(entry, path)
+          report_confirmed(index, entry)
+          return
+        end
 
         # A dry run still works out what it would do, but asks for nothing:
         # there is no file to write, and the sender is told -n too.
@@ -2267,7 +2348,7 @@ module OpenRsyncCrystalCore
       # `-c --compare-dest` run copies such a file into the destination), and
       # transfers the other way round - same stamp, different content - rather
       # than calling it up to date.
-      return false unless mtime_of(stat) == entry.mtime
+      return false unless same_stamp?(entry, stat)
       return true unless @options.checksum
 
       digest_at?(entry, candidate)
@@ -2289,6 +2370,23 @@ module OpenRsyncCrystalCore
       same_attributes?(entry, stat)
     end
 
+    # Whether a copy agrees about permissions, which is the whole mode under
+    # `-p` and executability alone under `-E`.
+    #
+    # `-E` is the only permission question a link may be given the answer to: a
+    # sink copy whose bits differ but whose executability agrees is the file the
+    # sender described, and linking it keeps its own bits — measured, a basis
+    # copy of `0754` against a sender's `0750` is linked, and one of `0640`
+    # against the same sender is not. With neither option a copy's mode is its
+    # own business, so nothing has to agree.
+    private def same_manner?(entry : FileEntry, stat : File::Info) : Bool
+      held = stat.permissions.value.to_u32
+      return (held & 0o7777) == (entry.mode & 0o7777) if @options.preserve_perms?
+      return true unless @options.executability && entry.regular?
+
+      Permissions.same_executability?(entry.mode, held)
+    end
+
     # Whether the copy already carries every attribute this run preserves.
     #
     # `perms` is false for a symlink, whose permissions are not its own. The
@@ -2302,21 +2400,22 @@ module OpenRsyncCrystalCore
     # there is nothing to disagree about.
     private def same_attributes?(entry : FileEntry, stat : File::Info,
                                  perms : Bool = true) : Bool
-      if perms && @options.preserve_perms?
-        return false unless (stat.permissions.value & 0o7777).to_u32 == (entry.mode & 0o7777)
-      end
-      if @options.preserve_uids && stat.owner_id.to_u32? != entry.uid
+      return false if perms && !same_manner?(entry, stat)
+      if @options.preserve_uids? && stat.owner_id.to_u32? != entry.uid
         return false
       end
-      if @options.preserve_gids && stat.group_id.to_u32? != entry.gid
+      if @options.preserve_gids? && stat.group_id.to_u32? != entry.gid
         return false
       end
       return true unless @options.preserve_times
 
-      return false unless mtime_of(stat) == entry.mtime
-      return true unless @session.protocol >= 31
-
-      stat.modification_time.nanosecond.to_u32 == entry.mtime_nsec
+      # The stamp is compared with the window the caller asked for, because a
+      # linked name keeps the copy's own stamp and there is no way to give it
+      # the sender's without writing to the copy: a copy whose stamp is inside
+      # the window is the file the sender described, which is what stock rsync
+      # 3.5.0 measures too (a basis two seconds off is linked under
+      # `--modify-window=5` and left to the delta without it).
+      same_stamp?(entry, stat)
     end
 
     # What a copy that agrees is worth, by the family the caller named.
@@ -2415,7 +2514,7 @@ module OpenRsyncCrystalCore
 
       @stats.files_transferred += 1
       @stats.transferred_size += entry.size
-      apply_metadata(entry, path, acls: false)
+      apply_metadata(entry, path, acls: false, accurate_time: true)
     end
 
     # Links the destination to a copy in a basis directory, and reports whether
@@ -2625,7 +2724,22 @@ module OpenRsyncCrystalCore
       end
       return false if @options.ignore_times
 
-      mtime_of(stat) == entry.mtime
+      same_stamp?(entry, stat)
+    end
+
+    # Whether the sink's stamp is the sender's, as far as `--modify-window`
+    # allows: a window of zero asks for equal seconds and nothing else, which is
+    # the default, and a window is the number of seconds two stamps may differ
+    # by and still count as the same file.
+    private def same_stamp?(entry : FileEntry, stat : File::Info) : Bool
+      Timestamps.same?(mtime_of(stat).to_i64, nsec_of(stat), entry.mtime.to_i64,
+        entry.mtime_nsec, @options.stamp_window)
+    end
+
+    # The sub-second half of the sink's stamp, which only a negative window
+    # looks at and which no protocol below 31 has on the wire.
+    private def nsec_of(stat : File::Info) : UInt32
+      stat.modification_time.nanosecond.to_u32
     end
 
     # The sink's modification time in the 32 bits the file list carries.
@@ -2671,10 +2785,11 @@ module OpenRsyncCrystalCore
     # `f` capability for the closing marker and the varint flag word when it
     # was negotiated, and this side's rules — a list reader has to know them
     # because an `x` rule decides whether a `system.*` name is refused or read.
-    private def flist_options : FileList::Options
-      @options.flist_options(@session.protocol, @session.safe_flist?,
+    private def flist_options(inline_ids : Bool = false) : FileList::Options
+      options = @options.flist_options(@session.protocol, @session.safe_flist?,
         @session.varint_flist_flags?, @session.checksum_length, @rules,
         @session.id0_names?)
+      inline_ids ? options.with_inline_ids : options
     end
 
     # Rebuilds one file from the sender's token stream and reports whether it
@@ -2729,10 +2844,12 @@ module OpenRsyncCrystalCore
       @stats.transferred_size += entry.size
       # The ACL and the attribute set already went on through the file's own
       # descriptor (the temporary one, or the destination's under `--inplace`),
-      # so this pass is the owner, the mode and the stamp alone. Under
-      # `--delay-updates` it goes on the copy waiting in the holding directory,
-      # which the rename into place later carries along with the bytes.
-      apply_metadata(entry, @staged_path || path, acls: false)
+      # so this pass is the owner, the mode and the stamp alone — and the stamp
+      # is the sender's exact one, because the file has just been built from it.
+      # Under `--delay-updates` it goes on the copy waiting in the holding
+      # directory, which the rename into place later carries along with the
+      # bytes.
+      apply_metadata(entry, @staged_path || path, acls: false, accurate_time: true)
       # A partial copy that has served its purpose goes now the file is in
       # place, which is what rsync's `handle_partial_dir(PDIR_DELETE)` does
       # once a transfer finishes. A staged copy is not one: it is the file
@@ -3340,11 +3457,18 @@ module OpenRsyncCrystalCore
       digest.final
     end
 
+    # *accurate_time* is rsync's `ATTRS_ACCURATE_TIME`: set by the paths that
+    # have just written the file, where the sender's stamp is written exactly
+    # whatever `--modify-window` says, and left off by the generator's own
+    # attribute-only updates, where a stamp the window already calls the same is
+    # not a change and must not be written.
     private def apply_metadata(entry : FileEntry, path : String,
-                               acls : Bool = true) : Nil
+                               acls : Bool = true,
+                               accurate_time : Bool = false) : Nil
       return unless @options.dry_run.disabled?
 
-      apply_owner(entry, path)
+      return unless apply_owner(entry, path)
+
       # The ACL goes on before the chmod and never after it: setting an access
       # ACL also sets the mode's group bits to the ACL's mask, so a chmod that
       # ran first would be overwritten by the ACL, and one that runs last is
@@ -3352,10 +3476,73 @@ module OpenRsyncCrystalCore
       apply_acls(entry, path) if acls
       apply_mode(entry, path)
       apply_fake_stat(entry, path)
-      return unless @options.preserve_times
+      stamp_entry(entry, path, accurate: accurate_time)
+    end
 
-      stamp = stamp_of(entry)
-      File.utime(stamp, stamp, path)
+    # The two stamps a landed entry carries, written with one `utimensat` so the
+    # pair goes on together: its modification time (with the sender's
+    # nanoseconds, which protocol 31 carries) and, under `-U`, its access time.
+    # A time the entry does not carry is `UTIME_OMIT`, which leaves the file's
+    # own value alone: a run without `-U` never disturbs an access time, which
+    # is what stock rsync does, and which is why `-U` is the only thing that has
+    # to be careful about *when* it stamps.
+    #
+    # The ordering that makes `-U` work is the caller's: every path that reaches
+    # here has finished reading the file it describes — the delta basis, the
+    # partial copy and the digest are all behind it — because reading a file
+    # sets its access time to the moment of the read. A stamp written before a
+    # read would be the value the run itself had just destroyed.
+    private def stamp_entry(entry : FileEntry, path : String,
+                            link : Bool = false, accurate : Bool = false) : Nil
+      times = entry_times(entry, path, accurate)
+      return unless times
+
+      flags = link ? LibC::AT_SYMLINK_NOFOLLOW : 0
+      # A refusal is not this pass's to report: the file has landed, and a
+      # stamp that could not be set is the sink's own file system saying so.
+      LibC.utimensat(LibC::AT_FDCWD, path, times, flags)
+    end
+
+    # Whether the modification time this run would write is a change at all.
+    #
+    # After a transfer it always is: rsync writes the sender's stamp exactly,
+    # window or no window (`ATTRS_ACCURATE_TIME`, set by `finish_transfer()` and
+    # by `--checksum`'s "made this exact" case). An attribute-only update is the
+    # other way round, and that is where the window decides: a sink copy whose
+    # stamp is inside it is left with the stamp it had, which is why a run with
+    # `--modify-window` does not rewrite times that "differ" by a second.
+    private def mtime_moves?(entry : FileEntry, path : String, accurate : Bool) : Bool
+      return true if accurate
+
+      stat = File.info?(path, follow_symlinks: false)
+      return true unless stat
+
+      !same_stamp?(entry, stat)
+    end
+
+    # The pair of timestamps `stamp_entry` writes, or nil when the caller keeps
+    # neither. A directory's access time is never one of them: the sender has no
+    # field for it and writing a child puts it back anyway, which is why the
+    # reference carries none either.
+    private def entry_times(entry : FileEntry, path : String,
+                            accurate : Bool) : LibC::Timespec[2]?
+      atime = @options.preserve_atimes? && !entry.directory?
+      mtime = @options.preserve_times && mtime_moves?(entry, path, accurate)
+      return unless atime || mtime
+
+      times = uninitialized LibC::Timespec[2]
+      times[0] = if atime
+                   LibC::Timespec.new(tv_sec: entry.atime.to_i64, tv_nsec: 0)
+                 else
+                   LibC::Timespec.new(tv_sec: 0, tv_nsec: UTIME_OMIT)
+                 end
+      times[1] = if mtime
+                   stamp = stamp_of(entry)
+                   LibC::Timespec.new(tv_sec: stamp.to_unix, tv_nsec: stamp.nanosecond)
+                 else
+                   LibC::Timespec.new(tv_sec: 0, tv_nsec: UTIME_OMIT)
+                 end
+      times
     end
 
     # The permission bits a landed entry carries.
@@ -3366,10 +3553,33 @@ module OpenRsyncCrystalCore
     # its access bits — measured off stock rsync 3.5.0, which lands a stored
     # `4755` as `0755` and keeps the `04000` in the attribute.
     private def apply_mode(entry : FileEntry, path : String) : Nil
-      return unless @options.preserve_perms
+      if @options.preserve_perms?
+        mask = @options.fake_super ? 0o777 : 0o7777
+        File.chmod(path, (entry.mode & mask).to_i)
+        return
+      end
 
-      mask = @options.fake_super ? 0o777 : 0o7777
-      File.chmod(path, (entry.mode & mask).to_i)
+      # `-p` is off, so the mode is the sink's own and the sender says nothing
+      # about it — with two exceptions, both `Permissions.dest_mode`'s: a name
+      # the sink did not hold takes the sender's mode masked by the default
+      # permissions, and `-E` lets a regular file's execute bits follow the
+      # sender while every other bit stays what the sink had.
+      prior = entry.sink_mode
+      return if prior && !(@options.executability && entry.regular?)
+
+      mode = Permissions.dest_mode(entry.mode, prior, @options.executability,
+        @default_perms)
+      # Only when it really moves: a chmod that changes nothing still costs a
+      # syscall and, on a file system that keeps a change time, still moves it.
+      return if current_mode(path) == mode
+
+      File.chmod(path, mode.to_i)
+    end
+
+    # A landed name's own mode, in the four-digit form, or nil when it is not
+    # there.
+    private def current_mode(path : String) : UInt32?
+      File.info?(path, follow_symlinks: false).try { |info| Permissions.mode_of(info) }
     end
 
     # `--fake-super` keeps what this side could not put on the file.
@@ -3561,27 +3771,38 @@ module OpenRsyncCrystalCore
     # file away, so a non-root run never sets the uid; the group is set
     # whenever `-g` asked for it. A permission failure is not fatal: it means
     # this host cannot express the id, which the reference only warns about.
-    private def apply_owner(entry : FileEntry, path : String) : Nil
+    private def apply_owner(entry : FileEntry, path : String) : Bool
       # `--fake-super` never gives a file away: the owner it describes is the
       # owner the sink's `rsync.%stat` records, and a receiving side that could
       # apply it would not have needed the encoding at all.
-      return if @options.fake_super
+      return true if @options.fake_super
 
-      uid = if @options.preserve_uids && LibC.getuid.zero?
-              entry.uid
+      # Which of the two ids this side may attempt is rsync's own decision: a
+      # uid only root or `--super` may set (`change_uid` in `set_file_attrs`),
+      # and a gid only root, `--super`, or a process that is already a member of
+      # it (`uidlist.c` sets `FLAG_SKIP_GROUP` for the others). A gid outside
+      # that set is *skipped* rather than attempted, which is why a plain
+      # non-root receiver never reports a `chgrp` failure the reference does not
+      # report.
+      privileged = @options.super_work?
+      uid = @options.preserve_uids? && privileged ? entry.uid : NO_ID
+      gid = if @options.preserve_gids? && (privileged || Permissions.in_group?(entry.gid))
+              entry.gid
             else
               NO_ID
             end
-      gid = @options.preserve_gids ? entry.gid : NO_ID
-      return if uid == NO_ID && gid == NO_ID
+      return true if uid == NO_ID && gid == NO_ID
 
       status = LibC.lchown(path, uid, gid)
-      return if status.zero?
-      # A permission failure means this host cannot express the id, which the
-      # reference only warns about.
-      return if Errno.value == Errno::EPERM
+      return true if status.zero?
 
-      raise File::Error.new("Cannot change owner (errno #{Errno.value})", file: path)
+      # A chown that was attempted and refused is a failure of the transfer, not
+      # a detail to swallow: rsync reports it, gives up on that file's remaining
+      # metadata and settles the run's status on 23. Measured with `--super` as
+      # a non-root user, where the file keeps the temporary mode and the stamp
+      # it was created with.
+      @errors += 1
+      false
     end
 
     # Sets the attributes the sender described on the directories of the
@@ -3641,8 +3862,10 @@ module OpenRsyncCrystalCore
       return unless @options.preserve_times
       return if omit_dir_times?
 
-      stamp = stamp_of(entry)
-      File.utime(stamp, stamp, path)
+      # A directory is the one entry `-U` does not reach: the wire carries no
+      # access time for it, and writing a child below it puts its own back
+      # anyway.
+      stamp_entry(entry, path)
     end
 
     # Whether a directory keeps the sink's own stamp rather than the sender's.
@@ -3664,7 +3887,9 @@ module OpenRsyncCrystalCore
     # it follows the link and would set the target's time instead. rsync does
     # this whenever the receiving side can (`receiver_symlink_times`, which a
     # client receiver always is), and from protocol 31 the stamp carries the
-    # sender's nanoseconds too.
+    # sender's nanoseconds too. A link carries an access time as well as a
+    # modification time, so `-U` reaches it here even though the reference never
+    # reports one moving.
     #
     # Only a name whose parents are all real directories below the sink is
     # stamped: the same walk `guard_parents!` does before a link is created. A
@@ -3672,7 +3897,7 @@ module OpenRsyncCrystalCore
     # timestamp outside the sink, which is the write this port refuses
     # everywhere else.
     private def apply_symlink_times(list : FileList) : Nil
-      return unless @options.preserve_times
+      return unless @options.preserve_times || @options.preserve_atimes?
       return unless @options.dry_run.disabled?
 
       list.entries.each do |entry|
@@ -3682,11 +3907,7 @@ module OpenRsyncCrystalCore
         next unless File.symlink?(path)
         next unless parents_are_real?(entry.name)
 
-        stamp = stamp_of(entry)
-        times = uninitialized LibC::Timespec[2]
-        times[0] = LibC::Timespec.new(tv_sec: stamp.to_unix, tv_nsec: stamp.nanosecond)
-        times[1] = times[0]
-        LibC.utimensat(LibC::AT_FDCWD, path, times, LibC::AT_SYMLINK_NOFOLLOW)
+        stamp_entry(entry, path, link: true)
       end
     end
 

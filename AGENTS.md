@@ -739,6 +739,325 @@ left.
   attributes-only update print `.f.......a.` or `.f........x` instead of
   nothing.
 
+### The id maps (`--usermap`, `--groupmap`)
+
+`IdMap` is the port of rsync's `parse_name_map()` and `recv_add_id()`
+(`uidlist.c`), and it is the largest of the metadata options because it changes
+what the *receiving* side applies: an entry's owner is rewritten before it is
+used, so what lands is not what the sender described. Every rule below was
+measured against stock rsync 3.5.0, the owner half through `--super` (a mapping
+to an id the process cannot set fails the chown, one to its own id does not) and
+the group half through a group a non-root process *can* set.
+
+- **The grammar is four shapes of `FROM`, and the first match wins.** A numeric
+  id (`1000:root`), an inclusive range (`0-99:nobody`), a name compared exactly
+  (`wayne:admin`), or a name pattern matched with the filter rules' own
+  wildcards (`*:normal`). A `FROM` value that opens with a digit is a number or
+  a range and nothing else, so `10x:root` is refused rather than read as a name.
+  A `TO` value is an id or a name resolved on *this* host.
+- **A wildcard only ever matches a name.** An id the sender could not name has
+  the empty name, which is why `*` and an empty `FROM` (`:nobody`) match it and
+  nothing else does — the manual says so and the measurement agrees.
+  `RMatch` is the filter rules' matcher, where the subject is a path and a path
+  is never empty, so `*` against `""` needs `IdMap#wildcard_matches?`'s one
+  special case: a pattern that is nothing but wildcards matches nothing at all.
+- **Resolution order: the map, then the name, then the number.** rsync's
+  `recv_add_id()`: a matching rule wins outright; otherwise a name this host
+  knows replaces the sender's number; otherwise the number stays. An id zero and
+  a nameless id have nothing to look up, so they keep their number unless a rule
+  names them — and id zero is *assumed to be called "root"*, which is what makes
+  `--usermap=*:nobody` reach root's files (`parse_name_map()`'s last step, spelled
+  `Idents::ROOT_NAME` here).
+- **Two paths reach it, and each applies it once.** A chunked list carries the
+  sender's names inline, so `FileList.read_one_owner` resolves the owner as it
+  reads it (`Options#inline_ids`); a single list carries no names inline and is
+  resolved afterwards from its id lists (`FileList#assign_idents` →
+  `Idents.assign`). Applying it in both places would map a rule's own output a
+  second time.
+- **It works under `--numeric-ids` too.** No names travel then, so every id is
+  nameless and only a numeric rule or `*` can match — which is exactly why
+  `assign_idents` is no longer skipped in that mode when a map is in play.
+- **`--usermap` implies `-o` and `--groupmap` implies `-g`**, on the command
+  line and in what this side applies: `Options#preserve_uids?`/`#preserve_gids?`
+  are the one place, and every reader of the ids asks them (the chown, the id
+  lists, the `-i` owner and group slots).
+- **Both travel to a *receiving* peer only**, with the value attached
+  (`--usermap=0-99:nobody,wayne:admin,*:normal`), because that is the side that
+  applies them; a pull keeps them here and writes nothing. A value this side
+  cannot act on is refused where the command line is read
+  (`Options#validate_id_maps!`), which is both parsers.
+- **Refused by name, each with its reason**: a pair with no colon, a pair with
+  nothing after it, a numeric `FROM` that is not a number or a range, a number
+  that does not fit 32 bits, and a `TO` value this host does not know. The last
+  one is a divergence: the reference prints "Unknown --usermap name on receiver"
+  and silently drops that pair, which is a transfer that differs from the one
+  that was asked for. `--chown` is refused too, with the two options it stands
+  for, because that is exactly what rsync's own parser turns it into.
+
+### `--super`
+
+`--super` tells the receiving side that it is (or may act as) the super-user, so
+it *attempts* the work a super-user does instead of quietly leaving the sink's
+own values. rsync keeps it in the same integer as `am_root` — 1 for a process
+that really is root, 2 for `--super`, -1 for `--fake-super` — which is why the
+rules below are all `am_root` tests upstream.
+
+- **It travels to a *receiving* peer only**, and only from a client that asked
+  for it: `server_options()` writes it for `am_root > 1 && am_sender`. Measured,
+  a push from a *non-root* client that asked for it still writes the word, and a
+  plain root run writes nothing, so `Options#super_user` is the whole of the
+  condition. `--no-super` is read as clearing it.
+- **What it turns on** is `Options#super_work?` = `super_user || getuid.zero?`,
+  and it decides two things: whether an *owner* is set at all (`-o`'s chown;
+  `Receiver#apply_owner`), and whether a socket or device node is attempted
+  (`Receiver#skipped_special?`). Without it a non-root receiver sets no owner at
+  all, which is rsync's `change_uid = am_root && uid_ndx && …`.
+- **A gid is a different question**, and not `--super`'s alone: the reference
+  gives a file to a group this process is already a member of, and *skips* one it
+  is not (`uidlist.c`'s `FLAG_SKIP_GROUP`), so a plain non-root receiver never
+  reports a `chgrp` failure the reference does not. `Permissions.in_group?` is
+  that test, and it is why the group map is measurable without any privilege.
+- **A chown that was attempted and refused fails the file and the run.**
+  Measured with `--super` and `--usermap=*:root` as a non-root user: the file
+  keeps the temporary mode `0600` and the stamp it was created with, the
+  diagnostic names the chown, and the status is 23. `apply_owner` returns false
+  and `apply_metadata` stops there, which is rsync's `goto cleanup` after a
+  failed `lchown`. A removal of the old behaviour: this port used to swallow
+  `EPERM` and go on to set the mode and the times.
+- **`--super` and `--fake-super` together are refused by name.** They are one
+  value upstream, so a command line carrying both means whichever came last
+  (measured: `--super --fake-super` lands a stored mode, `--fake-super --super`
+  lands the real one) — and this side keeps no order to read that from. A
+  refusal says so instead of picking one.
+
+### Removing source files (`--remove-source-files`)
+
+The only wire element here that travels *backwards*: a sending side removes a
+source file once the receiving side has reported that file as landed, and that
+report is `MSG_SUCCESS` (tag 100). Measured off stock rsync 3.5.0 at protocols
+27, 30 and 31 — a push and a pull, a fresh sink and a settled one.
+
+- **`MSG_SUCCESS` carries a four-byte index**, and — only when the peer is a
+  *local* rsync rather than a remote one — the device and inode of the file it
+  landed (twelve bytes). `Wire#confirmed` is the queue and
+  `Wire::Confirmation` the record; a length that is neither of the two is
+  refused as a protocol error, which is what the reference does with it
+  (`invalid multi-message`). The pair exists for one reason: a transfer from a
+  directory into a subdirectory of itself would otherwise delete what it just
+  wrote, so a sender compares the two numbers before it unlinks anything.
+- **A receiving side below protocol 30 has to frame its writes.**
+  `Session#generator_messages?` is rsync's `need_messages_from_generator`: a
+  client receiver that reports per-file success frames everything it writes at
+  *every* protocol, and the peer's sending side reads frames at every protocol
+  for the same reason (`Handshake.client` and `Handshake.server` both read the
+  one field). This is the single exception to "only the server multiplexes its
+  writes" at protocol 27, and it is measured: a stock client pulling with the
+  option writes a framed filter list, framed requests and framed success reports
+  at 27. Only a *sending* server is told about it
+  (`Server#reports_per_file?`); a receiving one's peer is a stock client's
+  sender, which writes raw until 30 whatever its options say, and a server's own
+  writes are framed at every version anyway.
+- **What is reported.** Every file that landed: a transferred file under either
+  spelling, and — only under the *modern* spelling — a file that needed no
+  transfer at all (already right, or settled by an alternate basis), a symlink
+  whose target is the sender's, and a special file that is there and of the
+  right kind. A directory is never reported, so a source tree keeps its shape;
+  a dry run reports nothing, because nothing landed. The split is rsync's own:
+  its receiver reports a received file whatever `remove_source_files` is, while
+  its generator's "no need to send" reports are guarded by
+  `remove_source_files == 1`.
+- **The two spellings are different values, not a repeat.**
+  `--remove-source-files` is 1 and `--remove-sent-files` is 2
+  (`Options#remove_source_files`), which is how rsync's own table encodes them,
+  and the difference is visible: with the old spelling a source whose copy the
+  sink already held is *kept*. Both travel in both directions, and
+  `ServerArgs` writes each in rsync's spelling.
+- **What a sending side does with a report** (`Sender#remove_confirmed_sources`,
+  the port of `successful_send()`): it is drained wherever the sender next reads
+  from the wire — after each round's marker and once the goodbye has gone by,
+  which is the one point every report is certainly in hand. An index the list
+  never held is refused rather than looked up, so a hostile peer cannot name a
+  path of its choosing and Crystal cannot read a negative index from the end of
+  the array. A removal is skipped — and counted as an error, which is what makes
+  the run end at rsync's 23 — when the source no longer matches what the list
+  described (its size or its stamp moved under the transfer), when a local peer
+  reported the source's own device and inode, or when the unlink itself fails. A
+  path a followed link describes (`-L`) is compared through the link, as the
+  reference does. Because nothing in this shard prints, a refusal leaves a line
+  in `Sender#removal_diagnostics` and one more in `Sender#errors`.
+
+### The modification-time window (`--modify-window` / `-@`)
+
+Two stamps are "the same" as `--modify-window` says, and that one question is
+asked in four places. `Timestamps.same?` is the rule, ported from rsync's
+`same_time()`: no window means equal seconds and nothing said about the
+nanoseconds, a positive window means the two may differ by that many seconds
+(still ignoring the nanoseconds, because a time window is about seconds), and a
+**negative** window is the opposite extreme — both halves must be equal, which
+is how a file system with sub-second stamps is compared at that accuracy.
+
+- **Where it is asked.** Whether a file has to travel
+  (`Receiver#quick_check` → `same_stamp?`), what `-i` says about its time (the
+  same helper, so a stamp the window calls the same earns no `t`), whether a
+  `--link-dest` or `--copy-dest` copy is the file the sender described
+  (`Receiver#basis_agrees?`), and the `same_attributes?` gate a link has to
+  pass. There is no fifth place: this port's sender answers what the receiver
+  asks for, so it never makes an up-to-date decision of its own.
+- **The basis rules follow the window, deliberately.** Measured against stock
+  rsync 3.5.0: a `--link-dest` copy two seconds off the sender's stamp is linked
+  under `--modify-window=5` and left to the delta without it, and
+  `--compare-dest` leaves the name absent in the same case. So a basis copy
+  inside the window counts as agreeing, and the sink keeps the *basis's* stamp
+  because a hard link cannot be given another one. With no window nothing about
+  this changes, which is why the exact-stamp rule the basis section above
+  describes still holds there.
+- **A stamp inside the window is not written back.** An attribute-only update
+  leaves the sink's own stamp alone when the window already calls it the same —
+  measured: a sink copy two seconds off is not touched under
+  `--modify-window=5`, where a window of 1 transfers the file and writes the
+  sender's exact stamp. That is rsync's `ATTRS_ACCURATE_TIME`: the paths that
+  have *just written* the file (a transfer, a `--copy-dest` copy) always write
+  the sender's stamp exactly, window or no window, and the generator's
+  attribute-only updates do not. `Receiver#apply_metadata` takes it as
+  `accurate_time`, and only the two post-write call sites set it.
+- **It travels to a receiving peer only, in rsync's two spellings.** A push
+  writes `--modify-window=5`, a negative number is written `-@-3`, and a pull
+  writes nothing because this side compares its own stamps. A *named* zero
+  travels (`--modify-window=0`), because a peer's own default is not this side's
+  answer; an unnamed one does not, which is why `Options` keeps the number as
+  `Int32?` and `stamp_window` is what every comparison reads. `ServerArgv` reads
+  both spellings, the `-@` cluster taking its number the way `-B` does, and
+  refuses a value that is not a number or does not fit 32 bits rather than
+  clamping it into a window nobody asked for.
+
+### Executability (`-E`)
+
+`-E` is the only permission rule that moves a bit without `-p`, and the whole of
+it is `Permissions.dest_mode`, the port of rsync's `dest_mode()`. It was
+measured with a umask of 022 over modes 0700, 0640, 0740, 0755, 0777 and 04755,
+with an existing sink name and without one (`spec/executability_spec.cr` is the
+rule table and `spec/interop_executability_spec.cr` drives it through a real
+transfer against stock rsync 3.5.0).
+
+- **With `-p` off the mode is the sink's, not the sender's.** An existing name
+  keeps every bit it had, including its special bits, and the sender contributes
+  nothing. A name the sink did not hold takes the sender's mode masked by the
+  receiving process's default permissions (`0777 & ~umask`), so `0640` lands
+  `0640` and `04755` lands `0755`: the special bits are dropped, because a
+  default permission set cannot grant them. `Permissions.default_perms` reads
+  the umask without keeping it changed (`umask(0)` then straight back).
+- **`-E` moves the execute bits of a regular file, and only those.** When the
+  sender's file is not executable every `x` bit is cleared (`0755` lands
+  `0644`); when it is executable and the sink's copy was not, `x` is granted to
+  everyone who may already read it (`0600` lands `0700`, never `0755`); when the
+  two agree nothing moves at all. A directory, a link or a special file is
+  never touched, and neither is a name the sink did not hold — a new file's mode
+  already carries the sender's execute bits.
+- **This is what a landed new file's mode is now, with or without `-E`.** A run
+  without `-p` used to leave a received file at the `0600` the temporary file
+  was created with; it now gets the sender's mode without the default
+  permissions, which is what stock rsync has always done. The field that decides
+  it is `FileEntry#sink_mode` — the mode the sink held before the run touched
+  the name, recorded off the stat the run already takes in
+  `Receiver#request_file`, nil for a name that was not there — because by the
+  time the mode is applied the temporary copy has hidden whether the name
+  existed.
+- **`-p` wins, and so does the `-p` that `-A` implies.** rsync reads `-E` only
+  in the `else` branch of `if (preserve_perms)`, so `Options#executability?` is
+  `executability && !preserve_perms?` and every reader asks that; `-a -E` writes
+  no letter and reports the whole mode.
+- **The letter only travels to a *receiving* peer.**
+  `server_options()` writes it for `preserve_executability && am_sender` — a
+  push, where the peer is the side that acts on it — and a pull writes nothing
+  because this side's own receiver reads its own options. Measured with a
+  logging stand-in for ssh: `rsync -rE src/ host:dst/` hands over `-Ere.iLsfxCIvu`
+  and `rsync -rE host:src/ dst/` hands over `-re.iLsfxCIvu`. `ServerArgv` reads
+  it in either role anyway, which is what rsync's own parser does.
+- **`-i`'s perms slot follows the same split.** Under `-p` it is the whole
+  mode; under `-E` it is executability alone, so a sink copy whose other bits
+  differ earns no line at all (measured: `0640` against a sender's `0600`
+  prints nothing) and one whose execute bits differ prints `.f...p.....`.
+- **`--link-dest`'s gate compares executability alone under `-E`.** A basis copy
+  of `0754` against a sender's `0750` is linked and keeps its own bits; one of
+  `0640` against `0750` is copied, because a hard link cannot be given a mode
+  without changing the copy too. `Receiver#same_attributes?` is the one place
+  that asks, so the copy path and the report cannot disagree about it.
+
+### Creation times (`-N`) are refused, and that is the whole contract
+
+Linux keeps a creation time in no `stat` field it publishes, and stock rsync
+3.5.0 is built without creation-time support there (`SUPPORT_CRTIMES` is a
+Darwin and Cygwin feature). Measured, both spellings, before a byte moves:
+`rsync --crtimes` answers "This rsync does not support --crtimes (-N)" and exits
+1 on the client's own command line, `rsync --server … -N` answers "The server
+does not support --crtimes (-N)" and exits 1, and a remote transfer never spawns
+its peer at all. So this port refuses `--crtimes` and `-N` with the same status,
+`ServerArgv::CRTIMES_REFUSAL` is the reason it gives, and **no wire field is
+invented for it** — `Options` has no `crtimes` field, so `ServerArgs.build`
+writes no word for it either, which is what rsync's own `server_options()` does
+when every `-N` in its `#ifdef SUPPORT_CRTIMES` is compiled out. A peer that
+sends `--no-crtimes` gets the unknown-option answer, because this side has no
+such option to turn off.
+
+### Access times (`-U`)
+
+Like `-A` and `-X`, an access time has no openrsync counterpart, so the wire
+came from stock rsync 3.5.0 measured (`spec/fixtures/atimes/p28-list.hex` is a
+captured `-rltU --numeric-ids` list) and both roles carry it.
+
+- **It is a field of the entry, right after the mode**, for every entry that is
+  not a directory: `XMIT_SAME_ATIME` (0x4000, in the flag word's high byte) says
+  the value repeats the last one that went out, and otherwise a four-byte
+  minimum `varlong` follows. `FileEntry#atime` holds it in seconds; there is no
+  nanosecond half, because the reference zeroes the sub-second count whenever it
+  writes one. A directory carries neither the bit nor the field — writing a
+  child puts its parent's access time back anyway — so `FileList.carries_atime?`
+  is the one predicate, and `entry.atime` is meaningless for a directory.
+- **The abbreviation is against the last value that went out, not the entry
+  before.** A directory between two files carries no access time and so leaves
+  the state alone, and the second file still repeats the first one's value;
+  `ListState#last_atime` is that state, on both sides, and it is the reference's
+  own static. Comparing `state.previous.atime` instead reads zero for the
+  directory, so the writer would spend four bytes the reference does not — and
+  in the one case where it did set the bit and the reader's previous entry was a
+  directory, the reader would hand the file the wrong value.
+- **Protocol 28 is the floor, and below it stock rsync 3.5.0 breaks its own
+  list.** The bit lives in the second flag byte, which only 28 has: at 27 the
+  writer drops the bit, still leaves out the value it abbreviated, and the
+  reader — seeing no bit — reads a value nobody wrote. Measured at 27, two
+  entries that share an access time desynchronise the list ("rejecting
+  unrequested file-list name") and a host can hang on the read. So
+  `ServerArgs.build` refuses `-U` below 28 with the version, and the server role
+  refuses it after the handshake (`Server#refuse_atimes`), where the negotiated
+  version is what decides.
+- **The receiving side stamps it late, in one call with the modification
+  time.** `Receiver#stamp_entry` writes both with `utimensat`, and the half the
+  run does not carry is `UTIME_OMIT` — so a run *without* `-U` no longer sets an
+  access time at all (it used to pass the mtime as both, which is not what stock
+  rsync does and would have made "the atime moved" untestable). Every caller is
+  after the reads that would undo it: the delta basis, the partial copy and the
+  digest are all behind `apply_metadata`, and the transfer root, a directory and
+  a symlink reach the same helper. A directory's is never stamped.
+- **Reading a file spends its access time, so `-U` cannot preserve a source's
+  own.** The walk describes the value it found and the sender then reads the
+  file to send it, which sets the source's access time to that moment; `readlink`
+  spends a symlink's the same way. Measured against stock rsync 3.5.0, which
+  behaves identically: a first run lands the value the walk saw, and every run
+  after it lands the moment of the previous run's read (one run behind). A
+  symlink is never stable at all, because the walk reads every link it meets.
+  `--open-noatime` is the option that avoids all of it, and this port refuses it
+  by name (`--open-noatime`, and a doubled `-UU`, are both still refused).
+- **A file whose data matches but whose access time moved is not transferred.**
+  `Verdict::Same` reaches `apply_metadata`, which stamps it, so the file keeps
+  its inode and `-i` prints `.f......u..`: `Itemized#atime` is the `u` slot, and
+  `Receiver#atime_moved?` fills it for a name that is neither a directory nor a
+  symlink — a link's stamp is written but never reported, which is the
+  reference's own pair of tests.
+- **`-U` travels as a letter in both directions**, after `-t`
+  (`-logDtUpre.iLsfxCIvu`), and it is *counted* rather than flagged because a
+  doubled `-UU` is a different option on stock rsync. `Options#preserve_atimes?`
+  reads the count and is the one place the decision is made.
+
 ### `--files-from`, and where its list lives
 
 openrsync has no `--files-from`, so all of this is measured against stock rsync
@@ -1841,6 +2160,7 @@ used for everything else.
   `--append`, `--append-verify`, `--delay-updates`
   and the alternate basis directories
   (`--compare-dest`, `--copy-dest`, `--link-dest`) were on that list and are
+<<<<<<< HEAD
   carried in both roles now, and so are `-d`/`--dirs`, `-m`/`--prune-empty-dirs`,
   `-C`/`--cvs-exclude`, `--force`, `--list-only`, `--use-qsort` (which acts on
   nothing and is not an option the reference build has) and the two
@@ -1849,6 +2169,15 @@ used for everything else.
   per-directory rule file does not model, and the option never travels to the
   peer anyway (measured: a stock client that passed it wrote nothing extra on
   the remote command line). The options that are read and act on nothing are the ones
+=======
+  carried in both roles now, and so are the metadata options: `--atimes`,
+  `--executability`, `--modify-window`, `--super`, `--usermap`, `--groupmap`
+  and `--remove-source-files` (each has its own section above). What is left of
+  that list in the metadata family is `--crtimes`, which stock rsync refuses on
+  Linux too, `--open-noatime`, `--chown`, and a combination this side cannot read
+  an order from (`--super` beside `--fake-super`).
+  The options that are read and act on nothing are the ones
+>>>>>>> agent/metaknobs
   where doing nothing *is* the faithful answer: `--skip-compress`, whose per-file
   skip logic rsync 3.5 compiles out so the list changes no bytes, `-J` and `-O`
   on a receiver, `-W` where the receiver always offers

@@ -167,6 +167,18 @@ module OpenRsyncCrystalCore
     # also the answer the handshake announces.
     getter? inc_recurse_requested : Bool = false
 
+    # Whether the receiving side reports each file it lands, which is what
+    # `--remove-source-files` asks for and the only reason a message ever
+    # travels the receiving way (`MSG_SUCCESS`).
+    #
+    # It changes the framing below protocol 30: a *client* normally writes raw
+    # and a *server* normally reads raw, and a peer that has to report per-file
+    # success frames its writes at every version instead (rsync's
+    # `need_messages_from_generator`, which its client sets from the option
+    # alone). So this is the one thing besides the protocol version that decides
+    # whose writes are framed, and both halves read it from the same field.
+    getter? generator_messages : Bool = false
+
     # The strong checksum the caller named with `--checksum-choice`, or nil when
     # the name lists are to pick one. rsync passes an explicit choice to the peer
     # on its command line and then skips the checksum list on both ends, so an
@@ -218,7 +230,8 @@ module OpenRsyncCrystalCore
                    @inc_recurse_requested : Bool = false,
                    @checksum_choice : Checksum::Algorithm? = nil,
                    @batch : Bool = false,
-                   @recording : Bool = false)
+                   @recording : Bool = false,
+                   @generator_messages : Bool = false)
       if @inc_recurse_requested && @local_version < 30
         raise ArgumentError.new(
           "incremental recursion needs protocol 30 or higher, asked for #{@local_version}")
@@ -554,8 +567,13 @@ module OpenRsyncCrystalCore
       session.wire.multiplex_reads = true
       # From protocol 30 the client frames what it writes as well: the peer's
       # receiving side turns multiplexed reads on before it reads the filter
-      # list, so a raw write there would be read as a frame header.
-      session.wire.multiplex_writes = true if session.protocol >= 30
+      # list, so a raw write there would be read as a frame header. A client
+      # that has to report per-file success frames its writes at every version,
+      # which the peer's sending side reads because it was told the same thing
+      # (`Session#generator_messages?`).
+      if session.protocol >= 30 || session.generator_messages?
+        session.wire.multiplex_writes = true
+      end
       # The draining fiber is *not* started here. Who reads what, and when,
       # depends on the role the caller is about to run, and one of those reads
       # is raw: a push whose `--files-from` list lives on the far end reads the
@@ -606,8 +624,14 @@ module OpenRsyncCrystalCore
       session.seed = seed
       session.wire.multiplex_writes = true
       # Symmetric to the client: from protocol 30 the peer frames its writes
-      # too, so this side reads frames from here on.
-      session.wire.multiplex_reads = true if session.protocol >= 30
+      # too, so this side reads frames from here on. Below 30 it only does so
+      # when it has to report per-file success, which is the same field the
+      # client set from its own command line — and only a *sending* server is
+      # told so, because a receiving one's peer is a stock client that writes
+      # raw until 30.
+      if session.protocol >= 30 || session.generator_messages?
+        session.wire.multiplex_reads = true
+      end
     end
 
     # What a server of this port announces at protocol 30, which is rsync's
