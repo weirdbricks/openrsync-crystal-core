@@ -252,10 +252,15 @@ class ServerArgvTest < Minitest::Test
       "--usermap=*:nobody"  => "id mapping",
       "--super"             => "super-user",
       "--modify-window=2"   => "modification-time window",
-      "--read-batch=x"      => "batch files",
       "--files-from=-"      => "names belong to the side",
       "--protect-args"      => "protected arguments",
       "--dirs"              => "recursive",
+      # Measured: stock rsync 3.5.0 has no such option at all, and refuses a
+      # server command line that carries one as an unknown option (exit 1). The
+      # port keeps the refusal so a caller hears which word it cannot use.
+      "--stream-source" => "stream source",
+      "--copy-devices"  => "copying a device's contents",
+      "--write-devices" => "writing a device",
     }.each do |word, expected|
       error = assert_raises(OpenRsyncCrystalCore::Error) do
         OpenRsyncCrystalCore::ServerArgv.parse(["--server", "-r", word, ".", "dest/"])

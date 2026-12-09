@@ -14,7 +14,8 @@ module OpenRsyncCrystalCore
                       safe_flist : Bool = false,
                       varint_flags : Bool = false,
                       checksum_length : Int32 = FileEntry::DIGEST_SIZE,
-                      rules : Rules? = nil) : FileList::Options
+                      rules : Rules? = nil,
+                      id0_names : Bool = false) : FileList::Options
       # Both roles come through here before they touch a file list, so the two
       # combinations a transfer cannot mean are settled here rather than in
       # each of them.
@@ -37,6 +38,7 @@ module OpenRsyncCrystalCore
       # built: `--inplace` spends the destination itself, so an option naming a
       # place for a temporary copy contradicts it.
       refuse_inplace_conflicts!
+      refuse_batch_conflicts!
 
       FileList::Options.new(
         preserve_uids: preserve_uids,
@@ -55,6 +57,9 @@ module OpenRsyncCrystalCore
         preserve_acls: acls,
         checksum_length: checksum_length,
         xattr_policy: xattr_policy(rules),
+        # Only a recorded stream carries the id-0 name form: a live peer that
+        # announces the flag is refused, because this side never asked for it.
+        id0_names: id0_names,
       )
     end
 
@@ -192,9 +197,48 @@ module OpenRsyncCrystalCore
                       "destination's own bytes are the part that is kept")
     end
 
+    # Refuses the batch combinations that cannot mean anything, by name and with
+    # the reason. Stock rsync refuses the first two from its own parser
+    # ("--write-batch and --read-batch can not be used together", "--read-batch
+    # cannot be used with --files-from"), and the third is this port's own: a
+    # batch records one stream, and the method is not part of the record.
+    def refuse_batch_conflicts! : Nil
+      if recording? && replaying?
+        raise Error.new("--write-batch and --read-batch cannot be used together: " \
+                        "one records a transfer and the other replays one")
+      end
+      if replaying? && files_from
+        raise Error.new("--read-batch cannot be used with --files-from: the " \
+                        "recording already holds the list the transfer used")
+      end
+      return unless recording?
+      return unless compression?
+      return if compress_choice == Compression::Zlib
+
+      raise Error.new("--write-batch records the legacy zlib stream, which is the " \
+                      "one method a replay can settle on without being told; a " \
+                      "named method would be recorded as a stream this side " \
+                      "cannot read back")
+    end
+
     # Whether this run grows the destination rather than rebuilding it.
     def appending? : Bool
       append.appending?
+    end
+
+    # Whether this run records a transfer into a batch file.
+    def recording? : Bool
+      !write_batch.nil? || !only_write_batch.nil?
+    end
+
+    # The batch file this run writes, or nil.
+    def batch_file : String?
+      write_batch || only_write_batch
+    end
+
+    # Whether this run replays a recording instead of talking to a peer.
+    def replaying? : Bool
+      !read_batch.nil?
     end
 
     # The directory a delayed update holds its files in: the caller's

@@ -161,6 +161,9 @@ module OpenRsyncCrystalCore
     # off, so the window can close the way it opened.
     @forwarded_framed : Bool
 
+    # The batch recording this run writes, or nil.
+    @batch : Batch::Writer?
+
     # The holding directory `--delay-updates` stages files in when the caller
     # named no `--partial-dir` of its own: rsync's `tmp_partialdir`.
     DELAY_DIR = ".~tmp~"
@@ -183,6 +186,13 @@ module OpenRsyncCrystalCore
     def initialize(@session : Session, @options : Options, @sink : String,
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil,
                    *, @server : Bool = false, @dest : String? = nil)
+      # A recording that is not allowed to touch the destination reads the
+      # bytes and throws them away, which is this port's transfer-only dry run:
+      # the peer was not told `-n`, so its data has to be consumed for the
+      # stream to stay in step, and nothing on disk changes.
+      if @options.only_write_batch && @options.dry_run.disabled?
+        @options = @options.copy_with(dry_run: DryRun::TransferOnly)
+      end
       @stats = TransferStats.new
       @progress = nil
       @itemize_io = nil
@@ -194,6 +204,7 @@ module OpenRsyncCrystalCore
       @redo_round = false
       @delayed = [] of Tuple(FileEntry, String, String)
       @staged_path = nil
+      @batch = nil
       # The entries whose request carried `ITEM_REPORT_XATTR`, so an answer's
       # own flag can be checked against a report this side really sent, and the
       # ones that asked for attributes alone, whose set is applied once the
@@ -250,6 +261,13 @@ module OpenRsyncCrystalCore
           @options.del_excl)
       end
 
+      # `--write-batch` records what the sending peer writes, from here on: the
+      # filter list is behind us, so the recording begins with the file list a
+      # replay reads first, which is the same point rsync's own receiver starts
+      # at.
+      @batch = Batch::Writer.for(@options, @session, sender: false)
+      @session.wire.batch_record = @batch.try(&.io)
+
       # The peer frames everything it writes from here on, so a fiber can drain
       # it while this side is busy with a file. Started here rather than at the
       # handshake because a sender that is reading a forwarded name list needs
@@ -269,6 +287,19 @@ module OpenRsyncCrystalCore
       else
         run_single(forwarding)
       end
+      close_batch
+    end
+
+    # Ends the recording a `--write-batch` run keeps. A receiving recorder
+    # writes no totals of its own: the sending peer's are already in the stream
+    # it copied.
+    private def close_batch : Nil
+      batch = @batch
+      return unless batch
+
+      @session.wire.batch_record = nil
+      batch.close(nil, nil)
+      @batch = nil
     end
 
     # The pull of a list that arrived in one piece, which is every transfer
@@ -2291,7 +2322,8 @@ module OpenRsyncCrystalCore
     # because an `x` rule decides whether a `system.*` name is refused or read.
     private def flist_options : FileList::Options
       @options.flist_options(@session.protocol, @session.safe_flist?,
-        @session.varint_flist_flags?, @session.checksum_length, @rules)
+        @session.varint_flist_flags?, @session.checksum_length, @rules,
+        @session.id0_names?)
     end
 
     # Rebuilds one file from the sender's token stream and reports whether it

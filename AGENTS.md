@@ -824,6 +824,89 @@ asked for `--no-relative`, and must remember the other half of rsync's rule:
 1) recurse = 0`, which leaves an *explicit* `-r` standing), so a list that names
 a directory is only walked into when `recursive` was asked for.
 
+### Batch files (`--write-batch`, `--only-write-batch`, `--read-batch`)
+
+openrsync has no batch mode, so this is rsync's format read off files stock 3.5.0
+wrote (`batch.c` is the only specification, and every field below was checked
+against a real recording). A batch is *a sender's stream in a file*: recording it
+and replaying it is the same thing as capturing a peer's bytes and then being the
+receiver of a peer that is a file. `src/openrsync_crystal_core/batch.cr` is the
+whole of it.
+
+- **What the file holds**, in order: a 32-bit **stream-flags word** with one bit
+  per option that shaped the stream (`-r`, `-o`, `-g`, `-l`, `-D`, `-H`, `-c`,
+  `-d`, `-z`, iconv, `-A`, `-X`, `--inplace`, `--append`, `--append-verify`, in
+  rsync's own order); the **preamble the recording settled on** (the protocol as
+  a 32-bit word, the protocol-30 compatibility flags as a byte-reduced integer,
+  and the checksum seed as a 32-bit word); the **stream itself**, unframed and
+  starting with the file list; and the **closing totals** (three byte-reduced
+  integers, five from 29). A recording is armed after the filter list — which is
+  where rsync's own sender and receiver arm it — so the filter list is not in the
+  file and neither is the handshake.
+- **Who writes the totals.** Only a *sending* recorder appends them, and it must:
+  a client sender never puts them on a wire, so a replay would otherwise have no
+  statistics at all (rsync's `handle_stats()` writes them to the batch file for
+  exactly this case). A *receiving* recorder copies the sending peer's own totals,
+  which are already in the stream, and must not add a second set.
+- **A recording pins the two methods the file cannot carry.** The header has no
+  field for a checksum or a compression name, so rsync forces both on a writer
+  (`compat.c`: `getenv_nstr()` hands a batch writer `md5` — or `md4` below 30 —
+  and `zlib`). This port does the same by narrowing the two name lists to that one
+  name each (`Session#recorded_checksum_menu`, `RECORDED_COMPRESSION_MENU`) and
+  settling on it, and `Session.new(recording: true)` is how a caller asks for it.
+  A session that settled on anything else is refused at the point the recording
+  starts, because its digests would replay against a method the reader never
+  learns.
+- **A replay is a receiver whose peer is a file.** `Batch.replay` builds a
+  `Session` from the header (no handshake: the protocol, the flags and the seed
+  are read, not negotiated), points a `Wire` at a stream that reads the file and
+  writes into nothing, and runs `Receiver` against it. The requests a replay
+  makes go nowhere and need not: the answers in the file were drawn by the
+  original run's requests, and a replay that asks for the same files reads the
+  same answers. That is rsync's own arrangement (`*f_out_p = from_gen_pipe[1]`, a
+  pipe nobody reads), and it is why a replay must start from the destination the
+  recording started from: a delta token names a block of *that* basis.
+- **The flags say the layout.** A recorded run may have chunked its list
+  (`CF_INC_RECURSE`), which the replay arms its session for, and may have
+  announced the id-0 name form (`CF_ID0_NAMES`), which a *batch* session accepts
+  even though a live peer that announces it is refused: stock sets it on every
+  recording made with `-o` or `-g` (its `-e` string carries `u`), and the one
+  place it changes a byte is the id list's terminator, which
+  `FileList::Options#id0_names` reads. `CF_INPLACE_PARTIAL_DIR` is dropped
+  because it names a behaviour and not a byte.
+- **Nothing else travels with the file.** The flag word covers thirteen options;
+  everything else that shapes the stream — `--numeric-ids`, the rules a delete
+  transfer needs, a `--files-from` list — is the caller's to pass again, which is
+  exactly why stock rsync writes a `FILE.sh` replay script beside the batch. This
+  shard writes no script (there is no command line here to replay) and does not
+  read one.
+- **`--only-write-batch` is a receiving side's option here.** A recording that
+  may not touch the destination is a receiver that reads the bytes and drops them
+  (this port's transfer-only dry run). A *sending* side cannot honour it: stock
+  tells its far end with a dummy `--only-write-batch=X` and that end then reads
+  none of the bytes, which a one-process sender would wait for ever. It is
+  refused where the role is known (`ServerArgs.build`, and `Sender#run` behind
+  it), and a stock client that puts one on this side's server command line is
+  refused by name for the same reason.
+- **The file is hostile input.** It is a recorded peer stream: the header is read
+  field by field with its own bounds, the protocol has to be one this port speaks
+  (`27..33`, refused by name otherwise), the path has to be a regular file, and
+  every name in the stream goes through the same `validate_path!` and
+  `guard_parents!` a wire name does. `--read-batch` with `--files-from` is
+  refused, and so is naming both a writer and a reader (rsync refuses both).
+- **What is not implemented.** A batch whose stream is compressed with anything
+  but the legacy `zlib` stream, a recording written by a side whose id lists this
+  port cannot read (there is no such form left), and the replay *script*. A
+  recording is written with mode `0600`, refuses a symlink at its own name, and
+  is replayed from a regular file only.
+
+Tested against stock rsync 3.5.0 at protocols 30 and 31
+(`spec/interop_batch_spec.cr`): a batch this side's sender writes on a push and
+stock replays, a batch this side's receiver records on a pull and stock replays, a
+batch stock writes and this side replays (both protocols), the round trip through
+this side alone, `--only-write-batch` on a pull, the header and flag decoding, the
+refusals, and the layouts a recorded flag word selects.
+
 ### The server role
 
 `Server` runs the half a stock client expects on the far side, over any IO
@@ -1360,7 +1443,11 @@ used for everything else.
   method this port does not write (an unknown name, `auto`, or `lz4` where its
   library is absent) — and refuses the command line with the reason,
   because a dropped flag runs a different transfer than the one that was asked
-  for. Backups (`-b`, `--backup-dir`, `--suffix`), `--temp-dir`, `--partial`,
+  for. `--stream-source` stays on that list and is *not* a gap: measured, stock
+  rsync 3.5.0 has no such option (it is absent from its `options.c`, its manual
+  and its `--help`), and a server command line carrying one is refused by its own
+  parser as an unknown option with exit 1, so nothing a stock client writes can
+  name it. Backups (`-b`, `--backup-dir`, `--suffix`), `--temp-dir`, `--partial`,
   `--partial-dir`, `--fake-super`, `-XX`, `--inplace`, `--mkpath`, `--fuzzy`,
   `--append`, `--append-verify`, `--delay-updates`
   and the alternate basis directories

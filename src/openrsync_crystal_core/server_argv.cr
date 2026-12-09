@@ -118,6 +118,9 @@ module OpenRsyncCrystalCore
       "copy-dest",
       "link-dest",
       "checksum-choice",
+      "only-write-batch",
+      "write-batch",
+      "read-batch",
     }
 
     # The options rsync's own server command line may spell as a value word of
@@ -175,22 +178,20 @@ module OpenRsyncCrystalCore
       "log-file"                      => "a remote log file is not implemented",
       "max-alloc"                     => "the allocation ceiling is not implemented",
       "modify-window"                 => "the modification-time window is not implemented",
-      "only-write-batch"              => "batch files are not implemented",
       "open-noatime"                  => "opening without atime is not implemented",
       "out-format"                    => "the peer's log format is not ours to honour",
       "preallocate"                   => "preallocation is not implemented",
       "protect-args"                  => "protected arguments arrive over the connection, which this port does not read",
       "prune-empty-dirs"              => "pruning empty directories is not implemented",
-      "read-batch"                    => "batch files are not implemented",
       "remove-sent-files"             => "removing source files is not implemented",
       "remove-source-files"           => "removing source files is not implemented",
-      "stream-source"                 => "a stream source is not implemented",
-      "super"                         => "super-user behaviour is the caller's",
-      "update-links"                  => "updating links is not implemented",
-      "use-qsort"                     => "the list is always sorted the protocol's way",
-      "usermap"                       => "id mapping by name is not implemented",
-      "write-batch"                   => "batch files are not implemented",
-      "write-devices"                 => "writing a device is not implemented",
+      "stream-source"                 => "a stream source is not implemented, and " \
+                         "stock rsync 3.5.0 does not know the option either",
+      "super"         => "super-user behaviour is the caller's",
+      "update-links"  => "updating links is not implemented",
+      "use-qsort"     => "the list is always sorted the protocol's way",
+      "usermap"       => "id mapping by name is not implemented",
+      "write-devices" => "writing a device is not implemented",
     }
 
     # Short flags this side can act on, apart from `-e` and `-B`, which take
@@ -518,6 +519,20 @@ module OpenRsyncCrystalCore
           @checksum_choice = checksum_method(value)
           return
         end
+
+        # A batch option on a *server's* command line is the recording side's
+        # own business, and rsync's server ignores one rather than acting on it
+        # ("ignoring --write-batch option sent to server"). `--only-write-batch`
+        # is refused instead: the peer would be asking this side to run a
+        # transfer it must not write, which this port has no way to do without
+        # leaving the sender's data unread.
+        if name == "only-write-batch"
+          raise Error.new("refusing --only-write-batch=#{value.inspect}: a " \
+                          "recording peer writes this side's files or it does " \
+                          "not, and a transfer that reads the bytes and drops " \
+                          "them is the recording side's own option")
+        end
+        return if name == "write-batch" || name == "read-batch"
 
         @values[name] = value
       end

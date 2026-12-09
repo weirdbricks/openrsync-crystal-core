@@ -109,6 +109,9 @@ module OpenRsyncCrystalCore
     # it holds, and those contents.
     alias Planned = Tuple(LocalTree::Node, Array(LocalTree::Node))
 
+    # The batch recording this run writes, or nil.
+    @batch : Batch::Writer?
+
     # Whether the round being served is the redo phase's. It is the one thing an
     # append changes back: a file whose digest failed is asked for again as a
     # whole copy, so the second round offers the destination as an ordinary
@@ -129,6 +132,7 @@ module OpenRsyncCrystalCore
       @skipped = [] of String
       @plan = [] of Planned
       @redo_phase = false
+      @batch = nil
     end
 
     # Sends the file list and serves requests until the peer is done.
@@ -141,6 +145,22 @@ module OpenRsyncCrystalCore
       # line); this keeps our own writes under the same cap.
       @session.wire.bwlimit = @options.bwlimit
       send_rules unless @server
+      # A push that only records has to keep its bytes off the wire, and the
+      # receiving peer is the side that holds them back (stock rsync tells it
+      # with `--only-write-batch`, and its receiver then reads nothing). This
+      # side is one process: it would ask for the file and wait for bytes nobody
+      # sends, so the combination is refused rather than run.
+      unless @options.only_write_batch.nil?
+        raise Error.new("--only-write-batch cannot be used by a sending side " \
+                        "here: the bytes it holds back are the peer's to read, " \
+                        "and a receiving server that read none of them would " \
+                        "leave this side waiting")
+      end
+      # `--write-batch` records from here on, which is where rsync's own sender
+      # starts: after the filter list, so the recording begins with the file
+      # list a replay reads first.
+      @batch = Batch::Writer.for(@options, @session, sender: true)
+      @session.wire.batch_sink = @batch.try(&.io)
       # A push whose list lives on the far end is the one shape with no names
       # yet: the peer reads the file and forwards them, and nobody else can.
       @names = forwarded_names if @names.nil? && @options.remote_list?
@@ -153,6 +173,13 @@ module OpenRsyncCrystalCore
         run_single
       end
       @stats.count_wire(@session.wire)
+      # The recording ends with the totals a replay reads its statistics from,
+      # which a client sender never puts on a wire (`handle_stats()` writes them
+      # for a server sender alone).
+      unless @batch.nil?
+        @session.wire.batch_sink = nil
+        @batch.try(&.close(@session.wire, @stats))
+      end
     end
 
     # The names of a `--files-from` list that lives on the *far* end of a push,

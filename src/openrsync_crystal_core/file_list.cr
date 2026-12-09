@@ -344,7 +344,13 @@ module OpenRsyncCrystalCore
       # `system.posix_acl_*` name, while a caller that supplied an `x` rule owns
       # the namespaces and the name is read (`Xattrs.check_name!`). A writer
       # never asks this; it is the receiving side's question.
-      xattr_policy : Xattrs::Policy = Xattrs::Policy.new
+      xattr_policy : Xattrs::Policy = Xattrs::Policy.new,
+      # Whether an id list ends with the *name* of id 0 rather than a bare zero,
+      # which is the protocol-30 form (`CF_ID0_NAMES`) a stock recorder writes.
+      # The name is read and bounded and resolves to nothing: id 0 is this
+      # host's root whichever name the peer used, and the only other thing the
+      # form changes is the bytes the list occupies.
+      id0_names : Bool = false
 
     # What one direction of a list repeats from the entry before it: the
     # previous name, the previous entry, and the device numbers this side or
@@ -1606,7 +1612,10 @@ module OpenRsyncCrystalCore
     protected def self.read_ident_list(wire : Wire, idents : Array(Ident), options : Options) : Nil
       loop do
         id = read_owner(wire, options)
-        break if id.zero?
+        if id.zero?
+          read_id0_name(wire, options)
+          break
+        end
 
         # A nonzero id is followed by a one-byte name length. A zero-length
         # name is malformed (openrsync only warns, but nothing can be remapped
@@ -1625,6 +1634,21 @@ module OpenRsyncCrystalCore
       end
     rescue IO::EOFError
       raise ProtocolError.new("hangup awaiting identifier list")
+    end
+
+    # The name an id-0-terminated list carries when the peer asked for that
+    # form. Id 0 is this host's root whichever name was recorded, so the name is
+    # read and bounded rather than resolved.
+    protected def self.read_id0_name(wire : Wire, options : Options) : Nil
+      return unless options.id0_names
+
+      length = wire.read_byte.to_i32
+      raise ProtocolError.new("identifier 0 has an empty name") if length.zero?
+
+      name = wire.read_bytes(length)
+      raise ProtocolError.new("identifier 0 name contains a NUL byte") if name.index(0_u8)
+    rescue IO::EOFError
+      raise ProtocolError.new("hangup awaiting the identifier list's id 0")
     end
   end
 end

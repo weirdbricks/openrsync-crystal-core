@@ -334,6 +334,19 @@ module OpenRsyncCrystalCore
     # `ServerArgv` accepts it for either role.
     inplace : Bool = false,
 
+    # `--write-batch=FILE`: record this transfer so it can be replayed, in
+    # either direction, against another destination with no source and no peer.
+    write_batch : String? = nil,
+
+    # `--only-write-batch=FILE`: the same recording, with nothing written to the
+    # destination. Only a receiving side honours it here, because the bytes it
+    # records still have to cross: a one-process receiver cannot both ask for a
+    # file and not read it, which is how stock spares the bandwidth on a push.
+    only_write_batch : String? = nil,
+
+    # `--read-batch=FILE`: replay a recording into this side's destination.
+    read_batch : String? = nil,
+
     # `--append` and `--append-verify`: an update that only ever grows the
     # destination, so the receiver tells the sender how much of it to trust and
     # the sender starts there instead of offering a block list.
@@ -571,6 +584,8 @@ module OpenRsyncCrystalCore
       # spawned, which is where stock rsync 3.5.0 makes the same refusals: it
       # parses its own command line first and exits 1 without connecting.
       options.refuse_inplace_conflicts!
+      options.refuse_batch_conflicts!
+      validate_batch_role!(options, mode)
 
       # `--files-from=[HOST:]FILE` names the host whose file the peer reads,
       # so the prefix has to be this transfer's far end. Stock rsync compares
@@ -647,6 +662,21 @@ module OpenRsyncCrystalCore
 
       raise Error.new("refusing --files-from=#{prefix}:#{source.path}: the host " \
                       "prefix is not the same as the transfer hostname #{remote}")
+    end
+
+    # The one batch combination a command line has to refuse, which needs the
+    # role: a recording that must not reach the destination is a *receiving*
+    # side's to keep, and stock rsync tells its far end with a dummy
+    # `--only-write-batch=X` that the peer never opens. Its receiving server then
+    # reads none of the bytes, which a one-process sender would wait for.
+    private def validate_batch_role!(options : Options, mode : Symbol) : Nil
+      return unless mode == :sender
+      return if options.only_write_batch.nil?
+
+      raise Error.new("--only-write-batch cannot be used by a sending side " \
+                      "here: the bytes it holds back are the peer's to read, " \
+                      "and a receiving server that read none of them would " \
+                      "leave this side waiting")
     end
 
     # `FARGS_RECEIVER` means the remote end is the sender.
