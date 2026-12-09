@@ -57,16 +57,22 @@ module OpenRsyncCrystalCore
         relative ? normalise(source) : File.basename(source.rstrip('/'))
       end
 
-      # Adds the directories `name` hangs off, outermost first, each with its
-      # own attributes so the peer can restore them, ported from
+      # The directories `name` hangs off, outermost first, each with its own
+      # attributes so the peer can restore them, ported from
       # `flist_append_dirs()`. The path the entry names here is the same
       # relative one that travels, so the local directory is the matching
       # prefix of `source`.
-      private def add_implied_dirs(nodes : Array(Node), source : String, name : String) : Nil
+      #
+      # A parent that is not a directory is an error rather than a name to
+      # leave out: the entry would travel with nothing to hang off, which a
+      # receiving side refuses. `send_implied_dirs()` reaches the same
+      # conclusion the same way, its `link_stat()` failing and the argument
+      # being dropped with an error.
+      private def implied_dirs(source : String, name : String) : Array(Node)
         parts = name.split('/')
-        return if parts.size < 2
+        return [] of Node if parts.size < 2
 
-        seen = nodes.map(&.entry.name).to_set
+        nodes = [] of Node
         prefix = ""
         (parts.size - 1).times do |depth|
           prefix = depth.zero? ? parts[depth] : "#{prefix}/#{parts[depth]}"
@@ -76,9 +82,19 @@ module OpenRsyncCrystalCore
             raise Error.new("#{local}: implied directory is not a directory")
           end
 
-          if seen.add?(prefix) && (entry = node(prefix, local, stat))
+          if entry = node(prefix, local, stat)
             nodes << entry
           end
+        end
+        nodes
+      end
+
+      # The same names, appended to a list that may already hold some of them:
+      # two sources that share a parent describe it once.
+      private def add_implied_dirs(nodes : Array(Node), source : String, name : String) : Nil
+        seen = nodes.map(&.entry.name).to_set
+        implied_dirs(source, name).each do |entry|
+          nodes << entry if seen.add?(entry.entry.name)
         end
       end
 
@@ -691,6 +707,42 @@ module OpenRsyncCrystalCore
       Node.new(FileEntry.new(name, missing: true), source)
     end
 
+    # The entries one missing argument travels as: the directories `--relative`
+    # implies for it and then the typeless entry itself, which is the shape the
+    # reference sends (`send_implied_dirs()` with `MISSING_NAME`). Without them
+    # a receiving side has no directory to put the deletion request in — stock
+    # rsync answers "parent dir is absent in the file list" and leaves the sink
+    # alone — so the parents are described here even though the name below them
+    # is not there.
+    #
+    # A parent that is not there either is nothing to describe: the reference
+    # reports the name as vanished and sends nothing of the argument, so it is
+    # collected into *errors* and left out.
+    def missing_nodes(sources : Array(String), relative : Bool = false,
+                      no_implied_dirs : Bool = false,
+                      errors : Array(String)? = nil) : Array(Node)
+      nodes = [] of Node
+      sources.each do |source|
+        name = relative ? normalise(source) : File.basename(source.rstrip('/'))
+        if relative && !no_implied_dirs
+          implied = begin
+            implied_dirs(source, name)
+          rescue error : Error
+            errors.try(&.<<("#{source}: #{error.message}"))
+            next
+          end
+
+          seen = nodes.map(&.entry.name).to_set
+          implied.each do |node|
+            nodes << node if seen.add?(node.entry.name)
+          end
+        end
+
+        nodes << Node.new(FileEntry.new(name, missing: true), source)
+      end
+      nodes
+    end
+
     # One chunk of a pausable walk: the directory whose contents it holds, and
     # those contents.
     record Step, parent : Node, entries : Array(Node)
@@ -735,6 +787,13 @@ module OpenRsyncCrystalCore
         getter device : Int64?
         getter depth : Int32
 
+        # Whether this directory's own contents travel in its chunk. An implied
+        # parent's chunk carries the names the arguments left below it and
+        # nothing else, which is the reference's `FLAG_CONTENT_DIR` cleared
+        # (`send_implied_dirs()`). The walk may find later that it is listing
+        # the directory anyway, which is why this can go from false to true.
+        property? content : Bool
+
         # The subdirectories of this directory the walk still has to enter, in
         # the order they were numbered in, or nil until its contents have been
         # listed.
@@ -745,7 +804,7 @@ module OpenRsyncCrystalCore
 
         def initialize(@node : Node, @path : String, @prefix : String,
                        @strip : Int32, @identity : {Int64, Int64},
-                       @device : Int64?, @depth : Int32)
+                       @device : Int64?, @depth : Int32, @content : Bool = true)
           @pending = nil
           @index = 0
         end
@@ -772,12 +831,12 @@ module OpenRsyncCrystalCore
       @one_file_system : Bool
       @walk_device : Int64?
       @relative : Bool
-      @no_implied_dirs : Bool
       @protocol : Int32
       @max_depth : Int32
       @errors : Array(String)?
       @dirs : Bool
       @prune_empty : Bool
+      @missing : Array(String)
 
       # The directories the arguments named, taken in the order they were
       # given: each is a listed directory whose subdirectories are still to
@@ -787,18 +846,50 @@ module OpenRsyncCrystalCore
       # The path the walk is inside of, outermost first.
       @stack : Array(Frame)
 
+      # The names the arguments left below an implied parent, waiting for the
+      # chunk of the directory they sit in: one chunk per directory, carrying
+      # what the arguments named below it. The walk takes them out when it
+      # reaches that directory, whether it reaches it as an argument's implied
+      # parent or as a directory it lists anyway.
+      @deferred : Hash(String, Array(Node))
+
+      # Every directory the walk has a frame for, by wire name. A directory has
+      # one chunk, so it has one frame however many ways the transfer reached it.
+      @frames : Hash(String, Frame)
+
+      # How many entries of the first chunk #fold has taken in.
+      @folded : Int32
+
+      # Every name the arguments have placed, so that two arguments below one
+      # implied parent describe that parent once — the reference sends such a
+      # parent twice and has its own receiving side clear the repeat, which a
+      # list written here does not need to reproduce.
+      @placed : Set(String)
+
+      # The names the command line names outright. An implied directory of one
+      # argument that another names itself is described once, by the argument:
+      # it carries the attributes the caller asked for, and the implied copy
+      # would say the directory holds no content.
+      @named : Set(String)
+
       @started : Bool
 
       def initialize(@sources : Array(String), @recursive : Bool,
                      @rules : Rules? = nil, @follow : Follow = Follow.new,
                      @one_file_system : Bool = false, @walk_device : Int64? = nil,
-                     @relative : Bool = false, @no_implied_dirs : Bool = false,
+                     @relative : Bool = false,
                      @protocol : Int32 = Session::DEFAULT_PROTOCOL,
                      @max_depth : Int32 = MAX_DEPTH,
                      @errors : Array(String)? = nil, @dirs : Bool = false,
-                     @prune_empty : Bool = false)
+                     @prune_empty : Bool = false,
+                     @missing : Array(String) = [] of String)
         @roots = [] of Frame
         @stack = [] of Frame
+        @deferred = Hash(String, Array(Node)).new
+        @frames = Hash(String, Frame).new
+        @placed = Set(String).new
+        @named = Set(String).new
+        @folded = 0
         @started = false
       end
 
@@ -811,14 +902,29 @@ module OpenRsyncCrystalCore
       end
 
       # The entries the first chunk carries, which is what the arguments name:
-      # each argument's entry, the directories --relative implies for it, and
-      # the contents of a dot directory among them.
+      # each argument's entry, the first directory `--relative` implies for it,
+      # and the contents of a dot directory among them.
+      #
+      # The rest of an implied path is a chunk of its own: every entry of a
+      # chunk has to sit in the directory that chunk belongs to, which is the
+      # first thing a receiving side checks (`flist.c`, "invalid path from
+      # sender"), so only a name in the transfer root can travel in the first
+      # chunk. The implied parents below it are frames (`#open_implied`) whose
+      # chunks carry the names the arguments left in them (`@deferred`).
       def start : Array(Node)
         entries = [] of Node
         contents = Set(String).new
+        @sources.each { |source| @named << wire_name(source, @relative) }
+        @missing.each { |source| @named << wire_name(source, @relative) }
 
         @sources.each do |source|
           add_source(entries, contents, source)
+        rescue error : File::Error
+          @errors.try(&.<<("#{source}: #{error.message}"))
+        end
+
+        @missing.each do |source|
+          add_missing(entries, source)
         rescue error : File::Error
           @errors.try(&.<<("#{source}: #{error.message}"))
         end
@@ -832,8 +938,10 @@ module OpenRsyncCrystalCore
         entries
       end
 
-      # The next directory to send its contents, or nil when the walk has been
-      # everywhere it was asked to go.
+      # The next directory to send its chunk, or nil when the walk has been
+      # everywhere it was asked to go. The directories the arguments imply come
+      # first, because they are ancestors of everything else: #roots holds them
+      # ahead of the directories the walk itself enters.
       def next_chunk : Step?
         loop do
           frame = @stack.last?
@@ -846,9 +954,11 @@ module OpenRsyncCrystalCore
           end
 
           unless frame.listed?
-            listing = list_within(@stack)
+            # An implied parent's chunk carries what the arguments left below it
+            # and no listing of its own.
+            listing = frame.content? ? list_within(@stack) : Listing.new([] of Node, [] of Node)
             frame.pending = sorted_dirs(listing.dirs)
-            return Step.new(frame.node, listing.entries)
+            return Step.new(frame.node, merge(frame.node, listing.entries))
           end
 
           if child = frame.remaining[frame.index]?
@@ -861,27 +971,44 @@ module OpenRsyncCrystalCore
         end
       end
 
-      # Whether every directory the walk was asked to enter has been entered.
+      # Whether every directory the walk was asked to enter has been entered,
+      # and every chunk the arguments left behind has been handed over.
       def finished? : Bool
         @started && @stack.empty? && @roots.empty?
+      end
+
+      # One directory's chunk: what it lists, plus the names the arguments left
+      # below it that the listing did not already describe. A name the
+      # directory really holds is the better description of it, and one orphaned
+      # by a rule that hides nothing of the sort is all that is left.
+      private def merge(node : Node, entries : Array(Node)) : Array(Node)
+        waiting = @deferred.delete(node.entry.name)
+        return entries unless waiting
+
+        seen = entries.map(&.entry.name).to_set
+        entries + waiting.reject { |entry| seen.includes?(entry.entry.name) }
       end
 
       # One command-line argument: the entry it becomes, the directories
       # --relative implies for it, and the frame its contents are listed from.
       #
-      # A dot directory is listed right here, because the reference's first
-      # chunk holds the argument *and* its contents; a directory named as an
-      # argument instead is listed in a chunk of its own. An argument that
-      # cannot be examined is skipped with the others, and one that vanished
-      # between being described and being read is left out: nothing can name it
-      # on the wire, so nothing can say where its contents belong.
+      # The transfer root is the one argument whose contents belong to the first
+      # chunk (`send_file_list()` lists a `.` argument right where it reads it)
+      # and it is a `.` whatever the source was called. A *named* directory —
+      # `src/`, or `src/` under `--relative`, whose wire name is `src` — keeps
+      # its contents for a chunk of its own, even though a trailing slash is
+      # what asked for them. An argument that cannot be examined is skipped with
+      # the others, and one that vanished between being described and being read
+      # is left out: nothing can name it on the wire, so nothing can say where
+      # its contents belong.
       private def add_source(entries : Array(Node), contents : Set(String),
                              source : String) : Nil
+        fold(entries)
         name = wire_name(source, @relative)
         stat = resolved(source, name, @follow)
         return if stat.directory? && !@recursive && !@dirs
 
-        root = dot_directory?(source, stat)
+        root = dot_directory?(source, stat) && (name == "." || !@relative)
         name = "." if root && !@relative
         return if hidden?(@rules, name, stat)
 
@@ -889,6 +1016,33 @@ module OpenRsyncCrystalCore
         return unless entry && stat.directory?
 
         open_argument(entries, entry, source, name, root)
+      end
+
+      # One argument this side does not have, which `--delete-missing-args`
+      # turns into a typeless entry that asks the receiving side to delete the
+      # name. It is placed like any other argument: the directories --relative
+      # implies for it belong to the chunks above it, and the entry itself to the
+      # chunk of the directory it would have sat in. Without those parents a
+      # stock receiving side has nothing to hang the deletion on and warns
+      # instead of deleting.
+      private def add_missing(entries : Array(Node), source : String) : Nil
+        fold(entries)
+        name = wire_name(source, @relative)
+        entry = Node.new(FileEntry.new(name, missing: true), source)
+        implied = begin
+          @relative ? implied_dirs(source, name) : [] of Node
+        rescue error : Error
+          # A parent that is not there either: the reference reports the name as
+          # vanished and sends nothing of the argument.
+          @errors.try(&.<<("#{source}: #{error.message}"))
+          return
+        end
+
+        if implied.empty?
+          entries << entry if @placed.add?(entry.entry.name)
+        else
+          imply(entries, implied, entry)
+        end
       end
 
       # The frame one directory argument is listed from, and the chunk its
@@ -911,11 +1065,17 @@ module OpenRsyncCrystalCore
           return
         end
 
-        frame = open(entry, source, name == "." ? "" : name, walk_device(source))
+        # A directory the arguments imply may already have its frame; the
+        # argument is what says its contents travel, so the frame stays and
+        # gains the listing.
+        frame = @frames[entry.entry.name]? ||
+                open(entry, source, name == "." ? "" : name, walk_device(source))
         return unless frame
 
+        frame.content = true
+        @frames[entry.entry.name] = frame
         list_root(frame, entries) if root
-        @roots << frame
+        @roots << frame unless @roots.includes?(frame)
       end
 
       # Whether this argument is a directory named so that its contents travel
@@ -929,17 +1089,133 @@ module OpenRsyncCrystalCore
       # The argument's own entry, the directories --relative implies for it,
       # and the transfer root it declares. Returns the entry, or nil when it
       # could not be described.
+      #
+      # The implied parents are described even under `--no-implied-dirs`, which
+      # a single list honours by leaving them out: a chunked list has nowhere
+      # else to put a name below the transfer root, and the reference sends them
+      # too (`send_implied_dirs()` is not gated on the option while
+      # `inc_recurse` is on). What the option changes there is the flag they
+      # carry, which is what tells the sink to leave their attributes alone.
       private def list_argument(entries : Array(Node), contents : Set(String),
                                 source : String, name : String, stat : File::Info,
                                 root : Bool) : Node?
-        add_implied_dirs(entries, source, name) if @relative && !@no_implied_dirs
-
         entry = node(name, source, stat)
         return unless entry
 
-        entries << entry
-        contents << name if root
+        if root
+          entries << entry if @placed.add?(entry.entry.name)
+          contents << name
+          return entry
+        end
+
+        implied = @relative ? implied_dirs(source, name) : [] of Node
+        if implied.empty?
+          # A name in the transfer root hangs off nothing, so it belongs to the
+          # chunk the command line makes up.
+          entries << entry if @placed.add?(entry.entry.name)
+        else
+          imply(entries, implied, entry)
+        end
         entry
+      end
+
+      # Places one argument below the directories --relative implies for it: the
+      # first implied parent is a name in the transfer root, so it travels in the
+      # first chunk, and every name below it belongs to the chunk of the
+      # directory it sits in.
+      #
+      # That is the reference's arrangement for a chunked list, and the reason
+      # for it is the check every receiving side makes: an entry of a chunk has
+      # to sit in the directory the chunk belongs to (`flist.c`, "invalid path
+      # from sender"). `send_implied_dirs()` writes the first parent and
+      # remembers the rest of the path as a `relname` of the directory above it,
+      # which `send1extra()` turns into entries when that directory's chunk is
+      # written; this is the same split, made before any of it is written.
+      private def imply(entries : Array(Node), implied : Array(Node), entry : Node) : Nil
+        # An implied parent carries no content of its own, and both flags are
+        # what say so: `NO_CONTENT_DIR` for "no listing of its own", and
+        # `TOP_LEVEL` because a receiving side reads the pair as rsync's
+        # `FLAG_IMPLIED_DIR` and nothing less — a `NO_CONTENT_DIR` directory
+        # without `XMIT_TOP_DIR` is read as neither implied nor content
+        # (`flist.c`, `recv_file_entry()`), and then the sink applies attributes
+        # the option asked it to leave alone. `--no-implied-dirs` travels as
+        # exactly this mark. One that another argument names itself is that
+        # directory's own entry instead, so it says what the argument asked for.
+        implied.each do |node|
+          next if @named.includes?(node.entry.name)
+
+          node.entry.implied_dir = true
+          node.entry.top_level = true
+        end
+
+        # The first implied parent is a name in the transfer root, so it travels
+        # in the first chunk; the rest hang below it, each with a chunk of its
+        # own for the names that sit in it.
+        first = implied.first
+        entries << first if @placed.add?(first.entry.name)
+        imply_frames(implied)
+
+        (implied + [entry]).each_cons(2) do |(parent, child)|
+          queue(parent, child)
+        end
+      end
+
+      # Gives every implied parent a frame of its own, in the order the path
+      # descends, so that the walk reaches it: the chunk it heads carries the
+      # names the arguments left below it.
+      private def imply_frames(implied : Array(Node)) : Nil
+        implied.each do |node|
+          existing = @frames[node.entry.name]?
+          if existing
+            # A directory the walk has already listed — or will — is the same
+            # chunk; nothing here may give it a second one.
+            next
+          end
+
+          frame = open_implied(node)
+          next unless frame
+
+          @frames[node.entry.name] = frame
+          @roots << frame
+        end
+      end
+
+      # The frame for one implied parent: a directory whose chunk carries the
+      # names the arguments left below it rather than its own contents.
+      private def open_implied(node : Node) : Frame?
+        identity = begin
+          FileIdentity.of(node.path, follow: @follow.enabled?)
+        rescue File::Error
+          # The directory went away since it was described; the entries below it
+          # have nowhere to go, and the reference drops them with it.
+          return
+        end
+
+        Frame.new(node, node.path, node.entry.name,
+          node.path.bytesize - node.entry.name.bytesize, identity,
+          @walk_device, node.entry.name.count('/'), content: false)
+      end
+
+      # Adds one name to the chunk of the directory it sits in. Two arguments
+      # below the same parent share that chunk, because a receiving side refuses
+      # a second chunk for a directory it has already read one for. A name that
+      # is already placed — an implied parent one argument implies and another
+      # names outright — is not placed twice.
+      private def queue(parent : Node, child : Node) : Nil
+        return unless @placed.add?(child.entry.name)
+
+        waiting = @deferred[parent.entry.name]? || [] of Node
+        waiting << child
+        @deferred[parent.entry.name] = waiting
+      end
+
+      # Takes in the names the first chunk has gained since the last call, so
+      # that #placed answers for all of them.
+      private def fold(entries : Array(Node)) : Nil
+        while @folded < entries.size
+          @placed << entries[@folded].entry.name
+          @folded += 1
+        end
       end
 
       # Lists a dot directory's contents into the first chunk, which is that
@@ -986,11 +1262,24 @@ module OpenRsyncCrystalCore
           device, depth)
       end
 
-      # Enters one of a frame's subdirectories, if the walk may go in.
+      # Enters one of a frame's subdirectories, if the walk may go in. A
+      # directory the arguments had already queued through an implied parent is
+      # the same frame, and its chunk is this one: the walk lists its contents
+      # here, so it carries them and is not visited a second time.
       private def descend(parent : Frame, child : Node) : Nil
+        if known = @frames[child.entry.name]?
+          known.content = true
+          @roots.delete(known)
+          @stack << known
+          return
+        end
+
         frame = open(child, child.path, child.entry.name, parent.device,
           parent.depth + 1)
-        @stack << frame if frame
+        return unless frame
+
+        @frames[child.entry.name] = frame
+        @stack << frame
       end
 
       # Lists the contents of the deepest frame of `chain`, inside every rule
