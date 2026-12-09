@@ -107,6 +107,9 @@ module OpenRsyncCrystalCore
       "block-size",
       "info",
       "log-format",
+      "out-format",
+      "log-file",
+      "log-file-format",
       "skip-compress",
       "files-from",
       "backup-dir",
@@ -168,10 +171,8 @@ module OpenRsyncCrystalCore
       "ignore-missing-args"           => "missing arguments are not implemented",
       "ignore-non-existing-directory" => "implied-directory filtering is not implemented",
       "list-only"                     => "a listing-only run is not implemented",
-      "log-file"                      => "a remote log file is not implemented",
       "modify-window"                 => "the modification-time window is not implemented",
       "only-write-batch"              => "batch files are not implemented",
-      "out-format"                    => "the peer's log format is not ours to honour",
       "protect-args"                  => "protected arguments arrive over the connection, which this port does not read",
       "prune-empty-dirs"              => "pruning empty directories is not implemented",
       "read-batch"                    => "batch files are not implemented",
@@ -502,6 +503,22 @@ module OpenRsyncCrystalCore
         if name == "max-alloc"
           @max_alloc_arg = value
           @max_alloc = SizeArg.parse_max_alloc(value)
+          return
+        end
+
+        # A log format is a format, not a name: it is parsed here so an escape
+        # this port cannot fill is refused with the option named, before a
+        # single byte moves, rather than written into a line a reader would
+        # believe. `--out-format` and `--log-format` are rsync's two spellings
+        # of the same switch, so they share one field.
+        case name
+        when "log-file-format"
+          LogFile::Format.parse(value, "--log-file-format")
+          @values[name] = value
+          return
+        when "out-format", "log-format"
+          LogFile::Format.parse(value, "--#{name}")
+          @values["out-format"] = value
           return
         end
 
@@ -905,6 +922,12 @@ module OpenRsyncCrystalCore
           # line.
           max_alloc: @max_alloc || Session::DEFAULT_MAX_ALLOC,
           max_alloc_arg: @max_alloc_arg,
+          # The log file and the format its lines carry. `--log-file-format` and
+          # `--out-format` are the two formats rsync has: the file's and the
+          # caller's own output, which `Receiver#itemize_io` prints here.
+          log_file: @values["log-file"]?,
+          log_format: @values["log-file-format"]?,
+          out_format: @values["out-format"]?,
           preallocate: switch?("preallocate"),
           open_noatime: switch?("open-noatime"),
           preserve_gids: letter?('g'),

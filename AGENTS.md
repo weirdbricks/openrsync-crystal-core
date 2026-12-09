@@ -1107,6 +1107,48 @@ used for everything else.
   `--max-alloc=1g` off so that a peer which never heard of the option is not
   handed one.
 
+- **`--log-file` is one line per item, and the line was measured.** A
+  receiving side writes `<YYYY/MM/DD HH:MM:SS> [<pid>] <format>` into the file,
+  the format being `--log-file-format`'s or rsync's own default `%i %n%L`
+  (`LogFile`). Measured off stock rsync 3.5.0's receiving server — a push with
+  `-M--log-file=FILE` through a logging stand-in for ssh — the lines are
+  compared with a stock server's for the same tree in
+  `spec/interop_io_options_spec.cr`, and every per-file line matches it byte for
+  byte, the transfer root's `.d..t...... ./` included. Two of rsync's lines are
+  **not** written because they are not per-file: `receiving file list` when the
+  list arrives, and the closing `sent N bytes  received M bytes  total size T`.
+  The item set is the one `-i` reports, so a dry run logs nothing and creates no
+  file at all (rsync creates an empty one). A *sending* side logs nothing —
+  rsync's own sending server has no sink state to describe — and `--log-file`
+  never travels: measured, a `--log-file` run's remote command line carries no
+  word for it, which is why it reaches a server only through `-M--log-file=…`.
+  A line is **never** the peer's bytes unfiltered: a control byte, a C1 byte or
+  an existing `\#ddd` sequence in a received name is written as `\#ooo`, which
+  is rsync's own CWE-117 guard (`filtered_fwrite()`), and the file is opened
+  `O_APPEND|O_CREAT|O_NOFOLLOW` mode 0644 so a planted link cannot redirect it.
+- **A log format is expanded, not guessed at.** `LogFile::Format` fills `%i`
+  (the eleven change characters), `%n` (the name, with a directory's trailing
+  slash), `%L` (a link's ` -> target` or a hard link's ` => leader`, nothing
+  otherwise), `%l`, `%M` (the entry's stamp as `YYYY/MM/DD-HH:MM:SS`), `%o`
+  (`recv` from this side), `%p`, `%t`, `%B` (the nine permission characters) and
+  `%%` — and **refuses every other escape by name**, with a width or quote
+  modifier too, because it cannot fill it: `%b` is the bytes a file *cost*
+  rather than its length, `%f`/`%h`/`%m`/`%P`/`%u` are a daemon's, `%U`/`%G`
+  depend on whether the run carries ids, `%C` is the digest and `%I`/`%e` are
+  the two-field itemize forms. Writing something a reader would believe is worse
+  than refusing. `--out-format` and `--log-format` are one switch in rsync, and
+  they name the *caller's* sink: `Receiver#itemize_io` prints with it, where the
+  default stays `%i %n` — rsync's own `-i` default appends `%L`, which this port
+  has never printed, so a symlink's target appears only when asked for. The log
+  file keeps its own format; rsync's two sinks are two formats.
+- **A push tells its peer only whether it wants itemized output.** rsync's own
+  comment is the whole contract ("The server side doesn't use our log-format,
+  but in certain circumstances they need to know a little about the option"), and
+  its reduced hint was measured: `--out-format=%i%n` asks the peer for
+  `--log-format=%i`, a format with `%o` and no `%i` asks for `--log-format=%o`,
+  one with neither asks for `--log-format=X` when the run is not verbose, and a
+  pull asks for nothing, because its peer sends and never reports.
+
 - **Backups are rsync's too, and the rules were measured off it.** `Backup`
   owns the scheme: in place a replaced name becomes `name<suffix>` (default
   `~`), inside `--backup-dir` it becomes `dir/<same path>` with an empty default
@@ -1159,16 +1201,17 @@ used for everything else.
   because a dropped flag runs a different transfer than the one that was asked
   for. Backups (`-b`, `--backup-dir`, `--suffix`), `--temp-dir`, `--partial`,
   `--partial-dir`, `--fake-super`, `-XX`, `--inplace`, `--mkpath`, `--fuzzy`,
-  `--fsync`, `--preallocate`, `--open-noatime`, `--max-alloc`
+  `--fsync`, `--preallocate`, `--open-noatime`, `--max-alloc`, `--log-file`,
+  `--log-file-format`, `--out-format`
   and the alternate basis directories
   (`--compare-dest`, `--copy-dest`, `--link-dest`) were on that list and are
   carried in both roles now. The options that are read and act on nothing are the ones
   where doing nothing *is* the faithful answer: `--skip-compress`, whose per-file
   skip logic rsync 3.5 compiles out so the list changes no bytes, `-J` and `-O`
   on a receiver, `-W` where the receiver always offers
-  blocks, `--stats`, `--info` and `--log-format`, which name output this shard
-  does not print, and a size filter on a receiving side, whose sender has
-  already dropped what the filter hides.
+  blocks, `--stats` and `--info`, which name output this shard does not print,
+  and a size filter on a receiving side, whose sender has already dropped what
+  the filter hides.
 
 - **A server sender's totals carry no file-list times.** Protocol 29 added
   them to the closing statistics and nothing on either side divides by them, so

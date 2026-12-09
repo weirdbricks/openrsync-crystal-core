@@ -8,8 +8,9 @@ require "file_utils"
 # the options are, so one test here runs the same push under `strace` and reads
 # back the calls the receiving side made. Every expectation was taken from stock
 # rsync 3.5.0 first — its own remote command line through a logging stand-in for
-# ssh, and its syscalls under `strace` — and none of the four changes a byte on
-# the wire, so every protocol carries the same flags.
+# ssh, and its syscalls under `strace` — and none of them changes a byte on the
+# wire, so every protocol carries the same flags. The peer's log file is
+# compared line for line with a stock server's own.
 class InteropIoOptionsTest < Minitest::Test
   include OpenRsyncCrystalCore
 
@@ -149,6 +150,65 @@ class InteropIoOptionsTest < Minitest::Test
 
         assert_same_tree source, dest
       end
+    end
+  end
+
+  # The peer's log file, compared with a stock server's own: `-M--log-file`
+  # reaches this side's receiving role, and the lines it writes are the ones a
+  # stock rsync server writes for the same tree — the timestamp and the process
+  # id are the only parts that differ.
+  def test_a_stock_push_writes_the_log_lines_a_stock_server_would
+    with_trees do |source, dest, program|
+      root = File.dirname(dest)
+      ours = File.join(root, "ours.log")
+      reference = File.join(root, "reference.log")
+      stock_dest = File.join(root, "stock")
+
+      run_rsync(["-a", "--protocol=31", "-M--log-file=#{ours}", "-e", program,
+                 "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+      FileUtils.mkdir_p(stock_dest)
+      run_rsync(["-a", "--protocol=31", "-M--log-file=#{reference}", "-e", program,
+                 "#{source}/", "host:#{stock_dest}/"])
+
+      assert_equal log_lines(reference), log_lines(ours)
+    end
+  end
+
+  # The same for a named format: an escape this port fills expands the way a
+  # stock server expands it.
+  def test_a_named_log_format_expands_the_way_a_stock_server_expands_it
+    with_trees do |source, dest, program|
+      root = File.dirname(dest)
+      format = "%i|%n|%l|%M|%o|%B"
+      ours = File.join(root, "ours.log")
+      reference = File.join(root, "reference.log")
+      stock_dest = File.join(root, "stock")
+
+      run_rsync(["-a", "--protocol=31", "-M--log-file=#{ours}",
+                 "-M--log-file-format=#{format}", "-e", program,
+                 "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+      FileUtils.mkdir_p(stock_dest)
+      run_rsync(["-a", "--protocol=31", "-M--log-file=#{reference}",
+                 "-M--log-file-format=#{format}", "-e", program,
+                 "#{source}/", "host:#{stock_dest}/"])
+
+      assert_equal log_lines(reference), log_lines(ours)
+    end
+  end
+
+  # A log file's lines without their prefix. A stock server writes two lines
+  # that are not per-file lines — "receiving file list" and the closing totals —
+  # and this port writes neither, so both are left out of the comparison. Every
+  # per-file line is compared, the transfer root's included.
+  private def log_lines(path : String) : Array(String)
+    File.read(path).lines.compact_map do |line|
+      text = line.split("] ", 2)[1]?
+      next unless text
+      next if text.starts_with?("receiving file list")
+      next if text.starts_with?("building file list")
+      next if text.starts_with?("sent ")
+
+      text
     end
   end
 

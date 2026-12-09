@@ -300,6 +300,18 @@ module OpenRsyncCrystalCore
     # given rather than the number it resolved, and only when the two ends
     # would otherwise disagree (see `ServerArgs`).
     max_alloc_arg : String? = nil,
+
+    # `--log-file=FILE`: the file a receiving side writes one line per item it
+    # acted on into, in `log_format`'s shape. Stock rsync 3.5.0 never puts the
+    # option on a peer's command line — measured, a `--log-file` run's remote
+    # argv carries no word for it — so `ServerArgs` writes none either: a
+    # server meets it only through the `-M--log-file=…` a client can pass.
+    log_file : String? = nil,
+
+    # `--log-file-format=FORMAT`: what those lines look like, with
+    # `LogFile::DEFAULT_FORMAT` (`%i %n%L`) when it was not named. A format this
+    # port cannot fill is refused rather than expanded into something else.
+    log_format : String? = nil,
     preserve_gids : Bool = false,
     preserve_links : Bool = false,
     preserve_perms : Bool = false,
@@ -864,10 +876,19 @@ module OpenRsyncCrystalCore
     private def append_wire_flags(args : Array(String), options : Options, receiver : Bool, verbose : Int32) : Nil
       args << "--ignore-times" if options.ignore_times && !receiver
 
-      # Only the sender sends a log format, and only when it is not verbose:
-      # a verbose run has rsync pick its own.
-      if options.out_format && !receiver && verbose.zero?
-        args << "--log-format=X"
+      # Only a push carries a log format, and only the reduced form of it: the
+      # peer never prints our format, but it has to know whether the caller
+      # wants itemized output, because that is what it reports back. rsync's own
+      # comment says as much ("The server side doesn't use our log-format, but
+      # in certain circumstances they need to know a little about the option"),
+      # and its rule was measured: `--out-format=%i%n` on a push asks the peer
+      # for `--log-format=%i`, a format with neither `%i` nor `%o` asks for
+      # `--log-format=X` when the run is not verbose, and a pull asks for
+      # nothing at all, because its peer sends and never reports.
+      if (out_format = options.out_format) && !receiver
+        if hint = log_format_hint(out_format, verbose)
+          args << "--log-format=#{hint}"
+        end
       end
 
       # `-8` is `--8-bit-output`. openrsync `fargs.c` also emits `--dirs` for
@@ -912,6 +933,19 @@ module OpenRsyncCrystalCore
         reject_control!("--max-alloc value", arg)
         args << "--max-alloc=#{arg}"
       end
+    end
+
+    # The reduced `--log-format=` a stock client writes onto its peer's command
+    # line, from the format the caller named: `%i` when it wants itemized
+    # output, `%o` when it only wants the operation, and a bare `X` — a format
+    # that expands to one letter and says nothing — when it wants neither and
+    # the run is quiet. Nil when there is nothing to say at all.
+    private def log_format_hint(format : String, verbose : Int32) : String?
+      parsed = LogFile::Format.parse(format, "--out-format")
+      return "%i" if parsed.has?('i')
+      return "%o" if parsed.has?('o')
+
+      verbose.zero? ? "X" : nil
     end
 
     # The `-e` capability string, from protocol 30 on. rsync packs it onto the

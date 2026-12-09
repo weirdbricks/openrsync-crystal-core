@@ -150,6 +150,11 @@ module OpenRsyncCrystalCore
     # transfer may never reach.
     @partial_dir : String?
 
+    # The peer's log file (`--log-file`), or nil when the caller named none.
+    # Only a receiving side writes one: a sending side has no state of the sink
+    # to describe, which is why rsync's own sending server logs nothing.
+    @log : LogFile?
+
     # The names an in-place transfer has already copied aside for `--backup`.
     # The copy is taken before the first byte of an in-place write, so unlike
     # the rename path it cannot be taken again by the redo of a file that failed
@@ -189,7 +194,31 @@ module OpenRsyncCrystalCore
       @sink = fold_sink(sink)
       @temp_dir = Receiver.work_dir("--temp-dir", @options.temp_dir)
       @partial_dir = Receiver.work_dir("--partial-dir", @options.partial_dir)
+      @log = build_log
       check_temp_dir!
+    end
+
+    # Opens the peer's log file, or nil when none was named. A dry run opens
+    # nothing: no line would be written, and a run that changes nothing on disk
+    # should not leave an empty file behind (rsync does create one, which is the
+    # one thing about this that differs).
+    private def build_log : LogFile?
+      name = @options.log_file
+      return unless name
+      return unless @options.dry_run.disabled?
+
+      # The name comes from the peer's command line. A control byte would reach
+      # the open as something other than a path, and the open itself refuses a
+      # symlink, so a peer cannot redirect this run's log over a name it planted.
+      name.to_slice.each_with_index do |byte, index|
+        next unless byte < 0x20 || byte == 0x7f
+
+        code = byte.to_s(16).rjust(2, '0')
+        raise Error.new("--log-file holds a control byte (0x#{code}) at offset " \
+                        "#{index}: #{name.inspect}")
+      end
+
+      LogFile.open(name, @options.log_format)
     end
 
     # Refuses a `--temp-dir` this side cannot build a file in. It is not made
@@ -232,6 +261,10 @@ module OpenRsyncCrystalCore
       else
         run_single(forwarding)
       end
+    ensure
+      # Every line was flushed as it was written, so this is the descriptor
+      # rather than the log: a run that ends badly still leaves a whole file.
+      @log.try(&.close)
     end
 
     # The pull of a list that arrived in one piece, which is every transfer
