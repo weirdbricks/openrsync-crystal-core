@@ -73,6 +73,11 @@ module OpenRsyncCrystalCore
     # Where `--progress` lines go, or nil for no progress reporting.
     property progress : Progress?
 
+    # Where a `--list-only` listing goes, or nil to print nothing. As with the
+    # receiving side, this shard has no terminal: the caller hands over the
+    # stream the lines go on.
+    property listing_io : IO?
+
     # Whether this side is the server half of the connection, which is what
     # rsync's `am_server` decides in two places a sender can tell. Only a
     # client sends its filter list (`send_filter_list()` is the client's), so
@@ -115,6 +120,7 @@ module OpenRsyncCrystalCore
       @stats = TransferStats.new
       @errors = 0_i64
       @progress = nil
+      @listing_io = nil
       @xattr_values_answered = 0
       @walk = nil
       @chunks = nil
@@ -135,6 +141,17 @@ module OpenRsyncCrystalCore
       # `--max-alloc` bounds every allocation this process makes from a
       # length the peer named, so it is set before the first message is read.
       @session.wire.max_alloc = @options.max_alloc
+      # `-C` expands into rules on the side that holds the tree being sent, and
+      # a server sender already has the peer's list — which carries the same
+      # rules, because the client that named the option sent them with its
+      # filter list. Adding them again here would read the server account's own
+      # `~/.cvsignore` for a list the client already decided.
+      # A client sender's `-C` expansion is its own: the rules shape the walk,
+      # and they only travel when the peer wants a list at all. Adding the
+      # per-directory half regardless of protocol is therefore right here — a
+      # run that does send the list below 29 meets the existing refusal for a
+      # dir-merge on the wire, which is the same answer openrsync gives.
+      @rules.add_cvs_exclude if @options.cvs_exclude && !@server
       send_rules unless @server
       # A push whose list lives on the far end is the one shape with no names
       # yet: the peer reads the file and forwards them, and nobody else can.
@@ -184,6 +201,15 @@ module OpenRsyncCrystalCore
       nodes.sort! { |a, b| FileList.compare_entries(a.entry, b.entry, @session.protocol) }
       @nodes = nodes
       @stats.count_list(nodes.map(&.entry))
+      # `--list-only` prints the list this side is sending and nothing else
+      # happens to it: the peer was told `--list-only` on its own command line
+      # and creates nothing, which is what stock rsync 3.5.0's push does
+      # (measured: an empty destination, the listing on the client's stdout,
+      # exit 0). A listing is printed in the sorted order, because that is the
+      # list a push has in hand by then.
+      if io = @listing_io
+        nodes.each { |node| Listing.write(io, node.entry) }
+      end
       built = Time.instant
 
       send_file_list(nodes)
@@ -250,7 +276,8 @@ module OpenRsyncCrystalCore
       LocalTree::Walk.new(@sources, @options.recursive, @rules,
         @options.link_following, @options.one_file_system > 0,
         relative: @options.relative, no_implied_dirs: @options.noimpdirs,
-        protocol: @session.protocol, errors: @skipped)
+        protocol: @session.protocol, errors: @skipped, dirs: @options.dirs,
+        prune_empty: @options.prune_empty)
     end
 
     # The directory the first chunk's contents came from, which is the "."
@@ -410,13 +437,39 @@ module OpenRsyncCrystalCore
           LocalTree.from_list(@sources.first, names, @options.recursive, @rules,
             follow, @options.one_file_system > 0, errors: skipped)
         else
-          LocalTree.scan(@sources, @options.recursive, @rules, follow,
+          sources, missing = present_sources
+          walked = LocalTree.scan(sources, @options.recursive, @rules, follow,
             @options.one_file_system > 0, relative: @options.relative,
-            no_implied_dirs: @options.noimpdirs, errors: skipped)
+            no_implied_dirs: @options.noimpdirs, errors: skipped,
+            dirs: @options.dirs, prune_empty: @options.prune_empty)
+          missing.each { |source| walked << missing_node(source) }
+          walked
         end
 
       @errors += skipped.size
       nodes
+    end
+
+    # The sources that are there and the ones that are not, in the order they
+    # were given.
+    #
+    # `--ignore-missing-args` is what makes the difference: without it a source
+    # that does not exist is the walk's error (rsync's exit 23), and with it the
+    # name is dropped in silence — everything else about the run unchanged, so
+    # the transfer succeeds where it used to fail. `--delete-missing-args`
+    # implies it and takes the name further, as an entry of mode 0 that asks the
+    # receiving side for a deletion.
+    private def present_sources : {Array(String), Array(String)}
+      return {@sources, [] of String} unless @options.missing_args_ignored?
+
+      LocalTree.split_missing(@sources)
+    end
+
+    # The entry a missing source travels as, when `--delete-missing-args` asked
+    # for one. The receiving side reads the mode as a deletion request, and its
+    # own sink decides whether there is anything to delete.
+    private def missing_node(source : String) : LocalTree::Node
+      LocalTree.missing_node(source, @options.relative)
     end
 
     # Hands the peer our rules so it can delete what they exclude, ported from
@@ -434,6 +487,14 @@ module OpenRsyncCrystalCore
     # reads as one too, and below protocol 29 an excluded delete does not ask
     # because the sender has already dropped what the rules hide.
     private def receiver_wants_list? : Bool
+      # `--prune-empty-dirs` is judged on the receiving side *after* the rules,
+      # so a receiver that was told `-m` expects the client's filter list even
+      # with no delete in sight: rsync's own `receiver_wants_list` is
+      # `prune_empty_dirs || delete_mode …`, and a peer that is not sent one
+      # reads the file list as a rule list (measured: a stock 3.5.0 receiver
+      # answers "-m" with "buffer overflow: recv_rules" when the list does not
+      # arrive first).
+      return true if @options.prune_empty
       return false if @options.del == DeleteMode::None && !@options.del_excl
       return false if @options.del_excl && @session.protocol < 29
 

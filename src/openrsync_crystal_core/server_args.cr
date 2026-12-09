@@ -356,6 +356,52 @@ module OpenRsyncCrystalCore
     # `ServerArgs.build` writes no word for it and `ServerArgv` reads the one a
     # peer sends with `-M--fake-super`.
     fake_super : Bool = false,
+
+    # `--dirs` (`-d`): list a directory the command line names without walking
+    # below it. What it contributes is that directory's immediate contents when
+    # the argument ends in a slash, and the directory entry alone otherwise,
+    # and every directory in that listing travels as a bare entry with no
+    # content — which a protocol-30 list marks with `NO_CONTENT_DIR`. `-r`
+    # takes precedence, as it does in rsync ("If you specify both --dirs and
+    # --recursive, --recursive takes precedence").
+    #
+    # Stock rsync 3.5.0 writes `-d` onto the remote command line in both
+    # directions (measured through a logging stand-in for ssh: a push asks for
+    # `--server -nldtpe…`, a pull for `--server --sender -nldtpe…`), and only
+    # when recursion is off.
+    dirs : Bool = false,
+
+    # `--prune-empty-dirs` (`-m`): leave out a directory that ends up with
+    # nothing below it. The emptiness is judged after the filter rules, and a
+    # chain of empty directories prunes as a whole.
+    #
+    # It is the side that *reads* the list that prunes (rsync's man page: "This
+    # option tells the receiving rsync to get rid of empty directories from the
+    # file-list"), which is why stock rsync writes `-m` onto a receiving peer's
+    # command line and not onto a sending one's — measured: a push asks for
+    # `-nme…`, a pull for `-ne…`. This port prunes in the walk as well, so a
+    # stock receiver sees the list it would have produced itself, and marks the
+    # entries a list from a stock sender still carries.
+    prune_empty : Bool = false,
+
+    # `-C`/`--cvs-exclude`: the CVS ignore list, the per-directory
+    # `.cvsignore` files beside it, and `~/.cvsignore`/`$CVSIGNORE`. It is a
+    # local expansion of the rule list (`Rules#add_cvs_exclude`), and the `C`
+    # letter it travels as asks the peer for the same thing.
+    cvs_exclude : Bool = false,
+
+    # `--list-only`: list the transfer instead of making it. A receiving side
+    # prints the list and creates nothing; the wire it speaks is the one a
+    # transfer that asks for no file speaks. Stock rsync 3.5.0 writes it onto
+    # the remote command line in both directions.
+    list_only : Bool = false,
+
+    # `--ignore-missing-args`: a named source that does not exist is skipped in
+    # silence instead of failing the run. `--delete-missing-args` takes it a
+    # step further: the missing name becomes a deletion request on the
+    # receiving side, which travels as an entry of mode 0.
+    ignore_missing_args : Bool = false,
+    delete_missing_args : Bool = false,
     recursive : Bool = false,
     relative : Bool = false,
     safe_links : Bool = false,
@@ -413,8 +459,44 @@ module OpenRsyncCrystalCore
     def inc_recurse?(protocol : Int32 = Session::SUPPORTED_MAX) : Bool
       return false if protocol < 30
       return false unless recursive
+      # A listing wants the whole list in its own order before anything else
+      # happens, and this port reads one only from a list that arrived in one
+      # piece: a chunked transfer would have to print each chunk as it landed.
+      return false if list_only
+      # `--prune-empty-dirs` judges emptiness across the whole tree, and a
+      # chunked list is written and made a directory at a time: this side would
+      # have created a directory before the chunk that proves it empty arrived.
+      # So the option answers without the flag and the client sends one list,
+      # which is the shape the pruning is decided on. rsync chunks here and
+      # prunes each chunk as it retires; the entries reached and the tree left
+      # behind are the same.
+      return false if prune_empty
 
       !del.disarms_inc_recurse?
+    end
+
+    # Whether a named source that does not exist is skipped rather than counted
+    # as an error: `--ignore-missing-args`, or `--delete-missing-args` which
+    # implies it ("takes the behavior of the (implied) --ignore-missing-args
+    # option a step farther").
+    def missing_args_ignored? : Bool
+      ignore_missing_args || delete_missing_args
+    end
+
+    # Whether the walk goes below a directory at all: `-r` walks every
+    # subdirectory, and `-d` lists them without walking into them. With
+    # neither, a directory named on the command line is skipped, which is
+    # rsync's own answer ("rsync will skip all directories it encounters").
+    def walks_directories? : Bool
+      recursive || dirs
+    end
+
+    # Whether a delete scan has anything to compare against. Both `-r` and `-d`
+    # give the transfer a directory whose contents it knows; only `-r` knows
+    # what is inside the directories below it, which is why the scan enters a
+    # listed directory under `-r` alone.
+    def deletes_directories? : Bool
+      recursive || dirs
     end
   end
 
@@ -820,8 +902,22 @@ module OpenRsyncCrystalCore
       args << "-g" if options.preserve_gids
       args << "-l" if options.preserve_links
       args << "-n" if options.dry_run.full?
+      append_shape_flags(args, options)
       args << "--partial" if options.partial && !receiver
       append_partial_dir(args, options) unless receiver
+    end
+
+    # The two words of this group that travel in both directions. `--list-only`
+    # is rsync's own arrangement (measured: a push asks for it and a pull asks
+    # for it too) — a receiving peer lists and writes nothing, and a sending
+    # peer writes the list it always writes while its peer does the printing.
+    # `-C` goes into the option cluster in both directions, which is where stock
+    # rsync puts it (`-nlogDtprCe…`): the ignore list is expanded into rules
+    # here and travels in the filter list as well, and the letter is what asks
+    # the peer for the same expansion on its own side.
+    private def append_shape_flags(args : Array(String), options : Options) : Nil
+      args << "--list-only" if options.list_only
+      args << "-C" if options.cvs_exclude
     end
 
     # `--partial-dir`, which only a receiving peer acts on.
@@ -842,6 +938,7 @@ module OpenRsyncCrystalCore
       args << "-p" if options.preserve_perms?
       args << "-D" if options.devices
       args << "-r" if options.recursive
+      append_dirs_flag(args, options)
       args << "-t" if options.preserve_times
       args << "-O" if options.omit_dir_times
       args << "-S" if options.sparse
@@ -849,6 +946,12 @@ module OpenRsyncCrystalCore
       append_attribute_data(args, options)
       args << "-A" if options.acls
       args << "-u" if options.update
+    end
+
+    # `-d`, written only when recursion is off: rsync writes one or the other,
+    # and `-r` is the stronger request ("--recursive takes precedence").
+    private def append_dirs_flag(args : Array(String), options : Options) : Nil
+      args << "-d" if options.dirs && !options.recursive
     end
 
     # The two attribute switches, in the order rsync writes them. The doubled
@@ -916,6 +1019,15 @@ module OpenRsyncCrystalCore
       # travels instead, the way rsync spells it: `--new-compress` for zlibx and
       # `--compress-choice=` for the others, so neither side has to negotiate.
       append_compression(args, options, receiver)
+      # `--ignore-missing-args` is the *sender's* to act on, so it travels
+      # only to a sending peer: stock rsync 3.5.0 writes it onto a pull's
+      # sender and never onto a push's receiver (measured: a push asks for
+      # the plain cluster, a pull adds `--ignore-missing-args`).
+      args << "--ignore-missing-args" if options.ignore_missing_args && receiver
+      # `--delete-missing-args` travels either way: a missing source is the
+      # sender's to report, and the deletion it asks for is the receiver's to
+      # carry out.
+      args << "--delete-missing-args" if options.delete_missing_args
       args << "--specials" if options.specials && !options.devices
       # --devices is sent as -D --no-specials.
       args << "--no-specials" if !options.specials && options.devices
@@ -961,7 +1073,7 @@ module OpenRsyncCrystalCore
       args << "--bwlimit=#{options.bwlimit // 1024}" if options.bwlimit >= 1024
       append_temp_dir(args, options) unless receiver
       args << "-B#{options.block_size}" if options.block_size > 0
-      args << "--force" if options.force_delete
+      append_receiver_flags(args, options, receiver)
       args << "--ignore-errors" if options.ignore_errors
     end
 
@@ -1055,6 +1167,19 @@ module OpenRsyncCrystalCore
       return "%o" if parsed.has?('o')
 
       verbose.zero? ? "X" : nil
+    end
+
+    # The two words only a *receiving* peer acts on: one prunes its own list,
+    # the other deletes a directory it has to replace. Stock rsync 3.5.0 writes
+    # both onto a push's receiver and neither onto a pull's sender (measured:
+    # `-a --force` asks for `--force` on a push and for nothing on a pull;
+    # `-a -m` asks for `-me…` on a push and `-e…` on a pull).
+    private def append_receiver_flags(args : Array(String), options : Options,
+                                      receiver : Bool) : Nil
+      return if receiver
+
+      args << "-m" if options.prune_empty
+      args << "--force" if options.force_delete
     end
 
     # The `-e` capability string, from protocol 30 on. rsync packs it onto the

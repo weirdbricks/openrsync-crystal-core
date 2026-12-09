@@ -193,6 +193,41 @@ module OpenRsyncCrystalCore
       add_file(file, default_type, modifiers, delimiter: delimiter)
     end
 
+    # Appends the two rules `-C`/`--cvs-exclude` stands for, in rsync's own
+    # order: first a dir-merge of each directory's own `.cvsignore` (spelled
+    # `:C`, which is the CVS compat modifier that turns on `n`, `w` and `-`),
+    # then the exclude that carries the built-in list (`-C`, which
+    # `add_cvsignore_rules` expands). Stock rsync 3.5.0 writes the `C` letter
+    # onto the peer's command line but never these rules, so both ends end up
+    # with the same list without the file names travelling: the `:C` directive
+    # is what names the file, and each side reads its own tree's copy.
+    #
+    # The two are appended in the order rsync's own parser appends them
+    # (`options.c`, after the user's rules), so a later `-f` still wins over
+    # them, which is the order the reference documents.
+    def add_cvs_exclude(protocol : Int32 = Session::SUPPORTED_MAX) : Nil
+      # Below protocol 29 neither half can travel as the spelling it has here: a
+      # per-directory rule file is a dir-merge, and the `C` modifier is a modern
+      # prefix. That costs nothing, because the `C` letter is on *both* command
+      # lines and each end therefore expands the same rules for itself
+      # (measured: stock rsync 3.5.0 excludes the same names at protocol 27 in
+      # either direction). So the list is expanded in place, as ordinary
+      # excludes, which every protocol can carry.
+      if protocol >= 29
+        add(":C")
+        add("-C")
+      else
+        add_cvsignore_list
+      end
+    end
+
+    # The built-in CVS ignore list with the two places a transfer may add to it,
+    # as ordinary excludes. This is the half of `-C` that is not a rule file, and
+    # it is what a protocol below 29 can carry.
+    def add_cvsignore_list : Nil
+      add_cvsignore_rules
+    end
+
     # Appends the CVS ignore list: the built-in names, then `~/.cvsignore`,
     # then `$CVSIGNORE`, ported from `add_cvsignore_rules`.
     #

@@ -55,6 +55,9 @@ module OpenRsyncCrystalCore
 
     # Whether an entry earns no line at all, whatever happened to it.
     private def unearned?(entry : FileEntry) : Bool
+      # A name the list carries but does not describe — a pruned directory, a
+      # missing argument — is not something this run did, so it earns no line.
+      return true if undescribed?(entry)
       # A special entry this side cannot make is not reported as made.
       return true if skipped_special?(entry)
       # A file an alternate basis directory already holds is not one this run

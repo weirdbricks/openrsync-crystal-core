@@ -128,6 +128,21 @@ module OpenRsyncCrystalCore
     # created but keeps the sink's own attributes.
     property? implied_dir : Bool = false
 
+    # Whether the peer sent this entry as a missing named source rather than as
+    # a name it holds, which is how `--delete-missing-args` asks for the
+    # receiving side's copy to go. Such an entry carries no type bits at all
+    # (measured: `rsync --server --sender … --delete-missing-args . nope.txt`
+    # sends one entry, `mode=0`, size 0, mtime 0), so a mode that names no kind
+    # of file is what identifies it — no real entry can look like that.
+    property? missing : Bool = false
+
+    # Whether this entry was pruned from the transfer by
+    # `--prune-empty-dirs`: it is still in the list, because a wire index names
+    # a position in it, but nothing is created for it and nothing is deleted
+    # because of it. Marking rather than removing is this port's own choice, so
+    # that the index space the peer numbered stays the one this side asks in.
+    property? pruned : Bool = false
+
     # The index this entry holds in the *peer's* index space, or -1 when the
     # list it came from has no index of its own yet.
     #
@@ -158,6 +173,8 @@ module OpenRsyncCrystalCore
       @hard_link_leader : String? = nil,
       @implied_dir : Bool = false,
       @wire_index : Int32 = -1,
+      @missing : Bool = false,
+      @pruned : Bool = false,
     )
     end
 
@@ -191,6 +208,14 @@ module OpenRsyncCrystalCore
 
     private def format : UInt32
       @mode & FORMAT_MASK
+    end
+
+    # Whether an entry that arrived over the wire carries no file type at all,
+    # which is the form `--delete-missing-args` uses for a name the sender does
+    # not have (see #missing?). Read off the mode rather than stored, so a list
+    # built by this side can never disagree with what it holds.
+    def mode_less? : Bool
+      format.zero?
     end
   end
 

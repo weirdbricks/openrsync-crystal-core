@@ -110,6 +110,12 @@ module OpenRsyncCrystalCore
     # type letter, then these, then a space, then the pattern. Measured off
     # 3.5.0, where `--filter='-xr *'` travels as the five bytes `-xr *` and
     # `--filter='-x! user.*'` as `-!x user.*`.
+    #
+    # The order is part of the wire format in a second way: rsync's parser
+    # accepts `-` and `+` only where its builder writes them, which is why they
+    # follow `n` and `w` and never appear beside `C` ("invalid modifier '-' at
+    # position 2 in filter rule: :C-nw .cvsignore" — measured, from stock rsync
+    # 3.5.0 reading a `-C` rule this port used to spell that way).
     private MODIFIERS = {
       '/'.ord.to_u8 => RuleModifier::Absolute,
       '!'.ord.to_u8 => RuleModifier::Negate,
@@ -253,7 +259,15 @@ module OpenRsyncCrystalCore
     def wire_command : String
       String.build do |io|
         io << type_letter
-        io << wire_modifiers(original_modifiers)
+        # The CVS compat modifier is the whole modifier string: it *implies*
+        # `-nw` on both ends, and rsync's own parser refuses a dir-merge that
+        # spells them out beside it ("invalid modifier 'C' at position 2 in
+        # filter rule: :-Cnw .cvsignore", measured against stock rsync 3.5.0).
+        if type.dir_merge? && original_modifiers.merge_cvs_compat?
+          io << 'C'
+        else
+          io << wire_modifiers(original_modifiers)
+        end
         io << ' '
         io << '/' if anchored?
       end

@@ -101,6 +101,14 @@ module OpenRsyncCrystalCore
       "backup",
       "mkpath",
       "no-mkpath",
+      "dirs",
+      "prune-empty-dirs",
+      "cvs-exclude",
+      "force",
+      "list-only",
+      "use-qsort",
+      "ignore-missing-args",
+      "delete-missing-args",
     }
 
     # Long switches that carry their value in `--name=value`.
@@ -176,29 +184,21 @@ module OpenRsyncCrystalCore
       # is in, since the peer chose the command line. Refused rather than
       # half-done: sending a device's contents is a read of a node the *peer*
       # named.
-      "copy-devices"        => "reading a device's contents out for a peer is not something a server here may be asked to do (stock rsync refuses it in a daemon too)",
-      "crtimes"             => "creation times are not preserved",
-      "cvs-exclude"         => "the .cvsignore rules are not implemented",
-      "debug"               => "diagnostics are the caller's, not the peer's",
-      "delete-missing-args" => "missing arguments are not implemented",
+      "copy-devices" => "reading a device's contents out for a peer is not something a server here may be asked to do (stock rsync refuses it in a daemon too)",
+      "crtimes"      => "creation times are not preserved",
+      "debug"        => "diagnostics are the caller's, not the peer's",
       # Measured: rsync 3.5.0 has no such option at all — `rsync
       # --delay-symlinks` answers "rsync: --delay-symlinks: unknown option" and
       # exits 1 — so a command line carrying it was not written by a stock
       # client.
       "delay-symlinks"                => "rsync 3.5.0 has no such option (measured: it answers \"unknown option\" and exits 1)",
       "delay-updates"                 => "a delay-updates directory is not implemented",
-      "dirs"                          => "a transfer has to be recursive",
       "executability"                 => "executability-only permission handling is not implemented",
-      "force"                         => "forcing a deletion inside an excluded directory is not implemented",
       "groupmap"                      => "id mapping by name is not implemented",
       "iconv"                         => "name conversion is not implemented",
-      "ignore-missing-args"           => "missing arguments are not implemented",
-      "ignore-non-existing-directory" => "implied-directory filtering is not implemented",
-      "list-only"                     => "a listing-only run is not implemented",
+      "ignore-non-existing-directory" => "stock rsync 3.5.0 has no such option (measured: exit 1, \"unknown option\"), and a missing name is skipped by --ignore-missing-args instead",
       "modify-window"                 => "the modification-time window is not implemented",
       "only-write-batch"              => "batch files are not implemented",
-      "protect-args"                  => "protected arguments arrive over the connection, which this port does not read",
-      "prune-empty-dirs"              => "pruning empty directories is not implemented",
       "read-batch"                    => "batch files are not implemented",
       "remove-sent-files"             => "removing source files is not implemented",
       "remove-source-files"           => "removing source files is not implemented",
@@ -207,7 +207,6 @@ module OpenRsyncCrystalCore
       # Measured: rsync 3.5.0 has no such option either — `rsync --update-links`
       # answers "unknown option" and exits 1.
       "update-links" => "rsync 3.5.0 has no such option (measured: it answers \"unknown option\" and exits 1)",
-      "use-qsort"    => "the list is always sorted the protocol's way",
       "usermap"      => "id mapping by name is not implemented",
       "write-batch"  => "batch files are not implemented",
       # Measured: a stock client writes `--inplace --write-devices` for a push.
@@ -220,17 +219,17 @@ module OpenRsyncCrystalCore
     }
 
     # Short flags this side can act on, apart from `-e` and `-B`, which take
-    # the rest of their cluster as a value and are read on their own.
-    ACCEPTED_LETTERS = "ABDbHIJKLOsRSWXcegklnoprtuxzy"
+    # the rest of their cluster as a value and are read on their own. `-d`, `-m`
+    # and `-C` are here because the roles carry them; `-s` because the words it
+    # protects arrive over the connection; `-F` is not, because its
+    # per-directory rule file is a local expansion this port does not spell.
+    ACCEPTED_LETTERS = "ABCDHIJKLOsRSWXbcdegklmnoprtuxzy"
 
     # Short flags this port cannot act on, with the reason.
     REFUSED_LETTERS = {
-      'd' => "a transfer has to be recursive",
-      'm' => "pruning empty directories is not implemented",
       'U' => "access times are not preserved",
       'N' => "creation times are not preserved",
       'E' => "executability-only permission handling is not implemented",
-      'C' => "the .cvsignore rules are not implemented",
       '@' => "the modification-time window is not implemented",
     }
 
@@ -1027,6 +1026,7 @@ module OpenRsyncCrystalCore
         # error instead of a handshake followed by a refusal: rsync runs this
         # check on its server command line too (`--inplace cannot be used with
         # --partial-dir`, exit 1).
+        shape = shape_options
         settled = Options.new(
           del: delete_mode,
           del_excl: switch?("delete-excluded"),
@@ -1123,6 +1123,13 @@ module OpenRsyncCrystalCore
           # (`-M--fake-super`), and then it is read here.
           fake_super: switch?("fake-super"),
           acls: letter?('A') || switch?("acls"),
+          dirs: shape[:dirs],
+          prune_empty: shape[:prune_empty],
+          cvs_exclude: shape[:cvs_exclude],
+          list_only: shape[:list_only],
+          ignore_missing_args: shape[:ignore_missing_args],
+          delete_missing_args: shape[:delete_missing_args],
+          force_delete: shape[:force_delete],
           recursive: letter?('r'),
           relative: relative?,
           safe_links: switch?("safe-links"),
@@ -1136,6 +1143,33 @@ module OpenRsyncCrystalCore
 
         settled.refuse_inplace_conflicts!
         settled
+      end
+
+      # The options this file-list-shape group turns on, read from whichever
+      # spelling the peer used.
+      #
+      # `-d` and `--dirs` are one option, and `-r` wins over it: a stock client
+      # writes one or the other, and a command line carrying both means what
+      # rsync means by it ("--recursive takes precedence"). The listing and the
+      # pruning options are each a flag, and each acts on whichever side of the
+      # transfer it reaches. A missing named source is the sender's error to
+      # forgive and the receiving side's to act on, and
+      # `--delete-missing-args` implies `--ignore-missing-args` ("takes the
+      # behavior of the (implied) --ignore-missing-args option a step farther").
+      private def shape_options : NamedTuple(dirs: Bool, prune_empty: Bool,
+        cvs_exclude: Bool, list_only: Bool,
+        ignore_missing_args: Bool,
+        delete_missing_args: Bool,
+        force_delete: Bool)
+        {
+          dirs:                (letter?('d') || switch?("dirs")) && !letter?('r'),
+          prune_empty:         letter?('m') || switch?("prune-empty-dirs"),
+          cvs_exclude:         letter?('C') || switch?("cvs-exclude"),
+          list_only:           switch?("list-only"),
+          ignore_missing_args: switch?("ignore-missing-args") || switch?("delete-missing-args"),
+          delete_missing_args: switch?("delete-missing-args"),
+          force_delete:        switch?("force"),
+        }
       end
 
       # Whether special files travel. `-D` is `--devices --specials` in one

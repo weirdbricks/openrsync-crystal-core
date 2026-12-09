@@ -64,6 +64,12 @@ module OpenRsyncCrystalCore
     # Where `-i` lines go, or nil to itemize nothing.
     property itemize_io : IO?
 
+    # Where a `--list-only` listing goes, or nil to print nothing. A listing is
+    # the whole point of the option, but this shard has no terminal: the caller
+    # hands over the stream it wants the lines on, exactly as it does for `-i`
+    # and for progress.
+    property listing_io : IO?
+
     # How many extended-attribute values the peer's answers actually carried.
     # A delta over a file whose long attributes did not change resolves them
     # against the copy the sink already holds, so it pays nothing here; a spec
@@ -172,6 +178,7 @@ module OpenRsyncCrystalCore
       @stats = TransferStats.new
       @progress = nil
       @itemize_io = nil
+      @listing_io = nil
       @errors = 0_i64
       @marker_seen = false
       @xattr_values_received = 0
@@ -245,6 +252,11 @@ module OpenRsyncCrystalCore
       # `--max-alloc` bounds every allocation this process makes from a
       # length the peer named, so it is set before the first message is read.
       @session.wire.max_alloc = @options.max_alloc
+      # `-C` is an expansion of the rule list, so it happens before the list is
+      # written to the peer or used against the sink. A client receiver sends
+      # its own list, so the rules travel and the peer ends up with the same
+      # ones — which the `C` letter on its command line asks it for anyway.
+      @rules.add_cvs_exclude(@session.protocol) if @options.cvs_exclude
 
       if @server
         # A server receiver never writes its own list: the client sender sent
@@ -271,7 +283,9 @@ module OpenRsyncCrystalCore
       # `start_filesfrom_forwarding()`).
       forwarding = forward_names
 
-      if @session.inc_recurse?
+      if @options.list_only
+        run_listing(forwarding)
+      elsif @session.inc_recurse?
         run_chunked(forwarding)
       else
         run_single(forwarding)
@@ -280,6 +294,41 @@ module OpenRsyncCrystalCore
       # Every line was flushed as it was written, so this is the descriptor
       # rather than the log: a run that ends badly still leaves a whole file.
       @log.try(&.close)
+    end
+
+    # `--list-only`: read the list, print it, and create nothing.
+    #
+    # The wire it speaks is the one a transfer that asks for no file speaks,
+    # because that is what this is: the peer's sender sees the rounds a full dry
+    # run asks for and sends no data. Measured against stock rsync 3.5.0, a
+    # client pull prints the entries in the order the walk found them — before
+    # any sorting — and leaves the destination exactly as it was, exit 0.
+    #
+    # A chunked list is never asked for under the option (`Options#inc_recurse?`
+    # says so), so a listing is always one list.
+    private def run_listing(forwarding : Channel(Exception?)?) : Nil
+      before = @session.wire.total_read
+      list = FileList.read(@session.wire, flist_options)
+      @list = list
+      @chunks_received = 1
+      @stats.file_list_size = @session.wire.total_read - before
+      @stats.count_list(list.entries)
+      wait_for(forwarding)
+      errors = @session.protocol >= 30 ? list.io_error : @session.wire.read_int
+      raise ProtocolError.new("peer reported #{errors} I/O errors") unless errors.zero?
+
+      if io = @listing_io
+        Listing.write(io, list)
+      end
+
+      # Nothing is created, so the sink is never resolved and no name is ever
+      # looked up through it; the phases close the way an empty transfer's do.
+      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
+      expect_marker("the first phase")
+      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
+      expect_marker("the second phase")
+      close_transfer
+      @stats.count_wire(@session.wire)
     end
 
     # The pull of a list that arrived in one piece, which is every transfer
@@ -310,6 +359,12 @@ module OpenRsyncCrystalCore
       # This runs before anything is created, so every path below is resolved
       # against the sink it settles on.
       resolve_destination(list)
+      # The entries the list does not describe as names to write: a missing
+      # argument the peer asks this side to delete, and the directories
+      # `--prune-empty-dirs` takes back out. Both are settled before anything is
+      # created or removed, because they decide what this side creates and what
+      # it takes away.
+      settle_list(list)
       # The backup scheme is settled here too, for the same reason and so that
       # one this side cannot run is refused before the first name is written
       # rather than at the first file that would need a copy.
@@ -432,6 +487,12 @@ module OpenRsyncCrystalCore
       @fuzzy = FuzzyBasis.for(@options, @basis, @session.protocol)
       failed = [] of Int32
       transfer_chunks(chunks, failed)
+
+      # Every chunk is in, so the two things a list can say that are not a name
+      # to write — a missing argument, and a directory `--prune-empty-dirs` takes
+      # back out — are settled here. Settling them earlier would judge a
+      # directory empty on the chunk that happened to arrive first.
+      settle_list(chunks.list)
 
       @chunks_received = chunks.chunks.size
       @stats.file_list_size = @session.wire.total_read - before
@@ -700,6 +761,150 @@ module OpenRsyncCrystalCore
       @options.del != DeleteMode::None || @options.del_excl
     end
 
+    # What the list says that is not a name to write.
+    #
+    # An entry with no file type at all is a named source the sender does not
+    # have, which only `--delete-missing-args` may ask anything of: it becomes a
+    # deletion of the sink's own copy, and a peer that sent one without the
+    # option is refused rather than obeyed — an entry that describes no file is
+    # not a name this side is going to act on for anybody.
+    #
+    # `--prune-empty-dirs` then marks every directory that has nothing below it.
+    # The entries stay in the list, because a wire index is a position in it and
+    # the peer numbered that list; what changes is that nothing is created,
+    # dressed or deleted because of a marked one.
+    private def settle_list(list : FileList) : Nil
+      list.entries.each do |entry|
+        entry.missing = entry.mode_less?
+        next unless entry.missing?
+
+        unless @options.delete_missing_args
+          raise ProtocolError.new("#{entry.name}: the peer asked for a deletion " \
+                                  "of a missing argument without --delete-missing-args")
+        end
+      end
+
+      delete_missing(list)
+      prune_empty_dirs(list) if @options.prune_empty
+    end
+
+    # Marks the directories `--prune-empty-dirs` leaves out: one survives only
+    # when something below it is not a directory, so a chain of empty
+    # directories goes as a whole. The transfer root always survives, which is
+    # what stock rsync 3.5.0 does with a source of empty directories alone
+    # (measured: it lists and makes ".", and nothing else).
+    private def prune_empty_dirs(list : FileList) : Nil
+      kept = Set(String).new
+      list.entries.each do |entry|
+        next if entry.directory? || entry.missing?
+
+        name = entry.name
+        kept << name
+        while slash = name.rindex('/')
+          name = name[0, slash]
+          kept << name
+        end
+      end
+
+      list.entries.each do |entry|
+        next unless entry.directory?
+        next if entry.name == "."
+
+        entry.pruned = true unless kept.includes?(entry.name)
+      end
+    end
+
+    # Deletes the sink's copy of every name the peer reported missing, which is
+    # `--delete-missing-args`: "each missing argument will become a deletion
+    # request of the corresponding destination file on the receiving side".
+    # rsync's own limits come with it — a non-empty directory only goes under
+    # `--force` or a delete timing, and a dry run removes nothing.
+    #
+    # A name the sink does not hold is not an error; there is nothing to delete.
+    private def delete_missing(list : FileList) : Nil
+      list.entries.each do |entry|
+        next unless entry.missing?
+
+        path = path_for(entry)
+        next unless File.info?(path, follow_symlinks: false)
+
+        guard_parents!(entry.name)
+        if @options.dry_run.full?
+          report_deletion(entry, false)
+          next
+        end
+
+        if File.directory?(path) && !File.symlink?(path)
+          if Dir.empty?(path)
+            Dir.delete(path)
+            report_deletion(entry, true)
+          elsif @options.force_delete || deleting?
+            remove_tree(entry.name, path)
+          else
+            # rsync's own answer for a non-empty directory without either.
+            @errors += 1
+          end
+          next
+        end
+
+        File.delete(path)
+        report_deletion(entry, false)
+      rescue File::Error
+        # A name that would not go is a counted error, which is how every other
+        # removal here reports one.
+        @errors += 1
+      end
+    end
+
+    # Removes a directory and everything below it, which `--force` asks for when
+    # a name has to hold something that is not a directory. Each name below is
+    # reported the way a deletion is, and the directory itself is not, which is
+    # what stock rsync 3.5.0 prints (measured: `*deleting x/keep.txt` and then
+    # the new file, with no line for `x/`).
+    private def remove_tree(name : String, path : String) : Nil
+      return if @options.dry_run.full?
+
+      children = begin
+        Dir.children(path)
+      rescue File::Error
+        [] of String
+      end
+
+      children.each do |child|
+        child_path = File.join(path, child)
+        child_name = "#{name}/#{child}"
+        info = File.info?(child_path, follow_symlinks: false)
+        next unless info
+
+        if info.directory? && !info.symlink?
+          remove_tree(child_name, child_path)
+        else
+          begin
+            File.delete(child_path)
+            report_deletion_name(child_name)
+          rescue File::Error
+            @errors += 1
+          end
+        end
+      end
+
+      Dir.delete(path)
+    rescue File::Error
+      @errors += 1
+    end
+
+    # One `*deleting` line, naming a transfer-relative path.
+    private def report_deletion_name(name : String, directory : Bool = false) : Nil
+      return unless io = @itemize_io
+
+      io.puts "*deleting   #{name}#{directory ? "/" : ""}"
+    end
+
+    # The same line for an entry of the list.
+    private def report_deletion(entry : FileEntry, directory : Bool) : Nil
+      report_deletion_name(entry.name, directory)
+    end
+
     # The copies this transfer keeps, or nil when the caller asked for none.
     # The sink has to be settled first, because a `--backup-dir` that is not
     # absolute hangs off it.
@@ -731,6 +936,13 @@ module OpenRsyncCrystalCore
     # it, and `--delete-excluded` below protocol 29 does not, because there
     # the sender has already dropped what the rules hide.
     private def peer_sends_rules? : Bool
+      # `--prune-empty-dirs` is the third case, and the only one that is not a
+      # delete: the emptiness is judged after the rules, so a receiving server
+      # told `-m` reads the client sender's list before it reads the file list
+      # (rsync's `receiver_wants_list = prune_empty_dirs || delete_mode …`, on
+      # the sending side of the pair; the same flag is what tells this side to
+      # expect it).
+      return true if @options.prune_empty && !deleting?
       return false unless deleting?
       return false if @options.del_excl && @session.protocol < 29
 
@@ -1216,6 +1428,7 @@ module OpenRsyncCrystalCore
 
       list.entries.each do |entry|
         next unless entry.directory?
+        next if undescribed?(entry)
 
         path = path_for(entry)
         # The sink itself is the caller's, not something a list creates, but
@@ -1349,6 +1562,7 @@ module OpenRsyncCrystalCore
 
       list.entries.each do |entry|
         next unless entry.symlink?
+        next if undescribed?(entry)
         target = entry.link
         raise ProtocolError.new("#{entry.name}: symlink without a target") unless target
 
@@ -1365,12 +1579,7 @@ module OpenRsyncCrystalCore
         # A link is made before any data arrives, so a link below a link the
         # peer already made is the first half of an escape on its own.
         guard_parents!(entry.name)
-        if File.symlink?(path) || File.file?(path)
-          # The link replaces whatever was there, and a backup scheme keeps a
-          # copy of it first: rsync backs up a regular file a link takes the
-          # place of, and the copy of a link is the link itself.
-          File.delete(path) unless @backup.try(&.keep(entry.name, path))
-        end
+        clear_for_link(entry, path)
         if @options.fake_super
           # A link cannot carry the attribute that says what it really was: an
           # unprivileged process may not set `user.*` on a symlink at all. So a
@@ -1387,6 +1596,17 @@ module OpenRsyncCrystalCore
         # the list could only describe by digest only arrives with the round
         # that follows every link this list makes.
       end
+    end
+
+    # Clears the name a link is about to take. A link replaces whatever was
+    # there, and a backup scheme keeps a copy of it first: rsync backs up a
+    # regular file a link takes the place of, and the copy of a link is the link
+    # itself. A directory is left alone here: making way for a non-directory is
+    # `--force`'s business (`make_way!`).
+    private def clear_for_link(entry : FileEntry, path : String) : Nil
+      return unless File.symlink?(path) || File.file?(path)
+
+      File.delete(path) unless @backup.try(&.keep(entry.name, path))
     end
 
     # What the alternate basis directories make of one symlink, and whether
@@ -1450,6 +1670,7 @@ module OpenRsyncCrystalCore
 
       list.entries.each do |entry|
         next unless special?(entry)
+        next if undescribed?(entry)
 
         # The reference warns "skipping non-regular file" and goes on when the
         # transfer does not carry the kind, or when a node needs a privilege
@@ -1611,6 +1832,7 @@ module OpenRsyncCrystalCore
       requested = [] of Int32
       list.entries.each_with_index do |entry, index|
         next if links.try(&.follows?(entry.name))
+        next if undescribed?(entry)
         guard_parents!(entry.name)
 
         if entry.regular?
@@ -1620,6 +1842,53 @@ module OpenRsyncCrystalCore
         end
       end
       requested
+    end
+
+    # Whether the list carries this entry without describing a name to write:
+    # a directory `--prune-empty-dirs` took back out, or a missing argument that
+    # only asks for a deletion. Such an entry is skipped by every step that
+    # creates, dresses or reports something.
+    private def undescribed?(entry : FileEntry) : Bool
+      entry.pruned? || entry.missing?
+    end
+
+    # Makes way for a name the list describes as something other than a
+    # directory, where the sink holds a directory. An empty one always goes —
+    # rsync replaces it without being asked (measured: a file arriving over an
+    # empty directory of the same name lands with exit 0 and no option) — and a
+    # non-empty one only under `--force`, which is what the option is for
+    # ("delete a non-empty directory when it is to be replaced by a
+    # non-directory"; measured: without it stock rsync 3.5.0 reports "cannot
+    # delete non-empty directory" and exits 23, keeping the tree).
+    #
+    # Returns whether the name is free for what the list describes, so the
+    # caller can leave the entry alone instead of asking for bytes it has
+    # nowhere to put.
+    private def make_way!(entry : FileEntry, path : String) : Bool
+      return true if entry.directory? || entry.missing? || entry.pruned?
+      return true unless info = File.info?(path, follow_symlinks: false)
+      return true unless info.directory?
+
+      # A dirlink kept under `-K` is the sink's own, and the subtree is written
+      # through it.
+      return true if keep_dirlink?(path)
+      return true unless @options.dry_run.disabled?
+
+      if Dir.empty?(path)
+        Dir.delete(path)
+        return true
+      end
+
+      unless @options.force_delete
+        @errors += 1
+        return false
+      end
+
+      remove_tree(entry.name, path)
+      true
+    rescue File::Error
+      @errors += 1
+      false
     end
 
     # One regular file's request: the data when the sink does not hold it, or
@@ -1649,6 +1918,9 @@ module OpenRsyncCrystalCore
           @xattr_deferred << index
         end
       when Verdict::Transfer
+        # A directory standing where the list describes a file has to go first.
+        # An empty one always goes; a non-empty one only under `--force`.
+        return unless make_way!(entry, path)
         # An alternate basis directory may already hold the file the sender
         # describes, which settles it without a byte crossing: the sink is left
         # without the name, given a copy of it or given a link to it, by the
@@ -2977,10 +3249,15 @@ module OpenRsyncCrystalCore
 
       list.entries.each do |entry|
         next unless entry.directory?
+        next if entry.pruned?
         # From protocol 30 a sender marks the directories it carries no content
-        # for (`--no-implied-dirs`). They exist only so a name can reach
-        # through them, so they keep the sink's own attributes.
-        next if entry.implied_dir?
+        # for. What that means depends on the run: under `--relative` they are
+        # the parents a name hangs off, which keep the sink's own attributes,
+        # while under `--dirs` they are ordinary directories whose subdirectories
+        # simply did not travel — and stock rsync 3.5.0 gives those the sender's
+        # mode and time (measured: a `-d` pull leaves `other`/`sub` with the
+        # source's 0775 and stamp, not a fresh mkdir's).
+        next if entry.implied_dir? && @options.relative
 
         apply_one_directory(entry)
       end
