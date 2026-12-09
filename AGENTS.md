@@ -178,10 +178,37 @@ connection changes, so it is the one to be careful with.
   refused as a layout this side would misread, and a peer that announces it
   unasked is refused too. Both halves of that decision come from the same
   predicate; keep them together.
-- **The caller's delete timing can disarm it.** rsync's
-  `set_allow_inc_recurse()`: a run with `--delete-before`, `--delete-after` or a
-  bare `--delete` cannot have a list that arrives mid-transfer, so the letter is
-  never sent (`DeleteMode#disarms_inc_recurse?`).
+- **The rule is the reference's, and it is asymmetric.** `set_allow_inc_recurse()`
+  (`compat.c:162`) reads
+
+      if (!recurse || use_qsort) allow = 0;
+      else if (!am_sender && (delete_before || delete_after
+                              || delay_updates || prune_empty_dirs)) allow = 0;
+      else if (am_server && client did not ask for 'i') allow = 0;
+
+  so the four options in the middle clause narrow a **receiving side only**: a
+  client *sender* (a push) keeps the `i` letter under `--delete-before`,
+  `--delete-after`, `-m` and `--delay-updates`, while a client *receiver* (a
+  pull) loses it. `--use-qsort` and a missing `-r` narrow both roles, and a bare
+  `--delete` is settled by the protocol — `delete_before` below 30 and
+  `delete_during` from 30 (`compat.c:683`) — so it narrows only a receiver, and
+  only below 30. `Options#inc_recurse?(protocol, role)` is the one predicate:
+  it takes the role because the same command line answers differently in the
+  two directions, and both halves — the letter `ServerArgs.build(inc_recurse:)`
+  writes and the `Session` built with `inc_recurse_requested:` — must be given
+  its answer, or one side reads a chunked stream as one list.
+- **A push that keeps the letter still ends up with one list.** The narrowed
+  side is the peer's, and the peer answers without the flag (`Session#inc_recurse?`
+  needs both halves), so a push under one of those four options sends `i`, is
+  answered with one whole list, and runs as a single list. That is measured
+  against stock rsync 3.5.0 at protocols 30 and 31, in both directions, over
+  every one of the options above (`spec/interop_inc_spec.cr`).
+- **A bare `--delete` on a push reaches a stock peer as `--delete-before`.**
+  This port's untimed delete *is* a before-run (`DeleteMode#deletes_first?`,
+  openrsync's `DMODE_BEFORE`), and the word it writes says so, so a stock
+  receiving server narrows itself and answers without the flag even at 31. The
+  letter is the one the reference's predicate gives; only this port's spelling
+  of the timing differs, and the tree that results is the same.
 - **`-A` does not disarm it.** A chunked list has no id list beside it, so an
   ACL's named entries carry their ids by name inline, which is stock rsync's
   own form whenever `inc_recurse` is on (`send_ida_entries()`): `Acls.write`
@@ -306,12 +333,16 @@ that pushes with it by a *reading* server. Nothing about the framing changes;
 what is new is that this side decides the flag, so the decision is written down
 here.
 
-- **The server announces the flag when the client's letter asks.** The `i`
-  letter is the whole question (`CompatFlags.asks_inc_recurse?`, rsync's own
-  test in `set_allow_inc_recurse()`), and `Server#announces_inc_recurse?` reads
-  it together with the options on this side's own command line, because a
-  receiving server cannot carry a list that arrives mid-transfer under a delete
-  timing that needs the sink settled (`Options#inc_recurse?`). The session is
+- **The server announces the flag when the client's letter asks, and this
+  side's own options still allow it.** The `i` letter is the first half
+  (`CompatFlags.asks_inc_recurse?`, rsync's own test in
+  `set_allow_inc_recurse()`); `Server#announces_inc_recurse?` reads it together
+  with the options on this side's own command line, measured with the role this
+  side performs (`invocation.sender?`). A *receiving* server cannot carry a list
+  that arrives mid-transfer under `--delete-before`, `--delete-after`, `-m` or
+  `--delay-updates`; a *sending* server is not narrowed by any of them, so a
+  stock client that pulls with one of them still gets the chunks it asked for.
+  The session is
   built from that one answer — `Session.new(inc_recurse_requested: …)` — so
   `Session#supported_flags` accepts the flag for exactly the runs that may
   honour it, and `Handshake.server_flags` announces it from the same field. A
@@ -320,9 +351,12 @@ here.
   The two halves must stay on one predicate.
 - **A client that asked and was answered without the flag falls back
   cleanly.** rsync's client sends the letter whenever *its* options allow it —
-  for a push it is the sender, so `--delete-before` does not narrow it — and
-  reads the server's flag word to decide. Answering without the flag is a whole
-  list, which is what it does against any server that does not chunk.
+  for a push it is the sender, so `--delete-before`, `--delete-after`, `-m` and
+  `--delay-updates` do not narrow it, while for a pull it is the receiver and
+  they do — and reads the server's flag word to decide. Answering without the
+  flag is a whole list, which is what it does against any server that does not
+  chunk, and it is exactly what a narrowed receiving server says to a push that
+  asked.
 - **The writing half is the same `Sender`.** With the flag announced, a sending
   server walks with `LocalTree::Walk` and writes through `FlistWriter` exactly
   as a client's push does: per-directory chunk frames, per-chunk end-of-list
@@ -875,12 +909,14 @@ tree its runs leave behind — and each has a spec of its own in
   every later request name the wrong file; the receiver marks them and they are
   skipped by creation, metadata, the `-X` round, the itemized report and the
   delete scan's "wanted" set. rsync compacts its own array instead.
-- **`-m` disarms incremental recursion**, like the delete timings do: emptiness
-  is a property of the whole tree, and a chunked receive makes a directory as
-  soon as its parent's chunk retires — before the chunk that would prove it
-  empty has arrived. `Options#inc_recurse?` answers without the flag, so the
-  client sends one list. rsync chunks here and prunes chunk by chunk; the tree
-  left behind is the same.
+- **`-m` disarms a chunked *pull*, not a push**, like the delete timings do:
+  emptiness is a property of the whole tree, and a chunked *receive* makes a
+  directory as soon as its parent's chunk retires — before the chunk that would
+  prove it empty has arrived. That is the receiving side's problem, so
+  `Options#inc_recurse?` answers without the flag for a receiver and with it for
+  a sender (`set_allow_inc_recurse()` reads `!am_sender`). A push therefore
+  sends the letter and its receiving peer, which is the pruned side, answers
+  with one whole list.
 - **`-m` is also a rule-list request.** A receiver that was told `-m` expects
   the client's filter list *before* the file list — rsync's
   `receiver_wants_list` is `prune_empty_dirs || delete_mode …`, because the
@@ -925,15 +961,25 @@ tree its runs leave behind — and each has a spec of its own in
   and the name — a link by name alone, no `-> target`; a `--delete-missing-args`
   entry prints as `*missing` in the same column. Nothing prints unless a caller
   hands over an IO (`Sender#listing_io`, `Receiver#listing_io`), like `-i`.
-  `--list-only` also disarms incremental recursion: a listing wants the whole
-  list in the walk's own order before anything else.
-- **`--use-qsort` is read and acts on nothing.** rsync's own sort is chosen at
-  build time and only picks a routine over the same comparison, so the list is
-  byte-identical either way; this port's list is always sorted the protocol's
-  way (`FileList.compare_entries`). The option is not one stock rsync 3.5.0 has
-  — this build compiles it out, and `rsync --use-qsort` exits 1 with "unknown
-  option" (measured) — so it can never arrive from the reference peer, and
-  `ServerArgs` writes no word for it.
+  `--list-only` also disarms incremental recursion *here*, in both roles, which
+  the reference does not do: rsync keeps the flag and chunks a listing (measured
+  at 30 and 31), while `Receiver#run_listing` reads one list and would misread a
+  chunked stream. Withholding the letter reaches the same listing, because the
+  peer writes the one list this side can print.
+- **`--use-qsort` acts on nothing but is read, because it narrows the flag.**
+  rsync's own sort is chosen at build time and only picks a routine over the
+  same comparison, so the list is byte-identical either way; this port's list is
+  always sorted the protocol's way (`FileList.compare_entries`). It is kept in
+  `Options#use_qsort` all the same, because it is one of the two clauses that
+  narrow a chunked list in *both* roles (`flist.c:1953`: a list built by `fsort`
+  is not the one a chunked transfer writes). `ServerArgs` writes no word for it.
+  A stock client never sends the letter under its own `--qsort` either — the
+  reference's first clause reads `use_qsort` — so the server-side half is
+  reachable only from a hand-built command line; `spec/server_chunked_spec.cr`
+  pins it. Measured: a stock client's `--qsort` push writes
+  `rsync --server -vlogDtpre.LsfxCIvu --use-qsort . dest/` — no `i` — and a
+  stock *server* refuses the word outright ("--use-qsort: unknown option",
+  exit 1), so the option cannot cross a stock-to-stock transfer at all.
 - **`--ignore-missing-args` and `--delete-missing-args` are the sender's, and
   only the second changes the wire.** A named source that does not exist is a
   skip with no error under the first (rsync's exit 23 becomes 0), and an entry
@@ -1164,14 +1210,17 @@ used for everything else.
 ## Deliberate divergences from the C
 
 - **A stock client's bare `--delete` on a push is answered with one whole
-  list.** rsync's server reads a bare `--delete` as a during-run from protocol
-  30 (`compat.c`) and chunks; this port's untimed delete is a before-run at
-  every protocol, which a receiving server cannot do with a list that arrives
-  mid-transfer, so it answers without the flag and the client reads one list.
+  list.** The client sends the letter — a bare `--delete` reads as a during-run
+  from 30 (`compat.c:683`), so nothing narrows it — but this port's untimed
+  delete is a before-run at every protocol (`DeleteMode#deletes_first?`,
+  openrsync's `DMODE_BEFORE`), which is what `ServerArgs#append_delete` writes
+  onto the peer's command line. A receiving server narrows itself on
+  `--delete-before` and answers without the flag, so the client reads one list.
   The entries reached and the result are the same, and `--delete-during` is the
-  timing that does chunk. `--delete-before` is the same case: rsync's client
-  sends the letter for a push either way, and the server's own refusal is what
-  settles it.
+  timing that does chunk. Deciding the *letter* by the protocol instead (as the
+  reference does) would make this port write a bare `--delete` and delete at a
+  different moment, which is a change of timing, not of the flag; the tree is
+  the same either way.
 
 - **A chunked pull is not rsync's split process.** rsync's receiving side is a
   generator and a receiver child that talk over a socketpair, so its generator
@@ -1424,7 +1473,12 @@ used for everything else.
   `--delete-before`, because `main.c` turns `DMODE_UNSPECIFIED` into
   `DMODE_BEFORE` and a bare flag would let the peer pick its own timing, and
   `--delete-excluded` on its own asks for the scan here as well as there,
-  since stock rsync reads that flag as a delete transfer.
+  since stock rsync reads that flag as a delete transfer. On a chunked *pull* an
+  unqualified `--delete` deletes once the last chunk is in (`Receiver#run_chunked`),
+  because that is the first moment the whole list is in hand: the flag survives
+  there at protocol 30 and above (`compat.c:683` reads it as a during-run), and
+  nothing a chunk describes is up for deletion, so the entries reached and the
+  tree left behind are the ones an up-front scan would have taken.
 
 - **`-8` is not `--dirs`.** openrsync `fargs.c` emits `--dirs` for `bit8` as
   well as `-8`; `-8` is `--8-bit-output` and `--dirs` is `-d`, so the duplicate
@@ -1843,8 +1897,9 @@ used for everything else.
   (`--compare-dest`, `--copy-dest`, `--link-dest`) were on that list and are
   carried in both roles now, and so are `-d`/`--dirs`, `-m`/`--prune-empty-dirs`,
   `-C`/`--cvs-exclude`, `--force`, `--list-only`, `--use-qsort` (which acts on
-  nothing and is not an option the reference build has) and the two
-  missing-argument options (see "The file-list shape" above). `-F` stays
+  nothing but narrows a chunked list in both roles, and is not an option the
+  reference build has) and the two missing-argument options (see "The
+  file-list shape" above). `-F` stays
   refused: its `/.rsync-filter` form is an anchored dir-merge this port's
   per-directory rule file does not model, and the option never travels to the
   peer anyway (measured: a stock client that passed it wrote nothing extra on
@@ -2022,9 +2077,15 @@ price of not having a mmap.
   verifying one, which is how its own server counts them. Two divergences, both
   measured and both on the receiving side: a failed verification earns one `-i`
   line here where stock prints two (`-i` is computed once, up front), and
-  `--append-verify` asks for one whole file list rather than chunks, because a
-  redo has to name an index the peer still holds and a retired chunk's list is
-  gone (stock refuses such a request: "File-list index 3 not in 0 - -1").
+  `--append-verify` asks for one whole file list rather than chunks, in *both*
+  roles, which the reference's predicate does not say (rsync keeps the flag and
+  finishes a chunked `--append-verify` run either way — measured at 30 and 31).
+  What fails here is this port's redo, which is a round of its own after the last
+  chunk has retired: asked of a stock sender it names an index in a dropped chunk
+  and stock refuses it ("File-list index N not in 0 - -1 (read_ndx_and_attrs)",
+  exit 2, measured), and in a chunked push this side's sender answers the redo
+  while the peer never drains it, so the run parks on both ends until it is
+  killed (measured). One whole list redoes the same files with no chunk to lose.
 
 - **`--delay-updates` stages files and renames them at the end.** Every received
   file is written into a holding directory — `--partial-dir` when the caller
