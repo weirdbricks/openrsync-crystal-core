@@ -222,6 +222,26 @@ module OpenRsyncCrystalCore
       spawn { read_frames(io, channel) }
     end
 
+    # Reads with framing off for the length of the block, restoring whatever
+    # was in effect afterwards.
+    #
+    # Below protocol 31 a forwarded `--files-from` list arrives this way: the
+    # side that writes it turns its own multiplexing off for exactly that
+    # stretch (`io_end_multiplex_out(MPLX_TO_BUFFERED)` in rsync's `io.c`), so
+    # a frame header read there would be taken out of the middle of a name.
+    # The draining fiber must not be running while this is used: it reads
+    # frames, and it would eat the raw names. `Sender` and `Server` are the
+    # two callers, and both read this window before they start that fiber.
+    def raw_reads(&)
+      framed = @multiplex_reads
+      @multiplex_reads = false
+      begin
+        yield
+      ensure
+        @multiplex_reads = framed
+      end
+    end
+
     # Feeds every framed message into the channel until the stream ends, so a
     # caller blocked on a file write never misses what the peer said. A
     # non-data frame enters the channel truncated: frames can sit there for as

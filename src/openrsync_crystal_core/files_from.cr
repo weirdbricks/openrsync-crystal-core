@@ -1,6 +1,6 @@
 module OpenRsyncCrystalCore
-  # The name list `--files-from` hands the sender, read from a file or from
-  # standard input.
+  # The name list `--files-from` hands the sender, read from a file, from
+  # standard input, or off the connection.
   #
   # openrsync has no such option, so this follows stock rsync's documented
   # behaviour rather than a C file: names are relative to the source
@@ -8,8 +8,76 @@ module OpenRsyncCrystalCore
   # (surplus ones are dropped, never folded past the source directory), and
   # empty entries and whole-entry comments are ignored. A trailing slash
   # keeps its meaning, asking for the directory's contents as well.
+  #
+  # Three shapes have to be told apart, because rsync treats them differently
+  # and the difference is measurable against it:
+  #
+  # * a list **file** the reading side opens (`--files-from=FILE`): lines
+  #   delimited by a newline, `--from0` switching to NUL, whole-entry comments
+  #   dropped, and every entry cleaned by rsync's `sanitize_path()` — measured
+  #   on 3.5.0, `../foo` becomes `foo` and `/sub/b` becomes `sub/b`;
+  # * a list read **off the connection** (`--files-from=-`, or a remote list
+  #   forwarded to us): always NUL separated whatever `--from0` says, no
+  #   comment stripping at all (rsync's `reading_remotely` clears
+  #   `RL_DUMP_COMMENTS`), and rsync cleans each entry on the side that builds
+  #   the list. This port refuses a name that needs cleaning rather than
+  #   folding it, because the bytes came from a peer;
+  # * a list named **on the far host** (`--files-from=[HOST:]FILE`): the shape
+  #   `#parse_argument` reads here, and `Source` says which end opens it.
   module FilesFrom
     extend self
+
+    # The longest name a file list can carry, which is also the longest one an
+    # entry of a `--files-from` list may hold. Taken from the list format
+    # itself so the two cannot drift.
+    MAX_NAME = FileList::MAX_PATH
+
+    # Total bytes one list may hold, over the connection or in a file.
+    #
+    # rsync streams a list of any length; this port holds one in memory and
+    # forwards it in a single write, so the whole thing is bounded **before**
+    # anything is allocated for it. Sixteen mebibytes is roughly a quarter of
+    # a million ordinary names, far past any list a transfer is asked for and
+    # far short of what a peer could use to pin a receiver's memory.
+    MAX_LIST = 16 * 1024 * 1024
+
+    # The prefix of a daemon URL, which this port has no daemon to read from.
+    RSYNC_URL = "rsync://"
+
+    # Where the file of a `--files-from` argument lives.
+    enum Origin
+      # This process opens it: the caller's own list, or the file a peer named
+      # on this side's command line.
+      Local
+
+      # The far end opens it: the list is that host's, and its names are what
+      # this transfer is asked for.
+      Remote
+    end
+
+    # One `--files-from` argument, split into the host it named (if any) and
+    # the path the side that reads it opens.
+    struct Source
+      # Which end opens #path.
+      getter origin : Origin
+
+      # The path, as given: the reading side resolves it against its own
+      # working directory.
+      getter path : String
+
+      # The host prefix as written, or nil when there was none. An empty
+      # string is rsync's `:` shortcut, which means "the far end of the
+      # transfer" whichever host that turned out to be.
+      getter host : String?
+
+      def initialize(@origin : Origin, @path : String, @host : String? = nil)
+      end
+
+      # Whether the far end reads this list.
+      def remote? : Bool
+        @origin.remote?
+      end
+    end
 
     # One name of the list.
     struct Name
@@ -26,14 +94,119 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # Reads and splits one `--files-from` argument.
+    #
+    # The three forms are rsync's: `-` for standard input, `FILE` for a file
+    # on this host, and `[HOST:]FILE` for a file on the far end, where an empty
+    # HOST is the `:` shortcut for "the far end of the transfer". A prefix is
+    # a host only when no `/` precedes its `:`, which is rsync's own rule — so
+    # `--files-from=./a:b` still names a file called `a:b`.
+    #
+    # The refusals are this port's: a daemon URL (`rsync://host/module/file`)
+    # and a daemon module (`host::module/file`) have no transfer to belong to
+    # here, a remote name of `-` means nothing (rsync's own "Invalid
+    # --files-from remote filename"), and an empty path names no file at all.
+    # Whether the host matches the transfer is not decided here: only the
+    # caller knows which end is which, so `ServerArgs.build` settles it.
+    def parse_argument(value : String) : Source
+      if value.empty?
+        raise Error.new("--files-from needs a name, and the argument is empty")
+      end
+      reject_control!(value)
+      if value.downcase.starts_with?(RSYNC_URL)
+        raise Error.new("refusing --files-from=#{value.inspect}: a daemon name " \
+                        "list has no daemon to read it here")
+      end
+
+      colon = host_colon(value)
+      return Source.new(Origin::Local, value) unless colon
+
+      prefix = value.byte_slice(0, colon)
+      path = value.byte_slice(colon + 1, value.bytesize - colon - 1)
+      # `host::module/file` is the daemon spelling of a module-relative path.
+      # rsync hands the receiving server `module/file` and lets it fail there;
+      # this port has no module, so it refuses the form by name.
+      if path.starts_with?(':')
+        raise Error.new("refusing --files-from=#{value.inspect}: a daemon " \
+                        "module is not a name list this port can read")
+      end
+      if path.empty?
+        raise Error.new("refusing --files-from=#{value.inspect}: the host " \
+                        "prefix names no file")
+      end
+      if path == "-"
+        raise Error.new("refusing --files-from=#{value.inspect}: a remote " \
+                        "name list cannot be standard input")
+      end
+
+      Source.new(Origin::Remote, path, prefix)
+    end
+
+    # Where the host part of a `[user@]host:path` spelling ends, or nil when
+    # the argument names a local file. The result is the offset of the `:`
+    # that separates the two, which is also how rsync's `parse_hostspec()`
+    # decides: the first `/` or `:` wins, and a `[` opens an address that may
+    # hold colons of its own.
+    private def host_colon(value : String) : Int32?
+      if value.starts_with?('[')
+        closing = value.index(']')
+        return unless closing
+        return unless value.byte_at?(closing + 1) == ':'.ord
+
+        return closing + 1
+      end
+
+      index = 0
+      while index < value.bytesize
+        case value.byte_at(index)
+        when '/'.ord
+          return
+        when ':'.ord
+          return index
+        when '@'.ord
+          if value.byte_at?(index + 1) == '['.ord
+            closing = value.index(']')
+            return unless closing
+            return unless value.byte_at?(closing + 1) == ':'.ord
+
+            return closing + 1
+          end
+        end
+        index += 1
+      end
+      nil
+    end
+
+    # Rejects a control byte before a name list argument reaches a path call
+    # or a diagnostic.
+    private def reject_control!(value : String) : Nil
+      value.each_byte do |byte|
+        next unless byte < 0x20 || byte == 0x7f
+
+        raise Error.new("--files-from=#{value.inspect} carries a control byte")
+      end
+    end
+
     # Reads a name list from `io`, separated by `delimiter`.
     def read(io : IO, delimiter : Char = '\n') : Array(Name)
       parse_all(io.gets_to_end, delimiter)
     end
 
     # Reads a name list from `path`, or standard input for "-".
+    #
+    # The size is bounded before the file is read: a list is held whole, so a
+    # caller that is handed a path by a peer must not be able to make this
+    # side allocate however much that file happens to hold.
     def read_file(path : String, delimiter : Char = '\n') : Array(Name)
-      parse_all(path == "-" ? STDIN.gets_to_end : File.read(path), delimiter)
+      return parse_all(STDIN.gets_to_end, delimiter) if path == "-"
+
+      size = File.info(path).size
+      if size > MAX_LIST
+        raise Error.new("#{path}: a name list of #{size} bytes is larger than " \
+                        "the #{MAX_LIST} this side holds")
+      end
+
+      parse_all(File.read(path), delimiter)
     end
 
     # Turns a whole name list into names, dropping the entries that hold
@@ -58,10 +231,10 @@ module OpenRsyncCrystalCore
       line = delimiter == '\n' && entry.ends_with?('\r') ? entry.byte_slice(0, entry.bytesize - 1) : entry
       return if line.empty?
       return if line.starts_with?('#') || line.starts_with?(';')
-      raise Error.new("name holds a NUL byte: #{line.inspect}") if line.includes?('\0')
+      reject_name!(line, delimiter)
 
       path = resolve(line)
-      raise Error.new("#{line}: name is too long") if path.bytesize > FileList::MAX_PATH
+      raise Error.new("#{line}: name is too long") if path.bytesize > MAX_NAME
 
       # Test the cleaned line, not the raw entry: a CRLF entry ends in '\r',
       # and its trailing slash would be invisible there, losing the request
@@ -69,11 +242,157 @@ module OpenRsyncCrystalCore
       Name.new(path, line.ends_with?('/') || path.empty?)
     end
 
+    # Reads a name list off the connection, the way the peer that forwards one
+    # writes it: NUL separated, ended by an empty name, and — below protocol
+    # 31 — unframed, because the forwarding side turns its multiplexing off
+    # for exactly this stretch (`start_filesfrom_forwarding()` in rsync's
+    # `io.c`). From 31 the names travel inside data frames like everything
+    # else, which is what the caller's `Wire#raw_reads` window is for.
+    #
+    # Unlike a list file, no entry here is a comment: rsync clears
+    # `RL_DUMP_COMMENTS` for a list that arrives over the connection, so a
+    # name that starts with `#` is a name. And unlike a list file, an entry is
+    # not cleaned: a name that would have to be folded to stay inside the
+    # transfer root is refused, because the bytes are the peer's and a name
+    # this side silently rewrote is a name the caller never asked for.
+    def read_connection(wire : Wire, limit : Int32 = MAX_LIST) : Array(Name)
+      names = [] of Name
+      total = 0
+
+      loop do
+        entry = read_connection_name(wire)
+        break if entry.empty?
+
+        total += entry.bytesize + 1
+        if total > limit
+          raise ProtocolError.new(
+            "a forwarded name list is larger than the #{limit} bytes this side holds")
+        end
+
+        names << parse_connection(entry)
+      end
+
+      names
+    end
+
+    # One name from the connection, up to its NUL. A name longer than the
+    # longest one a file list may carry is refused before it is held.
+    private def read_connection_name(wire : Wire) : String
+      buffer = IO::Memory.new
+      loop do
+        byte = wire.read_byte
+        break if byte.zero?
+        if buffer.size >= MAX_NAME
+          raise ProtocolError.new("a forwarded name is longer than a file list carries")
+        end
+
+        buffer.write_byte(byte)
+      end
+
+      String.new(buffer.to_slice)
+    end
+
+    # One name that arrived over the connection: refused rather than folded
+    # when it does not describe a path inside the transfer root.
+    def parse_connection(entry : String) : Name
+      contents = entry.ends_with?('/')
+      path = contents ? entry.byte_slice(0, entry.bytesize - 1) : entry
+
+      if path.starts_with?('/')
+        raise ProtocolError.new("a forwarded name is absolute: #{entry.inspect}")
+      end
+      if path.empty?
+        raise ProtocolError.new("a forwarded name is empty: #{entry.inspect}")
+      end
+      path.split('/').each do |part|
+        next unless part == ".."
+
+        raise ProtocolError.new(
+          "a forwarded name backtracks out of the transfer root: #{entry.inspect}")
+      end
+      if path.includes?("//")
+        raise ProtocolError.new("a forwarded name holds a doubled slash: #{entry.inspect}")
+      end
+      raise ProtocolError.new("a forwarded name is too long") if path.bytesize > MAX_NAME
+
+      cleaned = if path == "."
+                  ""
+                else
+                  # `./a` and `a/./b` name the same entries `a` and `a/b` do,
+                  # and neither can leave the root, so a "." component is
+                  # dropped rather than refused.
+                  parts = path.split('/').reject { |part| part.empty? || part == "." }
+                  parts.join('/')
+                end
+
+      Name.new(cleaned, contents || cleaned.empty?)
+    end
+
+    # Writes a name list the way the peer that forwards one reads it: one name
+    # per NUL, a directory's contents asked for by a trailing slash, and an
+    # empty entry that ends the list. rsync always separates a list that
+    # arrives over the connection with NULs, whatever `--from0` says.
+    #
+    # An entry that names the transfer root itself is written as "." — rsync's
+    # own spelling on the wire — because an empty entry is the terminator.
+    #
+    # The bytes go out a piece at a time: a list is held whole here, so one
+    # frame carrying all of it would ask the peer for an allocation as large as
+    # the list. `CHUNK` keeps both ends inside a few kilobytes whatever the
+    # list holds.
+    def write_connection(wire : Wire, names : Array(Name)) : Nil
+      io = IO::Memory.new
+      names.each do |name|
+        io << (name.path.empty? ? "." : name.path)
+        io << '/' if name.contents? && !name.path.empty?
+        io.write_byte(0_u8)
+        send_piece(wire, io)
+      end
+      io.write_byte(0_u8)
+      wire.write_bytes(io.to_slice)
+      # The peer waits for exactly this list before it builds its own side, so
+      # the bytes have to be on the wire and not in a buffered stream: whoever
+      # forwards them is a fiber whose main side is blocked reading the peer.
+      wire.flush
+    end
+
+    # Bytes of a forwarded list that travel in one write.
+    CHUNK = 32 * 1024
+
+    # Hands what `io` holds to the wire once it reaches #CHUNK, keeping the
+    # unflushed tail in the buffer.
+    private def send_piece(wire : Wire, io : IO::Memory) : Nil
+      return if io.size < CHUNK
+
+      wire.write_bytes(io.to_slice)
+      io.clear
+    end
+
+    # Rejects a name that cannot be one.
+    #
+    # In a newline-delimited list a name may hold no control byte at all: a
+    # NUL would split it into two entries, and a CR, an LF or a tab is what a
+    # file *list* is made of, so a name holding one is a list nothing wrote.
+    # `--from0` flips exactly that: a NUL becomes the delimiter, and the
+    # newline, carriage return and tab it replaces are ordinary bytes of a
+    # name again, which is the one way a file with a newline in its name can be
+    # listed. rsync passes every one of these through; this side refuses the
+    # ones that make a line-delimited list ambiguous.
+    private def reject_name!(entry : String, delimiter : Char = '\n') : Nil
+      return unless delimiter == '\n'
+
+      entry.each_byte do |byte|
+        next unless byte < 0x20 || byte == 0x7f
+
+        raise Error.new("name holds a control byte: #{entry.inspect}")
+      end
+    end
+
     # Drops the leading slash and folds `.` and `..` components away. A `..`
     # with nothing left to fold is dropped rather than kept, so no entry can
     # rise above the source directory; that is what rsync's `sanitize_path()`
     # does with a depth of zero, which is how it cleans a `--files-from`
-    # entry ("../foo" becomes "foo").
+    # entry ("../foo" becomes "foo", measured on 3.5.0).
     #
     # One of three near-twins: like `LocalTree.normalise` it drops a surplus
     # `..`, but returns "" where that returns "."; like `Delete.normalise`
