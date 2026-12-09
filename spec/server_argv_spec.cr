@@ -248,7 +248,6 @@ class ServerArgvTest < Minitest::Test
       "-dr"                 => "recursive",
       "-sr"                 => "protected arguments",
       "-Cr"                 => "cvsignore",
-      "--append"            => "appended",
       "--iconv=UTF-8,UTF-8" => "name conversion",
       "--usermap=*:nobody"  => "id mapping",
       "--super"             => "super-user",

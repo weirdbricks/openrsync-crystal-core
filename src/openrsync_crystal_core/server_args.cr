@@ -72,6 +72,49 @@ module OpenRsyncCrystalCore
     Full
   end
 
+  # How much of a destination's own prefix an update trusts, ported from
+  # rsync's `append_mode`.
+  #
+  # A growing file is updated by writing only what the source has past the
+  # destination's end, so the destination's length is what the receiver tells
+  # the sender and the sender starts there. The two spellings differ in one
+  # thing only: whether the bytes already in place are hashed into the file's
+  # digest, which is what makes a wrong prefix an error instead of a
+  # corruption.
+  enum AppendMode
+    # No appending: the file is rebuilt from the tokens and lands whole.
+    Off
+
+    # `--append`: the prefix is trusted and the digest covers only the tail.
+    Append
+
+    # `--append-verify`: the prefix is part of the digest, so a destination
+    # whose leading bytes are not the source's fails verification.
+    Verify
+
+    # Whether this run appends at all.
+    def appending? : Bool
+      !off?
+    end
+
+    # Whether the destination's own prefix joins the file's digest.
+    def verifies? : Bool
+      verify?
+    end
+
+    # How many `--append` words rsync writes on the peer's command line for
+    # this mode: one for the trusting form, two for the verifying one, which is
+    # how its own server counts them (`options.c`: `if (append_mode > 1)
+    # args[ac++] = "--append"; args[ac++] = "--append";`).
+    def words : Int32
+      case self
+      when Verify then 2
+      when Append then 1
+      else             0
+      end
+    end
+  end
+
   # How far numeric uids and gids travel, ported from `enum nidsmode` in
   # openrsync `extern.h`.
   enum NumericIds
@@ -268,6 +311,17 @@ module OpenRsyncCrystalCore
     # reads.
     partial_dir : String? = nil,
 
+    # `--delay-updates`: keep every updated file in a holding directory until the
+    # transfer is done, then rename them all into place in one pass. The
+    # directory is `--partial-dir` when the caller named one and `.~tmp~` in the
+    # file's own directory otherwise, which is rsync's own arrangement (`options.c`
+    # sets `partial_dir = tmp_partialdir` for exactly this option).
+    #
+    # It is the receiving side's, so only a push carries it on the peer's command
+    # line, and it conflicts with the two options that write a file in place
+    # (`--inplace` and `--append`) because neither keeps a copy to rename.
+    delay_updates : Bool = false,
+
     # `--inplace`: write a received file into the destination itself instead of
     # building a temporary copy and renaming that into place. The destination's
     # own bytes stay the delta basis, so a name that already holds a copy of the
@@ -279,6 +333,18 @@ module OpenRsyncCrystalCore
     # receiving end acts on it, which is why `ServerArgs` writes it for both and
     # `ServerArgv` accepts it for either role.
     inplace : Bool = false,
+
+    # `--append` and `--append-verify`: an update that only ever grows the
+    # destination, so the receiver tells the sender how much of it to trust and
+    # the sender starts there instead of offering a block list.
+    #
+    # The two are one option with two strengths, which is how rsync reads them:
+    # `--append` trusts the destination's prefix and `--append-verify` includes
+    # it in the file's digest. rsync writes the weaker spelling on the peer's
+    # command line and repeats it for the stronger one (`--append --append`,
+    # measured through a logging stand-in for ssh), which is why this is a mode
+    # and `ServerArgs` writes one or two words for it.
+    append : AppendMode = AppendMode::Off,
     preserve_gids : Bool = false,
     preserve_links : Bool = false,
     preserve_perms : Bool = false,
@@ -367,6 +433,20 @@ module OpenRsyncCrystalCore
     def inc_recurse?(protocol : Int32 = Session::SUPPORTED_MAX) : Bool
       return false if protocol < 30
       return false unless recursive
+      # A redo has to name a file the peer still holds, and a chunked list is
+      # retired chunk by chunk: by the time a verification fails, the peer has
+      # dropped the list that index belonged to, and it refuses the request
+      # (measured against stock rsync 3.5.0: "File-list index 3 not in 0 - -1",
+      # exit 2). `--append-verify` is the one option whose ordinary path fails a
+      # digest — a destination whose prefix is not the source's is a redo, not
+      # an error — so a run with it asks for one whole list. The result is the
+      # same transfer; only the moment the list arrives differs.
+      return false if append.verifies?
+      # A delayed update needs the whole list in hand to know which names it owes
+      # a rename, and rsync disarms the letter for the same reason
+      # (`set_allow_inc_recurse()` lists `delay_updates` among the options that
+      # cannot take a list arriving mid-transfer).
+      return false if delay_updates
 
       !del.disarms_inc_recurse?
     end
@@ -759,13 +839,29 @@ module OpenRsyncCrystalCore
       # `--server --sender -logDtpre.iLsfxCIvu --inplace . src/`), because the
       # flag describes the transfer rather than the side, so it goes on the
       # peer's command line here too.
-      args << "--inplace" if options.inplace
+      append_write_mode(args, options)
       args << "--numeric-ids" if options.numeric_ids.full?
       args << "-g" if options.preserve_gids
       args << "-l" if options.preserve_links
       args << "-n" if options.dry_run.full?
       args << "--partial" if options.partial && !receiver
       append_partial_dir(args, options) unless receiver
+      args << "--delay-updates" if options.delay_updates && !receiver
+    end
+
+    # Where a received file is written, in rsync's own spelling: `--append`
+    # once for the trusting form and twice for the verifying one (its server
+    # counts the words, `options.c`), and otherwise `--inplace` when the run
+    # asked for it. An append holds the same place in the option order as the
+    # in-place flag, because that is what rsync's own builder does — the two are
+    # one branch there (`if (append_mode) { ... } else if (inplace) { ... }`).
+    private def append_write_mode(args : Array(String), options : Options) : Nil
+      if options.appending?
+        options.append.words.times { args << "--append" }
+        return
+      end
+
+      args << "--inplace" if options.inplace
     end
 
     # `--partial-dir`, which only a receiving peer acts on.

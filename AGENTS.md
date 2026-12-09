@@ -383,6 +383,14 @@ round, so `Sender#markers_needed` is the number of markers answered and the
 goodbye is the one read after them. One marker too few leaves stock rsync
 waiting and one too many loses the goodbye in its statistics frame.
 
+`--delay-updates` is the option that round exists for, and it adds none of its
+own: the round is already exchanged at 29 and above on every transfer, and what
+the option changes is what the *receiving* side does at the end of the first
+phase — the renames — rather than how many markers cross. `--append`,
+`--append-verify` and a batch recording cost no round either: they change what
+a request carries and where the bytes it answers with start, not how many times
+the ends take turns.
+
 ### Extended attributes (`-X`)
 
 `-X` is the first feature whose wire format has no openrsync counterpart, so
@@ -1347,14 +1355,14 @@ used for everything else.
   pair with `lstat()`, because Crystal's `File::Info` keeps it private.
 
 - **The server refuses what it cannot act on instead of dropping it.**
-  `ServerArgv` names every rsync option the roles cannot carry out — `--append`,
-  batch files, iconv,
+  `ServerArgv` names every rsync option the roles cannot carry out — iconv,
   `--protect-args`, `--dirs`, a client-supplied rule file, and a compression
   method this port does not write (an unknown name, `auto`, or `lz4` where its
   library is absent) — and refuses the command line with the reason,
   because a dropped flag runs a different transfer than the one that was asked
   for. Backups (`-b`, `--backup-dir`, `--suffix`), `--temp-dir`, `--partial`,
-  `--partial-dir`, `--fake-super`, `-XX`, `--inplace`, `--mkpath`, `--fuzzy`
+  `--partial-dir`, `--fake-super`, `-XX`, `--inplace`, `--mkpath`, `--fuzzy`,
+  `--append`, `--append-verify`, `--delay-updates`
   and the alternate basis directories
   (`--compare-dest`, `--copy-dest`, `--link-dest`) were on that list and are
   carried in both roles now. The options that are read and act on nothing are the ones
@@ -1511,6 +1519,44 @@ price of not having a mmap.
   made; every other shape makes the whole path; a dry run makes nothing. The
   server role makes its own resolved sink and the client role the sink it
   resolved, and no component ever comes from a name the peer chose.
+
+- **`--append` grows the destination and trusts what is already there.** A
+  destination shorter than the source is updated by writing only what the source
+  has past the destination's end; a destination at least as long is skipped
+  outright — not transferred, not shortened, and (measured against stock rsync
+  3.5.0) not even given the sender's attributes. The wire is the interesting
+  part: the receiver's offer is the *prologue alone*, with no block checksum
+  behind it, and the length it describes is the geometry
+  `count * blength - (remainder ? blength - remainder : 0)` that both ends
+  rebuild from it (`BlkSet.append_head`, `BlkSet.prefix_length`,
+  `BlkSetReader` with `append: true`). The sender starts its literal run at that
+  offset and hashes the file from there, which is where the two spellings part:
+  `--append` hashes only what it sent, and `--append-verify` hashes the
+  destination's prefix as well, so a destination whose leading bytes are not the
+  source's fails its digest and is asked for again as a whole file (the redo
+  round turns the mode off, rsync's `append_mode = -append_mode`). Both roles
+  carry it: rsync writes `--append` once for the trusting form and twice for the
+  verifying one, which is how its own server counts them. Two divergences, both
+  measured and both on the receiving side: a failed verification earns one `-i`
+  line here where stock prints two (`-i` is computed once, up front), and
+  `--append-verify` asks for one whole file list rather than chunks, because a
+  redo has to name an index the peer still holds and a retired chunk's list is
+  gone (stock refuses such a request: "File-list index 3 not in 0 - -1").
+
+- **`--delay-updates` stages files and renames them at the end.** Every received
+  file is written into a holding directory — `--partial-dir` when the caller
+  named one, and `.~tmp~` in the file's own directory otherwise — and renamed
+  into place once the first phase's data is in, before the redo phase and before
+  this side's own deletions, which is the moment rsync's receiving side does the
+  same thing. The backup of a replaced name is taken at the rename rather than
+  during the transfer, so a file that never lands moves nothing. It is spelled
+  as a partial directory because that is what it is: rsync's own parser settles
+  `partial_dir = tmp_partialdir` for it, which is why it conflicts with
+  `--inplace` and `--append` (neither keeps a copy to hold back), and why it
+  disarms incremental recursion here as it does there (the whole list has to be
+  in hand before a rename is owed). Its round cost is none: the end-of-phase
+  round protocol 29 added is exchanged by every transfer at 29 and above, and
+  this option only decides what the receiving side does with it.
 
 - **A part file outlives the run that made it.** An aborted transfer keeps its
   temp file at the destination's own name under `--partial` or inside

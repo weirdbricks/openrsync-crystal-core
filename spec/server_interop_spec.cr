@@ -385,11 +385,11 @@ class ServerInteropTest < Minitest::Test
   def test_an_option_the_server_cannot_act_on_stops_the_transfer
     with_trees do |source, dest, program|
       error = assert_raises(OpenRsyncCrystalCore::Error) do
-        run_rsync(["-a", "--append", "--protocol=31", "-e", program,
+        run_rsync(["-a", "--iconv=UTF-8,UTF-8", "--protocol=31", "-e", program,
                    "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
       end
 
-      assert_includes error.message.to_s, "append"
+      assert_includes error.message.to_s, "name conversion"
     end
   end
 

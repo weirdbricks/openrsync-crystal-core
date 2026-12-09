@@ -161,6 +161,25 @@ module OpenRsyncCrystalCore
     # off, so the window can close the way it opened.
     @forwarded_framed : Bool
 
+    # The holding directory `--delay-updates` stages files in when the caller
+    # named no `--partial-dir` of its own: rsync's `tmp_partialdir`.
+    DELAY_DIR = ".~tmp~"
+
+    # The files that landed in the holding directory and still owe a rename into
+    # place: the entry, the name it belongs at, and the copy waiting for it.
+    # Emptied by #apply_delayed_updates.
+    @delayed : Array(Tuple(FileEntry, String, String))
+
+    # Where the file being received landed, when that is not the destination
+    # itself: the holding directory's copy under `--delay-updates`. Nil is the
+    # ordinary case, and it is what tells #receive_file where the metadata goes.
+    @staged_path : String?
+
+    # Whether the round being served is the redo phase's. An append asks for the
+    # whole file again in that round (rsync flips its own mode there,
+    # `append_mode = -append_mode`), so the same mode is not the same request.
+    @redo_round : Bool
+
     def initialize(@session : Session, @options : Options, @sink : String,
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil,
                    *, @server : Bool = false, @dest : String? = nil)
@@ -172,6 +191,9 @@ module OpenRsyncCrystalCore
       @xattr_values_received = 0
       @in_place_backups = Set(String).new
       @forwarded_framed = true
+      @redo_round = false
+      @delayed = [] of Tuple(FileEntry, String, String)
+      @staged_path = nil
       # The entries whose request carried `ITEM_REPORT_XATTR`, so an answer's
       # own flag can be checked against a report this side really sent, and the
       # ones that asked for attributes alone, whose set is applied once the
@@ -193,7 +215,10 @@ module OpenRsyncCrystalCore
       # slash, so a sink handed over with a trailing one is folded once here.
       @sink = fold_sink(sink)
       @temp_dir = Receiver.work_dir("--temp-dir", @options.temp_dir)
-      @partial_dir = Receiver.work_dir("--partial-dir", @options.partial_dir)
+      # `--delay-updates` stages files in `--partial-dir` when the caller named
+      # one, and in a `.~tmp~` of each destination's own directory otherwise.
+      @partial_dir = Receiver.work_dir("--partial-dir",
+        @options.delay_updates ? @options.delay_holding_dir : @options.partial_dir)
       check_temp_dir!
     end
 
@@ -332,6 +357,10 @@ module OpenRsyncCrystalCore
       # arrived any sooner. A directory's set still goes last, with the rest of
       # its metadata.
       apply_reported_xattrs(list)
+      # A delayed update puts its files in place here: the first phase's data is
+      # in, the redo has not started, and a name this run deletes below is
+      # deleted from a tree that already holds what this run brought.
+      apply_delayed_updates
 
       if deletions && !@options.del.deletes_first?
         @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io, backup: @backup))
@@ -414,6 +443,7 @@ module OpenRsyncCrystalCore
       # the reason recorded under "Deliberate divergences": its requests go out
       # a window at a time, and knowing a directory is complete is exactly what
       # a window cannot promise.
+      apply_delayed_updates
       deletions = deleting? && !deletes_per_chunk? ? Delete.scan(@sink, chunks.list, @rules, @options, backup: backup_protect) : nil
       if deletions && !@options.del.deletes_first?
         @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io, backup: @backup))
@@ -1054,6 +1084,9 @@ module OpenRsyncCrystalCore
     # order and minus the ones skipped; a file that never arrives is counted
     # and the transfer carries on without it.
     private def redo_files(failed : Array(Int32)) : Nil
+      # The redo is its own round: a file asked for again is asked for as a
+      # whole copy, whatever the first round was doing with it.
+      @redo_round = true
       return if failed.empty?
 
       failed.each do |index|
@@ -1613,6 +1646,15 @@ module OpenRsyncCrystalCore
           @xattr_deferred << index
         end
       when Verdict::Transfer
+        # An appended transfer never makes a file shorter, so a destination that
+        # is already at least as long as the source is left exactly as it is:
+        # not transferred, not shortened, and — measured against stock rsync
+        # 3.5.0 — not even given the sender's attributes, which is the `goto
+        # cleanup` its generator takes for this case. A destination that is not
+        # a regular file is not one to append to, and goes through the ordinary
+        # path.
+        return if appending_to_longer?(entry, path)
+
         # An alternate basis directory may already hold the file the sender
         # describes, which settles it without a byte crossing: the sink is left
         # without the name, given a copy of it or given a link to it, by the
@@ -1695,7 +1737,7 @@ module OpenRsyncCrystalCore
       end
       return unless transfer
 
-      basis = basis_blocks(entry, csum)
+      basis = append_request? ? append_head(entry, path_for(entry)) : basis_blocks(entry, csum)
       @session.wire.write_bytes(basis.ack_bytes)
       basis.blks.each do |block|
         @session.wire.write_int(block.chksum_short.unsafe_as(Int32))
@@ -1760,6 +1802,40 @@ module OpenRsyncCrystalCore
 
     private def empty_blocks : BlkSet
       BlkSet.new(0, 0, 0, 0)
+    end
+
+    # Whether this run is growing the destination rather than rebuilding it: an
+    # append on its first round. A redo asks for the whole file, so the mode is a
+    # property of the round and not of the run alone.
+    private def append_request? : Bool
+      @options.appending? && !@redo_round
+    end
+
+    # Whether the destination already holds at least as many bytes as the
+    # sender describes, which is what makes an appended transfer skip it.
+    private def appending_to_longer?(entry : FileEntry, path : String) : Bool
+      return false unless append_request?
+
+      info = File.info?(path, follow_symlinks: false)
+      return false unless info && info.file?
+
+      info.size >= entry.size
+    end
+
+    # The offer an append makes: the prologue a plain offer for the
+    # destination's current length would carry, and no block checksums behind
+    # it. The sender rebuilds that length from the geometry and starts there
+    # (`receive_sums()` in `sender.c`), which is the whole of what an append
+    # tells it.
+    #
+    # A destination that does not exist offers nothing: the geometry of a
+    # zero-length file describes a zero-length prefix, so the sender sends the
+    # file from its first byte and the write below creates it.
+    private def append_head(entry : FileEntry, path : String) : BlkSet
+      info = File.info?(path, follow_symlinks: false)
+      length = info && info.file? ? info.size : 0_i64
+      BlkSet.append_head(length, @options.block_size.to_i32, PHASE_CSUM_SIZE,
+        @session.protocol)
     end
 
     # The file a delta is built from, and the one the matched blocks are read
@@ -2251,8 +2327,15 @@ module OpenRsyncCrystalCore
         end
       end
 
+      @staged_path = nil
       intact =
-        if @options.inplace
+        if append_request?
+          receive_appending(entry, path, blocks, digest)
+        elsif @options.inplace || @options.appending?
+          # `--append` implies `--inplace` (rsync's parser sets it, `options.c`),
+          # so a round that is not appending any more — the redo of a file that
+          # failed verification — is still written into the destination rather
+          # than built beside it.
           receive_in_place(entry, path, blocks, digest)
         else
           receive_by_rename(entry, path, blocks, digest)
@@ -2263,12 +2346,15 @@ module OpenRsyncCrystalCore
       @stats.transferred_size += entry.size
       # The ACL and the attribute set already went on through the file's own
       # descriptor (the temporary one, or the destination's under `--inplace`),
-      # so this pass is the owner, the mode and the stamp alone.
-      apply_metadata(entry, path, acls: false)
+      # so this pass is the owner, the mode and the stamp alone. Under
+      # `--delay-updates` it goes on the copy waiting in the holding directory,
+      # which the rename into place later carries along with the bytes.
+      apply_metadata(entry, @staged_path || path, acls: false)
       # A partial copy that has served its purpose goes now the file is in
       # place, which is what rsync's `handle_partial_dir(PDIR_DELETE)` does
-      # once a transfer finishes.
-      clear_partial(entry, path)
+      # once a transfer finishes. A staged copy is not one: it is the file
+      # itself, waiting for its rename.
+      clear_partial(entry, path) unless @staged_path
       left = @stats.total_files - @stats.files_transferred
       @progress.try(&.update(entry.size, entry.size, true, left))
       true
@@ -2310,13 +2396,25 @@ module OpenRsyncCrystalCore
             # the peer planted there could be followed instead.
             apply_temp_xattrs(entry, file, path)
             apply_temp_acls(entry, file)
-            # A copy of what is being replaced is taken last, once the new
-            # bytes are known to be good: the destination was this file's delta
-            # basis while the tokens were read, and a transfer that failed
-            # must not have moved aside the copy it failed to replace.
-            @backup.try(&.keep(entry.name, path))
-            File.delete(path) if File.symlink?(path)
-            rename_into_place(temp, path, entry)
+            if @options.delay_updates
+              # The copy goes to the holding directory and waits there: the
+              # destination keeps its old bytes until every file this run owes
+              # has arrived, which is the whole point of the option. The backup
+              # of what is being replaced is taken at the rename instead, so a
+              # transfer that fails to land leaves the destination untouched.
+              staged = staged_name(entry, path)
+              stage_file(staged, temp, entry)
+              @staged_path = staged
+              @delayed << {entry, path, staged}
+            else
+              # A copy of what is being replaced is taken last, once the new
+              # bytes are known to be good: the destination was this file's
+              # delta basis while the tokens were read, and a transfer that
+              # failed must not have moved aside the copy it failed to replace.
+              @backup.try(&.keep(entry.name, path))
+              File.delete(path) if File.symlink?(path)
+              rename_into_place(temp, path, entry)
+            end
             landed = true
           end
           file.close
@@ -2411,6 +2509,104 @@ module OpenRsyncCrystalCore
       ensure
         basis.close
       end
+    end
+
+    # Grows the destination, `--append` and `--append-verify`, and returns
+    # whether the bytes that arrived are the sender's.
+    #
+    # The write is an in-place one, and that is not an approximation: rsync's
+    # own parser sets `inplace = 1` for both spellings (`options.c`), so the
+    # destination keeps its inode and everything already reading it sees the new
+    # bytes appear. What differs from `--inplace` is where they go. The first
+    # `prefix` bytes are the sender's already — that is what the option assumes
+    # — so the file is written from that offset and nothing before it is
+    # touched, which is also why a destination longer than the source is never
+    # reached: `request_file` skips it.
+    #
+    # The prefix is the receiver's decision and not the sender's word: this side
+    # measured the destination's length when it built the prologue, and the
+    # echoed prologue is checked against what it can still see. A peer that
+    # claims a longer prefix than the file holds would otherwise choose the
+    # offset this side writes at, so it is clamped (`match_sums()` in `match.c`
+    # clamps its own copy of the same number for the same reason).
+    #
+    # `--append-verify` hashes the prefix into the file's digest before the
+    # first byte, which is what turns a destination whose leading bytes are not
+    # the source's into a failed verification instead of a corrupt file. A
+    # plain `--append` trusts them and hashes only what it sent, so the two
+    # modes differ by exactly the bytes an interrupted transfer would leave
+    # behind.
+    private def receive_appending(entry : FileEntry, path : String, blocks : BlkSet,
+                                  digest : Checksum::Stream) : Bool
+      prefix = Math.min(BlkSet.prefix_length(blocks.blksz, blocks.len, blocks.rem),
+        File.info?(path, follow_symlinks: false).try(&.size) || 0_i64)
+      hash_prefix(digest, path, prefix) if @options.append.verifies?
+
+      # A copy of what is being grown is taken before the first byte, the way an
+      # in-place update takes one: there is no second copy to rename over it, so
+      # the caller's `--backup` is the only record of what was there.
+      if backup = @backup
+        if !@in_place_backups.includes?(entry.name) &&
+           backup.keep(entry.name, path, in_place: true)
+          @in_place_backups << entry.name
+        end
+      end
+
+      # A link at the name is replaced rather than written through: an append
+      # must not follow it out of the sink.
+      File.delete(path) if File.symlink?(path)
+
+      # No block of the set can be asked for — an append sends nothing but
+      # literals — so the basis is opened for its guard alone.
+      basis = Basis.new(path, blocks)
+      begin
+        file = open_in_place(entry, path)
+        begin
+          file.seek(prefix)
+          writer = SparseWriter.new(file, 0_i64)
+          write_tokens(writer, blocks, basis, digest, entry.name)
+          # The tokens describe the part that was appended, so that is the
+          # length the stream has to add up to; the file's own length is set
+          # below, once the bytes are known to be the sender's.
+          writer.finish(entry.size - prefix)
+          intact = matches_digest?(finished_digest(digest))
+          if intact
+            apply_temp_xattrs(entry, file, path)
+            apply_temp_acls(entry, file)
+            set_length(file, entry.size, entry)
+          end
+          intact
+        ensure
+          file.close unless file.closed?
+        end
+      ensure
+        basis.close
+      end
+    end
+
+    # Feeds the first `length` bytes of `path` into `digest`, which is what
+    # `--append-verify` does with the destination's prefix before the appended
+    # bytes are read.
+    private def hash_prefix(digest : Checksum::Stream, path : String,
+                            length : Int64) : Nil
+      return if length <= 0
+
+      Chunks::Reader.open(path) do |reader|
+        buffer = Bytes.new(Chunks::SIZE)
+        offset = 0_i64
+        while offset < length
+          want = Math.min(buffer.size.to_i64, length - offset).to_i32
+          read = reader.read(offset, buffer[0, want])
+          break if read <= 0
+
+          digest.update(buffer[0, read])
+          offset += read
+          Fiber.yield
+        end
+      end
+    rescue File::Error
+      # A destination that vanished between the stat and the read hashes
+      # nothing, which is the same digest a zero-length prefix gives.
     end
 
     # The destination itself, opened for an in-place write.
@@ -2558,7 +2754,7 @@ module OpenRsyncCrystalCore
       begin
         if discard
           File.delete?(temp)
-        elsif partial = partial_path(entry, path)
+        elsif @options.keeps_partial? && (partial = partial_path(entry, path))
           Dir.mkdir_p(File.dirname(partial))
           File.delete?(partial) if File.symlink?(partial)
           File.rename(temp, partial)
@@ -2571,6 +2767,79 @@ module OpenRsyncCrystalCore
       rescue File::Error | Error
         # A partial that could not be kept leaves the temp file where it is.
       end
+    end
+
+    # The name a delayed update stages one file under: the destination's own
+    # last component inside the holding directory, which is rsync's
+    # `partial_dir_fname()` and keeps a relative directory per destination
+    # directory.
+    private def staged_name(entry : FileEntry, path : String) : String
+      partial = partial_path(entry, path)
+      raise Error.new("#{entry.name}: --delay-updates has no holding directory") unless partial
+
+      partial
+    end
+
+    # Moves a received copy into the holding directory, making it first. What
+    # lands there is a complete, verified, attribute-bearing file: only the
+    # rename is left.
+    private def stage_file(staged : String, temp : String, entry : FileEntry) : Nil
+      Dir.mkdir_p(File.dirname(staged))
+      File.delete?(staged) if File.symlink?(staged)
+      rename_into_place(temp, staged, entry)
+    end
+
+    # Puts every file a delayed update staged into its place, in one pass, and
+    # removes the holding directories this side made.
+    #
+    # This is the moment rsync's receiving side does the same thing
+    # (`handle_delayed_updates()`, called when its second phase starts), which
+    # for this port is once the round that asked for the files is over and
+    # before the redo phase and the deletions: a name that is deleted by this
+    # run's own scan must not be one this run just staged, and a redo must find
+    # the destination it knew rather than a half-updated tree.
+    #
+    # The backup of a replaced name is taken here rather than during the
+    # transfer, which is rsync's own ordering: the copy is only owed if the
+    # file really lands.
+    private def apply_delayed_updates : Nil
+      return if @delayed.empty?
+
+      staged = @delayed
+      @delayed = [] of Tuple(FileEntry, String, String)
+      staged.each do |entry, path, copy|
+        guard_parents!(entry.name)
+        @backup.try(&.keep(entry.name, path))
+        File.delete(path) if File.symlink?(path)
+        File.rename(copy, path)
+        remove_holding_dir(copy)
+      rescue error : File::Error | Error
+        @errors += 1
+        warn_delayed(entry.name, error)
+      end
+    end
+
+    # Removes the holding directory of a staged file when it is this side's to
+    # remove: only a relative one, which is the per-directory `.~tmp~` the
+    # option makes, never a directory the caller named absolutely.
+    private def remove_holding_dir(staged : String) : Nil
+      dir = @partial_dir
+      return unless dir
+      return if dir.starts_with?('/')
+
+      Dir.delete?(File.dirname(staged))
+    rescue File::Error
+      # Not empty, or not this side's to remove: the file it held is in place,
+      # which is the part that matters.
+    end
+
+    # Reports a rename that could not be made, which is a file that did not
+    # land rather than a transfer that stopped: rsync's `handle_delayed_updates`
+    # prints it and carries on (`"rename failed for %s (from %s)"`).
+    private def warn_delayed(name : String, error : Exception) : Nil
+      return unless io = @itemize_io
+
+      io.puts "rename failed for #{name}: #{error.message}"
     end
 
     # Removes the partial copy of a file that has arrived, and the directory

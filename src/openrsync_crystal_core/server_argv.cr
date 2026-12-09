@@ -81,6 +81,10 @@ module OpenRsyncCrystalCore
       "no-r",
       "partial",
       "inplace",
+      "delay-updates",
+      "no-delay-updates",
+      "append",
+      "append-verify",
       "from0",
       "msgs2stderr",
       "no-msgs2stderr",
@@ -152,7 +156,6 @@ module OpenRsyncCrystalCore
     # names the option and says why is a diagnosis; a flag dropped without a
     # word is a transfer that did something other than what was asked for.
     REFUSED = {
-      "append"                        => "an appended transfer is not implemented",
       "atimes"                        => "access times are not preserved",
       "copy-devices"                  => "copying a device's contents is not implemented",
       "crtimes"                       => "creation times are not preserved",
@@ -160,7 +163,6 @@ module OpenRsyncCrystalCore
       "debug"                         => "diagnostics are the caller's, not the peer's",
       "delete-missing-args"           => "missing arguments are not implemented",
       "delay-symlinks"                => "delayed symlinks are not implemented",
-      "delay-updates"                 => "a delay-updates directory is not implemented",
       "dirs"                          => "a transfer has to be recursive",
       "executability"                 => "executability-only permission handling is not implemented",
       "force"                         => "forcing a deletion inside an excluded directory is not implemented",
@@ -297,6 +299,14 @@ module OpenRsyncCrystalCore
       # names arrive over the connection (the `-` form) or there is no list.
       @files_from_path : String?
 
+      # How many `--append` words the command line carried, and whether one of
+      # them was the explicit `--append-verify` spelling. rsync writes the
+      # former and counts it (one word is `--append`, two are
+      # `--append-verify`, `options.c`), so the count is what the mode is; the
+      # long spelling is read because a caller can pass one through `-M`.
+      @append_words : Int32
+      @append_verify : Bool
+
       def initialize(@words : Array(String))
         @sender = false
         @letters = Hash(Char, Int32).new(0)
@@ -310,6 +320,8 @@ module OpenRsyncCrystalCore
         @basedirs = [] of String
         @base_mode = BaseMode::Off
         @files_from_path = nil
+        @append_words = 0
+        @append_verify = false
       end
 
       # The invocation the words describe, once every one has been read.
@@ -443,6 +455,7 @@ module OpenRsyncCrystalCore
 
         return index + 1 if compression_option(name, word, separator, value)
         return index + 1 if fuzzy_option(name, word, separator)
+        return index + 1 if append_option(name, word, separator)
 
         # A value that arrives as a word of its own rather than after `=`: see
         # `VALUE_WORD_OPTIONS`. The two words are one option, so both come off
@@ -645,6 +658,29 @@ module OpenRsyncCrystalCore
       # siblings, not an argument of its own.
       #
       # Returns whether the word was one of these, so the plain option tables
+      # `--append` and `--append-verify`, which are one option in two strengths.
+      # rsync's own server counts the words rather than reading a name
+      # (`case OPT_APPEND: if (am_server) append_mode++;`), which is why the
+      # count is kept here; the named form sets the same bit, so a command line
+      # that carries either arrives at the same mode.
+      private def append_option(name : String, word : String,
+                                separator : String) : Bool
+        case name
+        when "append"
+          raise Error.new("--append takes no value: #{word.inspect}") unless separator.empty?
+
+          @append_words += 1
+          true
+        when "append-verify"
+          raise Error.new("--append-verify takes no value: #{word.inspect}") unless separator.empty?
+
+          @append_verify = true
+          true
+        else
+          false
+        end
+      end
+
       # are only consulted for the rest.
       private def fuzzy_option(name : String, word : String, separator : String) : Bool
         case name
@@ -927,6 +963,10 @@ module OpenRsyncCrystalCore
           mkpath: switch?("mkpath") && !switch?("no-mkpath"),
           fuzzy: @letters['y'],
           partial: switch?("partial"),
+          # `--delay-updates` is written only onto a receiving peer's command
+          # line, which is the side that stages the files; a sending end keeps
+          # the flag and has nothing to do with it, as with `--inplace`.
+          delay_updates: switch?("delay-updates") && !switch?("no-delay-updates"),
           # The two directories the receiving side builds its scratch and
           # partial copies in. A stock client only writes them for a push,
           # where this side is the receiver; a client that wrote them for a
@@ -938,6 +978,7 @@ module OpenRsyncCrystalCore
           # flag and does nothing with it, which is what rsync's own sender does
           # with the one its pull carries.
           inplace: switch?("inplace"),
+          append: append_mode,
           preserve_gids: letter?('g'),
           preserve_links: letter?('l'),
           preserve_perms: letter?('p'),
@@ -964,6 +1005,18 @@ module OpenRsyncCrystalCore
 
         settled.refuse_inplace_conflicts!
         settled
+      end
+
+      # The append mode the words name: one `--append` is the trusting form,
+      # two are the verifying one (which is how rsync spells `--append-verify`
+      # on a peer's command line), and the named form is the verifying one
+      # outright.
+      private def append_mode : AppendMode
+        return AppendMode::Verify if @append_verify
+        return AppendMode::Verify if @append_words > 1
+        return AppendMode::Append if @append_words > 0
+
+        AppendMode::Off
       end
 
       # Whether special files travel. `-D` is `--devices --specials` in one

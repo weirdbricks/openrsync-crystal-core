@@ -135,9 +135,10 @@ module OpenRsyncCrystalCore
     #
     # * `--partial-dir` is refused outright, below every protocol this port
     #   speaks, even with `--partial` beside it;
-    # * `--delay-updates` is refused too. This port has no such option at all —
-    #   `ServerArgv` refuses the name — so there is nothing here to pair it
-    #   with, and the check below has no term for it.
+    # * `--delay-updates` is refused too, and for the same reason: it is
+    #   spelled as a hold-to-the-end `--partial-dir` (`.~tmp~`, which rsync's
+    #   own parser settles on), so it names a temporary copy an in-place write
+    #   does not have.
     #
     # `--partial` and `--temp-dir` are *not* refused: rsync reads the first as
     # already true (an interrupted in-place transfer leaves the file at its own
@@ -146,17 +147,64 @@ module OpenRsyncCrystalCore
     # change what the delta is read from, which `Receiver#receive_in_place`
     # honours.
     #
+    # `--append` is judged here too, because it *is* an in-place write: rsync's
+    # parser sets `inplace = 1` for it (`options.c`, before the checks below),
+    # so it inherits both refusals and adds one of its own — `--whole-file`,
+    # which would throw away the block list the prefix is measured against
+    # ("--append cannot be used with --whole-file", measured: exit 1). The two
+    # sides of the append pair are refused together as well, since one trusts
+    # the prefix and the other verifies it.
+    #
     # Both roles come through `#flist_options`, so calling this from there is
     # what keeps a client and a server refusing the same command lines; the two
     # command-line parsers call it as well so the refusal arrives before a peer
     # is spawned, which is where rsync makes it.
     def refuse_inplace_conflicts! : Nil
+      if appending?
+        if whole_file
+          raise Error.new("--append cannot be used with --whole-file: the " \
+                          "destination's own bytes are what the update is " \
+                          "measured against")
+        end
+        if delay_updates
+          raise Error.new("--append cannot be used with --delay-updates: an " \
+                          "appended write has no copy to hold back, since the " \
+                          "bytes it writes are the destination's own")
+        end
+        if partial_dir
+          raise Error.new("--append cannot be used with --partial-dir: an " \
+                          "appended write has no temporary file to keep a part " \
+                          "of, and the destination's own bytes are the part " \
+                          "that is kept")
+        end
+      end
+
+      if inplace && delay_updates
+        raise Error.new("--inplace cannot be used with --delay-updates: an " \
+                        "in-place write has no copy to hold back and rename")
+      end
+
       return unless inplace
       return if partial_dir.nil?
 
       raise Error.new("--inplace cannot be used with --partial-dir: an in-place " \
                       "write has no temporary file to keep a part of, and the " \
                       "destination's own bytes are the part that is kept")
+    end
+
+    # Whether this run grows the destination rather than rebuilding it.
+    def appending? : Bool
+      append.appending?
+    end
+
+    # The directory a delayed update holds its files in: the caller's
+    # `--partial-dir` when one was named, and the `.~tmp~` rsync's own parser
+    # settles on otherwise (`options.c`: `if (delay_updates && !partial_dir)
+    # partial_dir = tmp_partialdir;`).
+    def delay_holding_dir : String?
+      return unless delay_updates
+
+      partial_dir || Receiver::DELAY_DIR
     end
 
     private def nids_mode : NidsMode
