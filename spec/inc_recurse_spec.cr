@@ -567,38 +567,103 @@ class IncRecurseTest < Minitest::Test
       sink: "dest/", protocol: 29, inc_recurse: true), "-e.ifxC"
   end
 
-  # rsync's own `set_allow_inc_recurse()`: `-r`, and a delete timing that fits a
-  # list arriving while the transfer runs. `-A` is not one of these rules: a
-  # chunked list carries an ACL's ids by name inline, which both sides here
-  # write and read (`Acls`), exactly as stock rsync does.
+  # rsync's own `set_allow_inc_recurse()` (`compat.c:162`), which is asymmetric:
+  # `-r` and `--use-qsort` narrow both roles, and the delete timings, `-m` and
+  # `--delay-updates` narrow a *receiving* side only, so a push keeps the letter
+  # under them and reads the peer's answer instead. `-A` is not one of these
+  # rules: a chunked list carries an ACL's ids by name inline, which both sides
+  # here write and read (`Acls`), exactly as stock rsync does.
+  #
+  # Every row below was measured against stock rsync 3.5.0 as well, in both
+  # directions and at protocols 27, 30 and 31: see
+  # `spec/interop_inc_spec.cr` for the runs, which read the letter off the remote
+  # command line and the peer's answer off its own report.
   def test_the_options_that_disarm_a_chunked_list
-    recursive = OpenRsyncCrystalCore::Options.new(recursive: true)
-    assert recursive.inc_recurse?(31)
-    refute OpenRsyncCrystalCore::Options.new.inc_recurse?(31)
-    refute recursive.inc_recurse?(29)
+    sender = OpenRsyncCrystalCore::TransferRole::Sender
+    receiver = OpenRsyncCrystalCore::TransferRole::Receiver
 
+    recursive = OpenRsyncCrystalCore::Options.new(recursive: true)
+    assert recursive.inc_recurse?(31, receiver)
+    assert recursive.inc_recurse?(31, sender)
+    refute OpenRsyncCrystalCore::Options.new.inc_recurse?(31, receiver)
+    refute recursive.inc_recurse?(29, receiver)
+    refute recursive.inc_recurse?(29, sender)
+
+    # The two timings that fit a list arriving mid-transfer, in both roles.
     during = OpenRsyncCrystalCore::Options.new(recursive: true,
       del: OpenRsyncCrystalCore::DeleteMode::During)
-    assert during.inc_recurse?(31)
+    assert during.inc_recurse?(31, receiver)
     delay = OpenRsyncCrystalCore::Options.new(recursive: true,
       del: OpenRsyncCrystalCore::DeleteMode::Delay)
-    assert delay.inc_recurse?(31)
+    assert delay.inc_recurse?(31, receiver)
 
+    # `--delete-before` and `--delete-after` narrow a pull and leave a push
+    # alone: the sink is the receiving side's, so only it cannot take a list
+    # that arrives while it works.
     [OpenRsyncCrystalCore::DeleteMode::Before,
-     OpenRsyncCrystalCore::DeleteMode::After,
-     OpenRsyncCrystalCore::DeleteMode::Unspecified].each do |mode|
+     OpenRsyncCrystalCore::DeleteMode::After].each do |mode|
       disarmed = OpenRsyncCrystalCore::Options.new(recursive: true, del: mode)
-      refute disarmed.inc_recurse?(31), "#{mode} cannot have a chunked list"
-      # And the command line is where that shows: no `i` means the peer never
-      # announces the flag, so neither side is ever in the disarmed state.
-      refute OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(disarmed, 31)
+      refute disarmed.inc_recurse?(31, receiver), "#{mode} cannot have a chunked pull"
+      assert disarmed.inc_recurse?(31, sender), "a push keeps the letter under #{mode}"
+      # And the command line is where that shows: for a pull, no `i` means the
+      # peer never announces the flag, so neither side is ever in the disarmed
+      # state.
+      refute OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(disarmed, 31, receiver)
+      assert OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(disarmed, 31, sender)
     end
+
+    # A bare `--delete` is settled by the protocol: `delete_before` below 30,
+    # `delete_during` from 30 (`compat.c:683`). So the same command line narrows
+    # a chunked list at 27 and leaves it alone at 30 and 31 — and it only ever
+    # narrows a receiving side.
+    bare = OpenRsyncCrystalCore::Options.new(recursive: true,
+      del: OpenRsyncCrystalCore::DeleteMode::Unspecified)
+    refute bare.inc_recurse?(29, receiver)
+    refute bare.inc_recurse?(27, receiver)
+    assert bare.inc_recurse?(30, receiver)
+    assert bare.inc_recurse?(31, receiver)
+    assert bare.inc_recurse?(30, sender)
+
+    # `--delete-excluded` on its own is a bare `--delete` to rsync's parser
+    # (`options.c:2334`), so it follows the same rule.
+    excluded = OpenRsyncCrystalCore::Options.new(recursive: true, del_excl: true)
+    refute excluded.inc_recurse?(29, receiver)
+    assert excluded.inc_recurse?(31, receiver)
+    assert excluded.inc_recurse?(31, sender)
+
+    # `-m` and `--delay-updates` are the same shape: the receiving side prunes
+    # and stages, so a pull loses the letter and a push keeps it.
+    pruning = OpenRsyncCrystalCore::Options.new(recursive: true, prune_empty: true)
+    refute pruning.inc_recurse?(31, receiver)
+    assert pruning.inc_recurse?(31, sender)
+    delayed = OpenRsyncCrystalCore::Options.new(recursive: true, delay_updates: true)
+    refute delayed.inc_recurse?(31, receiver)
+    assert delayed.inc_recurse?(31, sender)
+
+    # `--use-qsort` is the other both-role narrowing, because it decides how the
+    # list is built, not where its entries land.
+    qsort = OpenRsyncCrystalCore::Options.new(recursive: true, use_qsort: true)
+    refute qsort.inc_recurse?(31, receiver)
+    refute qsort.inc_recurse?(31, sender)
 
     # `-A` keeps the letter: the ACL block's named entries travel by name, so
     # nothing about the chunked form is refused.
     acls = OpenRsyncCrystalCore::Options.new(recursive: true, acls: true)
-    assert acls.inc_recurse?(31)
-    assert OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(acls, 31)
-    assert OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(recursive, 31)
+    assert acls.inc_recurse?(31, receiver)
+    assert OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(acls, 31, receiver)
+    assert OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(recursive, 31, receiver)
+  end
+
+  # `--list-only` is not in the reference's predicate at all — a stock pull that
+  # lists is chunked, measured at 30 and 31 — but this port reads a listing as
+  # one list (`Receiver#run_listing`), so it withholds the letter in both roles
+  # rather than misread a chunked stream. The names printed are the same either
+  # way, and `spec/interop_inc_spec.cr` runs the case.
+  def test_a_listing_asks_for_one_list_on_purpose
+    listing = OpenRsyncCrystalCore::Options.new(recursive: true, list_only: true)
+    refute listing.inc_recurse?(31, OpenRsyncCrystalCore::TransferRole::Receiver)
+    refute listing.inc_recurse?(31, OpenRsyncCrystalCore::TransferRole::Sender)
+    refute OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(listing, 31,
+      OpenRsyncCrystalCore::TransferRole::Receiver)
   end
 end

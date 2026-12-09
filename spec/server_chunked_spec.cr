@@ -47,21 +47,61 @@ class ServerChunkedTest < Minitest::Test
     end
   end
 
-  # A list that arrives mid-transfer needs a delete timing that can live with
-  # one, which is rsync's own `set_allow_inc_recurse()` narrowing
-  # `allow_inc_recurse` for a *receiving* side. A bare `--delete` is this port's
-  # before-run at every protocol, so it is disarmed like `--delete-before`.
-  def test_a_delete_timing_that_cannot_chunk_keeps_the_flag_off
-    ["--delete-before", "--delete-after", "--delete"].each do |timing|
-      words = ["--server", "-rltp", timing, "-e.ifxC", ".", "dest/"]
-      flags, _status = announced(words)
+  # A delete timing narrows a *receiving* server only, which is the asymmetry
+  # in rsync's `set_allow_inc_recurse()`: its clause reads `!am_sender &&
+  # (delete_before || delete_after || …)`, so a stock client's push is answered
+  # with one whole list while its pull keeps the letter and is answered with the
+  # chunks it asked for.
+  def test_a_delete_timing_narrows_a_receiving_server_only
+    ["--delete-before", "--delete-after"].each do |timing|
+      flags, _status = announced(["--server", "-rltp", timing, "-e.ifxC", ".", "dest/"])
       refute_inc_recurse flags
+
+      flags, _status = announced(["--server", "--sender", "-rltp", timing, "-e.ifxC", ".", "src/"])
+      assert_inc_recurse flags
     end
 
     ["--delete-during", "--delete-delay"].each do |timing|
-      words = ["--server", "-rltp", timing, "-e.ifxC", ".", "dest/"]
-      flags, _status = announced(words)
+      flags, _status = announced(["--server", "-rltp", timing, "-e.ifxC", ".", "dest/"])
       assert_inc_recurse flags
+    end
+  end
+
+  # A bare `--delete` is settled by the protocol rather than by the word: from
+  # 30 rsync reads it as a during-run (`compat.c:683`), which is a timing a
+  # chunked list fits, so a receiving server keeps the flag at 30 and 31. Below
+  # 30 there is no flag word to carry an answer at all.
+  def test_a_bare_delete_is_settled_by_the_protocol
+    words = %w[--server -rltp --delete -e.ifxC . dest/]
+    flags, _status = announced(words)
+    assert_inc_recurse flags
+
+    flags, _status = announced(words, version: 30)
+    assert_inc_recurse flags
+  end
+
+  # `-m` and `--delay-updates` are the same shape as the delete timings: the
+  # receiving side is the one that prunes and stages, so only it loses the flag.
+  def test_the_receiving_sides_own_options_narrow_a_receiving_server
+    ["-m", "--delay-updates"].each do |option|
+      flags, _status = announced(["--server", "-rltp", option, "-e.ifxC", ".", "dest/"])
+      refute_inc_recurse flags
+
+      flags, _status = announced(["--server", "--sender", "-rltp", option, "-e.ifxC", ".", "src/"])
+      assert_inc_recurse flags
+    end
+  end
+
+  # `--use-qsort` narrows both roles, because it decides how the list is built
+  # rather than where its entries land (`flist.c:1953`). A stock client never
+  # sends the letter under `--qsort` either — the reference's first clause reads
+  # `use_qsort` — so the case is reachable only from a command line that carries
+  # both, which is what a hand-built one does.
+  def test_use_qsort_narrows_both_roles
+    [%w[--server -rltp --use-qsort -e.ifxC . dest/],
+     %w[--server --sender -rltp --use-qsort -e.ifxC . src/]].each do |words|
+      flags, _status = announced(words)
+      refute_inc_recurse flags
     end
   end
 

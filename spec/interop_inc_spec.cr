@@ -82,15 +82,17 @@ class InteropIncRecurseTest < Minitest::Test
     end
   end
 
-  # --delete-before cannot have a chunked list — the sink has to be settled
-  # before the first byte — so the letter is never sent, the peer never
-  # announces the flag, and the transfer runs as a single list.
-  def test_delete_before_disarms_the_chunked_list
+  # --delete-before cannot have a chunked *pull* — the sink has to be settled
+  # before the first byte — so the receiving side never sends the letter, the
+  # peer never announces the flag, and the transfer runs as a single list. This
+  # is the half of rsync's `set_allow_inc_recurse()` that reads `!am_sender`.
+  def test_a_pull_with_delete_before_asks_for_one_list
     with_named_tree("delete before") do |source, dest|
       File.write(File.join(dest, "stale.txt"), "old\n")
 
       deleting = options(del: OpenRsyncCrystalCore::DeleteMode::Before)
-      refute OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(deleting, 31)
+      role = OpenRsyncCrystalCore::TransferRole::Receiver
+      refute OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(deleting, 31, role)
       argv = OpenRsyncCrystalCore::ServerArgs.build(deleting, :receiver,
         sources: ["#{source}/"], protocol: 31, inc_recurse: false)
       refute_includes argv, "-e.ifxC"
@@ -237,23 +239,27 @@ class InteropIncRecurseTest < Minitest::Test
     end
   end
 
-  # --delete-before cannot have a chunked list — the sink has to be settled
-  # before the first byte — so the letter is never sent, the peer never
-  # announces the flag, and the push writes one list.
-  def test_a_push_that_delete_before_is_never_chunked
+  # The other half of the same clause: a *push* keeps the letter under
+  # `--delete-before`, because the sink it has to settle is the peer's and the
+  # peer is the receiving side. The peer then answers without the flag — it is
+  # the side that cannot carry a list arriving mid-transfer — so the run is one
+  # whole list, which is the fallback every stock client uses too.
+  def test_a_push_keeps_the_letter_under_delete_before
     with_named_tree("push delete before") do |source, dest|
       File.write(File.join(dest, "stale.txt"), "old\n")
       deleting = options(del: OpenRsyncCrystalCore::DeleteMode::Before)
+      role = OpenRsyncCrystalCore::TransferRole::Sender
 
-      refute OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(deleting, 31)
+      assert OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(deleting, 31, role)
       argv = OpenRsyncCrystalCore::ServerArgs.build(deleting, :sender,
-        sink: "#{dest}/", protocol: 31, inc_recurse: false)
-      refute_includes argv, "-e.ifxC"
+        sink: "#{dest}/", protocol: 31, inc_recurse: true)
+      assert_includes argv, "-e.ifxCv"
 
       sender = push(source, dest, 31, deleting)
 
       refute File.exists?(File.join(dest, "stale.txt"))
-      assert_equal 1, sender.chunks_written
+      assert_equal 1, sender.chunks_written,
+        "the peer announced the flag for a delete-before run"
       assert_equal trees(source), trees(dest)
     end
   end
@@ -274,7 +280,8 @@ class InteropIncRecurseTest < Minitest::Test
 
       preserving = OpenRsyncCrystalCore::Options.new(recursive: true,
         preserve_times: true, preserve_perms: true, acls: true)
-      assert OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(preserving, 31)
+      assert OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(preserving, 31,
+        OpenRsyncCrystalCore::TransferRole::Sender)
 
       sender = push(source, dest, 31, preserving)
 
@@ -390,7 +397,8 @@ class InteropIncRecurseTest < Minitest::Test
                    transfer : OpenRsyncCrystalCore::Options,
                    slash : Bool = true, letter : Bool = true,
                    names : Array(OpenRsyncCrystalCore::FilesFrom::Name)? = nil) : OpenRsyncCrystalCore::Sender
-    asks = letter && OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(transfer, protocol)
+    asks = letter && OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(transfer,
+      protocol, OpenRsyncCrystalCore::TransferRole::Sender)
     sources = [slash ? "#{source}/" : source]
     argv = OpenRsyncCrystalCore::ServerArgs.build(transfer, :sender,
       sources: sources, sink: dest, protocol: protocol, inc_recurse: asks)
@@ -434,7 +442,8 @@ class InteropIncRecurseTest < Minitest::Test
   private def pull(source : String, dest : String, protocol : Int32,
                    transfer : OpenRsyncCrystalCore::Options,
                    slash : Bool = true, letter : Bool = true) : OpenRsyncCrystalCore::Receiver
-    asks = letter && OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(transfer, protocol)
+    asks = letter && OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(transfer,
+      protocol, OpenRsyncCrystalCore::TransferRole::Receiver)
     argv = OpenRsyncCrystalCore::ServerArgs.build(transfer, :receiver,
       sources: [slash ? "#{source}/" : source], protocol: protocol, inc_recurse: asks)
     child = OpenRsyncCrystalCore::Transport::Child.new(argv)

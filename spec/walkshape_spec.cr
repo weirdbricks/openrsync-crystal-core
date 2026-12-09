@@ -264,10 +264,16 @@ class WalkShapeTest < Minitest::Test
     # --ignore-missing-args option a step farther".
     assert missing.ignore_missing_args
 
-    # `--use-qsort` is accepted and acts on nothing: the list is always sorted
-    # the protocol's way, and the option only picked a sort routine.
-    quiet = parse("--server -r --use-qsort .").options
-    assert_equal Options.new(recursive: true), quiet
+    # `--use-qsort` changes nothing this side does with the list — it is always
+    # in the protocol's own order — but it is read rather than dropped, because
+    # it is one of the two things that rule a chunked list out in both roles
+    # (`Options#inc_recurse?`): rsync's client writes it onto a server's command
+    # line when the user asked for `--qsort`, and a server that announced
+    # `CF_INC_RECURSE` under it would be chunking a list it was told to build
+    # the other way.
+    qsort = parse("--server -r --use-qsort .").options
+    assert_equal Options.new(recursive: true, use_qsort: true), qsort
+    refute qsort.inc_recurse?(31, TransferRole::Receiver)
   end
 
   # `-F` is not a spelling of `-C`: it adds a per-directory rule file of its

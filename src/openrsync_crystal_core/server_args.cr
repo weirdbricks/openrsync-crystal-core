@@ -44,15 +44,55 @@ module OpenRsyncCrystalCore
       before? || unspecified?
     end
 
-    # Whether this timing rules incremental recursion out on the receiving
-    # side, which is rsync's own `set_allow_inc_recurse()`: a chunked list
-    # arrives while the transfer runs, so a run that wants the sink settled
-    # before the first byte (`--delete-before`) or the whole list in hand
-    # (`--delete-after`) cannot have one. `--delete-during` and `--delete-delay`
-    # are the two timings that fit, and the only two a chunked transfer is
-    # asked for with.
-    def disarms_inc_recurse? : Bool
-      before? || unspecified? || after?
+    # Whether this timing rules a chunked list out on a *receiving* side,
+    # which is the second clause of rsync's `set_allow_inc_recurse()`
+    # (`compat.c:174`): a list that arrives while the transfer runs cannot be
+    # had by a run that wants the sink settled before the first byte
+    # (`--delete-before`) or the whole list in hand before it writes
+    # (`--delete-after`). `--delete-during` and `--delete-delay` are the two
+    # timings that fit.
+    #
+    # A bare `--delete` is settled by the protocol, which is why this asks for
+    # one: below 30 rsync turns it into `delete_before`, and from 30 into
+    # `delete_during` (`compat.c:683`). So the same command line narrows a
+    # chunked list below 30 and leaves it alone at 30 and 31.
+    #
+    # Nothing here narrows a *sending* side: the reference's clause is
+    # `!am_sender && (…)`, so a push keeps the letter under every one of these
+    # timings, and `Options#inc_recurse?` is where the role is read.
+    def disarms_inc_recurse?(protocol : Int32) : Bool
+      return true if before? || after?
+
+      unspecified? && protocol < 30
+    end
+  end
+
+  # Which half of one transfer this side performs, rsync's `am_sender`. It is a
+  # parameter of `Options#inc_recurse?` rather than a property of the options,
+  # because the same command line asks for a chunked list in one direction and
+  # not in the other: `set_allow_inc_recurse()` narrows the receiving side for
+  # the delete timings, `-m` and `--delay-updates`, and narrows both sides only
+  # for `--use-qsort` and a missing `-r`.
+  enum TransferRole
+    # This side sends: a push from a client, or a client's pull served by this
+    # port's sending server.
+    Sender
+
+    # This side receives: a pull into a client, or a client's push served by
+    # this port's receiving server.
+    Receiver
+
+    # The role a `ServerArgs` mode names, which is the spelling the argv
+    # builder and its callers already use.
+    def self.for(mode : Symbol) : TransferRole
+      case mode
+      when :sender
+        Sender
+      when :receiver
+        Receiver
+      else
+        raise ArgumentError.new("unknown mode #{mode.inspect}, expected :sender or :receiver")
+      end
     end
   end
 
@@ -474,6 +514,16 @@ module OpenRsyncCrystalCore
     # the remote command line in both directions.
     list_only : Bool = false,
 
+    # `--use-qsort`: sort a file list with `qsort` instead of the merge sort the
+    # protocol's order comes from. Only a peer can be asked for it — rsync's own
+    # client spells the client-side option `--qsort` and writes `--use-qsort`
+    # onto the remote command line (`options.c:3079`) — and this port never
+    # writes the word, since its lists are already in the order the protocol
+    # fixes. It is kept because it is one of the two things that narrow a
+    # chunked list in *both* roles (`Options#inc_recurse?`), so a command line
+    # that carries it has to be answered with one whole list.
+    use_qsort : Bool = false,
+
     # `--ignore-missing-args`: a named source that does not exist is skipped in
     # silence instead of failing the run. `--delete-missing-args` takes it a
     # step further: the missing name becomes a deletion request on the
@@ -525,46 +575,93 @@ module OpenRsyncCrystalCore
       files_from_source.try(&.path)
     end
 
-    # Whether a run with these options honours incremental recursion, ported
-    # from rsync's `set_allow_inc_recurse()`.
+    # Whether a run of *this* side honours incremental recursion, which is
+    # rsync's `set_allow_inc_recurse()` (`compat.c:162`):
     #
-    # It needs `-r`, since nothing chunks a directory tree that is not walked,
-    # and it needs a delete timing that fits a list arriving mid-transfer.
+    #     if (!recurse || use_qsort)
+    #             allow = 0;
+    #     else if (!am_sender && (delete_before || delete_after
+    #                             || delay_updates || prune_empty_dirs))
+    #             allow = 0;
+    #     else if (am_server && client did not ask for 'i')
+    #             allow = 0;
+    #
+    # The rule is asymmetric, and that is the part to keep: the four options in
+    # the middle clause narrow only a *receiving* side, so a client sender (a
+    # push) keeps the letter under `--delete-before`, `--delete-after`, `-m`
+    # and `--delay-updates` while a client receiver (a pull) loses it. Only
+    # `--use-qsort` and a missing `-r` narrow both roles. The third clause is
+    # the server's and lives in `Server#announces_inc_recurse?`, which is where
+    # the client's capability string is read.
+    #
+    # *role* is therefore not optional: measure the same options on the wrong
+    # side and one end asks for a chunked list the other never writes, which is
+    # a stream read as one list. `ServerArgs.asks_for_inc_recurse?` is what the
+    # capability letter is built from and `Session#inc_recurse_requested` is
+    # what accepts the announced flag, so both must be given this one answer.
+    #
     # `-A` does not disarm it: a chunked list names an ACL's ids inline, and
     # this side writes and reads that form (`Acls.write` with a name cache,
     # `Acls#read_names` resolving one through `Idents`), which is exactly what
     # stock rsync does whenever incremental recursion is on.
-    def inc_recurse?(protocol : Int32 = Session::SUPPORTED_MAX) : Bool
+    def inc_recurse?(protocol : Int32, role : TransferRole) : Bool
       return false if protocol < 30
+      # Nothing chunks a directory tree that is not walked.
       return false unless recursive
+      # `--use-qsort` is the reference's other both-role narrowing: the sort
+      # routine decides how the list is built, and a list built by `fsort` is
+      # never the one a chunked transfer writes (`flist.c:1953`).
+      return false if use_qsort
       # A listing wants the whole list in its own order before anything else
       # happens, and this port reads one only from a list that arrived in one
-      # piece: a chunked transfer would have to print each chunk as it landed.
+      # piece (`Receiver#run_listing`): a chunked transfer would have to print
+      # each chunk as it landed. rsync keeps the flag here and chunks the
+      # listing; withholding the letter reaches the same result — the peer
+      # writes one list and prints the same names — so this is narrower than the
+      # reference on purpose, and the two halves still agree.
       return false if list_only
+      # This port's own narrower answer, and not the reference's: rsync keeps
+      # the flag for `--append-verify` in both directions and finishes a
+      # chunked run (measured, protocols 30 and 31, both ways: the letter and
+      # `CF_INC_RECURSE` survive, the failed files are redone and the trees
+      # match). What breaks here is this port's redo, which is a round of its
+      # own after the last chunk has retired: asked of a stock *sender*, it
+      # names an index in a chunk that peer has already dropped, and stock
+      # answers "File-list index N not in 0 - -1 (read_ndx_and_attrs)" and
+      # exits 2; asked in a chunked *push*, this side's sender serves the redo
+      # and the peer never drains it, so the run parks on both ends until it is
+      # killed. Both are measured, so the letter is withheld in both roles
+      # until the redo can be served inside the chunk's own round.
+      return false if append.verifies?
+      # Everything below narrows the receiving side only, which is the
+      # reference's `!am_sender` clause. A push keeps the letter under all of
+      # them and reads the peer's answer instead: a receiving server that cannot
+      # carry a chunked list announces no flag, and the run falls back to one
+      # whole list.
+      return true if role.sender?
+
       # `--prune-empty-dirs` judges emptiness across the whole tree, and a
       # chunked list is written and made a directory at a time: this side would
       # have created a directory before the chunk that proves it empty arrived.
-      # So the option answers without the flag and the client sends one list,
-      # which is the shape the pruning is decided on. rsync chunks here and
-      # prunes each chunk as it retires; the entries reached and the tree left
-      # behind are the same.
       return false if prune_empty
-      # A redo has to name a file the peer still holds, and a chunked list is
-      # retired chunk by chunk: by the time a verification fails, the peer has
-      # dropped the list that index belonged to, and it refuses the request
-      # (measured against stock rsync 3.5.0: "File-list index 3 not in 0 - -1",
-      # exit 2). `--append-verify` is the one option whose ordinary path fails a
-      # digest — a destination whose prefix is not the source's is a redo, not
-      # an error — so a run with it asks for one whole list. The result is the
-      # same transfer; only the moment the list arrives differs.
-      return false if append.verifies?
       # A delayed update needs the whole list in hand to know which names it owes
-      # a rename, and rsync disarms the letter for the same reason
-      # (`set_allow_inc_recurse()` lists `delay_updates` among the options that
-      # cannot take a list arriving mid-transfer).
+      # a rename (`compat.c:175` lists `delay_updates` beside the delete
+      # timings).
       return false if delay_updates
+      # A bare `--delete` only narrows below protocol 30, where it is a
+      # before-run; from 30 it is a during-run (`DeleteMode#disarms_inc_recurse?`).
+      # `--delete-excluded` on its own deletes the same way (`delete_timing`).
+      !delete_timing.disarms_inc_recurse?(protocol)
+    end
 
-      !del.disarms_inc_recurse?
+    # The delete timing this run would actually use: `--delete-excluded` on its
+    # own makes stock rsync delete (`options.c:2334` sets `delete_mode` from
+    # it), and the timing is then settled by the protocol exactly as a bare
+    # `--delete` is.
+    def delete_timing : DeleteMode
+      return del unless del.none?
+
+      del_excl ? DeleteMode::Unspecified : DeleteMode::None
     end
 
     # Whether a named source that does not exist is skipped rather than counted
@@ -665,7 +762,8 @@ module OpenRsyncCrystalCore
     # than something the options imply: the peer announces `CF_INC_RECURSE` only
     # when it is asked, and the session has to be built to honour that
     # (`Session#inc_recurse?`), so the two must be given the same answer.
-    # `asks_for_inc_recurse?` is what says whether the options allow it at all.
+    # `asks_for_inc_recurse?` is what says whether the options allow it at all,
+    # and it needs the role, since the answer differs between a push and a pull.
     def build(options : Options,
               mode : Symbol,
               *,
@@ -769,15 +867,18 @@ module OpenRsyncCrystalCore
     # `CF_INC_RECURSE`, and from then on one side writes chunks and the other
     # reads them.
     #
-    # It is the same letter in both directions. A pull asks its sending peer
-    # for a chunked list and reads the chunks; a push asks its receiving peer
-    # whether it can read one, and writes them. rsync sends the letter whenever
-    # its options allow it (`set_allow_inc_recurse()`), whichever side it is on,
-    # and the answer to whether they allow it here is `Options#inc_recurse?`,
-    # which is also what disarms the letter for `--delete-before`,
-    # `--delete-after` and a bare `--delete`.
-    def asks_for_inc_recurse?(options : Options, protocol : Int32) : Bool
-      options.inc_recurse?(protocol)
+    # It is the same letter in both directions — a pull asks its sending peer
+    # for a chunked list and reads the chunks, a push asks its receiving peer
+    # whether it can read one and writes them — but the *answer* is not the same
+    # in both, which is why the role is a parameter here and in `Options#
+    # inc_recurse?`: rsync's `set_allow_inc_recurse()` narrows a receiving side
+    # for `--delete-before`, `--delete-after`, `-m` and `--delay-updates` and
+    # leaves a sending side alone. Passing the wrong role asks for a chunked
+    # list the peer never writes, or writes one it never asked for, so a caller
+    # must pass the role it is really performing — and build the `Session` with
+    # `inc_recurse_requested:` from this same answer.
+    def asks_for_inc_recurse?(options : Options, protocol : Int32, role : TransferRole) : Bool
+      options.inc_recurse?(protocol, role)
     end
 
     # The host a `--files-from=[HOST:]FILE` prefix has to name: the far end of

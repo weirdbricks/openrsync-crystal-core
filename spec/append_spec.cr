@@ -128,12 +128,17 @@ class AppendSpecTest < Minitest::Test
     options(AppendMode::Append, inplace: true).refuse_inplace_conflicts!
   end
 
-  # A verifying append never asks for a chunked list, because a redo has to name
-  # an index the peer still holds and a retired chunk's list is gone.
+  # A verifying append never asks for a chunked list, in either role: its redo
+  # has to name an index the peer still holds, and a chunked transfer retires
+  # the list that index belongs to. Unlike the delete timings this narrows a
+  # sending side too — `Options#inc_recurse?` records the two measurements, a
+  # stock sender refusing the redo index and a chunked push parking on both
+  # ends — so the letter is withheld both ways.
   def test_a_verifying_append_does_not_chunk
-    refute options(AppendMode::Verify).inc_recurse?(31)
-    assert options(AppendMode::Append).inc_recurse?(31)
-    assert options(AppendMode::Off).inc_recurse?(31)
+    refute options(AppendMode::Verify).inc_recurse?(31, TransferRole::Receiver)
+    refute options(AppendMode::Verify).inc_recurse?(31, TransferRole::Sender)
+    assert options(AppendMode::Append).inc_recurse?(31, TransferRole::Receiver)
+    assert options(AppendMode::Off).inc_recurse?(31, TransferRole::Receiver)
   end
 
   private def options(mode : AppendMode, partial_dir : String? = nil,
