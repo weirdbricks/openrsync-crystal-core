@@ -1149,6 +1149,31 @@ used for everything else.
   one with neither asks for `--log-format=X` when the run is not verbose, and a
   pull asks for nothing, because its peer sends and never reports.
 
+- **`--secluded-args` (`-s`, once called `--protect-args`) moves the tail of
+  the command line onto the connection, and the words arrive first.** Measured
+  against a stock rsync 3.5.0 client through a logging stand-in for ssh: it
+  starts its peer as `--server -slogDtpre.iLsfxCIvu` — no full stop, no path —
+  and the connection opens with `rsync\0.\0<path>\0\0`, the version banner
+  coming only after it, at protocols 27, 29, 30 and 31 alike. So there is no
+  version gate on the *transport*; the one gate is that a server which was
+  given `-s` must read the words before it does anything else, which is why
+  `ServerArgv.parse` takes the connection and `Server#run` hands it `@streams`.
+  The words are the *tail of the same command line*: `rsync` first (rsync's own
+  writer puts its program name there and its parser skips `argv[0]`), one
+  option per word with a value in a word of its own, then the full stop and the
+  paths, and an empty word ends the list. They are parsed by the same loop as
+  the command line, so `--sender` may arrive in them too. `ServerArgs.build`
+  stops where rsync stops ("unprotected args stop here", `options.c`) and writes
+  `-s` as the last word; `ServerArgs.protected_arguments` builds the words and
+  `Handshake.client(arguments:)` writes them — **the two calls belong
+  together**, or the peer waits for a list that never comes. One divergence:
+  this port leaves the options that take values on the command line where rsync
+  moves them into the stream, which a peer reads the same way, because it parses
+  its command line before the words. Two bounds are this port's own — rsync
+  caps nothing here — at `MAX_PROTECTED_BYTES` (64 KiB) in total and
+  `FileList::MAX_PATH` per word, so a peer cannot make a parser hold an
+  unbounded list.
+
 - **Backups are rsync's too, and the rules were measured off it.** `Backup`
   owns the scheme: in place a replaced name becomes `name<suffix>` (default
   `~`), inside `--backup-dir` it becomes `dir/<same path>` with an empty default
@@ -1192,17 +1217,32 @@ used for everything else.
   1`, and stock rsync refuses a zero inode outright. `FileIdentity` reads the
   pair with `lstat()`, because Crystal's `File::Info` keeps it private.
 
+- **Four options stay refused, and three of them now say what was measured.**
+  `--delay-symlinks` and `--update-links` are not options rsync has at all:
+  measured, stock rsync 3.5.0 answers "unknown option" and exits 1 for both, so a
+  command line carrying one was not written by a stock client. `--copy-devices`
+  and `--write-devices` stay refused because a *server* here is the side a peer
+  drives: the first would read a device node the peer named out to it (rsync's
+  own manual says the option "is refused by default by an rsync daemon", which
+  is this position, and measured it describes the device as a regular file whose
+  length comes from `lseek(SEEK_END)` and whose mtime is "now"), and the second
+  would write a peer's bytes through a device node (measured, a stock client
+  writes `--inplace --write-devices`, and this port's in-place write refuses a
+  destination that is not a regular file — that refusal is what keeps a peer's
+  bytes out of a device). `--debug` is refused on principle rather than for lack
+  of an implementation: diagnostics are the caller's, not the peer's.
+
 - **The server refuses what it cannot act on instead of dropping it.**
   `ServerArgv` names every rsync option the roles cannot carry out — `--append`,
   batch files, iconv,
-  `--protect-args`, `--dirs`, a client-supplied rule file, and a compression
+  `--dirs`, a client-supplied rule file, and a compression
   method this port does not write (an unknown name, `auto`, or `lz4` where its
   library is absent) — and refuses the command line with the reason,
   because a dropped flag runs a different transfer than the one that was asked
   for. Backups (`-b`, `--backup-dir`, `--suffix`), `--temp-dir`, `--partial`,
   `--partial-dir`, `--fake-super`, `-XX`, `--inplace`, `--mkpath`, `--fuzzy`,
   `--fsync`, `--preallocate`, `--open-noatime`, `--max-alloc`, `--log-file`,
-  `--log-file-format`, `--out-format`
+  `--log-file-format`, `--out-format`, `--secluded-args`/`-s`
   and the alternate basis directories
   (`--compare-dest`, `--copy-dest`, `--link-dest`) were on that list and are
   carried in both roles now. The options that are read and act on nothing are the ones

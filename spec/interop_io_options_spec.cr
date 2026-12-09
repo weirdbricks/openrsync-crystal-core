@@ -8,9 +8,10 @@ require "file_utils"
 # the options are, so one test here runs the same push under `strace` and reads
 # back the calls the receiving side made. Every expectation was taken from stock
 # rsync 3.5.0 first — its own remote command line through a logging stand-in for
-# ssh, and its syscalls under `strace` — and none of them changes a byte on the
-# wire, so every protocol carries the same flags. The peer's log file is
-# compared line for line with a stock server's own.
+# ssh, and its syscalls under `strace` — and none of them changes the transfer's
+# layout, so every protocol carries the same flags. The peer's log file is
+# compared line for line with a stock server's own, and `--secluded-args` moves
+# this side's arguments onto the connection at every protocol measured.
 class InteropIoOptionsTest < Minitest::Test
   include OpenRsyncCrystalCore
 
@@ -209,6 +210,47 @@ class InteropIoOptionsTest < Minitest::Test
       next if text.starts_with?("sent ")
 
       text
+    end
+  end
+
+  # `--secluded-args`: the tail of this side's command line arrives over the
+  # connection, so the paths can only have come from there. A stock client sends
+  # it at every protocol this port speaks (measured), and what it needs from a
+  # server is a reader that takes the words before the banner.
+  def test_a_stock_client_sends_its_arguments_over_the_connection
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, program|
+        run_rsync(["-a", "--protocol=#{protocol}", "--secluded-args", "-e", program,
+                   "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+
+        assert_same_tree source, dest
+      end
+    end
+  end
+
+  # The older spelling of the same switch, and the `-s` letter a client writes
+  # into its flag cluster.
+  def test_the_other_spellings_of_the_same_switch_also_work
+    [%w[-s], %w[--protect-args]].each do |word|
+      with_trees do |source, dest, program|
+        run_rsync(["-a", "--protocol=31"] + word + ["-e", program,
+                                                    "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+
+        assert_same_tree source, dest
+      end
+    end
+  end
+
+  # A pull carries the switch too, and then the words name the source this side
+  # has to build its list from.
+  def test_a_stock_pull_sends_its_arguments_over_the_connection
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, program|
+        run_rsync(["-a", "--protocol=#{protocol}", "--secluded-args", "-e", program,
+                   "--rsync-path=#{server_binary}", "host:#{source}/", "#{dest}/"])
+
+        assert_same_tree source, dest
+      end
     end
   end
 

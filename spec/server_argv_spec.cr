@@ -244,7 +244,6 @@ class ServerArgvTest < Minitest::Test
   def test_options_this_port_cannot_act_on_are_refused
     {
       "-dr"                      => "recursive",
-      "-sr"                      => "protected arguments",
       "-Cr"                      => "cvsignore",
       "--append"                 => "appended",
       "--iconv=UTF-8,UTF-8"      => "name conversion",
@@ -253,7 +252,6 @@ class ServerArgvTest < Minitest::Test
       "--modify-window=2"        => "modification-time window",
       "--read-batch=x"           => "batch files",
       "--files-from=/etc/passwd" => "name list",
-      "--protect-args"           => "protected arguments",
       "--dirs"                   => "recursive",
     }.each do |word, expected|
       error = assert_raises(OpenRsyncCrystalCore::Error) do
@@ -261,6 +259,18 @@ class ServerArgvTest < Minitest::Test
       end
       assert_includes error.message.to_s, expected, "for #{word}"
     end
+  end
+
+  # `--secluded-args` is carried now, so it is no longer refused as an option:
+  # what it needs is the connection its words arrive on, and a parse without one
+  # says so by name (see `spec/protect_args_spec.cr`).
+  def test_secluded_args_is_carried_and_needs_the_connection
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      OpenRsyncCrystalCore::ServerArgv.parse(["--server", "-r", "--protect-args",
+                                              ".", "dest/"])
+    end
+    assert_includes error.message.to_s, "--secluded-args"
+    assert_includes error.message.to_s, "connection"
   end
 
   def test_an_option_that_is_not_rsyncs_is_refused_as_unknown

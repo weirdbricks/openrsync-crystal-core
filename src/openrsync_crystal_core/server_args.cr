@@ -455,6 +455,12 @@ module OpenRsyncCrystalCore
     # has to carry the `-e` capability string, which is the only thing here
     # that depends on it.
     #
+    # *protect_args* stops the command line where rsync stops it for
+    # `--secluded-args` (`-s`) and moves the rest of it onto the connection:
+    # `protected_arguments` is the words, `Handshake.client(arguments:)` writes
+    # them, and the two belong together or the peer waits for a list that never
+    # comes.
+    #
     # *inc_recurse* asks for a chunked file list, which is the `i` letter: a
     # pull asks its sending peer to write one, a push asks its receiving peer
     # whether it can read one. Like *protocol* it is a caller's choice rather
@@ -470,49 +476,9 @@ module OpenRsyncCrystalCore
               host : String? = nil,
               verbose : Int32 = 0,
               protocol : Int32 = Session::DEFAULT_PROTOCOL,
-              inc_recurse : Bool = false) : Array(String)
-      # Compression only exists over the protocol-30 negotiation (or a named
-      # method only a protocol-30 rsync knows), so a run below 30 would tell the
-      # peer to compress and then have no way to agree on a stream both ends
-      # can write.
-      if options.compression? && protocol < 30
-        raise Error.new(
-          "compression needs protocol 30 or higher, and this run announces #{protocol}")
-      end
-
-      # An attribute set is written with the byte-reduced integers protocol 30
-      # added, so a run below it would put a block on the peer's command line
-      # that this side cannot spell.
-      if options.carries_attributes? && protocol < 30
-        raise Error.new(
-          "extended attributes need protocol 30 or higher, and this run announces #{protocol}")
-      end
-
-      # An ACL block is spelled the same way, so the same gate applies to it.
-      if options.acls && protocol < 30
-        raise Error.new(
-          "access control lists need protocol 30 or higher, and this run announces #{protocol}")
-      end
-
-      # `--fuzzy` needs a change-flag word in every request, which is protocol
-      # 29's, so rsync refuses the option below it ("--fuzzy requires protocol
-      # 29 or higher") and this side does the same. It refuses in both
-      # directions, which is rsync's own behaviour: the check sits in its
-      # handshake, so a pull that keeps the option to itself is refused too.
-      if options.fuzzy? && protocol < 29
-        raise Error.new(
-          "--fuzzy needs protocol 29 or higher, and this run announces #{protocol}")
-      end
-
-      # `Options#ipf` holds only 0 (unspecified), 4 (`-4`) or 6 (`-6`); another
-      # value would put a nonsense `-N` on the remote command line. Checked
-      # here so no caller reaches argv with an out-of-range field.
-      validate_ipf!(options)
-
-      # A combination the transfer cannot mean is refused before a peer is
-      # spawned, which is where stock rsync 3.5.0 makes the same refusals: it
-      # parses its own command line first and exits 1 without connecting.
-      options.refuse_inplace_conflicts!
+              inc_recurse : Bool = false,
+              protect_args : Bool = false) : Array(String)
+      validate!(options, protocol)
 
       receiver = receiver?(mode)
       args = [] of String
@@ -535,15 +501,58 @@ module OpenRsyncCrystalCore
       # compression at all.
       append_capabilities(args, protocol,
         options.compression? || options.checksum_choice.nil?, inc_recurse)
-      append_direction_flags(args, options, receiver)
-      append_list_flags(args, options, receiver)
 
-      args << DOT
-      append_paths(args, receiver, sources, sink)
+      # `--secluded-args` stops the command line here, which is where rsync
+      # stops it too (`options.c`: "unprotected args stop here"): everything it
+      # would have written next — the options that take values, the full stop
+      # and the paths — travels over the connection instead. The letter has to be
+      # on the command line or the peer never reads the rest, and the two calls
+      # belong together: `protected_arguments` builds the words and
+      # `Handshake.client` writes them.
+      args << "-s" if protect_args
+      unless protect_args
+        append_tail(args, options, receiver, sources: sources, sink: sink)
+      end
       # Only the remote form has a login shell between us and rsync; the
       # local form is exec'd with its argv intact.
       quote_remote_command(args, remote_start) if host
       args
+    end
+
+    # The words a client sends over the connection for `--secluded-args`: the
+    # same tail `build` would have written on the command line, in the same
+    # order, with rsync's own `rsync` placeholder in front. `Handshake.client`
+    # writes them and the empty word that ends them.
+    #
+    # Measured against stock rsync 3.5.0 through a logging stand-in for ssh: a
+    # push asking for `--bwlimit=100 --backup-dir D --suffix=.old --max-size=1000
+    # --temp-dir T` opened the connection with
+    # `rsync\0--bwlimit=100\0--backup-dir\0D\0--suffix=.old\0--max-size=1000\0--temp-dir\0T\0.\0<dest>\0\0`
+    # — every word rsync would have put on the command line, the full stop and
+    # the paths included, and `rsync` itself as the first word, which its own
+    # parser skips as `argv[0]`. Nothing is shell-quoted here: a login shell
+    # never sees these words, so a path with a space travels as it is.
+    def protected_arguments(options : Options, mode : Symbol, *,
+                            sources : Array(String) = [] of String,
+                            sink : String? = nil) : Array(String)
+      receiver = receiver?(mode)
+      words = [] of String
+      append_tail(words, options, receiver, sources: sources, sink: sink)
+      # The program's own name first, as rsync's writer puts it. The empty word
+      # that ends the list is written by the handshake, so the list here is the
+      # words themselves.
+      ["rsync"] + words
+    end
+
+    # The part of the command line a `--secluded-args` run sends over the
+    # connection instead: everything after the letter cluster.
+    private def append_tail(args : Array(String), options : Options, receiver : Bool,
+                            *, sources : Array(String) = [] of String,
+                            sink : String? = nil) : Nil
+      append_direction_flags(args, options, receiver)
+      append_list_flags(args, options, receiver)
+      args << DOT
+      append_paths(args, receiver, sources, sink)
     end
 
     # Whether this run asks for incremental recursion, which is the one
@@ -901,6 +910,53 @@ module OpenRsyncCrystalCore
       args << "-B#{options.block_size}" if options.block_size > 0
       args << "--force" if options.force_delete
       args << "--ignore-errors" if options.ignore_errors
+    end
+
+    # The combinations and versions a command line cannot mean, refused before
+    # a peer is spawned — which is where stock rsync 3.5.0 makes the same
+    # refusals: it parses its own command line first and exits 1 without
+    # connecting. Kept out of `build` so that method stays one screen of words
+    # in order.
+    private def validate!(options : Options, protocol : Int32) : Nil
+      # Compression only exists over the protocol-30 negotiation (or a named
+      # method only a protocol-30 rsync knows), so a run below 30 would tell the
+      # peer to compress and then have no way to agree on a stream both ends
+      # can write.
+      if options.compression? && protocol < 30
+        raise Error.new(
+          "compression needs protocol 30 or higher, and this run announces #{protocol}")
+      end
+
+      # An attribute set is written with the byte-reduced integers protocol 30
+      # added, so a run below it would put a block on the peer's command line
+      # that this side cannot spell.
+      if options.carries_attributes? && protocol < 30
+        raise Error.new(
+          "extended attributes need protocol 30 or higher, and this run announces #{protocol}")
+      end
+
+      # An ACL block is spelled the same way, so the same gate applies to it.
+      if options.acls && protocol < 30
+        raise Error.new(
+          "access control lists need protocol 30 or higher, and this run announces #{protocol}")
+      end
+
+      # `--fuzzy` needs a change-flag word in every request, which is protocol
+      # 29's, so rsync refuses the option below it ("--fuzzy requires protocol
+      # 29 or higher") and this side does the same. It refuses in both
+      # directions, which is rsync's own behaviour: the check sits in its
+      # handshake, so a pull that keeps the option to itself is refused too.
+      if options.fuzzy? && protocol < 29
+        raise Error.new(
+          "--fuzzy needs protocol 29 or higher, and this run announces #{protocol}")
+      end
+
+      # `Options#ipf` holds only 0 (unspecified), 4 (`-4`) or 6 (`-6`); another
+      # value would put a nonsense `-N` on the remote command line. Checked
+      # here so no caller reaches argv with an out-of-range field.
+      validate_ipf!(options)
+
+      options.refuse_inplace_conflicts!
     end
 
     # The options that describe how a received file is written: whether it is

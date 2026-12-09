@@ -87,7 +87,10 @@ module OpenRsyncCrystalCore
 
     # Drives one connection from the command line to the closing goodbye.
     def run : Int32
-      invocation = ServerArgv.parse(@words)
+      # `--secluded-args` moves the tail of this command line onto the
+      # connection, so the stream is handed to the parser: the words arrive
+      # before the version banner and are read before anything else.
+      invocation = ServerArgv.parse(@words, @streams)
       session = open_session(invocation)
       run_role(session, invocation)
       session.close
