@@ -243,9 +243,8 @@ class ServerArgvTest < Minitest::Test
   # the option and says why.
   def test_options_this_port_cannot_act_on_are_refused
     {
-      "-dr"                      => "recursive",
       "-sr"                      => "protected arguments",
-      "-Cr"                      => "cvsignore",
+      "-F"                       => "unknown option",
       "--append"                 => "appended",
       "--iconv=UTF-8,UTF-8"      => "name conversion",
       "--usermap=*:nobody"       => "id mapping",
@@ -254,7 +253,10 @@ class ServerArgvTest < Minitest::Test
       "--read-batch=x"           => "batch files",
       "--files-from=/etc/passwd" => "name list",
       "--protect-args"           => "protected arguments",
-      "--dirs"                   => "recursive",
+      # Not an option stock rsync 3.5.0 has at all (measured: exit 1,
+      # "--ignore-non-existing-directory: unknown option"), so this side names
+      # that rather than pretending to act on it.
+      "--ignore-non-existing-directory" => "unknown option",
     }.each do |word, expected|
       error = assert_raises(OpenRsyncCrystalCore::Error) do
         OpenRsyncCrystalCore::ServerArgv.parse(["--server", "-r", word, ".", "dest/"])

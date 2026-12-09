@@ -210,6 +210,13 @@ module OpenRsyncCrystalCore
         name.byte_at(parent.bytesize) == '/'.ord
       end
 
+      # A directory is not part of a transfer that neither recurses nor was
+      # asked for directories: rsync prints "skipping directory" and sends
+      # nothing of it, so there is no entry to list either.
+      private def skipped_directory?(stat : File::Info, settings) : Bool
+        stat.directory? && !settings.walks_directories?
+      end
+
       # Whether the sender's rules leave this entry out of the transfer.
       private def hidden?(rules : Rules?, name : String, stat : File::Info) : Bool
         return false unless rules
@@ -309,15 +316,24 @@ module OpenRsyncCrystalCore
     #
     # `max_depth` is the walk's depth ceiling, `MAX_DEPTH` by default; a tree
     # deeper than it raises instead of exhausting the fiber stack.
+    #
+    # `dirs` is `--dirs` (`-d`): a source directory contributes its immediate
+    # contents when the argument ends in a slash and its own entry alone
+    # otherwise, and every directory in that listing travels as a bare entry
+    # with no content. `-r` wins over it, as it does in rsync. `prune_empty` is
+    # `--prune-empty-dirs` (`-m`): a directory that ends up with nothing below
+    # it is left out once every source has been read, which is the point at
+    # which the rules have had their say.
     def scan(sources : Array(String), recursive : Bool, rules : Rules? = nil,
              follow : Follow = Follow.new, one_file_system : Bool = false,
              walk_device : Int64? = nil, relative : Bool = false,
              no_implied_dirs : Bool = false, max_depth : Int32 = MAX_DEPTH,
-             errors : Array(String)? = nil) : Array(Node)
+             errors : Array(String)? = nil, dirs : Bool = false,
+             prune_empty : Bool = false) : Array(Node)
       nodes = [] of Node
       contents = Set(String).new
       settings = Settings.new(recursive, rules, follow, one_file_system,
-        walk_device, relative, no_implied_dirs, max_depth)
+        walk_device, relative, no_implied_dirs, max_depth, dirs, prune_empty)
 
       sources.each do |source|
         add_source(nodes, contents, source, settings)
@@ -326,6 +342,8 @@ module OpenRsyncCrystalCore
       end
 
       mark_top_dirs(nodes, recursive, contents)
+      bare_dirs(nodes) if settings.bare_directories?
+      prune_empty_dirs(nodes) if settings.prune_empty
       nodes
     end
 
@@ -338,7 +356,21 @@ module OpenRsyncCrystalCore
       walk_device : Int64?,
       relative : Bool,
       no_implied_dirs : Bool,
-      max_depth : Int32
+      max_depth : Int32,
+      dirs : Bool,
+      prune_empty : Bool do
+      # Whether this scan lists directories without walking into them, which is
+      # `-d` and only `-d`: `-r` makes the walk recursive.
+      def bare_directories? : Bool
+        dirs && !recursive
+      end
+
+      # Whether a directory the command line names is part of the transfer at
+      # all: `-r` walks it, `-d` lists it, and with neither it is skipped.
+      def walks_directories? : Bool
+        recursive || dirs
+      end
+    end
 
     # One source argument: the entry it becomes, the directories `--relative`
     # implies for it, and the walk into it when it is a directory.
@@ -349,6 +381,7 @@ module OpenRsyncCrystalCore
       stat = resolved(source, name, follow)
       root = source.ends_with?('/') && stat.directory?
       name = "." if root && !settings.relative
+      return if skipped_directory?(stat, settings)
       return if hidden?(settings.rules, name, stat)
 
       if settings.relative && !settings.no_implied_dirs
@@ -361,9 +394,86 @@ module OpenRsyncCrystalCore
       contents << name if root
       return unless stat.directory?
 
+      add_directory(nodes, source, name, root, settings)
+    end
+
+    # What one directory argument contributes: `-d`'s single level, `-r`'s whole
+    # subtree, or nothing at all.
+    #
+    # `-d` without `-r`: a directory named with a trailing slash contributes its
+    # immediate contents, and one named without a slash contributes only its own
+    # entry — rsync's own rule ("a directory's contents are not copied unless
+    # the directory name specified is \".\" or ends with a trailing slash"),
+    # which is why a bare `rsync -d src dst/` makes an empty `dst/src`.
+    private def add_directory(nodes : Array(Node), source : String, name : String,
+                              root : Bool, settings : Settings) : Nil
+      if settings.bare_directories?
+        return unless root
+
+        list_one(nodes, source, name == "." ? "" : name, settings.rules,
+          settings.follow)
+        return
+      end
+
       walk(nodes, source, name == "." ? "" : name, settings.recursive,
-        settings.rules, follow, Ancestors.new,
+        settings.rules, settings.follow, Ancestors.new,
         walk_device_for(source, settings), 0, settings.max_depth)
+    end
+
+    # One directory's immediate contents, listed the way `-d` lists them: no
+    # descent, and each directory among them marked as carrying no content in
+    # this list. The rules still shape the names it contributes, and its own
+    # rule file is loaded for exactly the length of this listing.
+    private def list_one(nodes : Array(Node), path : String, prefix : String,
+                         rules : Rules?, follow : Follow) : Nil
+      strip = (prefix.empty? ? path : path.chomp('/')).bytesize - prefix.bytesize
+      rules.try(&.dir_push(path, strip))
+      begin
+        collect(nodes, path, prefix, false, rules, follow, Ancestors.new, nil,
+          0, MAX_DEPTH)
+      ensure
+        rules.try(&.dir_pop(path, strip))
+      end
+    end
+
+    # Marks every directory a `-d` list carries as one that holds no content,
+    # which is what a protocol-30 list says with `NO_CONTENT_DIR` (measured:
+    # `rsync --server --sender -de… . src/` marks every directory but the
+    # transfer root that way). The transfer root keeps its attributes because
+    # its contents really are in the list.
+    private def bare_dirs(nodes : Array(Node)) : Nil
+      nodes.each do |node|
+        next unless node.entry.directory?
+        next if node.entry.name == "."
+
+        node.entry.implied_dir = true
+      end
+    end
+
+    # Leaves out every directory that has nothing below it, which is
+    # `--prune-empty-dirs`. The judgement is made once the rules have had their
+    # say, and a chain of empty directories prunes as a whole: a directory
+    # survives only when something that is not a directory sits below it. The
+    # transfer root always survives — a run that pruned it would leave the
+    # caller's own destination out of the list (measured: stock rsync 3.5.0
+    # still lists and makes ".", `cd+++++++++ ./`, for a source of empty
+    # directories alone).
+    private def prune_empty_dirs(nodes : Array(Node)) : Nil
+      kept = Set(String).new
+      nodes.each do |node|
+        name = node.entry.name
+        next if node.entry.directory?
+
+        kept << name
+        while slash = name.rindex('/')
+          name = name[0, slash]
+          kept << name
+        end
+      end
+
+      nodes.reject! do |node|
+        node.entry.directory? && node.entry.name != "." && !kept.includes?(node.entry.name)
+      end
     end
 
     # The filesystem the walk stays on under -x, or nil when -x is off.
@@ -554,6 +664,33 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # Splits the command-line arguments into the ones that are there and the
+    # ones that are not, in the order they were given. A name counts as missing
+    # only when nothing is there at all: a dangling symlink is a name the
+    # transfer carries, not a missing argument (`lstat`, not `stat`).
+    def split_missing(sources : Array(String)) : {Array(String), Array(String)}
+      present = [] of String
+      missing = [] of String
+      sources.each do |source|
+        if File.info?(source, follow_symlinks: false)
+          present << source
+        else
+          missing << source
+        end
+      end
+      {present, missing}
+    end
+
+    # The entry a named source that does not exist travels as, when
+    # `--delete-missing-args` asked for one: no file type at all, which the
+    # receiving side reads as a deletion request. Measured, stock rsync 3.5.0
+    # sends exactly one entry for it — `mode=0`, size 0, mtime 0 — under the
+    # name the argument had on the command line.
+    def missing_node(source : String, relative : Bool = false) : Node
+      name = relative ? normalise(source) : File.basename(source.rstrip('/'))
+      Node.new(FileEntry.new(name, missing: true), source)
+    end
+
     # One chunk of a pausable walk: the directory whose contents it holds, and
     # those contents.
     record Step, parent : Node, entries : Array(Node)
@@ -639,6 +776,8 @@ module OpenRsyncCrystalCore
       @protocol : Int32
       @max_depth : Int32
       @errors : Array(String)?
+      @dirs : Bool
+      @prune_empty : Bool
 
       # The directories the arguments named, taken in the order they were
       # given: each is a listed directory whose subdirectories are still to
@@ -656,10 +795,19 @@ module OpenRsyncCrystalCore
                      @relative : Bool = false, @no_implied_dirs : Bool = false,
                      @protocol : Int32 = Session::DEFAULT_PROTOCOL,
                      @max_depth : Int32 = MAX_DEPTH,
-                     @errors : Array(String)? = nil)
+                     @errors : Array(String)? = nil, @dirs : Bool = false,
+                     @prune_empty : Bool = false)
         @roots = [] of Frame
         @stack = [] of Frame
         @started = false
+      end
+
+      # Whether this walk lists directories without entering them (`-d`). A
+      # chunked transfer never really runs with it — `Options#inc_recurse?`
+      # needs `-r` — but the walk describes the same entries `#scan` would
+      # however it is called, so the shape is honoured here too.
+      private def bare_directories? : Bool
+        @dirs && !@recursive
       end
 
       # The entries the first chunk carries, which is what the arguments name:
@@ -731,12 +879,37 @@ module OpenRsyncCrystalCore
                              source : String) : Nil
         name = wire_name(source, @relative)
         stat = resolved(source, name, @follow)
+        return if stat.directory? && !@recursive && !@dirs
+
         root = dot_directory?(source, stat)
         name = "." if root && !@relative
         return if hidden?(@rules, name, stat)
 
         entry = list_argument(entries, contents, source, name, stat, root)
         return unless entry && stat.directory?
+
+        open_argument(entries, entry, source, name, root)
+      end
+
+      # The frame one directory argument is listed from, and the chunk its
+      # contents travel in.
+      #
+      # Under `-d` the argument holds its contents in this chunk only when it
+      # was named with a trailing slash, and a directory that is not the
+      # transfer root carries no content at all. No frame is kept either way, so
+      # no chunk follows: `list` collects no subdirectory to enter when the walk
+      # is not recursive.
+      private def open_argument(entries : Array(Node), entry : Node, source : String,
+                                name : String, root : Bool) : Nil
+        if bare_directories?
+          if root && (frame = open(entry, source, name == "." ? "" : name,
+               walk_device(source)))
+            list_root(frame, entries)
+          else
+            entry.entry.implied_dir = true unless root
+          end
+          return
+        end
 
         frame = open(entry, source, name == "." ? "" : name, walk_device(source))
         return unless frame

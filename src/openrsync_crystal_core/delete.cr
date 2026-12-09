@@ -64,8 +64,14 @@ module OpenRsyncCrystalCore
 
     # Collects what the sink holds and the sender did not offer.
     #
-    # Only a recursive transfer scans: openrsync asks for `--recursive` or
-    # `--dirs`, and this port has no `--dirs` option.
+    # Only a transfer that knows what a directory holds scans, which is
+    # `--recursive` or `--dirs` — openrsync's own pair. `--dirs` knows the
+    # contents of the directories the command line named and nothing below
+    # them, so its scan compares those top directories and removes a directory
+    # the list does not name whole, contents included (measured: with
+    # `-d --delete`, stock rsync 3.5.0 deletes an unlisted `gone/` with
+    # everything in it and keeps `sub/extra.txt`, because `sub` *is* listed and
+    # its contents are none of this run's business).
     #
     # `walk_device` is the filesystem the walk stays on under `-x`, and is
     # read from the sink when it is nil; taking it as an argument lets a test
@@ -83,7 +89,7 @@ module OpenRsyncCrystalCore
              options : Options, walk_device : Int64? = nil,
              max_depth : Int32 = MAX_DEPTH, backup : Backup? = nil) : Array(Candidate)
       candidates = [] of Candidate
-      return candidates unless options.recursive
+      return candidates unless options.deletes_directories?
 
       # The sender's names and the sink names are compared in the same form.
       # A wire name may carry `./`, a doubled slash or a trailing one, all of
@@ -91,7 +97,14 @@ module OpenRsyncCrystalCore
       # already canonical; folding the list side keeps a file the sender did
       # name from being scheduled for deletion.
       wanted = Set(String).new
-      list.entries.each { |entry| wanted << normalise(entry.name) }
+      list.entries.each do |entry|
+        # An entry the list carries but does not describe — a pruned directory,
+        # or a missing argument that asks for a deletion — is not a name the
+        # sink should still hold, so the sink's copy is a candidate.
+        next if entry.pruned? || entry.missing?
+
+        wanted << normalise(entry.name)
+      end
 
       tops = list.entries.select { |entry| entry.directory? && entry.top_level? }
         .map { |entry| normalise(entry.name) }
@@ -115,9 +128,13 @@ module OpenRsyncCrystalCore
         path = walk_root(root, top, device)
         next unless path
 
+        # `-d` lists a directory's immediate contents and nothing below them,
+        # so a directory the list names is never entered; one it does not name
+        # is emptied and removed whole by the scan itself.
         scan_directory(candidates, path, top == "." ? "" : top,
           wanted, rules, options, perishing: false, device: device,
-          depth: 0, max_depth: max_depth, one_level: false, backup: backup)
+          depth: 0, max_depth: max_depth, one_level: !options.recursive,
+          backup: backup)
       end
 
       candidates
@@ -141,7 +158,11 @@ module OpenRsyncCrystalCore
       return candidates unless options.recursive
 
       wanted = Set(String).new
-      list.entries.each { |entry| wanted << normalise(entry.name) }
+      list.entries.each do |entry|
+        next if entry.pruned? || entry.missing?
+
+        wanted << normalise(entry.name)
+      end
 
       device = walk_device
       device = FileIdentity.of(root).first if device.nil? && options.one_file_system > 0

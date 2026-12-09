@@ -210,7 +210,12 @@ class LocalTreeTest < Minitest::Test
     prefix = @root.lchop('/')
     components = prefix.split('/')
 
-    nodes = LocalTree.scan(["#{@root}/sub/"], recursive: false, relative: true)
+    # `dirs: true` because a directory is part of a transfer only when the walk
+    # was asked to look at directories at all: without `-r` or `-d` a named
+    # directory is skipped, which is what stock rsync does ("skipping
+    # directory"). The implied names are what this test is about.
+    nodes = LocalTree.scan(["#{@root}/sub/"], recursive: false, relative: true,
+      dirs: true)
 
     first = nodes.find! { |node| node.entry.name == components.first }
     assert_equal "/#{components.first}", first.path

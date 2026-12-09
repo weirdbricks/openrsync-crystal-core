@@ -29,14 +29,7 @@ module OpenRsyncCrystalCore
       return unless io
 
       list.entries.each do |entry|
-        next if entry.directory? && entry.name == "."
-        # A special entry this side cannot make is not reported as made.
-        next if skipped_special?(entry)
-        # A file an alternate basis directory already holds is not one this run
-        # touches, so it earns no line: stock rsync 3.5.0 prints none for one
-        # under `--compare-dest`, `--copy-dest` or `--link-dest` alike, even
-        # though two of the three do leave a copy or a link behind.
-        next if entry.regular? && basis_settles?(entry)
+        next if unreported?(entry)
 
         path = path_for(entry)
         stat = File.info?(path, follow_symlinks: false)
@@ -50,6 +43,21 @@ module OpenRsyncCrystalCore
 
         io.puts "#{flags.render(entry.mode)} #{entry.name}#{entry.directory? ? "/" : ""}"
       end
+    end
+
+    # Whether an entry earns no `-i` line at all. Four reasons, and none of them
+    # is a change: the transfer root (whose mode and time are the sink's own), a
+    # name the list carries but does not describe (a pruned directory, a missing
+    # argument), a special entry this side cannot make, and a file an alternate
+    # basis directory already holds — stock rsync 3.5.0 prints none for one under
+    # `--compare-dest`, `--copy-dest` or `--link-dest` alike, even though two of
+    # the three do leave a copy or a link behind.
+    private def unreported?(entry : FileEntry) : Bool
+      return true if entry.directory? && entry.name == "."
+      return true if undescribed?(entry)
+      return true if skipped_special?(entry)
+
+      entry.regular? && basis_settles?(entry)
     end
 
     # Whether this pass may hash the copy the sink holds for `entry`, which is

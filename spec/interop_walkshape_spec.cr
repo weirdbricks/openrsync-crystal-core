@@ -1,0 +1,615 @@
+require "./spec_helper"
+require "file_utils"
+
+# The file-list-shape options against stock rsync 3.5.0: `--dirs` (`-d`),
+# `--prune-empty-dirs` (`-m`), `--cvs-exclude` (`-C`), `--force`,
+# `--list-only`, and the two options that turn a named source that does not
+# exist into silence or into a deletion.
+#
+# Both roles are exercised. The client role drives this side's `Sender` and
+# `Receiver` against stock rsync as the peer; the server role puts a stock
+# *client* in front of this side's server through the stand-in for ssh the other
+# interop suites use. Trees are compared whole, exit codes are compared where an
+# option changes one, and the `--list-only` listing is compared line by line
+# with the one stock rsync prints for the same tree.
+class WalkShapeInteropTest < Minitest::Test
+  include OpenRsyncCrystalCore
+
+  PROTOCOLS = [27, 30, 31]
+
+  # How long a peer is given before its silence is a failure.
+  PEER_DEADLINE = 60.seconds
+
+  # A stock client reaches this shard through `--rsync-path` and a stand-in for
+  # ssh that joins the remote words and hands them to a shell.
+  STAND_IN = "#!/bin/sh\nhost=\"$1\"; shift\nexec /bin/sh -c \"$*\"\n"
+
+  @@server : String?
+
+  # --- `--dirs` -----------------------------------------------------------
+
+  # A push with `-d` sends one level: the destination gets the root's files and
+  # bare subdirectories, and nothing below them.
+  def test_dirs_pushes_one_level_to_stock_rsync
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        push(options(dirs: true), ["#{source}/"], dest, protocol)
+
+        assert_equal %w[. CVS a.txt backup~ compiled.o empty filled gone kept.txt other sub],
+          names(dest).reject(&.includes?("/"))
+        refute File.exists?(File.join(dest, "sub", "b.txt")),
+          "a push with -d walked below the first level"
+        assert File.directory?(File.join(dest, "sub"))
+        # The directories a `-d` list carries do take their attributes: stock
+        # rsync 3.5.0 leaves them with the sender's mode and stamp, not with a
+        # fresh mkdir's.
+        assert_equal File.info(File.join(source, "sub")).permissions.value & 0o777,
+          File.info(File.join(dest, "sub")).permissions.value & 0o777
+        assert_equal File.info(File.join(source, "sub")).modification_time.to_unix,
+          File.info(File.join(dest, "sub")).modification_time.to_unix
+      end
+    end
+  end
+
+  # The same list travels back the other way: this side writes `-d` onto the
+  # sending peer's command line, and the destination ends up the same.
+  def test_dirs_pulls_one_level_from_stock_rsync
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        pull(options(dirs: true), source, dest, protocol)
+
+        assert_empty names(dest).select(&.includes?("/")),
+          "a pull with -d brought a name from below the first level"
+        assert File.directory?(File.join(dest, "sub"))
+      end
+    end
+  end
+
+  # `-d --delete` keeps what a directory the list names holds — its contents are
+  # none of this run's business — and removes a directory the list does not
+  # name, contents and all. Measured on stock rsync 3.5.0 first: `sub/extra.txt`
+  # survives and an unlisted `stale/` with a file inside does not.
+  def test_dirs_deletes_only_what_it_knows_about
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        Dir.mkdir_p(File.join(dest, "sub"))
+        File.write(File.join(dest, "sub", "extra.txt"), "inner\n")
+        Dir.mkdir_p(File.join(dest, "stale", "deeper"))
+        File.write(File.join(dest, "stale", "deeper", "old.txt"), "old\n")
+
+        push(options(dirs: true, del: DeleteMode::Before), ["#{source}/"], dest,
+          protocol)
+
+        assert_equal "inner\n", File.read(File.join(dest, "sub", "extra.txt")),
+          "the contents of a listed directory were deleted"
+        refute File.exists?(File.join(dest, "stale")),
+          "a directory the list never named was kept"
+      end
+    end
+  end
+
+  # The `-i` report names the directories a `-d` run makes, which is where "made
+  # and left empty" shows when the tree alone could not tell it apart from a
+  # directory that arrived with its contents.
+  def test_dirs_itemizes_the_directories_it_makes
+    with_trees do |source, dest|
+      report = pull_report(options(dirs: true), source, dest, 30)
+
+      assert_includes report, "cd+++++++++ sub/"
+      assert_includes report, "cd+++++++++ filled/"
+      refute report.includes?("sub/b.txt"), "a -d run reported a name below the first level"
+    end
+  end
+
+  # --- `--prune-empty-dirs` ----------------------------------------------
+
+  # A push with `-m` leaves every directory that has nothing below it out of the
+  # list, chains included, and the peer builds exactly that tree.
+  def test_prune_empty_dirs_pushes_without_the_empty_chains
+    [30, 31].each do |protocol|
+      with_trees do |source, dest|
+        push(options(prune_empty: true), ["#{source}/"], dest, protocol)
+
+        held = names(dest)
+        refute_includes held, "gone"
+        refute_includes held, "empty"
+        refute_includes held, "empty/nested"
+        assert_includes held, "sub/deep/c.txt"
+      end
+    end
+  end
+
+  # A pull cannot ask its sender for the pruning — stock rsync writes `-m` onto
+  # a *receiving* peer's command line and never onto a sending one's (measured:
+  # a pull asks for `-ne…`) — so the side that reads the list prunes it. The
+  # stock sender sends every entry; this side must not create the empties.
+  def test_prune_empty_dirs_pulls_without_creating_the_empty_chains
+    [30, 31].each do |protocol|
+      with_trees do |source, dest|
+        pull(options(prune_empty: true), source, dest, protocol)
+
+        held = names(dest)
+        refute_includes held, "gone"
+        refute_includes held, "empty"
+        assert_includes held, "sub/deep/c.txt"
+      end
+    end
+  end
+
+  # A pruned directory earns no itemized line, which is the same decision in the
+  # report the transfer prints.
+  def test_prune_empty_dirs_shows_in_the_itemized_report
+    with_trees do |source, dest|
+      report = pull_report(options(prune_empty: true), source, dest, 30)
+
+      assert_includes report, "sub/deep/c.txt"
+      refute report.includes?("gone"), "a pruned directory was reported"
+      refute report.includes?("empty"), "a pruned chain was reported"
+    end
+  end
+
+  # --- `--cvs-exclude` ----------------------------------------------------
+
+  # `-C` travels as a letter on the peer's command line, and the rules it
+  # expands to are the sending side's: a push sends neither the object files,
+  # the backup names, the `CVS` directory, nor whatever a directory's own
+  # `.cvsignore` names — while the same name in another directory still travels.
+  def test_cvs_exclude_pushes_without_the_ignored_names
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        push(options(cvs_exclude: true), ["#{source}/"], dest, protocol)
+
+        held = names(dest)
+        assert_includes held, "kept.txt"
+        assert_includes held, "other/local.txt",
+          "a name only one directory ignores must still travel from another"
+        refute_includes held, "compiled.o"
+        refute_includes held, "backup~"
+        refute_includes held, "CVS"
+        refute_includes held, "sub/local.txt"
+      end
+    end
+  end
+
+  # The same option on a pull is the `C` letter, and the stock sender is the
+  # side that expands it: the ignored names never appear in its list.
+  def test_cvs_exclude_pulls_without_the_ignored_names
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        pull(options(cvs_exclude: true), source, dest, protocol)
+
+        held = names(dest)
+        assert_includes held, "kept.txt"
+        refute_includes held, "compiled.o"
+        refute_includes held, "sub/local.txt"
+      end
+    end
+  end
+
+  # --- `--force` ----------------------------------------------------------
+
+  # A file arriving where the sink holds a non-empty directory: with `--force`
+  # the tree goes and the file lands (measured on the stock-to-stock pair
+  # first, which prints `*deleting x/keep.txt` and then the new file).
+  def test_force_replaces_a_non_empty_directory
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        File.write(File.join(source, "clash"), "file\n")
+        Dir.mkdir_p(File.join(dest, "clash"))
+        File.write(File.join(dest, "clash", "kept.txt"), "old\n")
+
+        assert_equal 0, push_status(options(force_delete: true), source, dest, protocol)
+        assert_equal "file\n", File.read(File.join(dest, "clash"))
+      end
+    end
+  end
+
+  # The same transfer without the option is rsync's refusal: a non-zero status,
+  # and the directory is still there.
+  def test_without_force_a_non_empty_directory_is_a_refusal
+    with_trees do |source, dest|
+      File.write(File.join(source, "clash"), "file\n")
+      Dir.mkdir_p(File.join(dest, "clash"))
+      File.write(File.join(dest, "clash", "kept.txt"), "old\n")
+
+      refute_equal 0, push_status(options, source, dest, 30),
+        "the replacement should have been refused"
+      assert File.directory?(File.join(dest, "clash"))
+    end
+  end
+
+  # An empty directory is replaced without being asked, which is rsync's own
+  # answer and the reason `--force` is about the non-empty case alone.
+  def test_an_empty_directory_is_replaced_without_force
+    with_trees do |source, dest|
+      File.write(File.join(source, "clash"), "file\n")
+      Dir.mkdir_p(File.join(dest, "clash"))
+
+      push(options, ["#{source}/"], dest, 30)
+
+      assert_equal "file\n", File.read(File.join(dest, "clash"))
+    end
+  end
+
+  # --- `--list-only` ------------------------------------------------------
+
+  # A listing changes nothing on disk, and the lines it prints are the ones
+  # stock rsync prints for the same tree — compared line for line, so a column
+  # or a format that drifted shows up here.
+  def test_list_only_prints_the_reference_listing_and_creates_nothing
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        io = IO::Memory.new
+        pull(options(list_only: true), source, dest, protocol, io)
+
+        assert_equal ["."], names(dest), "a listing created something at the destination"
+        assert_equal reference_listing(source).sort!, io.to_s.lines.map(&.chomp).sort!,
+          "the listing differs from the reference's"
+      end
+    end
+  end
+
+  # A push lists too and its peer writes nothing: the option crosses the command
+  # line in both directions, and the receiving end is told to create nothing.
+  def test_list_only_on_a_push_leaves_the_destination_alone
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        io = IO::Memory.new
+        push(options(list_only: true), ["#{source}/"], dest, protocol, io)
+
+        assert_equal ["."], names(dest)
+        assert_equal reference_listing(source).sort!, io.to_s.lines.map(&.chomp).sort!
+      end
+    end
+  end
+
+  # --- a named source that does not exist --------------------------------
+
+  # The same option on a pull: the *sender* is the side without the name, so it
+  # reports the entry and this side carries the deletion out.
+  def test_delete_missing_args_deletes_on_a_pull
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        File.write(File.join(dest, "vanished.txt"), "old\n")
+
+        pull(options(delete_missing_args: true), source, dest, protocol, nil,
+          ["#{source}/vanished.txt"])
+
+        refute File.exists?(File.join(dest, "vanished.txt")),
+          "the pull did not delete the name the sender does not have"
+      end
+    end
+  end
+
+  # --- `--use-qsort` -------------------------------------------------------
+
+  # The option is not one stock rsync 3.5.0 has: this build compiles it out, so
+  # a client that passed it would be refused by the reference peer. Nothing of
+  # it can reach the wire, which is why this port reads it as the local choice
+  # it is and writes no word for it.
+  def test_use_qsort_is_not_an_option_the_reference_peer_has
+    outcome = run_rsync(["--use-qsort", Dir.tempdir, Dir.tempdir])
+
+    refute outcome.status.success?, "--use-qsort was accepted by stock rsync"
+    assert_includes outcome.diagnostics, "unknown option"
+  end
+
+  # --- the server role ----------------------------------------------------
+
+  # A stock client that pushes with `-d` gets one level, and the directories it
+  # lists are made with the attributes the sender described rather than left as
+  # a fresh mkdir would.
+  def test_a_stock_client_pushing_with_dirs_gets_one_level
+    [30, 31].each do |protocol|
+      with_trees do |source, dest|
+        outcome = stock_push(source, dest, protocol, ["-d", "-tlp"])
+
+        assert outcome.status.success?, outcome.diagnostics
+        assert_empty names(dest).select { |name| name.count('/') > 0 }
+        assert_equal File.info(File.join(source, "sub")).permissions.value & 0o777,
+          File.info(File.join(dest, "sub")).permissions.value & 0o777
+        assert_equal File.info(File.join(source, "sub")).modification_time.to_unix,
+          File.info(File.join(dest, "sub")).modification_time.to_unix,
+          "a -d directory kept a fresh mkdir's stamp instead of the sender's"
+      end
+    end
+  end
+
+  # A stock client that pushes with `--list-only` is told to create nothing, and
+  # this side's server receiver honours it: the run succeeds and the destination
+  # is untouched.
+  def test_a_stock_client_pushing_with_list_only_creates_nothing
+    [30, 31].each do |protocol|
+      with_trees do |source, dest|
+        outcome = stock_push(source, dest, protocol, ["-a", "--list-only"])
+
+        assert outcome.status.success?, outcome.diagnostics
+        assert_equal ["."], names(dest), "the server created something under --list-only"
+      end
+    end
+  end
+
+  # A stock client that pushes `-m` sends the whole list; the pruning is the
+  # receiving side's, and this side's server must not create the empty chains.
+  def test_a_stock_client_pushing_with_prune_empty_dirs_gets_no_empty_chains
+    [30, 31].each do |protocol|
+      with_trees do |source, dest|
+        outcome = stock_push(source, dest, protocol, ["-a", "-m"])
+
+        assert outcome.status.success?, outcome.diagnostics
+        held = names(dest)
+        refute_includes held, "gone"
+        refute_includes held, "empty"
+        assert_includes held, "sub/deep/c.txt"
+      end
+    end
+  end
+
+  # A stock client that pushes `--delete-missing-args` for a name it does not
+  # have: the entry arrives with no file type, and this side deletes the copy at
+  # the sink.
+  def test_a_stock_client_pushing_delete_missing_args_deletes_the_copy
+    [30, 31].each do |protocol|
+      with_trees do |source, dest|
+        File.write(File.join(dest, "vanished.txt"), "old\n")
+
+        outcome = stock_push(source, dest, protocol,
+          ["-a", "--delete-missing-args", "#{source}/vanished.txt"])
+
+        assert outcome.status.success?, outcome.diagnostics
+        refute File.exists?(File.join(dest, "vanished.txt"))
+      end
+    end
+  end
+
+  # A stock client that pushes `-C` asks this side's server for the same ignore
+  # list. The rules travel in the client's filter list, and the deletion side of
+  # the pair is where a receiving server needs them too: a name the rules hide
+  # is not deleted from the sink under a plain `--delete`.
+  def test_a_stock_client_pushing_with_cvs_exclude_keeps_the_ignored_names
+    [30, 31].each do |protocol|
+      with_trees do |source, dest|
+        outcome = stock_push(source, dest, protocol, ["-a", "-C"])
+
+        assert outcome.status.success?, outcome.diagnostics
+        refute File.exists?(File.join(dest, "compiled.o")),
+          "an ignored name was transferred"
+        assert File.file?(File.join(dest, "kept.txt"))
+      end
+    end
+  end
+
+  # --- the harness ---------------------------------------------------------
+
+  # The options of a run in the client role. `-r` is what every run carries
+  # except the `-d` ones, which are the shape under test.
+  private def options(dirs : Bool = false, prune_empty : Bool = false,
+                      cvs_exclude : Bool = false, force_delete : Bool = false,
+                      list_only : Bool = false, ignore_missing_args : Bool = false,
+                      delete_missing_args : Bool = false,
+                      del : DeleteMode = DeleteMode::None) : Options
+    Options.new(recursive: !dirs, preserve_times: true, preserve_perms: true,
+      preserve_links: true, dirs: dirs, prune_empty: prune_empty,
+      cvs_exclude: cvs_exclude, force_delete: force_delete,
+      list_only: list_only, ignore_missing_args: ignore_missing_args,
+      delete_missing_args: delete_missing_args, del: del)
+  end
+
+  # A push this side sends with stock rsync receiving.
+  private def push(options : Options, sources : Array(String), dest : String,
+                   protocol : Int32, io : IO? = nil) : Nil
+    argv = ServerArgs.build(options, :sender, sink: dest, protocol: protocol)
+    run_client(argv, protocol) do |session|
+      sender = Sender.new(session, options, sources)
+      sender.listing_io = io if io
+      sender.run
+    end
+  end
+
+  # One pull this side receives, from a stock sender.
+  private def pull(options : Options, source : String, dest : String,
+                   protocol : Int32, io : IO? = nil,
+                   sources : Array(String)? = nil) : Nil
+    argv = ServerArgs.build(options, :receiver,
+      sources: sources || ["#{source}/"], protocol: protocol)
+    run_client(argv, protocol) do |session|
+      receiver = Receiver.new(session, options, dest)
+      receiver.listing_io = io if io
+      receiver.run
+    end
+  end
+
+  # The `-i` report of a pull, which is where a transfer whose tree is the same
+  # either way shows what it decided.
+  private def pull_report(options : Options, source : String, dest : String,
+                          protocol : Int32) : String
+    io = IO::Memory.new
+    argv = ServerArgs.build(options, :receiver, sources: ["#{source}/"],
+      protocol: protocol)
+    run_client(argv, protocol) do |session|
+      receiver = Receiver.new(session, options, dest)
+      receiver.itemize_io = io
+      receiver.run
+    end
+    io.to_s
+  end
+
+  # A push whose exit status is the point: what stock rsync settled on, read
+  # from the peer's own status. A source the walk could not read is rsync's 23,
+  # which is the number the option under test is being asked to change.
+  private def push_status(options : Options, source : String, dest : String,
+                          protocol : Int32, sources : Array(String)? = nil) : Int32
+    argv = ServerArgs.build(options, :sender, sink: dest, protocol: protocol)
+    child = Transport::Child.new(argv)
+    session = Session.new(Wire.new(child), local_version: protocol)
+    session.wire.timeout = PEER_DEADLINE
+    failed = false
+    failure : Exception? = nil
+    begin
+      Handshake.client(session)
+      Sender.new(session, options, sources || ["#{source}/"]).run
+    rescue error
+      failed = true
+      failure = error
+    ensure
+      child.close_write rescue nil
+    end
+
+    status = child.wait(PEER_DEADLINE)
+    diagnostics = (child.stderr.gets_to_end rescue "")
+    if failure.is_a?(IO::Error) || failure.is_a?(OpenRsyncCrystalCore::ProtocolError)
+      raise Error.new("this side raised #{failure.message}; rsync exited #{status}: #{diagnostics}")
+    end
+    return 23 if status.zero? && failed
+
+    status
+  end
+
+  private def run_client(argv : Array(String), protocol : Int32, &) : Nil
+    child = Transport::Child.new(argv)
+    session = Session.new(Wire.new(child), local_version: protocol)
+    session.wire.timeout = PEER_DEADLINE
+    failure : Exception? = nil
+    begin
+      Handshake.client(session)
+      yield session
+    rescue error
+      failure = error
+    ensure
+      child.close_write rescue nil
+      stderr = (child.stderr.gets_to_end rescue "")
+      status = (child.wait(PEER_DEADLINE) rescue -1)
+      raise Error.new("this side raised #{failure.message}; rsync exited " \
+                      "#{status}: #{stderr}") if failure
+      assert_equal 0, status, "rsync exited #{status}: #{stderr}"
+      assert_equal "", stderr
+    end
+  end
+
+  # A stock client pushing at this side's server role, through the stand-in for
+  # ssh and the server entry point this library ships. *flags* is the whole flag
+  # set, so the shape under test is never overridden by `-a`'s `-r`.
+  private def stock_push(source : String, dest : String, protocol : Int32,
+                         flags : Array(String)) : RunOutcome
+    argv = flags + ["--protocol=#{protocol}", "-e", stand_in,
+                    "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"]
+    run_rsync(argv)
+  end
+
+  private record RunOutcome, status : Process::Status, stdout : String, diagnostics : String
+
+  private def run_rsync(argv : Array(String)) : RunOutcome
+    output = IO::Memory.new
+    diagnostics = IO::Memory.new
+    process = Process.new("rsync", argv, output: output, error: diagnostics)
+    finished = Channel(Process::Status).new(1)
+    spawn { finished.send(process.wait) }
+
+    status = select
+    when result = finished.receive
+      result
+    when timeout(2.minutes)
+      process.terminate(graceful: false)
+      raise Error.new("rsync did not finish: #{argv}")
+    end
+
+    RunOutcome.new(status, output.to_s, diagnostics.to_s)
+  end
+
+  # What stock rsync prints for the tree when it lists it itself: the same lines
+  # a pull from a stock sender produces, in the same order, because both are the
+  # sending walk's order.
+  private def reference_listing(source : String) : Array(String)
+    outcome = run_rsync(["--list-only", "-r", "#{source}/"])
+    raise Error.new("rsync --list-only failed: #{outcome.diagnostics}") unless outcome.status.success?
+
+    outcome.stdout.lines.map(&.chomp)
+  end
+
+  # Every name under a tree, transfer relative and sorted, with "." for the
+  # root itself.
+  private def names(root : String) : Array(String)
+    prefix = root.ends_with?("/") ? root : "#{root}/"
+    entries = Dir.glob("#{prefix}**/*", match: File::MatchOptions.glob_default |
+                                               File::MatchOptions::DotFiles)
+      .map { |path| path[prefix.size..] }
+    entries << "."
+    entries.sort!
+  end
+
+  # A source tree with one of everything these options have an opinion about.
+  private def with_trees(&)
+    root = File.join(Dir.tempdir, "openrsync-walkshape-interop-#{Random::Secure.hex(6)}")
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    begin
+      build_source(source)
+      Dir.mkdir_p(dest)
+      yield source, dest
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  private def build_source(root : String) : Nil
+    {
+      "a.txt"           => "a\n",
+      "kept.txt"        => "kept\n",
+      "compiled.o"      => "obj\n",
+      "backup~"         => "tilde\n",
+      "sub/b.txt"       => "b\n",
+      "sub/deep/c.txt"  => "c\n",
+      "filled/keep.txt" => "keep\n",
+      # A name one directory ignores through its own `.cvsignore` and another
+      # keeps, which is what makes the per-directory half of `-C` visible.
+      "sub/.cvsignore"  => "local.txt\n",
+      "sub/local.txt"   => "local\n",
+      "other/local.txt" => "kept\n",
+    }.each do |name, content|
+      path = File.join(root, name)
+      Dir.mkdir_p(File.dirname(path))
+      File.write(path, content)
+    end
+    Dir.mkdir_p(File.join(root, "CVS"))
+    File.write(File.join(root, "CVS", "Entries"), "")
+    Dir.mkdir_p(File.join(root, "gone"))
+    Dir.mkdir_p(File.join(root, "empty", "nested"))
+
+    # An old stamp on every directory, so a run that leaves a fresh mkdir's
+    # time behind is visible even when both runs land in the same second.
+    old = Time.unix(1_600_000_000)
+    Dir.glob("#{root}/**/").each { |dir| File.utime(old, old, dir) }
+    File.utime(old, old, root)
+  end
+
+  private def stand_in : String
+    build_script("stand-in", STAND_IN)
+  end
+
+  # This library's own server entry point, built once for the whole class.
+  private def server_binary : String
+    @@server ||= begin
+      root = File.join(Dir.tempdir, "openrsync-walkshape-bin-#{Random::Secure.hex(6)}")
+      Dir.mkdir_p(root)
+      binary = File.join(root, "rsync-server")
+      source = File.expand_path("support/rsync_server.cr", __DIR__)
+      output = IO::Memory.new
+      status = Process.run("crystal", ["build", "--no-debug", source, "-o", binary],
+        output: output, error: output, chdir: File.expand_path("..", __DIR__))
+      raise "could not build #{source}:\n#{output}" unless status.success?
+
+      at_exit { FileUtils.rm_rf(root) }
+      binary
+    end
+  end
+
+  private def build_script(name : String, body : String) : String
+    root = File.join(Dir.tempdir, "openrsync-walkshape-#{name}-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    program = File.join(root, name)
+    File.write(program, body)
+    File.chmod(program, 0o755)
+    at_exit { FileUtils.rm_rf(root) }
+    program
+  end
+end

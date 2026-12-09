@@ -90,15 +90,21 @@ module OpenRsyncCrystalCore
 
     # 'C' sets both the exclude and the merge spelling of the same modifier;
     # the parser unset the one that does not apply to the rule's type.
+    # The modifier letters, in the order they travel to the peer. The order is
+    # part of the wire format: rsync's own parser accepts `-` and `+` only as
+    # the *first* modifier of a merge rule ("invalid modifier '-' at position
+    # 2 in filter rule: :C-nw .cvsignore" — measured, from stock rsync 3.5.0
+    # reading a `-C` rule this port used to spell that way), which is why they
+    # lead here rather than following `C`.
     private MODIFIERS = {
       '/'.ord.to_u8 => RuleModifier::Absolute,
       '!'.ord.to_u8 => RuleModifier::Negate,
+      '-'.ord.to_u8 => RuleModifier::MergeExclude,
+      '+'.ord.to_u8 => RuleModifier::MergeInclude,
       'C'.ord.to_u8 => RuleModifier::CvsExclude | RuleModifier::MergeCvsCompat,
       's'.ord.to_u8 => RuleModifier::Sending,
       'r'.ord.to_u8 => RuleModifier::Receiving,
       'p'.ord.to_u8 => RuleModifier::Perishable,
-      '-'.ord.to_u8 => RuleModifier::MergeExclude,
-      '+'.ord.to_u8 => RuleModifier::MergeInclude,
       'e'.ord.to_u8 => RuleModifier::MergeExcludeFile,
       'n'.ord.to_u8 => RuleModifier::MergeNoInherit,
       'w'.ord.to_u8 => RuleModifier::MergeWordSplit,
@@ -222,7 +228,15 @@ module OpenRsyncCrystalCore
     def wire_command : String
       String.build do |io|
         io << type_letter
-        io << wire_modifiers(original_modifiers)
+        # The CVS compat modifier is the whole modifier string: it *implies*
+        # `-nw` on both ends, and rsync's own parser refuses a dir-merge that
+        # spells them out beside it ("invalid modifier 'C' at position 2 in
+        # filter rule: :-Cnw .cvsignore", measured against stock rsync 3.5.0).
+        if type.dir_merge? && original_modifiers.merge_cvs_compat?
+          io << 'C'
+        else
+          io << wire_modifiers(original_modifiers)
+        end
         io << ' '
         io << '/' if anchored?
       end
