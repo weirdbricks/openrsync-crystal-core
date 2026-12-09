@@ -282,6 +282,103 @@ class ServerInteropTest < Minitest::Test
     end
   end
 
+  # An `x` filter rule a stock client passes travels over the connection, not on
+  # the command line, so what this side has to do is read it and filter the
+  # attribute names it lists. `-x user.test*` hides those names from the sending
+  # side of a pull, which is the shape a stock client asks for.
+  def test_a_pull_honours_an_xattr_rule_a_stock_client_sends
+    [30, 31].each do |protocol|
+      with_trees do |source, dest, program|
+        target = File.join(source, "hello.txt")
+        spec_set_xattr(target, "user.test1", "one")
+        spec_set_xattr(target, "user.test2", "two")
+        spec_set_xattr(target, "user.tag", "kept")
+
+        run_rsync(["-aX", "--protocol=#{protocol}", "-e", program,
+                   "--rsync-path=#{server_binary}", "-f-x user.test*",
+                   "host:#{source}/", "#{dest}/"])
+
+        held = spec_xattrs(File.join(dest, "hello.txt"))
+        assert_equal "kept", String.new(held["user.tag"]), "protocol #{protocol}"
+        refute held.has_key?("user.test1"),
+          "a hidden name was sent at protocol #{protocol}"
+        refute held.has_key?("user.test2"),
+          "a hidden name was sent at protocol #{protocol}"
+      end
+    end
+  end
+
+  # A receiver-only rule is the one that stops an attribute from being deleted,
+  # and a stock client's push carries its rules only when the transfer also
+  # deletes (`receiver_wants_list`). The sink keeps every name it had, and takes
+  # on none of the sender's, which is what the reference does with the same
+  # rule: the receiver is shown nothing, so it applies nothing.
+  def test_a_push_honours_a_receiver_only_xattr_rule_a_stock_client_sends
+    [30, 31].each do |protocol|
+      with_trees do |source, dest, program|
+        spec_set_xattr(File.join(source, "hello.txt"), "user.tag", "theirs")
+        target = seed_sink(source, dest)
+        spec_set_xattr(target, "user.keep", "mine")
+        spec_set_xattr(target, "user.stale", "mine-too")
+
+        run_rsync(["-aX", "--delete", "--protocol=#{protocol}", "-e", program,
+                   "--rsync-path=#{server_binary}", "-f-xr *",
+                   "#{source}/", "host:#{dest}/"])
+
+        held = spec_xattrs(target)
+        assert_equal "mine", String.new(held["user.keep"]), "protocol #{protocol}"
+        assert_equal "mine-too", String.new(held["user.stale"]),
+          "a receiver-only rule must stop the deletion at protocol #{protocol}"
+        refute held.has_key?("user.tag"),
+          "a name the receiver was shown nothing of was applied at protocol #{protocol}"
+      end
+    end
+  end
+
+  # A rule that protects one name is the sharpest form of the same claim: the
+  # set still arrives and the sink's other extra names still go, while the name
+  # the rule matches is the one thing the receiving side will not take away.
+  def test_a_push_protects_one_xattr_name_a_stock_client_names
+    [30, 31].each do |protocol|
+      with_trees do |source, dest, program|
+        spec_set_xattr(File.join(source, "hello.txt"), "user.tag", "theirs")
+        target = seed_sink(source, dest)
+        spec_set_xattr(target, "user.keep", "mine")
+        spec_set_xattr(target, "user.stale", "mine-too")
+
+        run_rsync(["-aX", "--delete", "--protocol=#{protocol}", "-e", program,
+                   "--rsync-path=#{server_binary}", "-f-xr user.keep",
+                   "#{source}/", "host:#{dest}/"])
+
+        held = spec_xattrs(target)
+        assert_equal "theirs", String.new(held["user.tag"]),
+          "the sender's own set should still arrive at protocol #{protocol}"
+        assert_equal "mine", String.new(held["user.keep"]),
+          "a protected name was deleted at protocol #{protocol}"
+        refute held.has_key?("user.stale"),
+          "an unprotected extra name should have gone at protocol #{protocol}"
+      end
+    end
+  end
+
+  # And without the rule the same push does both: the sender's name lands and
+  # the sink's extra name goes, which is what makes the pair above a
+  # demonstration rather than a coincidence.
+  def test_a_push_without_the_rule_rewrites_the_sinks_attribute_set
+    with_trees do |source, dest, program|
+      spec_set_xattr(File.join(source, "hello.txt"), "user.tag", "theirs")
+      target = seed_sink(source, dest)
+      spec_set_xattr(target, "user.stale", "mine-too")
+
+      run_rsync(["-aX", "--delete", "--protocol=31", "-e", program,
+                 "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+
+      held = spec_xattrs(target)
+      assert_equal "theirs", String.new(held["user.tag"])
+      refute held.has_key?("user.stale"), "the sink's extra name should have gone"
+    end
+  end
+
   # Nothing the client can put on this side's command line is dropped: an
   # option the roles cannot carry out stops the transfer with the reason on
   # the client's stderr instead of running a different one.
@@ -476,6 +573,17 @@ class ServerInteropTest < Minitest::Test
 
   # The program the client runs, built once per spec run into a directory of
   # its own that goes away with the process.
+  # The sink a previous run left behind: the source's own bytes and stamp, so
+  # the transfer is an attributes-only update and the receiving side's deletion
+  # half is reached (a transferred file only ever takes names, never loses one).
+  private def seed_sink(source : String, dest : String) : String
+    target = File.join(dest, "hello.txt")
+    FileUtils.cp(File.join(source, "hello.txt"), target)
+    stamp = File.info(File.join(source, "hello.txt")).modification_time
+    File.utime(stamp, stamp, target)
+    target
+  end
+
   private def server_binary : String
     @@server ||= build_server
   end
