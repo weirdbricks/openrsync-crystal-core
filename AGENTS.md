@@ -713,10 +713,10 @@ at all. What the server does that the client does not:
   its list from those names, and a receiving server reads them and forwards
   them back to the client's sender, which is the side that builds a push's
   list. That forwarding is what makes the window below protocol 31 exist on a
-  server's *write* side too — see "`--files-from`, and where its list lives"
-  under "Deliberate divergences". The draining fiber must not be running while
-  a name stream is read raw, so the server starts it after those reads rather
-  than at the handshake, and `Sender#run` does the same on a client.
+  server's *write* side too — see "`--files-from`, and where its list lives".
+  The draining fiber must not be running while a name stream is read raw, so
+  the server starts it after those reads rather than at the handshake, and
+  `Sender#run` does the same on a client.
 - **Errors are announced, not just printed.** A diagnostic goes to stderr,
   because the output stream carries the protocol, and the status is rsync's:
   1 for a command line this port will not act on, 2 for a peer that breaks the
