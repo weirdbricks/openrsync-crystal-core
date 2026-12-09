@@ -568,8 +568,9 @@ class IncRecurseTest < Minitest::Test
   end
 
   # rsync's own `set_allow_inc_recurse()`: `-r`, and a delete timing that fits a
-  # list arriving while the transfer runs. `-A` is this port's own third rule,
-  # because an ACL's inline ids would meet a reader that refuses them.
+  # list arriving while the transfer runs. `-A` is not one of these rules: a
+  # chunked list carries an ACL's ids by name inline, which both sides here
+  # write and read (`Acls`), exactly as stock rsync does.
   def test_the_options_that_disarm_a_chunked_list
     recursive = OpenRsyncCrystalCore::Options.new(recursive: true)
     assert recursive.inc_recurse?(31)
@@ -593,8 +594,11 @@ class IncRecurseTest < Minitest::Test
       refute OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(disarmed, 31)
     end
 
+    # `-A` keeps the letter: the ACL block's named entries travel by name, so
+    # nothing about the chunked form is refused.
     acls = OpenRsyncCrystalCore::Options.new(recursive: true, acls: true)
-    refute acls.inc_recurse?(31)
+    assert acls.inc_recurse?(31)
+    assert OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(acls, 31)
     assert OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(recursive, 31)
   end
 end

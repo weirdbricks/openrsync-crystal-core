@@ -133,11 +133,13 @@ module OpenRsyncCrystalCore
     extend self
 
     # Most named entries one ACL may carry, rsync's `MAX_WIRE_ACL_COUNT`. A
-    # count is a wire value, so it is bounded before it can size an array. It is
-    # also the wire's own ceiling for a single name (255 bytes, one length
-    # byte), which an entry's inline name would have to fit; this port refuses
-    # that whole form instead (see #read_names).
+    # count is a wire value, so it is bounded before it can size an array.
     MAX_NAMES = 65_536
+
+    # Longest inline name one named entry may carry, which is the wire's own
+    # ceiling: its length is a single byte. `Idents::MAX_NAME` is the same
+    # number for an owner's name, and both are refused rather than truncated.
+    MAX_INLINE_NAME = 255
 
     # Most entries one kernel ACL may hold. The kernel refuses a longer one
     # itself, and this side refuses it first so a peer cannot make this port
@@ -175,7 +177,16 @@ module OpenRsyncCrystalCore
     # Writes one entry's ACL: the index of one already sent, or a literal ACL
     # that joins the cache. `cache` is the file list's own, in the order the
     # ACLs appeared, so both sides number them the same way.
-    def write(wire : Wire, acl : Acl, cache : Array(Acl)) : Nil
+    #
+    # *names* is a sending side's name cache, and passing one asks for the
+    # incremental-recursion form: every named entry carries the name its id has
+    # here, inline, because a chunked list has no id list for the peer to look
+    # that number up in. Nothing travels when it is nil, which is the form a
+    # single list uses — there the id lists do the naming, once for the whole
+    # list. Only the literal ACL carries names: a reference later in the list
+    # points at the cache entry whose names the peer already resolved.
+    def write(wire : Wire, acl : Acl, cache : Array(Acl),
+              names : Hash({UInt32, Bool}, String?)? = nil) : Nil
       if index = cache.index(acl)
         wire.write_varint(index + 1)
         return
@@ -183,7 +194,7 @@ module OpenRsyncCrystalCore
 
       cache << acl
       wire.write_varint(0)
-      write_literal(wire, acl)
+      write_literal(wire, acl, names)
     end
 
     # Reads one entry's ACL, resolving a reference against the ACLs already
@@ -668,13 +679,14 @@ module OpenRsyncCrystalCore
         "#{name} carries object permissions 0x#{word.to_s(16)}, which are neither a permission nor an absent entry")
     end
 
-    private def write_literal(wire : Wire, acl : Acl) : Nil
+    private def write_literal(wire : Wire, acl : Acl,
+                              names : Hash({UInt32, Bool}, String?)?) : Nil
       wire.write_byte(flags(acl))
       write_perm(wire, acl.user_obj)
       write_perm(wire, acl.group_obj)
       write_perm(wire, acl.mask_obj)
       write_perm(wire, acl.other_obj)
-      write_names(wire, acl.names) unless acl.names.empty?
+      write_names(wire, acl.names, names) unless acl.names.empty?
     end
 
     # Which object entries and whether a name list this ACL carries.
@@ -694,17 +706,43 @@ module OpenRsyncCrystalCore
     end
 
     # The named entries: a count, then each entry's id and the permission bits
-    # with its two flag bits. A name is never written here: stock rsync only
-    # puts one in when incremental recursion is on, which this port does not
-    # advertise (`inc_recurse` gates it on the `i` capability).
-    private def write_names(wire : Wire, names : Array(Acl::Named)) : Nil
+    # with its two flag bits. With a name cache the name follows those bits as a
+    # byte of length and then the name itself, which is the form stock rsync
+    # writes whenever incremental recursion is on (`send_ida_entries()`): the
+    # peer resolves the name to its own id because no id list travels with a
+    # chunked list. An id this host cannot name writes no name, and the peer
+    # then keeps the number that was sent — which is what an id left out of a
+    # list leaves it with too.
+    private def write_names(wire : Wire, names : Array(Acl::Named),
+                            lookup : Hash({UInt32, Bool}, String?)?) : Nil
       check_names!(names)
       wire.write_varint(names.size)
       names.each do |entry|
         wire.write_varint(entry.id.unsafe_as(Int32))
-        wire.write_varint((entry.perm.to_i32 << 2) |
-                          (entry.user? ? XFLAG_NAME_IS_USER : 0))
+        xflags = entry.user? ? XFLAG_NAME_IS_USER : 0
+        name = lookup ? named_id_text(entry.id, lookup, is_gid: !entry.user?) : nil
+        if name
+          xflags |= XFLAG_NAME_FOLLOWS
+          wire.write_varint((entry.perm.to_i32 << 2) | xflags)
+          wire.write_byte(name.bytesize.to_u8)
+          wire.write_bytes(name.to_slice)
+          next
+        end
+
+        wire.write_varint((entry.perm.to_i32 << 2) | xflags)
       end
+    end
+
+    # The name an ACL's named entry carries here, remembered in *names* so one
+    # list asks the system once per id however many ACLs name it. `Idents` names
+    # ids for owners already, and an ACL names the same kind of thing, so the
+    # same lookup answers both.
+    private def named_id_text(id : UInt32, names : Hash({UInt32, Bool}, String?),
+                              is_gid : Bool) : String?
+      key = {id, is_gid}
+      return names[key] if names.has_key?(key)
+
+      names[key] = Idents.name_of(id, is_gid: is_gid)
     end
 
     # A literal ACL: the flag byte, the permissions it names in the order its
@@ -739,10 +777,15 @@ module OpenRsyncCrystalCore
 
     # The named entries: a count bounded before it can size an array, then each
     # entry's id and its permission bits, shifted left to make room for the two
-    # flag bits. An entry that carries a name is refused: this port never
-    # negotiates the incremental recursion that would make the name mean
-    # anything, so such a peer is describing an entry this side would read as
-    # the next one's id.
+    # flag bits, and — when the entry says so — the name its id had on the
+    # sending host.
+    #
+    # An inline name is the incremental-recursion form (`send_ida_entries()`):
+    # a chunked list carries no id list, so the name is the only way this side
+    # can find its own number for that user, exactly as an owner's inline name
+    # works. `Idents.resolve_name` is that lookup, and a name this host does not
+    # know, an empty one and one with no name at all all leave the number that
+    # was sent, which is what an id left out of an id list leaves it with too.
     private def read_names(wire : Wire) : Array(Acl::Named)
       count = read_bounded(wire, "access control list name count", MAX_NAMES)
       names = Array(Acl::Named).new(count)
@@ -755,14 +798,31 @@ module OpenRsyncCrystalCore
         end
 
         flags = value & (XFLAG_NAME_FOLLOWS | XFLAG_NAME_IS_USER)
+        user = (flags & XFLAG_NAME_IS_USER) != 0
         if (flags & XFLAG_NAME_FOLLOWS) != 0
-          raise ProtocolError.new(
-            "access control list entry names its id inline, which needs the incremental recursion this port does not advertise")
+          id = resolve_inline_name(wire, id, is_gid: !user)
         end
 
-        names << Acl::Named.new(id, (value >> 2).to_u8, (flags & XFLAG_NAME_IS_USER) != 0)
+        names << Acl::Named.new(id, (value >> 2).to_u8, user)
       end
       names
+    end
+
+    # One named entry's inline name — a byte of length and then the name — and
+    # the id it has here. The length is a single byte, so nothing longer than
+    # 255 can arrive and nothing has to be bounded beyond it; an empty name and a
+    # name this host does not know both leave the id the sender sent. A name
+    # carrying a NUL is refused rather than looked up, which is what an owner's
+    # inline name does: the bytes are handed to the system's user and group
+    # tables, and a C string ends at the first NUL.
+    private def resolve_inline_name(wire : Wire, id : UInt32, is_gid : Bool) : UInt32
+      length = wire.read_byte
+      return id if length.zero?
+
+      bytes = wire.read_bytes(length)
+      raise ProtocolError.new("an access control list name contains a NUL byte") if bytes.index(0_u8)
+
+      Idents.resolve_name(String.new(bytes), is_gid: is_gid) || id
     end
 
     # A set of named entries this side is about to write, held to the same

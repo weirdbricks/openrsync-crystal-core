@@ -148,7 +148,8 @@ What 30 changes, in the order a transfer meets it:
   its own `MAX_BLOCK_SIZE`, which is 128 KiB from 30 and 512 MiB below, so
   `BlockBuilder.block_length` takes the protocol and caps accordingly.
 
-Incremental recursion is carried in both directions; see the section below.
+Incremental recursion is carried in both roles and both directions; see the two
+sections below.
 Not carried at 30, and therefore not advertised: iconv, id-0 names,
 inplace-partial handling, and hard links sent by anything other than reference.
 The negotiated checksum and compression strings travel from a client that has a
@@ -180,13 +181,14 @@ connection changes, so it is the one to be careful with.
 - **The caller's delete timing can disarm it.** rsync's
   `set_allow_inc_recurse()`: a run with `--delete-before`, `--delete-after` or a
   bare `--delete` cannot have a list that arrives mid-transfer, so the letter is
-  never sent (`DeleteMode#disarms_inc_recurse?`). `-A` is this port's own third
-  rule, because a chunked list carries an ACL's ids by inline name and `Acls`
-  refuses one.
-- **A server never announces it.** `Handshake.server_flags` derives its flags
-  from the client's letters and leaves `CF_INC_RECURSE` out whatever they say: a
-  chunked list is the client's question in this port, not the server's answer, so
-  a stock client that asks is answered with one whole list.
+  never sent (`DeleteMode#disarms_inc_recurse?`).
+- **`-A` does not disarm it.** A chunked list has no id list beside it, so an
+  ACL's named entries carry their ids by name inline, which is stock rsync's
+  own form whenever `inc_recurse` is on (`send_ida_entries()`): `Acls.write`
+  takes a name cache and writes the name, and `Acls#read_names` resolves one
+  through `Idents.resolve_name`, leaving the sender's number only for a name
+  this host does not know. A single list still names ids through the id lists,
+  which is why the block is otherwise unchanged.
 - **The first chunk is the command-line arguments**, and every directory below
   it arrives later, introduced by `write_ndx(NDX_FLIST_OFFSET - dir_ndx)` and
   closed by its own end-of-list marker. `Wire::NDX_FLIST_EOF` says the walk has
@@ -282,6 +284,54 @@ connection changes, so it is the one to be careful with.
   has to: a stock receiver compares each entry's parent with the directory its
   chunk belongs to and aborts the run on anything else (`flist.c`, "invalid
   path from sender").
+
+### Incremental recursion in the server role
+
+The server role speaks the same chunked framing, in both directions: a stock
+client that pulls with the letter is answered by a *writing* server, and one
+that pushes with it by a *reading* server. Nothing about the framing changes;
+what is new is that this side decides the flag, so the decision is written down
+here.
+
+- **The server announces the flag when the client's letter asks.** The `i`
+  letter is the whole question (`CompatFlags.asks_inc_recurse?`, rsync's own
+  test in `set_allow_inc_recurse()`), and `Server#announces_inc_recurse?` reads
+  it together with the options on this side's own command line, because a
+  receiving server cannot carry a list that arrives mid-transfer under a delete
+  timing that needs the sink settled (`Options#inc_recurse?`). The session is
+  built from that one answer — `Session.new(inc_recurse_requested: …)` — so
+  `Session#supported_flags` accepts the flag for exactly the runs that may
+  honour it, and `Handshake.server_flags` announces it from the same field. A
+  session that was never told it was asked still refuses `CF_INC_RECURSE`, so a
+  caller that builds one without the request cannot be handed a chunked stream.
+  The two halves must stay on one predicate.
+- **A client that asked and was answered without the flag falls back
+  cleanly.** rsync's client sends the letter whenever *its* options allow it —
+  for a push it is the sender, so `--delete-before` does not narrow it — and
+  reads the server's flag word to decide. Answering without the flag is a whole
+  list, which is what it does against any server that does not chunk.
+- **The writing half is the same `Sender`.** With the flag announced, a sending
+  server walks with `LocalTree::Walk` and writes through `FlistWriter` exactly
+  as a client's push does: per-directory chunk frames, per-chunk end-of-list
+  markers, `NDX_FLIST_EOF` at the end, one growing sorted index space with its
+  inter-chunk gaps, owners inline, hard-link leaders numbered by arrival across
+  chunks, the 1000-entry lookahead, and `(chunks - 1) + markers_needed` rounds.
+  Only a server sender writes the closing totals (`handle_stats()`), so those
+  ride between the last round and the goodbye, and the two file-list times in
+  them are real measurements (`Sender#record_list_times`, build floored at
+  1 ms as rsync floors it) — a stock client's `--stats` prints a generation
+  time from them.
+- **The reading half is the same `Receiver`.** `FileChunks` accumulates the one
+  index space, resolves the inline owners, resolves a follower whose leader
+  arrived in an earlier chunk, and refuses a marker naming a directory this side
+  never read, a second chunk for one directory, an index that is not a chunk
+  marker and a duplicate pathname — the same refusals a client's pull makes.
+  `--delete-during` is the one timing that cleans per chunk
+  (`Receiver#delete_chunk_directory`), and a bare `--delete` is this port's
+  before-run at every protocol, so it never reaches a chunked receive at all.
+- **`-A` works in both directions.** See the `-A` bullet above: the block a
+  chunk carries is the block a single list carries, with its named entries'
+  ids named inline.
 
 ### Protocol 31 and 33
 
@@ -472,10 +522,11 @@ left.
   set in that order (0..7 each), then — with `0x10` — a count (bounded at 65536)
   and that many `(id, (perm & 7) << 2 | xflags)` pairs, where `xflags` bit 0 says
   a name follows the entry and bit 1 says it is a user rather than a group. The
-  inline name is the incremental-recursion form; this port's ACL reader refuses
-  one (`-A` and the `i` capability are never offered together), so **an entry
-  that asks for one is refused** rather than
-  half-read.
+  inline name is the incremental-recursion form: a chunked list has no id list
+  beside it, so the id is named the way an owner's is — a byte of length and
+  then the name — and `Acls#read_names` resolves it through
+  `Idents.resolve_name`, keeping the sender's number for a name this host does
+  not know. A name is never longer than 255 bytes, since its length is one byte.
 - **What travels is what the mode cannot say**, which is `Acls.strip`, the port
   of `rsync_acl_strip_perms()`, and the exact rules are: the owner and other
   entries always go (they *are* the mode's user and other bits); the owning
@@ -515,9 +566,11 @@ left.
 - **`-A` is inert under both dry-run forms**, like every other metadata step.
 - **Bounds, all with a spec** (`spec/acls_spec.cr`): an ACL index past the cache
   is refused rather than clamped, a name count over 65536, an object permission
-  over 7, a flag byte with a bit above `0x1f`, an inline name, and a resulting
-  kernel entry count over 4096 (checked before `setxattr`, so the kernel's
-  `EINVAL` stays a backstop). The encoder is held to the same numbers.
+  over 7, a flag byte with a bit above `0x1f`, and a resulting kernel entry
+  count over 4096 (checked before `setxattr`, so the kernel's `EINVAL` stays a
+  backstop). An inline name is bounded by its own length byte, and one carrying
+  a NUL is refused rather than handed to the system's user and group tables. The
+  encoder is held to the same numbers.
 - **The id lists travel with `-A` whatever `-o`/`-g` say**, because an ACL
   names users and groups by number: `sends_idents?` is now
   `preserve_uids || preserve_acls` and `preserve_gids || preserve_acls`. The
@@ -607,10 +660,11 @@ at all. What the server does that the client does not:
 
 - **The preamble answers instead of asking.** `Handshake.server` writes this
   side's version, the protocol-30 compatibility flags the client's `-e`
-  letters ask for (only the six this port honours; never incremental
-  recursion, which is a client's question here rather than a server's answer,
-  and never the varint flag word, id-0 names or inplace-partial), and the
-  seed: the client's `--checksum-seed`, or the clock and the process.
+  letters ask for (only the seven this port honours — incremental recursion
+  included, when the letter asks for it and this side's own command line can
+  chunk, see "Incremental recursion in the server role" — and never the varint
+  flag word, id-0 names or inplace-partial), and the seed: the
+  client's `--checksum-seed`, or the clock and the process.
 - **Compression is settled from the argv, and the legacy `zlib` stream is the
   contract.** `ServerArgv` reads every form a stock client writes — the `z`
   letter in its flag cluster (and a doubled `-zz`, which rsync spells `zlibx`),
@@ -692,6 +746,16 @@ inline `# ameba:disable`, deprecations included. The hook is bash; Crystal is
 used for everything else.
 
 ## Deliberate divergences from the C
+
+- **A stock client's bare `--delete` on a push is answered with one whole
+  list.** rsync's server reads a bare `--delete` as a during-run from protocol
+  30 (`compat.c`) and chunks; this port's untimed delete is a before-run at
+  every protocol, which a receiving server cannot do with a list that arrives
+  mid-transfer, so it answers without the flag and the client reads one list.
+  The entries reached and the result are the same, and `--delete-during` is the
+  timing that does chunk. `--delete-before` is the same case: rsync's client
+  sends the letter for a push either way, and the server's own refusal is what
+  settles it.
 
 - **A chunked pull is not rsync's split process.** rsync's receiving side is a
   generator and a receiver child that talk over a socketpair, so its generator
@@ -1101,10 +1165,12 @@ used for everything else.
   does not print, and a size filter on a receiving side, whose sender has
   already dropped what the filter hides.
 
-- **A server sender's totals carry no file-list times.** Protocol 29 added
-  them to the closing statistics and nothing on either side divides by them, so
-  the two values are zero rather than a measurement this port does not take.
-  A stock client prints no "generation time" line when they are zero.
+- **A server sender's totals carry real file-list times.** Protocol 29 added
+  them to the closing statistics, and this side measures both — how long the
+  first chunk took to build, floored at 1 ms as rsync floors it, and how long it
+  took to write (`Sender#record_list_times`) — so a stock client's `--stats`
+  prints a generation time rather than nothing. In a chunked transfer both
+  numbers describe the chunk that is complete when the client reads them.
 
 - **An untimed `--delete` deletes first.** rsync's server turns the bare flag
   into a before-run below protocol 30 and a during-run from it; this port has

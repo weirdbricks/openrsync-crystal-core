@@ -248,14 +248,18 @@ What the sending side has to get right, measured the same way:
 
 Which runs ask for it is rsync's own rule, in either direction: `-r`, and no
 `--delete-before`, `--delete-after` or bare `--delete`, because those want the
-sink settled or the whole list in hand before the first byte. `-A` is refused as
-well, since a chunked list names an ACL's ids inline and this port's ACL reader
-will not read one. A run that asks for it and a peer that answers with the flag
-is what `Session#inc_recurse?` reports; the interop suite covers both directions
-at protocols 30 and 31 over a tree larger than rsync's 1000-file lookahead,
-which is what makes the two sides interleave, plus hard links across chunks,
-`--delete-during`, the disarmed `--delete-before`, a delta, and the
-single-entry cases.
+sink settled or the whole list in hand before the first byte. `-A` asks for it
+like anything else: a chunked list names an ACL's named entries by name inline,
+which both sides write and read, so the block is the same one a single list
+sends. A run that asks for it and a peer that answers with the flag is what
+`Session#inc_recurse?` reports; the interop suite covers both directions at
+protocols 30 and 31 over a tree larger than rsync's 1000-file lookahead, which
+is what makes the two sides interleave, plus hard links across chunks,
+`--delete-during`, the disarmed `--delete-before`, a delta, `-A`, and the
+single-entry cases. The *server* role speaks the same framing in both
+directions — a stock client that pulls writes nothing and reads chunks from
+this side, and one that pushes writes chunks this side reads — and announces the
+flag from the client's `i` letter (see "The server role" below).
 
 On the receiving side of a push, `--delete-during` removes a directory's
 extraneous names when that directory's chunk retires, which is what the
@@ -279,9 +283,10 @@ carries the protocol, and the return value is rsync's own exit status
 What a server has to do that a client does not:
 
 - **Answer the preamble**: version, then the protocol-30 compatibility flags
-  derived from the client's `-e` letters (the six this port can honour — never
-  incremental recursion, since a chunked list is a client's question and not
-  this role's answer — the byte-reduced flag word, id-0 names or
+  derived from the client's `-e` letters (the seven this port can honour —
+  incremental recursion included when the letter asks for it and this side's
+  own command line can chunk, so a stock client's `-i` pull or push is spoken in
+  chunks — and never the byte-reduced flag word, id-0 names or
   inplace-partial), then the checksum seed — the client's when it named one
   with `--checksum-seed`, otherwise the clock and the process.
 - **Read the client's filter list, not write one**: only a client sends its

@@ -258,19 +258,31 @@ class InteropIncRecurseTest < Minitest::Test
     end
   end
 
-  # -A disarms the letter on a push for the same reason it does on a pull: a
-  # chunked list names an ACL's ids inline, and this port's ACL reader refuses
-  # an inline name.
-  def test_a_push_never_asks_for_a_chunked_list_under_acls
+  # `-A` does not disarm the letter: a chunked list carries an ACL's ids by
+  # name inline, so the block is the same one a single list sends and the peer
+  # resolves those names here (`Acls#read_names`), which is what stock rsync's
+  # own receiver does. A push under `-A` is therefore chunked like any other.
+  def test_a_push_under_acls_is_chunked_and_keeps_the_acls
     with_named_tree("push acls") do |source, dest|
+      spec_set_acl(File.join(source, "a", "file.txt"), [
+        {ACL_TAG_USER_OBJ, 6_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_USER, 7_u8, 1000_u32},
+        {ACL_TAG_GROUP_OBJ, 6_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_MASK, 7_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_OTHER, 4_u8, ACL_ID_UNDEFINED},
+      ])
+
       preserving = OpenRsyncCrystalCore::Options.new(recursive: true,
         preserve_times: true, preserve_perms: true, acls: true)
-      refute OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(preserving, 31)
+      assert OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(preserving, 31)
 
       sender = push(source, dest, 31, preserving)
 
-      assert_equal 1, sender.chunks_written
+      assert sender.chunks_written > 1
       assert_equal trees(source), trees(dest)
+      assert_equal spec_xattr(File.join(source, "a", "file.txt"), "system.posix_acl_access"),
+        spec_xattr(File.join(dest, "a", "file.txt"), "system.posix_acl_access"),
+        "the chunked push lost an ACL"
     end
   end
 
