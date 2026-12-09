@@ -551,21 +551,6 @@ module OpenRsyncCrystalCore
       options.inc_recurse?(protocol)
     end
 
-    # Whether a `--files-from` list has to be read off the connection by the
-    # side that builds the list from it — a *push* whose list lives on the far
-    # end. There this side is the sender and the peer is the receiving server,
-    # so the peer reads its own file and forwards the names back for this side
-    # to build the list from (`start_filesfrom_forwarding()`, run in the
-    # reverse direction), which `Sender#run` is what reads.
-    #
-    # Every other shape has nothing to forward: a pull's names go out with
-    # `--files-from=-` or the peer opens its own file, a push with a local
-    # list has its names in hand, and both server roles are told what to do by
-    # their own command line.
-    def forwards_list_to_sender?(options : Options, mode : Symbol) : Bool
-      options.remote_list? && !receiver?(mode)
-    end
-
     # The host a `--files-from=[HOST:]FILE` prefix has to name: the far end of
     # the transfer, and nothing else, which is what stock rsync compares it
     # with. An empty prefix is the `:` shortcut and names no host.

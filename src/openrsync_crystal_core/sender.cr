@@ -133,7 +133,9 @@ module OpenRsyncCrystalCore
       # line); this keeps our own writes under the same cap.
       @session.wire.bwlimit = @options.bwlimit
       send_rules unless @server
-      @names = forwarded_names if @names.nil? && @options.files_from
+      # A push whose list lives on the far end is the one shape with no names
+      # yet: the peer reads the file and forwards them, and nobody else can.
+      @names = forwarded_names if @names.nil? && @options.remote_list?
       # Only now: below protocol 31 the names above arrive raw, and a draining
       # fiber parked in a framed read would have taken them for a frame header.
       @session.wire.start_reader
