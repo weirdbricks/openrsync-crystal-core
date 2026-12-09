@@ -140,6 +140,8 @@ module OpenRsyncCrystalCore
       return false unless @options.acls
       return false if entry.symlink?
 
+      return stored_acl_moved?(entry, path) if @options.fake_super
+
       mode = entry.name == "." ? (stat.permissions.value & 0o7777).to_u32 : entry.mode
       return true if Acls.blob(held_acl(path), mode, false) !=
                        Acls.blob(entry.access_acl || Acl.empty, mode, false)
@@ -152,10 +154,31 @@ module OpenRsyncCrystalCore
         Acls.blob(entry.default_acl || Acl.empty, mode, true)
     end
 
+    # The same question for a `--fake-super` sink, which keeps the ACL in an
+    # attribute: what the report asks is whether the stored blob this run would
+    # write is the one the sink holds. Completed from the mode, the two would
+    # compare equal as kernel blobs and still be rewritten, because a stored ACL
+    # is completed from the sender's mode rather than the sink's (see
+    # `Receiver#apply_acls`).
+    private def stored_acl_moved?(entry : FileEntry, path : String) : Bool
+      return true unless Acls.stored_same?(held_acl(path),
+                           entry.access_acl || Acl.empty, entry.mode)
+      return false unless entry.directory?
+
+      !Acls.stored_same?(held_acl(path, default: true),
+        entry.default_acl || Acl.empty, entry.mode, default: true)
+    end
+
     # What the sink holds for one of the two attributes, as an ACL with nothing
-    # in it when the name carries none.
+    # in it when the name carries none. Under `--fake-super` that is the stored
+    # blob, because the kernel's own name is not what a fake-super sender would
+    # read back.
     private def held_acl(path : String, default : Bool = false) : Acl
-      Acls.fetch_path(path, default: default) || Acl.empty
+      (if @options.fake_super
+        Acls.read_stored(path, default: default)
+      else
+        Acls.fetch_path(path, default: default)
+      end) || Acl.empty
     end
 
     # The report's extended-attribute slot: a name the peer sent that this side

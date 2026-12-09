@@ -533,10 +533,31 @@ module OpenRsyncCrystalCore
     # mode is what fills the stripped entries back in on the receiving side, so
     # the two ends have to work from the same bits.
     private def stripped_acl(node : LocalTree::Node) : Acl
-      acl = Acls.fetch_path(node.path)
+      acl = listed_acl(node)
       return Acl.empty if acl.nil?
 
       Acls.strip(acl, node.entry.mode)
+    end
+
+    # One name's ACL as this side sees it. Without `--fake-super` that is the
+    # kernel's own attribute, which the file list's mode was read beside. Under
+    # it the sink is a backup whose ACLs are in `user.rsync.%aacl`/`%dacl`
+    # instead (see `Acls::ACCESS_STORE`), and the kernel's name is not read at
+    # all: a placeholder file has no ACL of its own, so reading one would
+    # describe "no ACL" for every name in the backup and take the sink's ACLs
+    # away on the next push. A malformed stored value stops the run, exactly as
+    # a malformed `rsync.%stat` does.
+    #
+    # The mode the stored blob is completed from is the entry's own, which
+    # `fill_fake_super` has already replaced with the stored one: the two sides
+    # strip and re-complete against the same bits, which is what makes a
+    # fake-super sink reproduce itself byte for byte.
+    private def listed_acl(node : LocalTree::Node, default : Bool = false) : Acl?
+      if @options.fake_super
+        Acls.read_stored(node.path, default: default)
+      else
+        Acls.fetch_path(node.path, default: default)
+      end
     end
 
     # One directory's default ACL, or the empty ACL that tells the receiving
@@ -544,7 +565,7 @@ module OpenRsyncCrystalCore
     # default ACL for must not keep one, or every name created below it would
     # inherit entries nobody described.
     private def default_acl(node : LocalTree::Node) : Acl
-      Acls.fetch_path(node.path, default: true) || Acl.empty
+      listed_acl(node, default: true) || Acl.empty
     end
 
     # Sends the list, the word that closes it and the id lists, then the error

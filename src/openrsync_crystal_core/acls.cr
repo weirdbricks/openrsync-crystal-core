@@ -401,6 +401,273 @@ module OpenRsyncCrystalCore
       no_acl?
     end
 
+    # === The `--fake-super` encoding of an ACL ===
+    #
+    # A receiving side that cannot put an ACL on a file at all — because it is
+    # not the superuser and the file is not its to dress, which is what
+    # `--fake-super` means — keeps the list in an attribute instead, under
+    # `user.rsync.%aacl` for the access ACL and `user.rsync.%dacl` for a
+    # directory's default one. A sending side reads those back as the entry's
+    # ACL. Both directions were measured off stock rsync 3.5.0's own sinks and
+    # are pinned in `spec/fake_super_acl_spec.cr`.
+    #
+    # The blob is rsync's own `rsync_acl`: four little-endian 32-bit words for
+    # the owner, owning group, mask and other entries (see `NO_ENTRY` for one
+    # that is absent), then one `(id, access)` pair per named entry, where the
+    # access is the permission bits with `STORE_NAME_IS_USER` set for a user.
+    # There is no count: the value's length is the count, which is why a length
+    # that is not `16 + 8n` is refused rather than read as something else.
+    #
+    # Two things about the blob are not obvious and both were measured:
+    #
+    # * it is *not* the stripped ACL. What travels is stripped, and the
+    #   receiving side then puts the mask back — from the mode's group bits for
+    #   an access ACL, from the named entries for a default one — exactly as
+    #   rsync's `recv_rsync_acl()` does at file-list read time. So the stored
+    #   blob of an entry with named entries always carries a mask, and a
+    #   fake-super-to-fake-super round trip reproduces it byte for byte;
+    # * an access ACL whose entry has no ACL at all is *not* removed: a sink
+    #   that already held one is given the all-`NO_ENTRY` blob (sixteen bytes
+    #   of `0x80` words) instead. Only the *default* ACL is removed, because
+    #   `NO_ENTRY` in its owner word is how rsync says "no default ACL here".
+
+    # The two names the encoding lives under, in the namespace an unprivileged
+    # receiver may write.
+    ACCESS_STORE  = "#{Xattrs::RSYNC_PREFIX}aacl"
+    DEFAULT_STORE = "#{Xattrs::RSYNC_PREFIX}dacl"
+
+    # rsync's `NO_ENTRY`: the word an absent object entry carries. It is a
+    # value no permission can be (they are 0..7), which is why it doubles as
+    # the flag `rsync_acl_equal_enough()` compares.
+    NO_ENTRY = 0x80_u32
+
+    # The bit a stored named entry carries when it names a user rather than a
+    # group, rsync's `NAME_IS_USER`. The wire shifts the whole access word left
+    # by two and uses its own two flag bits; the stored form does not.
+    STORE_NAME_IS_USER = 1_u32 << 31
+
+    # Longest stored blob this port reads. A blob is `16 + 8n` bytes and n is
+    # bounded by #MAX_NAMES, which is the wire's own ceiling: a value longer
+    # than this cannot be one a peer of this port described, so it is refused
+    # before anything is allocated for it.
+    MAX_STORED = 16 + 8 * MAX_NAMES
+
+    # The attribute one of the two encodings lives under.
+    def stored_name(default : Bool) : String
+      default ? DEFAULT_STORE : ACCESS_STORE
+    end
+
+    # The blob a receiving side stores for one ACL: the four object words, with
+    # the mask put back the way rsync's `recv_rsync_acl()` puts it (see
+    # `mask_perm`), and then the named entries. The ACL here is what travelled,
+    # which is the stripped one for an access ACL.
+    def stored_bytes(acl : Acl, mode : UInt32, default : Bool) : Bytes
+      check_stored!(acl)
+      complete = refilled(acl, mode, default)
+      bytes = Bytes.new(16 + complete.names.size * 8)
+      write_stored_word(bytes, 0, complete.user_obj)
+      write_stored_word(bytes, 4, complete.group_obj)
+      write_stored_word(bytes, 8, complete.mask_obj)
+      write_stored_word(bytes, 12, complete.other_obj)
+      offset = 16
+      complete.names.each do |entry|
+        IO::ByteFormat::LittleEndian.encode(entry.id, bytes[offset, 4])
+        access = entry.perm.to_u32 | (entry.user? ? STORE_NAME_IS_USER : 0_u32)
+        IO::ByteFormat::LittleEndian.encode(access, bytes[offset + 4, 4])
+        offset += 8
+      end
+      bytes
+    end
+
+    # Reads one stored blob back as an ACL. Every field is checked before it is
+    # used, because the value is a file's own attribute: this port writes one
+    # of these itself, but a doubled `-X` copies whatever a peer sent as data
+    # and a later `--fake-super` run would then read it as metadata. A length
+    # that is not `16 + 8n`, an object word that is neither a permission nor
+    # `NO_ENTRY`, a named entry with a bit this port does not know, an id that
+    # cannot exist and a name count past #MAX_NAMES are all refused rather than
+    # guessed at. Stock rsync stops the run on a length it cannot read and
+    # silently mangles a permission one, which is the difference recorded in
+    # AGENTS.md.
+    def parse_stored(value : Bytes, default : Bool = false) : Acl
+      name = stored_name(default)
+      if value.size > MAX_STORED
+        raise Error.new(
+          "#{name} holds #{value.size} bytes, more than the #{MAX_STORED} a stored ACL may take")
+      end
+      if value.size < 16 || (value.size - 16) % 8 != 0
+        raise Error.new(
+          "corrupt #{name} value: #{value.size} bytes is not 16 plus a whole number of entries")
+      end
+      # The length is the count, so the ceiling above is the count's own bound:
+      # a blob cannot name more entries than #MAX_NAMES and still be read here.
+      count = (value.size - 16) // 8
+
+      acl = Acl.new(
+        user_obj: stored_perm(value, 0, name),
+        group_obj: stored_perm(value, 4, name),
+        mask_obj: stored_perm(value, 8, name),
+        other_obj: stored_perm(value, 12, name),
+      )
+      names = Array(Acl::Named).new(count)
+      count.times do |index|
+        offset = 16 + index * 8
+        id = IO::ByteFormat::LittleEndian.decode(UInt32, value[offset, 4])
+        access = IO::ByteFormat::LittleEndian.decode(UInt32, value[offset + 4, 4])
+        if (access & ~(Acl::MAX_PERM.to_u32 | STORE_NAME_IS_USER)) != 0
+          raise Error.new(
+            "#{name} entry #{id} carries access 0x#{access.to_s(16)}, which has a bit this port does not know")
+        end
+        if id == UNDEFINED_ID
+          raise Error.new("#{name} names an entry with no id")
+        end
+
+        names << Acl::Named.new(id, (access & Acl::MAX_PERM).to_u8,
+          (access & STORE_NAME_IS_USER) != 0)
+      end
+      acl.names = names
+      acl
+    end
+
+    # One path's stored ACL, or nil when the name carries none. A file system
+    # without the namespace, a name without the attribute and one this side may
+    # not read are all the same absence, exactly as `fetch_path` treats the
+    # kernel's own names.
+    def read_stored(path : String, default : Bool = false) : Acl?
+      name = stored_name(default)
+      size = LibC.lgetxattr(path, name, nil, 0)
+      return if size.negative? && no_acl?
+      return if size.negative?
+      if size > MAX_STORED
+        raise Error.new(
+          "#{path}: #{name} holds #{size} bytes, more than the #{MAX_STORED} a stored ACL may take")
+      end
+
+      value = Bytes.new(size)
+      read = LibC.lgetxattr(path, name, value.to_unsafe.as(Void*), size.to_u64)
+      return if read.negative? && no_acl?
+      if read.negative?
+        raise File::Error.new("Cannot read #{name} (errno #{Errno.value})", file: path)
+      end
+
+      parse_stored(value[0, read], default)
+    end
+
+    # The same read through an open descriptor, which is where a received file
+    # takes its ACL: the temporary file's, or the destination's under
+    # `--inplace`, which is the one case where a stored blob is already there.
+    def read_stored_fd(fd : Int32, default : Bool = false) : Acl?
+      name = stored_name(default)
+      size = LibC.fgetxattr(fd, name, nil, 0)
+      return if size.negative? && no_acl?
+      return if size.negative?
+      if size > MAX_STORED
+        raise Error.new(
+          "descriptor #{fd}: #{name} holds #{size} bytes, more than the #{MAX_STORED} a stored ACL may take")
+      end
+
+      value = Bytes.new(size)
+      read = LibC.fgetxattr(fd, name, value.to_unsafe.as(Void*), size.to_u64)
+      return if read.negative? && no_acl?
+      if read.negative?
+        raise Error.new("descriptor #{fd}: cannot read #{name} (errno #{Errno.value})")
+      end
+
+      parse_stored(value[0, read], default)
+    end
+
+    # Whether a sink's stored ACL already says what the sender described, which
+    # is what decides whether this side has anything to keep: a receiver that
+    # rewrote an unchanged blob every run would make a second run a change. The
+    # two rules are ported from `rsync_acl_equal_enough()` and
+    # `rsync_acl_equal()`.
+    #
+    # An access ACL is compared the way rsync compares a *condensed* one: the
+    # owner and other entries are the mode's own, so they are not compared at
+    # all, the mask must be there in both or in neither, and the owning group
+    # only matters when a mask is there to bound it — compared against the
+    # mode's group bits when the sender left it out. A default ACL has no mode
+    # to be completed from, so it is compared whole.
+    def stored_same?(held : Acl?, described : Acl, mode : UInt32,
+                     default : Bool = false) : Bool
+      described = refilled(described, mode, default)
+      return (held || Acl.empty) == described if default
+
+      # A mask that is there on one side and not on the other is the one
+      # difference that means "these are ACLs of different shapes". The two
+      # masks' own values are not compared: they are the mode's group bits on
+      # both sides, and two ACLs that agree on everything else but spell those
+      # bits differently are the same list on this file system.
+      return false if held.try(&.mask_obj).nil? != described.mask_obj.nil?
+
+      if held.try(&.mask_obj)
+        # The stored group word is filled in from the mode when it is absent,
+        # and so is the described one, which is what rsync compares when the
+        # sender left the owning group out.
+        group = held.try(&.group_obj) || ((mode >> 3) & 7).to_u8
+        expected = described.group_obj || ((mode >> 3) & 7).to_u8
+        return false unless group == expected
+      end
+      (held.try(&.names) || [] of Acl::Named) == described.names
+    end
+
+    # Stores one path's ACL the way a `--fake-super` receiving side must, and
+    # returns whether the sink took it. A blob that already says the same thing
+    # is left alone, and an empty *default* ACL removes the attribute rather
+    # than writing an empty blob: a directory the sender has no default ACL for
+    # must not keep the sink's, or every name created below it would inherit
+    # entries nobody described.
+    def store_path(path : String, acl : Acl, mode : UInt32,
+                   default : Bool = false) : Bool
+      return true if stored_same?(read_stored(path, default), acl, mode, default)
+
+      if default && acl.user_obj.nil?
+        return true if LibC.lremovexattr(path, DEFAULT_STORE).zero?
+
+        return no_acl?
+      end
+
+      bytes = stored_bytes(acl, mode, default)
+      LibC.lsetxattr(path, stored_name(default), bytes.to_unsafe.as(Void*),
+        bytes.size.to_u64, 0).zero?
+    end
+
+    # The same through an open descriptor, which is how a received file takes
+    # its stored ACL before it is renamed into place.
+    def store_fd(fd : Int32, acl : Acl, mode : UInt32,
+                 default : Bool = false) : Bool
+      return true if stored_same?(read_stored_fd(fd, default), acl, mode, default)
+      return false if default && acl.user_obj.nil?
+
+      bytes = stored_bytes(acl, mode, default)
+      LibC.fsetxattr(fd, stored_name(default), bytes.to_unsafe.as(Void*),
+        bytes.size.to_u64, 0).zero?
+    end
+
+    # A stored value this side is about to write, held to the same bounds a
+    # reader applies, so the two ends cannot disagree about what fits.
+    private def check_stored!(acl : Acl) : Nil
+      check_names!(acl.names)
+      {acl.user_obj, acl.group_obj, acl.mask_obj, acl.other_obj}.each do |perm|
+        next if perm.nil? || perm <= Acl::MAX_PERM
+
+        raise Error.new("a stored access control list carries object permissions #{perm}")
+      end
+    end
+
+    private def write_stored_word(bytes : Bytes, offset : Int32, perm : UInt8?) : Nil
+      IO::ByteFormat::LittleEndian.encode(perm ? perm.to_u32 : NO_ENTRY, bytes[offset, 4])
+    end
+
+    private def stored_perm(value : Bytes, offset : Int32, name : String) : UInt8?
+      word = IO::ByteFormat::LittleEndian.decode(UInt32, value[offset, 4])
+      return if word == NO_ENTRY
+      return word.to_u8 if word <= Acl::MAX_PERM
+
+      raise Error.new(
+        "#{name} carries object permissions 0x#{word.to_s(16)}, which are neither a permission nor an absent entry")
+    end
+
     private def write_literal(wire : Wire, acl : Acl) : Nil
       wire.write_byte(flags(acl))
       write_perm(wire, acl.user_obj)
@@ -518,6 +785,19 @@ module OpenRsyncCrystalCore
       return 0_u8 if default
 
       ((mode >> shift) & 7).to_u8
+    end
+
+    # One ACL with the mask `recv_rsync_acl()` puts back when a peer sent named
+    # entries and no mask: the mode's group bits for an access ACL, the union of
+    # what the named entries and the owning group grant for a default one. This
+    # is the shape a receiving side stores and the shape it compares a sink
+    # against, which is why it is one step of its own rather than an argument to
+    # the encoder.
+    private def refilled(acl : Acl, mode : UInt32, default : Bool) : Acl
+      mask = mask_perm(acl, mode, default)
+      return acl if mask == acl.mask_obj
+
+      Acl.new(acl.user_obj, acl.group_obj, mask, acl.other_obj, acl.names)
     end
 
     # The mask a named entry is bounded by, or nil when the ACL needs none.
