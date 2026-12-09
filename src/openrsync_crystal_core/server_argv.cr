@@ -100,6 +100,7 @@ module OpenRsyncCrystalCore
       "stats",
       "acls",
       "atimes",
+      "executability",
       "xattrs",
       "fake-super",
       "backup",
@@ -175,7 +176,6 @@ module OpenRsyncCrystalCore
       "delay-symlinks"                => "delayed symlinks are not implemented",
       "delay-updates"                 => "a delay-updates directory is not implemented",
       "dirs"                          => "a transfer has to be recursive",
-      "executability"                 => "executability-only permission handling is not implemented",
       "force"                         => "forcing a deletion inside an excluded directory is not implemented",
       "fsync"                         => "fsync is not implemented",
       "groupmap"                      => "id mapping by name is not implemented",
@@ -206,14 +206,13 @@ module OpenRsyncCrystalCore
 
     # Short flags this side can act on, apart from `-e` and `-B`, which take
     # the rest of their cluster as a value and are read on their own.
-    ACCEPTED_LETTERS = "ABDbUHIJKLORSWXcegklnoprtuxzy"
+    ACCEPTED_LETTERS = "ABDbEUHIJKLORSWXcegklnoprtuxzy"
 
     # Short flags this port cannot act on, with the reason.
     REFUSED_LETTERS = {
       'd' => "a transfer has to be recursive",
       'm' => "pruning empty directories is not implemented",
       'N' => CRTIMES_REFUSAL,
-      'E' => "executability-only permission handling is not implemented",
       'C' => "the .cvsignore rules are not implemented",
       's' => "protected arguments arrive over the connection, which this port does not read",
       '@' => "the modification-time window is not implemented",
@@ -963,6 +962,12 @@ module OpenRsyncCrystalCore
           # (`-M--fake-super`), and then it is read here.
           fake_super: switch?("fake-super"),
           acls: letter?('A') || switch?("acls"),
+          # `-E` is written by a stock client only onto a *receiving* peer's
+          # command line, because that is the side that acts on it, so it is
+          # read here whichever role this side turned out to be: rsync's own
+          # parser does the same, and a sending end simply finds nothing to do
+          # with it.
+          executability: letter?('E') || switch?("executability"),
           # `-U` is counted, because a doubled `-UU` is a different request
           # (`--open-noatime`, which this side refuses). A stock client writes
           # the letter in both directions, since the field travels in every

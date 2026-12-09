@@ -731,6 +731,59 @@ left.
   attributes-only update print `.f.......a.` or `.f........x` instead of
   nothing.
 
+### Executability (`-E`)
+
+`-E` is the only permission rule that moves a bit without `-p`, and the whole of
+it is `Permissions.dest_mode`, the port of rsync's `dest_mode()`. It was
+measured with a umask of 022 over modes 0700, 0640, 0740, 0755, 0777 and 04755,
+with an existing sink name and without one (`spec/executability_spec.cr` is the
+rule table and `spec/interop_executability_spec.cr` drives it through a real
+transfer against stock rsync 3.5.0).
+
+- **With `-p` off the mode is the sink's, not the sender's.** An existing name
+  keeps every bit it had, including its special bits, and the sender contributes
+  nothing. A name the sink did not hold takes the sender's mode masked by the
+  receiving process's default permissions (`0777 & ~umask`), so `0640` lands
+  `0640` and `04755` lands `0755`: the special bits are dropped, because a
+  default permission set cannot grant them. `Permissions.default_perms` reads
+  the umask without keeping it changed (`umask(0)` then straight back).
+- **`-E` moves the execute bits of a regular file, and only those.** When the
+  sender's file is not executable every `x` bit is cleared (`0755` lands
+  `0644`); when it is executable and the sink's copy was not, `x` is granted to
+  everyone who may already read it (`0600` lands `0700`, never `0755`); when the
+  two agree nothing moves at all. A directory, a link or a special file is
+  never touched, and neither is a name the sink did not hold — a new file's mode
+  already carries the sender's execute bits.
+- **This is what a landed new file's mode is now, with or without `-E`.** A run
+  without `-p` used to leave a received file at the `0600` the temporary file
+  was created with; it now gets the sender's mode without the default
+  permissions, which is what stock rsync has always done. The field that decides
+  it is `FileEntry#sink_mode` — the mode the sink held before the run touched
+  the name, recorded off the stat the run already takes in
+  `Receiver#request_file`, nil for a name that was not there — because by the
+  time the mode is applied the temporary copy has hidden whether the name
+  existed.
+- **`-p` wins, and so does the `-p` that `-A` implies.** rsync reads `-E` only
+  in the `else` branch of `if (preserve_perms)`, so `Options#executability?` is
+  `executability && !preserve_perms?` and every reader asks that; `-a -E` writes
+  no letter and reports the whole mode.
+- **The letter only travels to a *receiving* peer.**
+  `server_options()` writes it for `preserve_executability && am_sender` — a
+  push, where the peer is the side that acts on it — and a pull writes nothing
+  because this side's own receiver reads its own options. Measured with a
+  logging stand-in for ssh: `rsync -rE src/ host:dst/` hands over `-Ere.iLsfxCIvu`
+  and `rsync -rE host:src/ dst/` hands over `-re.iLsfxCIvu`. `ServerArgv` reads
+  it in either role anyway, which is what rsync's own parser does.
+- **`-i`'s perms slot follows the same split.** Under `-p` it is the whole
+  mode; under `-E` it is executability alone, so a sink copy whose other bits
+  differ earns no line at all (measured: `0640` against a sender's `0600`
+  prints nothing) and one whose execute bits differ prints `.f...p.....`.
+- **`--link-dest`'s gate compares executability alone under `-E`.** A basis copy
+  of `0754` against a sender's `0750` is linked and keeps its own bits; one of
+  `0640` against `0750` is copied, because a hard link cannot be given a mode
+  without changing the copy too. `Receiver#same_attributes?` is the one place
+  that asks, so the copy path and the report cannot disagree about it.
+
 ### Creation times (`-N`) are refused, and that is the whole contract
 
 Linux keeps a creation time in no `stat` field it publishes, and stock rsync

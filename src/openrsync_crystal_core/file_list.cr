@@ -137,6 +137,16 @@ module OpenRsyncCrystalCore
     # created but keeps the sink's own attributes.
     property? implied_dir : Bool = false
 
+    # The mode the sink held for this name *before* this run touched it, or nil
+    # when it held nothing under that name.
+    #
+    # Nothing on the wire carries it: it is the receiving side's own record of
+    # what it found, filled in where the run decides whether a file has to
+    # travel (`Receiver#request_file`), and it is what tells a landed file's
+    # mode whether it comes from the sender or from the sink when `-p` is off
+    # (`Permissions.dest_mode`). A sending side never sets it.
+    property sink_mode : UInt32? = nil
+
     # The index this entry holds in the *peer's* index space, or -1 when the
     # list it came from has no index of its own yet.
     #

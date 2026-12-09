@@ -173,6 +173,9 @@ module OpenRsyncCrystalCore
       @stats = TransferStats.new
       @progress = nil
       @itemize_io = nil
+      # The receiving process's default permissions, which is what a name the
+      # sink did not hold is given when `-p` is off (`Permissions.dest_mode`).
+      @default_perms = Permissions.default_perms
       @errors = 0_i64
       @marker_seen = false
       @xattr_values_received = 0
@@ -1598,7 +1601,13 @@ module OpenRsyncCrystalCore
     private def request_file(index : Int32, entry : FileEntry,
                              requested : Array(Int32)) : Nil
       path = path_for(entry)
-      case verdict(entry, File.info?(path, follow_symlinks: false))
+      stat = File.info?(path, follow_symlinks: false)
+      # What the sink held under this name before this run wrote to it, which
+      # is what decides the mode a landed file gets when `-p` is off: the sink's
+      # own bits for a name that was there, the sender's masked by the default
+      # permissions for one that was not.
+      entry.sink_mode = stat.try { |info| Permissions.mode_of(info) }
+      case verdict(entry, stat)
       when Verdict::Skip
         nil
       when Verdict::Same
@@ -1844,6 +1853,23 @@ module OpenRsyncCrystalCore
       same_attributes?(entry, stat)
     end
 
+    # Whether a copy agrees about permissions, which is the whole mode under
+    # `-p` and executability alone under `-E`.
+    #
+    # `-E` is the only permission question a link may be given the answer to: a
+    # sink copy whose bits differ but whose executability agrees is the file the
+    # sender described, and linking it keeps its own bits — measured, a basis
+    # copy of `0754` against a sender's `0750` is linked, and one of `0640`
+    # against the same sender is not. With neither option a copy's mode is its
+    # own business, so nothing has to agree.
+    private def same_manner?(entry : FileEntry, stat : File::Info) : Bool
+      held = stat.permissions.value.to_u32
+      return (held & 0o7777) == (entry.mode & 0o7777) if @options.preserve_perms?
+      return true unless @options.executability && entry.regular?
+
+      Permissions.same_executability?(entry.mode, held)
+    end
+
     # Whether the copy already carries every attribute this run preserves.
     #
     # `perms` is false for a symlink, whose permissions are not its own. The
@@ -1857,9 +1883,7 @@ module OpenRsyncCrystalCore
     # there is nothing to disagree about.
     private def same_attributes?(entry : FileEntry, stat : File::Info,
                                  perms : Bool = true) : Bool
-      if perms && @options.preserve_perms?
-        return false unless (stat.permissions.value & 0o7777).to_u32 == (entry.mode & 0o7777)
-      end
+      return false if perms && !same_manner?(entry, stat)
       if @options.preserve_uids && stat.owner_id.to_u32? != entry.uid
         return false
       end
@@ -2694,10 +2718,33 @@ module OpenRsyncCrystalCore
     # its access bits — measured off stock rsync 3.5.0, which lands a stored
     # `4755` as `0755` and keeps the `04000` in the attribute.
     private def apply_mode(entry : FileEntry, path : String) : Nil
-      return unless @options.preserve_perms
+      if @options.preserve_perms?
+        mask = @options.fake_super ? 0o777 : 0o7777
+        File.chmod(path, (entry.mode & mask).to_i)
+        return
+      end
 
-      mask = @options.fake_super ? 0o777 : 0o7777
-      File.chmod(path, (entry.mode & mask).to_i)
+      # `-p` is off, so the mode is the sink's own and the sender says nothing
+      # about it — with two exceptions, both `Permissions.dest_mode`'s: a name
+      # the sink did not hold takes the sender's mode masked by the default
+      # permissions, and `-E` lets a regular file's execute bits follow the
+      # sender while every other bit stays what the sink had.
+      prior = entry.sink_mode
+      return if prior && !(@options.executability && entry.regular?)
+
+      mode = Permissions.dest_mode(entry.mode, prior, @options.executability,
+        @default_perms)
+      # Only when it really moves: a chmod that changes nothing still costs a
+      # syscall and, on a file system that keeps a change time, still moves it.
+      return if current_mode(path) == mode
+
+      File.chmod(path, mode.to_i)
+    end
+
+    # A landed name's own mode, in the four-digit form, or nil when it is not
+    # there.
+    private def current_mode(path : String) : UInt32?
+      File.info?(path, follow_symlinks: false).try { |info| Permissions.mode_of(info) }
     end
 
     # `--fake-super` keeps what this side could not put on the file.

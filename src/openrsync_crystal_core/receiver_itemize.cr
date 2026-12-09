@@ -111,8 +111,7 @@ module OpenRsyncCrystalCore
         checksum: moved && @options.checksum,
         size: entry.regular? && stat.size != entry.size,
         time: mtime_of(stat) != entry.mtime,
-        perms: @options.preserve_perms? &&
-               (entry.mode & 0o7777).to_i != stat.permissions.value.to_i,
+        perms: perms_moved?(entry, stat),
         owner: @options.preserve_uids && stat.owner_id.to_u32 != entry.uid,
         group: @options.preserve_gids && stat.group_id.to_u32 != entry.gid,
         atime: atime_moved?(entry, path),
@@ -120,6 +119,24 @@ module OpenRsyncCrystalCore
         xattr: xattr_moved?(entry, path),
         preserving_times: times,
       )
+    end
+
+    # The report's perms slot, which `-p` fills with the whole mode and `-E`
+    # with executability alone.
+    #
+    # The two are exclusive in rsync's own parser as well, since `-E` only
+    # means anything when `-p` is off, so a run that asked for both reports the
+    # whole mode. A file whose *other* bits differ is not reported by `-E` at
+    # all, because nothing is going to move them: measured, a sink of `0640`
+    # against a sender's `0600` earns no line.
+    private def perms_moved?(entry : FileEntry, stat : File::Info) : Bool
+      held = stat.permissions.value.to_u32
+      if @options.preserve_perms?
+        return (entry.mode & 0o7777) != held
+      end
+      return false unless @options.executability && entry.regular?
+
+      !Permissions.same_executability?(entry.mode, held)
     end
 
     # The report's access-time slot, which `-U` fills.

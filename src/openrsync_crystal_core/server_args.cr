@@ -285,6 +285,13 @@ module OpenRsyncCrystalCore
     preserve_times : Bool = false,
     preserve_uids : Bool = false,
 
+    # `-E`: with `-p` off, let a regular file's execute bits follow the sender
+    # while every other permission bit stays the sink's. It is the receiving
+    # side's option, so stock rsync 3.5.0 writes the letter only when the side
+    # holding it is the *sender* — a push, where the peer receives — and never
+    # for a pull, whose receiver is this side and reads its own options.
+    executability : Bool = false,
+
     # `-U`: carry and preserve access times. An access time is a field of every
     # entry that is not a directory, so both command lines have to ask for it,
     # and it needs protocol 28: below that the flag word is one byte and the bit
@@ -349,6 +356,14 @@ module OpenRsyncCrystalCore
     # value rather than from what was typed.
     def preserve_perms? : Bool
       preserve_perms || acls
+    end
+
+    # Whether executability alone is preserved, which only means anything while
+    # the whole mode is not: `-p` and the `-p` that `-A` implies both win, which
+    # is rsync's own rule (`options.c` reads `-E` only in the `else` branch of
+    # `if (preserve_perms)`).
+    def executability? : Bool
+      executability && !preserve_perms?
     end
 
     # Whether access times are carried and preserved (`-U`), which is one
@@ -495,7 +510,7 @@ module OpenRsyncCrystalCore
 
       append_delete(args, options)
       append_transfer_flags(args, options, receiver)
-      append_attribute_flags(args, options)
+      append_attribute_flags(args, options, receiver)
       append_verbosity(args, verbose)
       append_limits(args, options)
       append_update_flags(args, options, receiver)
@@ -820,9 +835,11 @@ module OpenRsyncCrystalCore
     # links, updates. `-p` is asked of `preserve_perms?`, so a run that carries
     # access control lists sends it too: an ACL's mask is the mode's group bits,
     # and a peer that keeps its own mode ends up with the two disagreeing.
-    private def append_attribute_flags(args : Array(String), options : Options) : Nil
+    private def append_attribute_flags(args : Array(String), options : Options,
+                                       receiver : Bool) : Nil
       args << "-o" if options.preserve_uids
       args << "-p" if options.preserve_perms?
+      append_executability(args, options, receiver)
       args << "-D" if options.devices
       args << "-r" if options.recursive
       args << "-t" if options.preserve_times
@@ -833,6 +850,22 @@ module OpenRsyncCrystalCore
       append_attribute_data(args, options)
       args << "-A" if options.acls
       args << "-u" if options.update
+    end
+
+    # `-E`, in rsync's own place and only in its own direction.
+    #
+    # `server_options()` writes the letter when this side is the *sender* and
+    # the whole mode is not preserved (`preserve_executability && am_sender`),
+    # because the side that has to act on it is the peer, which is then the
+    # receiver. Measured with a logging stand-in for ssh: `rsync -rE src/ host:dst/`
+    # hands over `-Ere.iLsfxCIvu` and `rsync -rE host:src/ dst/` hands over
+    # `-re.iLsfxCIvu`, with no letter at all, because this side is the one that
+    # acts on it. `-a` beside it writes nothing either, since `-p` is what wins.
+    private def append_executability(args : Array(String), options : Options,
+                                     receiver : Bool) : Nil
+      # *receiver* is "the far end sends" — a pull — so the receiving end whose
+      # mode this option shapes is this side's own and nothing travels.
+      args << "-E" if !receiver && options.executability?
     end
 
     # `-U`, once per occurrence and right after `-t`, which is the place stock
