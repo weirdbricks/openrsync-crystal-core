@@ -1676,7 +1676,13 @@ used for everything else.
   `--partial-dir`, `--fake-super`, `-XX`, `--inplace`, `--mkpath`, `--fuzzy`
   and the alternate basis directories
   (`--compare-dest`, `--copy-dest`, `--link-dest`) were on that list and are
-  carried in both roles now. The options that are read and act on nothing are the ones
+  carried in both roles now, and so are the metadata options: `--atimes`,
+  `--executability`, `--modify-window`, `--super`, `--usermap`, `--groupmap`
+  and `--remove-source-files` (each has its own section above). What is left of
+  that list in the metadata family is `--crtimes`, which stock rsync refuses on
+  Linux too, `--open-noatime`, `--chown`, and a combination this side cannot read
+  an order from (`--super` beside `--fake-super`).
+  The options that are read and act on nothing are the ones
   where doing nothing *is* the faithful answer: `--skip-compress`, whose per-file
   skip logic rsync 3.5 compiles out so the list changes no bytes, `-J` and `-O`
   on a receiver, `-W` where the receiver always offers
