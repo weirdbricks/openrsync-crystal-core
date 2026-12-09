@@ -493,16 +493,21 @@ module OpenRsyncCrystalCore
     # name because the wire carries them that way and two sets that differ
     # only in order are the same set.
     #
-    # Names this port does not carry are dropped here rather than sent and
-    # refused by the peer: rsync's own `user.rsync.%` names are `--fake-super`'s
-    # encoding (only a doubled `-X` carries them as data), and a
-    # `system.posix_acl_*` name belongs to `-A`, which carries it in a block of
-    # its own rather than as an attribute set.
+    # Names this port does not carry are dropped rather than sent and refused by
+    # the peer: rsync's own `user.rsync.%` names are `--fake-super`'s encoding
+    # (only a doubled `-X` carries them as data), and a `system.*` name is the
+    # file system's own, which the built-in default keeps out of the list.
+    #
+    # The caller's filter rules decide what else is listed: `-x system.*` keeps
+    # the system namespace out, `-x! user.*` keeps everything but `user.` out,
+    # and `-xr *` lists everything because it is a rule about the *receiving*
+    # side. A rule hides a name here, before the entry's block is built and
+    # before the set cache numbers it, so both ends count the same sets.
     private def fill_xattrs(nodes : Array(LocalTree::Node)) : Nil
       return unless @options.carries_attributes?
 
       nodes.each do |node|
-        node.entry.xattrs = Xattrs.collect(node.path, @options.copy_all_xattrs)
+        node.entry.xattrs = Xattrs.collect(node.path, @options.copy_all_xattrs, @rules)
       end
     end
 

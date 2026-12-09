@@ -499,6 +499,73 @@ lists, and the block is `src/openrsync_crystal_core/xattrs.cr`.
   extended attribute on a symbolic link to an unprivileged process (`user.*`
   and `trusted.*` alike), so the interop suite covers a directory's long value
   and leaves a link's to the codec specs.
+- **An `x` rule filters attribute names, not paths.** Stock rsync's `x`
+  modifier (`--filter='-x system.*'`) turns a rule into one about the names
+  `-X` carries, and `xattrs.c` asks that one question at every site it has:
+  what a set lists (`rsync_xal_get`), what a peer's set keeps
+  (`receive_xattr`), what a copy carries (`copy_xattrs`) and what a sink may
+  lose (`rsync_xal_set`'s removal loop). `Rules#xattr_excluded?` is the
+  question, `Rules#match` is the other one, and neither answers for the other's
+  subject — a rule carrying `x` decides nothing about a path and a rule without
+  it decides nothing about an attribute, which is the reference's own test in
+  `rule_matches`. The patterns are the path grammar (`user.test*` is a
+  wildcard, `!` negates, a trailing `/` is a rule about directories and so
+  matches no name), the side letters work as they do for paths (`-xr *` is a
+  protect rule: it hides every name from the receiving side, which is both
+  halves of the receiving answer — nothing is applied and nothing is removed —
+  and hides nothing from a sender), and the sending side filters as the set is
+  collected, before the entry's block is built and its set index is computed,
+  so both ends number the same sets.
+- **One rule switches the built-in default off, for the whole process.** With
+  no `x` rule the default is rsync's: a super-user may handle every namespace
+  except `system.*`, an ordinary user only `user.*`, and no `system.*` name
+  travels or is removed — that is `Xattrs::Policy` and was the whole story
+  before this rule existed. `Rules#saw_xattr_filter?` is the reference's
+  `saw_xattr_filter`, set where a rule is *parsed*: a merge directive's `x`
+  counts, a one-sided rule that decides nothing here counts, and a rule a later
+  clear rule retires counts, because the flag is a fact about the transfer. It
+  lives on `RulesState`, so a dir-merge file raises it for the whole transfer.
+  `Policy#owns_namespace?` is the switch and `Policy#filtered?` the per-name
+  answer layered over it; the privilege test stays whatever the rules say,
+  because "an unprivileged process may only write `user.*`" is the kernel's
+  answer rather than a filter. `Xattrs.collect` asks the same switch for the
+  listing half, where the default is "no `system.*` name ever travels".
+- **The `x` modifier travels in the rule, and needs a protocol-29 peer.** It is
+  one letter of the rule's prefix, so it crosses with the rest of the rule
+  (`Rules#write`): measured at 3.5.0, a pull sends `-!x user.*` and a push with
+  `--delete` sends `-xr *`, both framed from protocol 30. Below 29 there is no
+  room for a modifier at all and the transfer fails as it does for any other
+  modern rule ("filter rules are too modern"); `-X` itself already needs 30.
+  A one-sided rule travels as the letter it was promoted to — `-xr *` is sent
+  as `Px *` — which is openrsync's `rule_modified` and is a spelling the
+  reference reads as the same rule (measured: `--filter='Px *'` in stock rsync
+  hides every name on the receiving side and nothing on the sending one).
+- **A merge directive may carry `x`, and its file's rules do not inherit it.**
+  `.x- <file>` sets the flag (so the built-in default is off) while the rules
+  the file holds stay path rules: the reference inherits a directive's
+  modifiers into those rules through `FILTRULES_FROM_CONTAINER`, which does not
+  list `FILTRULE_XATTR`. Measured, and `Rules#load_merge` strips it for the same
+  reason. A per-directory file that writes its own `-x` rule is the other way
+  round: that rule is an xattr rule, and it raises the flag for the transfer.
+- **An x rule's refusals, each with a spec** (`spec/xattr_filter_spec.cr`): a
+  rule with no pattern ("an xattr rule needs a pattern"), a merge-only modifier
+  (`e`, `n`, `w`, `-`, `+`) on a rule that is not a directive, and a control
+  byte in the pattern, reported by its number rather than replayed with the
+  line. The last one is this port's own — stock rsync accepts such a pattern —
+  and it is made only where `x` is: a path rule keeps openrsync's leniency.
+  Everything the reference refuses here, this port refuses the same way.
+- **Divergences from stock rsync, all deliberate.** A caller's rules can narrow
+  what is removed and never widen it, so no rule makes a `system.*` name the
+  sink's to lose (rsync's switch-off would let a *root* receiver remove one).
+  A stock sender that has an `x` rule lists its `system.*` names, and this port
+  reads such a name and then leaves it to `Policy`: a non-root side may not
+  write it, so it is dropped, where the reference renames its copy into
+  `user.rsync.%system.posix_acl_access` (the `--fake-super` namespace, which
+  this port does not implement). The same name is still *refused* when no `x`
+  rule is in play, because `-X` alone must not import an ACL through the back
+  door. A non-root receiver under an `x` rule therefore keeps its own
+  `system.*` names and stores none of the sender's, and a push with a rule from
+  this side's sender leaves that to the peer, exactly as the reference does.
 
 ### Access control lists (`-A`)
 

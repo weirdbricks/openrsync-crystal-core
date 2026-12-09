@@ -200,13 +200,31 @@ module OpenRsyncCrystalCore
     # The two names the kernel keeps a POSIX access control list in. They
     # belong to `-A`, not to `-X`, and this port refuses one that arrives on
     # the xattr wire rather than copying an ACL through the back door. A peer
-    # with `-X` alone does not send them; one that does is not being honest
-    # about what it is carrying.
+    # with `-X` alone does not send them unless the caller has taken the
+    # namespace policy over with an `x` filter rule, which is the one case where
+    # this side reads the name rather than refusing it (see #check_name! and
+    # `Policy#owns_namespace?`).
     ACL_NAMES = {"system.posix_acl_access", "system.posix_acl_default"}
+
+    # The namespace a superuser never carries as an ordinary attribute: rsync's
+    # built-in default skips it on both sides, because those names are the file
+    # system's own.
+    SYSTEM_PREFIX = "system."
 
     # Who is receiving, which decides whose names this side may write and
     # delete. A non-root receiver only touches `user.`, which is the namespace
     # an unprivileged process owns; a superuser may also set the others.
+    #
+    # This is also where rsync's *built-in* xattr filtering lives, and where the
+    # caller's own rules take it over: `xattrs.c` asks its filter list first and
+    # falls back to "a super-user may handle every namespace except `system.*`,
+    # an ordinary user only `user.*`" — three or four times over, in both
+    # halves of the feature (see the call sites in the reference's
+    # `rsync_xal_get`, `receive_xattr`, `copy_xattrs` and `rsync_xal_set`). One
+    # rule carrying the `x` modifier switches that default off for the whole
+    # process (`Rules#saw_xattr_filter?`), and from then on the rules decide what
+    # may be listed, written and removed; the privilege test below stays,
+    # because it is a fact about the kernel rather than a filter.
     record Policy,
       # Whether this side runs as a superuser.
       root : Bool = false,
@@ -216,10 +234,31 @@ module OpenRsyncCrystalCore
       # Whether a doubled `-X` asked for rsync's own names to be copied as
       # data, which is the one thing that makes them this side's to write.
       # Stock rsync refuses that form together with `--fake-super`.
-      copy_all : Bool = false do
+      copy_all : Bool = false,
+      # The caller's filter rules, when the role has any, and the side they are
+      # asked about. A receiver's own rules answer for a receiver, which is the
+      # default; a sending side asks `Rules#xattr_excluded?` directly.
+      rules : Rules? = nil,
+      side : Side = Side::Receiver do
+      # Whether the caller's own rules hide `name` on this side, which is
+      # `-x system.*` or `-xr *` asking for a name to be left alone.
+      def filtered?(name : String) : Bool
+        @rules.try(&.xattr_excluded?(name, @side)) || false
+      end
+
+      # Whether the caller supplied an `x` rule at all, and so owns the
+      # namespace policy: what a transfer with no such rule applies by default
+      # is no longer applied, and the rules are the whole answer.
+      def owns_namespace? : Bool
+        @rules.try(&.saw_xattr_filter?) || false
+      end
+
       # Whether a name is this side's to write. `rsync.%` is only with a
-      # doubled `-X`, and anything outside `user.` needs the privilege.
+      # doubled `-X`, and anything outside `user.` needs the privilege — which
+      # is the kernel's answer, not the filter's, and so stands whatever the
+      # caller's rules say. A name the rules hide is not written.
       def manages?(name : String) : Bool
+        return false if filtered?(name)
         return @copy_all if Xattrs.rsync_name?(name)
         return true if name.starts_with?(USER_PREFIX)
 
@@ -230,10 +269,15 @@ module OpenRsyncCrystalCore
       # `system.*` never is: a file system's own attribute (an ACL, a
       # capability, a security label is not `system.`) is not `-X`'s to take
       # away, and removing one would be a change the sender never described.
+      # That is one of this port's own rules, so a caller's `x` rule can narrow
+      # what is removed and never widen it: `-x user.test*` protects a name from
+      # removal, `-x user.*` protects every name, and no rule makes a `system.*`
+      # name the sink's to lose. rsync's own switch-off would let a root
+      # receiver remove one, which this port does not.
       def removable?(name : String) : Bool
         return false unless manages?(name)
 
-        !name.starts_with?("system.")
+        !name.starts_with?(SYSTEM_PREFIX)
       end
     end
 
@@ -433,22 +477,44 @@ module OpenRsyncCrystalCore
 
     # Reads one path's attributes with `llistxattr`/`lgetxattr`, which do not
     # follow a symlink: an entry describes the name it lists, not its target.
-    # Names this port does not carry are dropped here (see #RSYNC_PREFIX and
-    # #ACL_NAMES), and so is a value above #MAX_DATUM, because a reader of this
-    # port's own would refuse a set that described one.
+    # Names this port does not carry are dropped here (see #RSYNC_PREFIX), and
+    # so is a value above #MAX_DATUM, because a reader of this port's own would
+    # refuse a set that described one.
+    #
+    # `rules` is the caller's filter list, and a name it hides on the sending
+    # side is not listed: `-x system.*` keeps the system namespace out of the
+    # list, and `-x! user.*` keeps everything but `user.` out. Without a rule
+    # carrying the `x` modifier the built-in default applies instead, which is
+    # "no `system.*` name ever travels", which is the collection half of what
+    # `Policy` answers for a receiver (`user_only ? !HAS_PREFIX(name,
+    # USER_PREFIX) : HAS_PREFIX(name, SYSTEM_PREFIX)` in the reference's
+    # `rsync_xal_get`). Either way the name is dropped *here*,
+    # before the entry's block is built and before the set cache numbers it, so
+    # both sides count the same sets.
     #
     # `copy_all` is the doubled `-X`: rsync's own names travel as data then,
     # which is the one mode in which a `rsync.%stat` is the sender's to send.
-    def collect(path : String, copy_all : Bool = false) : Array(Xattr)
+    def collect(path : String, copy_all : Bool = false,
+                rules : Rules? = nil) : Array(Xattr)
       items = [] of Xattr
       names(path).each do |name|
         next if !copy_all && rsync_name?(name)
-        next if ACL_NAMES.includes?(name)
+        next if hidden_from_list?(name, rules)
 
         datum = value_at(path, name)
         items << Xattr.for_wire(name, datum) if datum
       end
       items.sort!
+    end
+
+    # Whether a name is kept out of the set this side lists, which is the
+    # sending half of the question `Policy` answers for a receiver.
+    private def hidden_from_list?(name : String, rules : Rules?) : Bool
+      if rules && rules.saw_xattr_filter?
+        return rules.xattr_excluded?(name, Side::Sender)
+      end
+
+      name.starts_with?(SYSTEM_PREFIX)
     end
 
     # Whether `held` already describes the same value as `item`, by name. The
@@ -688,13 +754,25 @@ module OpenRsyncCrystalCore
 
     # One attribute of a value that has no name a sink could use, which is
     # what a peer offers when it invents one.
+    #
+    # A `system.posix_acl_*` name is refused under `-X` without `-A`, because an
+    # ACL is `-A`'s to carry and an ACL the peer slipped through the attribute
+    # channel would be a second, unchecked truth. The one exception is a caller
+    # that took the namespace policy over with an `x` filter rule: a stock rsync
+    # sender then lists its `system.*` names — measured, `-rtX -f'-x user.test*'`
+    # against a source holding an ACL puts `system.posix_acl_access` in the list
+    # — and refusing the list would fail a transfer the reference completes. The
+    # name is read and then kept out of what is written by `Policy#manages?`,
+    # which is where a non-root receiver's answer for it lives. (The reference
+    # stores it as `user.rsync.%system.posix_acl_access` in that case; see the
+    # divergence recorded in AGENTS.md.)
     private def check_name!(name : String, policy : Policy) : Nil
       dot = name.index('.')
       if dot.nil? || dot.zero?
         raise ProtocolError.new(
           "extended-attribute name #{name.inspect} carries no namespace prefix")
       end
-      return if policy.acls || !ACL_NAMES.includes?(name)
+      return if policy.acls || policy.owns_namespace? || !ACL_NAMES.includes?(name)
 
       raise ProtocolError.new(
         "refusing extended-attribute name #{name} under -X: an access control list is -A's to carry")

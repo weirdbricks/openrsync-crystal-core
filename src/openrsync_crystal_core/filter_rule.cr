@@ -32,6 +32,13 @@ module OpenRsyncCrystalCore
   # Rule modifiers, ported from the C's `MOD_*` mask. The order matters: it
   # fixes each flag's bit, so a set of flags can be masked the way the C
   # masks its `unsigned int`.
+  #
+  # `Xattr` is stock rsync's `x`, which has no openrsync counterpart: it turns
+  # a rule into one about extended-attribute *names* rather than paths, and the
+  # first such rule switches off the built-in namespace filtering a transfer
+  # otherwise applies (see `Xattrs::Policy`). It is spelled on the wire by
+  # `FilterRule#wire_command` like every other modifier, which is why it needs a
+  # protocol-29 peer and no older one (`Rules#too_modern?`).
   @[Flags]
   enum RuleModifier : UInt32
     Absolute
@@ -46,6 +53,7 @@ module OpenRsyncCrystalCore
     MergeExcludeFile
     MergeNoInherit
     MergeWordSplit
+    Xattr
   end
 
   # One filter rule, ported from `struct rule` in `rules.h`, plus the parsing
@@ -56,15 +64,21 @@ module OpenRsyncCrystalCore
     # #promote has run.
     SEND_RECV_MASK = RuleModifier::Sending | RuleModifier::Receiving
 
+    # Modifiers that only a merge directive understands, and so only a
+    # directive may wear: stock rsync refuses one of these on a rule of its own
+    # ("invalid modifier") because a letter that changes how a *rule file* is
+    # read has no meaning on a single rule.
+    MERGE_ONLY = RuleModifier::MergeExclude | RuleModifier::MergeInclude |
+                 RuleModifier::MergeExcludeFile | RuleModifier::MergeNoInherit |
+                 RuleModifier::MergeWordSplit
+
     # Modifiers that only a merge directive understands.
-    MERGE_MASK = RuleModifier::MergeExclude | RuleModifier::MergeInclude |
-                 RuleModifier::MergeCvsCompat | RuleModifier::MergeExcludeFile |
-                 RuleModifier::MergeNoInherit | RuleModifier::MergeWordSplit
+    MERGE_MASK = MERGE_ONLY | RuleModifier::MergeCvsCompat
 
     # Every modifier the parser knows.
     VALID_MASK = RuleModifier::Absolute | RuleModifier::Negate |
                  RuleModifier::CvsExclude | SEND_RECV_MASK |
-                 RuleModifier::Perishable | MERGE_MASK
+                 RuleModifier::Perishable | MERGE_MASK | RuleModifier::Xattr
 
     private COMMA = ','.ord.to_u8
     private SLASH = '/'.ord.to_u8
@@ -90,19 +104,36 @@ module OpenRsyncCrystalCore
 
     # 'C' sets both the exclude and the merge spelling of the same modifier;
     # the parser unset the one that does not apply to the rule's type.
+    #
+    # The order is stock rsync's own `get_rule_prefix()`, which is what makes a
+    # rule this port writes the same bytes the reference writes for it: the
+    # type letter, then these, then a space, then the pattern. Measured off
+    # 3.5.0, where `--filter='-xr *'` travels as the five bytes `-xr *` and
+    # `--filter='-x! user.*'` as `-!x user.*`.
     private MODIFIERS = {
       '/'.ord.to_u8 => RuleModifier::Absolute,
       '!'.ord.to_u8 => RuleModifier::Negate,
       'C'.ord.to_u8 => RuleModifier::CvsExclude | RuleModifier::MergeCvsCompat,
-      's'.ord.to_u8 => RuleModifier::Sending,
-      'r'.ord.to_u8 => RuleModifier::Receiving,
-      'p'.ord.to_u8 => RuleModifier::Perishable,
+      'n'.ord.to_u8 => RuleModifier::MergeNoInherit,
+      'w'.ord.to_u8 => RuleModifier::MergeWordSplit,
       '-'.ord.to_u8 => RuleModifier::MergeExclude,
       '+'.ord.to_u8 => RuleModifier::MergeInclude,
       'e'.ord.to_u8 => RuleModifier::MergeExcludeFile,
-      'n'.ord.to_u8 => RuleModifier::MergeNoInherit,
-      'w'.ord.to_u8 => RuleModifier::MergeWordSplit,
+      'x'.ord.to_u8 => RuleModifier::Xattr,
+      's'.ord.to_u8 => RuleModifier::Sending,
+      'r'.ord.to_u8 => RuleModifier::Receiving,
+      'p'.ord.to_u8 => RuleModifier::Perishable,
     }
+
+    # The letters a set of modifiers is spelled with, in wire order, for the
+    # refusal that has to name what it turned away.
+    def self.modifier_letters(set : RuleModifier) : String
+      String.build do |io|
+        MODIFIERS.each do |letter, modifier|
+          io << letter.chr if (set & modifier) != RuleModifier::None
+        end
+      end
+    end
 
     # The rule's kind.
     getter type : RuleType

@@ -2206,10 +2206,11 @@ module OpenRsyncCrystalCore
 
     # What shapes the list this side reads: the negotiated protocol plus the
     # `f` capability for the closing marker and the varint flag word when it
-    # was negotiated.
+    # was negotiated, and this side's rules — a list reader has to know them
+    # because an `x` rule decides whether a `system.*` name is refused or read.
     private def flist_options : FileList::Options
       @options.flist_options(@session.protocol, @session.safe_flist?,
-        @session.varint_flist_flags?, @session.checksum_length)
+        @session.varint_flist_flags?, @session.checksum_length, @rules)
     end
 
     # Rebuilds one file from the sender's token stream and reports whether it
@@ -2746,11 +2747,14 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # Whose attribute names this side may write, which is the namespace an
-    # unprivileged process owns unless it runs as a superuser.
+    # Whose attribute names this side may write and remove: the namespace an
+    # unprivileged process owns unless it runs as a superuser, unless the
+    # caller's own `x` rules have taken the namespaces over. The rules are this
+    # side's — the caller's, or the peer's when this is a receiving *server* and
+    # it asked for the list (`#peer_sends_rules?`) — so a `-xr *` that arrived
+    # with the peer's command line protects the sink's names here as well.
     private def xattr_policy : Xattrs::Policy
-      Xattrs::Policy.new(root: LibC.geteuid.zero?, acls: @options.acls,
-        copy_all: @options.copy_all_xattrs)
+      @options.xattr_policy(@rules)
     end
 
     # The access ACL a received file carries, applied to the descriptor its
