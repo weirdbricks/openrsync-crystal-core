@@ -17,6 +17,10 @@ class WalkShapeInteropTest < Minitest::Test
 
   PROTOCOLS = [27, 30, 31]
 
+  # The protocols a chunked list exists at: incremental recursion is a
+  # protocol-30 feature, and a list below it is always one piece.
+  CHUNKED = [30, 31]
+
   # How long a peer is given before its silence is a failure.
   PEER_DEADLINE = 60.seconds
 
@@ -281,6 +285,153 @@ class WalkShapeInteropTest < Minitest::Test
     end
   end
 
+  # The writing half: *this* side is the sender, and the entry it writes for a
+  # name it does not have has to be one stock rsync's receiving server accepts.
+  # The entry carries no file type at all, and the stock receiver only reads one
+  # as a deletion request when its own command line was given
+  # `--delete-missing-args` (`flist.c`: `mode != 0 || missing_args != 2`, which
+  # without the word is "invalid file mode 00" and exit 2), so this asserts the
+  # argv half and the wire half together.
+  def test_delete_missing_args_deletes_on_a_push
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        File.write(File.join(dest, "vanished.txt"), "old\n")
+
+        push(options(delete_missing_args: true),
+          ["#{source}/vanished.txt", "#{source}/a.txt"], dest, protocol)
+
+        refute File.exists?(File.join(dest, "vanished.txt")),
+          "the push did not delete the name this side does not have"
+        assert_equal "a\n", File.read(File.join(dest, "a.txt")),
+          "the list that carried the typeless entry lost the file beside it"
+      end
+    end
+  end
+
+  # The same push with a chunked list, which is where the entry had been missing
+  # altogether: the typeless entry belongs to the *first* chunk, the one the
+  # command-line arguments make up, and a walk that never described it left the
+  # receiving side with a list that named no deletion and a peer that settled on
+  # exit 23.
+  def test_delete_missing_args_deletes_on_a_chunked_push
+    CHUNKED.each do |protocol|
+      with_trees do |source, dest|
+        File.write(File.join(dest, "vanished.txt"), "old\n")
+
+        push(options(delete_missing_args: true),
+          ["#{source}/vanished.txt", "#{source}/a.txt"], dest, protocol,
+          chunked: true)
+
+        refute File.exists?(File.join(dest, "vanished.txt")),
+          "the chunked push did not delete the name this side does not have"
+        assert_equal "a\n", File.read(File.join(dest, "a.txt")),
+          "the chunk that carried the typeless entry lost the file beside it"
+      end
+    end
+  end
+
+  # What a receiving side is allowed to remove. A non-empty directory is not a
+  # name a deletion request may take whole without `--force` — measured on stock
+  # rsync 3.5.0's own receiving server, which leaves the tree and exits 0 — and
+  # `--force` is a word a push sends its receiver.
+  def test_delete_missing_args_honours_force_on_a_push
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        Dir.mkdir_p(File.join(dest, "stale", "inner"))
+        File.write(File.join(dest, "stale", "inner", "kept.txt"), "kept\n")
+
+        push(options(delete_missing_args: true), ["#{source}/stale"], dest, protocol)
+        assert File.exists?(File.join(dest, "stale", "inner", "kept.txt")),
+          "a non-empty directory went without --force at #{protocol}"
+
+        push(options(delete_missing_args: true, force_delete: true),
+          ["#{source}/stale"], dest, protocol)
+        refute File.exists?(File.join(dest, "stale")),
+          "--force left the non-empty directory behind at #{protocol}"
+      end
+    end
+  end
+
+  # A delete timing is the other thing that lets a whole tree go, and both of
+  # the timings a push can ask for do it: rsync's generator hands its own
+  # deletion the recurse bit when the run deletes at all.
+  def test_delete_missing_args_honours_the_delete_timing_on_a_push
+    {DeleteMode::Before, DeleteMode::During}.each do |timing|
+      PROTOCOLS.each do |protocol|
+        with_trees do |source, dest|
+          Dir.mkdir_p(File.join(dest, "stale", "inner"))
+          File.write(File.join(dest, "stale", "inner", "kept.txt"), "kept\n")
+
+          push(options(delete_missing_args: true, del: timing), ["#{source}/stale"],
+            dest, protocol)
+
+          refute File.exists?(File.join(dest, "stale")),
+            "#{timing} left the non-empty directory behind at #{protocol}"
+        end
+      end
+    end
+  end
+
+  # A dry run removes nothing, and a deletion request is no exception.
+  def test_delete_missing_args_removes_nothing_on_a_dry_run_push
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        File.write(File.join(dest, "vanished.txt"), "old\n")
+        Dir.mkdir_p(File.join(dest, "stale", "inner"))
+        File.write(File.join(dest, "stale", "inner", "kept.txt"), "kept\n")
+
+        push(options(delete_missing_args: true, dry_run: DryRun::Full),
+          ["#{source}/vanished.txt", "#{source}/stale"], dest, protocol)
+
+        assert File.exists?(File.join(dest, "vanished.txt")),
+          "a dry run deleted a name at #{protocol}"
+        assert File.exists?(File.join(dest, "stale", "inner", "kept.txt")),
+          "a dry run took a directory apart at #{protocol}"
+      end
+    end
+  end
+
+  # `--ignore-missing-args` on its own is the *sender's* option: the name is
+  # dropped in silence and nothing about it travels, so the peer is never told
+  # the option and the sink's copy stays. This is the one shape where an
+  # over-eager sending side is refused outright by stock rsync — a typeless
+  # entry from a peer that was not given `--delete-missing-args` is exit 2 with
+  # "invalid file mode 00" — which is why it is worth a spec of its own.
+  def test_ignore_missing_args_pushes_no_entry_for_a_missing_source
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        File.write(File.join(dest, "vanished.txt"), "old\n")
+
+        push(options(ignore_missing_args: true),
+          ["#{source}/vanished.txt", "#{source}/a.txt"], dest, protocol)
+
+        assert File.exists?(File.join(dest, "vanished.txt")),
+          "an ignored name was deleted at #{protocol}"
+        assert_equal "a\n", File.read(File.join(dest, "a.txt")),
+          "the rest of the list did not travel at #{protocol}"
+      end
+    end
+  end
+
+  # The same shape chunked, where an ignored name leaves the first chunk with
+  # nothing of its own to carry.
+  def test_ignore_missing_args_pushes_no_entry_for_a_missing_source_chunked
+    CHUNKED.each do |protocol|
+      with_trees do |source, dest|
+        File.write(File.join(dest, "vanished.txt"), "old\n")
+
+        push(options(ignore_missing_args: true),
+          ["#{source}/vanished.txt", "#{source}/a.txt"], dest, protocol,
+          chunked: true)
+
+        assert File.exists?(File.join(dest, "vanished.txt")),
+          "an ignored name was deleted at #{protocol}"
+        assert_equal "a\n", File.read(File.join(dest, "a.txt")),
+          "the rest of the list did not travel at #{protocol}"
+      end
+    end
+  end
+
   # --- `--use-qsort` -------------------------------------------------------
 
   # The option is not one stock rsync 3.5.0 has: this build compiles it out, so
@@ -387,19 +538,25 @@ class WalkShapeInteropTest < Minitest::Test
                       cvs_exclude : Bool = false, force_delete : Bool = false,
                       list_only : Bool = false, ignore_missing_args : Bool = false,
                       delete_missing_args : Bool = false,
-                      del : DeleteMode = DeleteMode::None) : Options
+                      del : DeleteMode = DeleteMode::None,
+                      dry_run : DryRun = DryRun::Disabled) : Options
     Options.new(recursive: !dirs, preserve_times: true, preserve_perms: true,
       preserve_links: true, dirs: dirs, prune_empty: prune_empty,
       cvs_exclude: cvs_exclude, force_delete: force_delete,
       list_only: list_only, ignore_missing_args: ignore_missing_args,
-      delete_missing_args: delete_missing_args, del: del)
+      delete_missing_args: delete_missing_args, del: del, dry_run: dry_run)
   end
 
   # A push this side sends with stock rsync receiving.
+  #
+  # *chunked* asks for incremental recursion, which is this side's own decision
+  # (the `i` capability letter) and is the shape a walk sends one directory at a
+  # time; a caller that does not ask for it sends one list.
   private def push(options : Options, sources : Array(String), dest : String,
-                   protocol : Int32, io : IO? = nil) : Nil
-    argv = ServerArgs.build(options, :sender, sink: dest, protocol: protocol)
-    run_client(argv, protocol) do |session|
+                   protocol : Int32, io : IO? = nil, chunked : Bool = false) : Nil
+    argv = ServerArgs.build(options, :sender, sink: dest, protocol: protocol,
+      inc_recurse: chunked)
+    run_client(argv, protocol, chunked) do |session|
       sender = Sender.new(session, options, sources)
       sender.listing_io = io if io
       sender.run
@@ -465,9 +622,11 @@ class WalkShapeInteropTest < Minitest::Test
     status
   end
 
-  private def run_client(argv : Array(String), protocol : Int32, &) : Nil
+  private def run_client(argv : Array(String), protocol : Int32,
+                         chunked : Bool = false, &) : Nil
     child = Transport::Child.new(argv)
-    session = Session.new(Wire.new(child), local_version: protocol)
+    session = Session.new(Wire.new(child), local_version: protocol,
+      inc_recurse_requested: chunked)
     session.wire.timeout = PEER_DEADLINE
     failure : Exception? = nil
     begin

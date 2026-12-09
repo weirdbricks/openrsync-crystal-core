@@ -22,6 +22,10 @@ class SenderTest < Minitest::Test
     # needs one.
     getter rules : OpenRsyncCrystalCore::Rules
 
+    # The file list exactly as it arrived, for a spec about what the sending
+    # side chose to describe rather than about the answers that followed.
+    getter list : OpenRsyncCrystalCore::FileList?
+
     def initialize(@wire : OpenRsyncCrystalCore::Wire,
                    @flist : OpenRsyncCrystalCore::FileList::Options,
                    @requests : Array(Int32), @expect_rules : Bool = false,
@@ -32,11 +36,12 @@ class SenderTest < Minitest::Test
       @digest = Bytes.new(OpenRsyncCrystalCore::FileEntry::DIGEST_SIZE)
       @answered = 0
       @rules = OpenRsyncCrystalCore::Rules.new
+      @list = nil
     end
 
     def run : Nil
       @rules.read(@wire) if @expect_rules
-      OpenRsyncCrystalCore::FileList.read(@wire, @flist)
+      @list = OpenRsyncCrystalCore::FileList.read(@wire, @flist)
       raise "the io error count should be #{@io_errors}" unless @wire.read_int == @io_errors
 
       # A peer that gets in the source's way: it cannot do that after its
@@ -178,6 +183,31 @@ class SenderTest < Minitest::Test
         OpenRsyncCrystalCore::Options.new(recursive: true), [root, root], names: names)
 
       assert_raises(ArgumentError) { owner.run }
+    end
+  end
+
+  # A named source this side does not have is a typeless entry only under
+  # `--delete-missing-args`: the entry *is* the deletion request, and the
+  # receiving side of a stock peer refuses one unless its own command line asked
+  # for the option ("invalid file mode 00", exit 2). `--ignore-missing-args` on
+  # its own is silence — the name is dropped and nothing about it travels.
+  def test_a_missing_source_travels_only_under_delete_missing_args
+    with_tree do |root|
+      gone = File.join(root, "nope.txt")
+
+      _owner, asked = send_pair(OpenRsyncCrystalCore::Options.new(recursive: true,
+        delete_missing_args: true), root, [] of Int32, sources: [gone])
+      entries = asked.list.try(&.entries) || [] of OpenRsyncCrystalCore::FileEntry
+      assert_equal 1, entries.size, "the deletion request did not travel"
+      # The receiving side reads the entry as a deletion request off this, which
+      # is what `Receiver#settle_list` does with it (`entry.missing = mode_less?`).
+      assert entries.first.mode_less?, "the entry carries no file type"
+      assert_equal "nope.txt", entries.first.name
+
+      _owner, silent = send_pair(OpenRsyncCrystalCore::Options.new(recursive: true,
+        ignore_missing_args: true), root, [] of Int32, sources: [gone])
+      assert_empty silent.list.try(&.entries) || [] of OpenRsyncCrystalCore::FileEntry,
+        "an ignored name travelled as an entry the peer may not read"
     end
   end
 

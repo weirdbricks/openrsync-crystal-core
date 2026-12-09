@@ -106,6 +106,10 @@ module OpenRsyncCrystalCore
     # before each chunk's closing word.
     @skipped : Array(String)
 
+    # The named sources this side does not have, when a chunked transfer is the
+    # one carrying them: they are not the walk's to describe.
+    @missing : Array(String)?
+
     # The chunks a list already in hand still owes, when the transfer is
     # chunked without a walk (`--files-from`).
     @plan : Array(Planned)
@@ -126,6 +130,7 @@ module OpenRsyncCrystalCore
       @chunks = nil
       @nodes = nil
       @skipped = [] of String
+      @missing = nil
       @plan = [] of Planned
     end
 
@@ -235,7 +240,15 @@ module OpenRsyncCrystalCore
       walk = @walk
       first = walk.try(&.start)
       planned = nil
-      unless first
+      if first
+        # A named source this side does not have travels in the first chunk,
+        # which is the chunk the command-line arguments make up: rsync adds it
+        # where it names the argument (`send_file_list()`, `missing_args == 2`),
+        # and the receiving side needs it *there* because what it asks about
+        # that argument is a deletion, not an entry of a later directory.
+        absent = missing_nodes
+        first.concat(absent) unless absent.empty?
+      else
         # A list already in hand breaks into chunks the same way the walk
         # produces them, so the same writer serves both.
         first, planned = plan_chunks(local_nodes)
@@ -273,11 +286,34 @@ module OpenRsyncCrystalCore
     private def chunked_walk : LocalTree::Walk?
       return if @names
 
-      LocalTree::Walk.new(@sources, @options.recursive, @rules,
+      # A named source this side does not have is not the walk's to describe:
+      # `--delete-missing-args` turns it into a typeless entry, and
+      # `--ignore-missing-args` drops it in silence. Handing it to the walk
+      # would count it as an unreadable source in `@skipped`, which is a
+      # different answer and one the peer never hears about.
+      sources, missing = present_sources
+      @missing = missing
+      LocalTree::Walk.new(sources, @options.recursive, @rules,
         @options.link_following, @options.one_file_system > 0,
         relative: @options.relative, no_implied_dirs: @options.noimpdirs,
         protocol: @session.protocol, errors: @skipped, dirs: @options.dirs,
         prune_empty: @options.prune_empty)
+    end
+
+    # The typeless entries this side owes for the named sources it does not
+    # have, one per name, in the order they were given.
+    #
+    # Only `--delete-missing-args` asks for one: the entry *is* the deletion
+    # request, and the receiving side of a stock peer refuses a typeless entry
+    # unless its own command line asked for the option too (`flist.c`:
+    # `mode != 0 || missing_args != 2`, "invalid file mode 00", exit 2).
+    # `--ignore-missing-args` on its own is the sender's business alone — the
+    # name is dropped in silence and nothing about it travels.
+    private def missing_nodes : Array(LocalTree::Node)
+      missing = @missing
+      return [] of LocalTree::Node if missing.nil? || !@options.delete_missing_args
+
+      missing.map { |source| missing_node(source) }
     end
 
     # The directory the first chunk's contents came from, which is the "."
@@ -438,11 +474,12 @@ module OpenRsyncCrystalCore
             follow, @options.one_file_system > 0, errors: skipped)
         else
           sources, missing = present_sources
+          @missing = missing
           walked = LocalTree.scan(sources, @options.recursive, @rules, follow,
             @options.one_file_system > 0, relative: @options.relative,
             no_implied_dirs: @options.noimpdirs, errors: skipped,
             dirs: @options.dirs, prune_empty: @options.prune_empty)
-          missing.each { |source| walked << missing_node(source) }
+          walked.concat(missing_nodes)
           walked
         end
 
@@ -615,10 +652,19 @@ module OpenRsyncCrystalCore
     # not look at are all the same absence here, never a failure: a transfer that
     # cannot see an ACL still has to carry the file, and the mode describes it.
     # A symlink carries neither, because a link has no permissions of its own.
+    #
+    # An entry with no file type at all is the fourth case, and the one with no
+    # name to look at: `--delete-missing-args` travels a named source this side
+    # does not have, so asking the kernel for its ACL would be asking about a
+    # path that is not there (measured: `Acls.fetch_path` raised `ENOENT`).
+    # Stock rsync 3.5.0 sends the empty access ACL for such an entry — the same
+    # `00 00` block a file with no ACL gets — which is what the nil left here
+    # becomes on the wire.
     private def fill_acls(nodes : Array(LocalTree::Node)) : Nil
       return unless @options.acls
 
       nodes.each do |node|
+        next if node.entry.mode_less?
         next if node.entry.symlink?
 
         node.entry.access_acl = stripped_acl(node)
