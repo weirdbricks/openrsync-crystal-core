@@ -1,3 +1,11 @@
+# `--open-noatime` needs a flag Crystal's own bindings do not carry.
+lib LibC
+  # `O_NOATIME`: open the file without moving its access time. Only the file's
+  # owner (or a process with `CAP_FOWNER`) may set it, so the open has to be
+  # retried without it — see `Chunks.open_descriptor`.
+  NOATIME = 0x40000
+end
+
 module OpenRsyncCrystalCore
   # Reads and writes files in bounded pieces, yielding the fiber between them.
   #
@@ -27,13 +35,52 @@ module OpenRsyncCrystalCore
     # or above 2 GiB is refused.
     MAX_READ = Int32::MAX.to_i64
 
+    # Opens `path` with `flags` and `mode`, adding `O_NOATIME` when `noatime`
+    # asks for it, and hands back the descriptor.
+    #
+    # The flag is not always ours to set: `open(2)` answers `EPERM` when the
+    # caller neither owns the file nor holds `CAP_FOWNER`, which is what happens
+    # to a basis copy or a source owned by somebody else. Stock rsync 3.5.0
+    # does not retry — measured: `rsync -a --open-noatime /etc/passwd dst/` as a
+    # non-root user fails with "send_files failed to open ... Operation not
+    # permitted" and exit 23 — so the fallback below is this port's own, and it
+    # is deliberate: refusing a file it may read is a lost entry, where the
+    # option only ever asked for a read without a side effect.
+    def open_descriptor(path : String, flags : Int32, mode : Int32,
+                        noatime : Bool) : Int32
+      if noatime
+        fd = LibC.open(path, flags | LibC::NOATIME, mode)
+        return fd unless fd < 0
+        return fd unless Errno.value == Errno::EPERM
+      end
+
+      LibC.open(path, flags, mode)
+    end
+
+    # The same open, as an `IO::FileDescriptor` this side can read from. A name
+    # that cannot be opened raises `File::Error`, which is the exception the
+    # transfer paths already catch for a source that went away between the walk
+    # and the request for it: an `IO::Error` from the descriptor's first use
+    # would arrive too late to be counted as that entry's failure.
+    def open_file(path : String, flags : Int32, mode : Int32,
+                  noatime : Bool) : IO::FileDescriptor
+      fd = open_descriptor(path, flags, mode, noatime)
+      if fd < 0
+        raise File::Error.new("Cannot open #{path} (errno #{Errno.value})",
+          file: path)
+      end
+
+      IO::FileDescriptor.new(fd)
+    end
+
     # Hands the file at `path` to the block one bounded piece at a time,
     # yielding between pieces. The slice is reused for the next piece, so a
     # caller that keeps it has to copy it. A file that vanished under us ends
     # the walk, which is what `File#read` would have reported as a short file
     # anyway.
-    def each(path : String, size : Int32 = SIZE, &) : Nil
-      File.open(path, "r") do |file|
+    def each(path : String, size : Int32 = SIZE, noatime : Bool = false, &) : Nil
+      file = open_file(path, LibC::O_RDONLY, 0, noatime)
+      begin
         buffer = Bytes.new(size)
         loop do
           read = file.read(buffer)
@@ -42,6 +89,8 @@ module OpenRsyncCrystalCore
           yield buffer[0, read]
           Fiber.yield
         end
+      ensure
+        file.close
       end
     end
 
@@ -115,17 +164,21 @@ module OpenRsyncCrystalCore
       # shrank since then shows up as a short read.
       getter size : Int64
 
-      @file : File
+      @file : IO::FileDescriptor
 
-      def initialize(@path : String)
-        @file = File.open(@path, "r")
+      # `noatime` is `--open-noatime`: the read is a read of the *source* of a
+      # delta or of a digest, and leaving the access time where it was is the
+      # whole point of the option. See `Chunks.open_descriptor` for what
+      # happens to a caller that may not set the flag.
+      def initialize(@path : String, noatime : Bool = false)
+        @file = Chunks.open_file(@path, LibC::O_RDONLY, 0, noatime)
         @size = @file.info.size
       end
 
       # Opens the file, yields the reader and closes it however the block
       # ends.
-      def self.open(path : String, &)
-        reader = new(path)
+      def self.open(path : String, noatime : Bool = false, &)
+        reader = new(path, noatime)
         begin
           yield reader
         ensure

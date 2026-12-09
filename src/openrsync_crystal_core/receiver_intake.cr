@@ -36,7 +36,7 @@ module OpenRsyncCrystalCore
       @reader : Chunks::Reader?
       @buffer : Bytes
 
-      def initialize(path : String, blocks : BlkSet)
+      def initialize(path : String, blocks : BlkSet, noatime : Bool = false)
         # A set whose blocks claim no length can be parsed off the wire (the
         # C's ack reader accepts it), but no block of it can be served: the
         # remainder would read past a buffer sized to zero. Refuse it here,
@@ -52,7 +52,7 @@ module OpenRsyncCrystalCore
           if File.symlink?(path) || !File.file?(path)
             nil
           else
-            Chunks::Reader.new(path)
+            Chunks::Reader.new(path, noatime)
           end
 
         @reader = reader

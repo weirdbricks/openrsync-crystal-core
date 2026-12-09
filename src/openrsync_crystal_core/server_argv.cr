@@ -49,6 +49,13 @@ module OpenRsyncCrystalCore
     # to perform before a path could be resolved.
     DOT = "."
 
+    # Longest secluded-argument stream a peer may hand this side, in bytes. The
+    # words are the tail of a command line — options, the dot and the paths —
+    # and rsync itself caps nothing here (its `read_args()` grows the array as
+    # it reads), so the ceiling is this port's own: a peer must not be able to
+    # make a parser hold an unbounded word list.
+    MAX_PROTECTED_BYTES = 64 * 1024
+
     # Longest capability string a command line may carry. The value is a
     # short run of letters that even a generous client keeps under sixteen;
     # the ceiling is here so a peer cannot hand this side an unbounded string
@@ -81,6 +88,9 @@ module OpenRsyncCrystalCore
       "no-r",
       "partial",
       "inplace",
+      "fsync",
+      "preallocate",
+      "open-noatime",
       "from0",
       "msgs2stderr",
       "no-msgs2stderr",
@@ -104,6 +114,9 @@ module OpenRsyncCrystalCore
       "block-size",
       "info",
       "log-format",
+      "out-format",
+      "log-file",
+      "log-file-format",
       "skip-compress",
       "files-from",
       "backup-dir",
@@ -114,6 +127,7 @@ module OpenRsyncCrystalCore
       "copy-dest",
       "link-dest",
       "checksum-choice",
+      "max-alloc",
     }
 
     # The options rsync's own server command line may spell as a value word of
@@ -152,31 +166,37 @@ module OpenRsyncCrystalCore
     # names the option and says why is a diagnosis; a flag dropped without a
     # word is a transfer that did something other than what was asked for.
     REFUSED = {
-      "append"                        => "an appended transfer is not implemented",
-      "atimes"                        => "access times are not preserved",
-      "copy-devices"                  => "copying a device's contents is not implemented",
-      "crtimes"                       => "creation times are not preserved",
-      "cvs-exclude"                   => "the .cvsignore rules are not implemented",
-      "debug"                         => "diagnostics are the caller's, not the peer's",
-      "delete-missing-args"           => "missing arguments are not implemented",
-      "delay-symlinks"                => "delayed symlinks are not implemented",
+      "append" => "an appended transfer is not implemented",
+      "atimes" => "access times are not preserved",
+      # Measured: stock rsync 3.5.0 describes a device as a regular file whose
+      # contents are read from the node (`rsync -a --copy-devices /dev/null
+      # dst/` leaves an empty regular file with the device's own permission bits
+      # and its length from `lseek(SEEK_END)`), and its manual says the option
+      # "is refused by default by an rsync daemon" — the position a server here
+      # is in, since the peer chose the command line. Refused rather than
+      # half-done: sending a device's contents is a read of a node the *peer*
+      # named.
+      "copy-devices"        => "reading a device's contents out for a peer is not something a server here may be asked to do (stock rsync refuses it in a daemon too)",
+      "crtimes"             => "creation times are not preserved",
+      "cvs-exclude"         => "the .cvsignore rules are not implemented",
+      "debug"               => "diagnostics are the caller's, not the peer's",
+      "delete-missing-args" => "missing arguments are not implemented",
+      # Measured: rsync 3.5.0 has no such option at all — `rsync
+      # --delay-symlinks` answers "rsync: --delay-symlinks: unknown option" and
+      # exits 1 — so a command line carrying it was not written by a stock
+      # client.
+      "delay-symlinks"                => "rsync 3.5.0 has no such option (measured: it answers \"unknown option\" and exits 1)",
       "delay-updates"                 => "a delay-updates directory is not implemented",
       "dirs"                          => "a transfer has to be recursive",
       "executability"                 => "executability-only permission handling is not implemented",
       "force"                         => "forcing a deletion inside an excluded directory is not implemented",
-      "fsync"                         => "fsync is not implemented",
       "groupmap"                      => "id mapping by name is not implemented",
       "iconv"                         => "name conversion is not implemented",
       "ignore-missing-args"           => "missing arguments are not implemented",
       "ignore-non-existing-directory" => "implied-directory filtering is not implemented",
       "list-only"                     => "a listing-only run is not implemented",
-      "log-file"                      => "a remote log file is not implemented",
-      "max-alloc"                     => "the allocation ceiling is not implemented",
       "modify-window"                 => "the modification-time window is not implemented",
       "only-write-batch"              => "batch files are not implemented",
-      "open-noatime"                  => "opening without atime is not implemented",
-      "out-format"                    => "the peer's log format is not ours to honour",
-      "preallocate"                   => "preallocation is not implemented",
       "protect-args"                  => "protected arguments arrive over the connection, which this port does not read",
       "prune-empty-dirs"              => "pruning empty directories is not implemented",
       "read-batch"                    => "batch files are not implemented",
@@ -184,16 +204,24 @@ module OpenRsyncCrystalCore
       "remove-source-files"           => "removing source files is not implemented",
       "stream-source"                 => "a stream source is not implemented",
       "super"                         => "super-user behaviour is the caller's",
-      "update-links"                  => "updating links is not implemented",
-      "use-qsort"                     => "the list is always sorted the protocol's way",
-      "usermap"                       => "id mapping by name is not implemented",
-      "write-batch"                   => "batch files are not implemented",
-      "write-devices"                 => "writing a device is not implemented",
+      # Measured: rsync 3.5.0 has no such option either — `rsync --update-links`
+      # answers "unknown option" and exits 1.
+      "update-links" => "rsync 3.5.0 has no such option (measured: it answers \"unknown option\" and exits 1)",
+      "use-qsort"    => "the list is always sorted the protocol's way",
+      "usermap"      => "id mapping by name is not implemented",
+      "write-batch"  => "batch files are not implemented",
+      # Measured: a stock client writes `--inplace --write-devices` for a push.
+      # The write itself is what is refused, because an in-place write here
+      # refuses a destination that is not a regular file — that refusal is what
+      # keeps a peer's bytes from leaving the sink — and rsync's own manual warns
+      # that "you should know what devices are present on the receiving side ...
+      # especially when running rsync as root".
+      "write-devices" => "writing a peer's bytes into a device node is not safe here: an in-place write refuses a destination that is not a regular file",
     }
 
     # Short flags this side can act on, apart from `-e` and `-B`, which take
     # the rest of their cluster as a value and are read on their own.
-    ACCEPTED_LETTERS = "ABDbHIJKLORSWXcegklnoprtuxzy"
+    ACCEPTED_LETTERS = "ABDbHIJKLOsRSWXcegklnoprtuxzy"
 
     # Short flags this port cannot act on, with the reason.
     REFUSED_LETTERS = {
@@ -203,7 +231,6 @@ module OpenRsyncCrystalCore
       'N' => "creation times are not preserved",
       'E' => "executability-only permission handling is not implemented",
       'C' => "the .cvsignore rules are not implemented",
-      's' => "protected arguments arrive over the connection, which this port does not read",
       '@' => "the modification-time window is not implemented",
     }
 
@@ -240,6 +267,10 @@ module OpenRsyncCrystalCore
       # the stream it writes is the one this names.
       getter compression : Compression
 
+      # Whether the command line asked for `--secluded-args`, which is what
+      # made the tail of it arrive over the connection instead.
+      getter? protect_args : Bool
+
       # The level asked for with `--compress-level`, or nil. Kept as asked
       # because its meaning is per method and a zlib level of zero turns the
       # whole transfer plain on both ends; `CompressionLevel.resolve` is what
@@ -250,7 +281,8 @@ module OpenRsyncCrystalCore
                      @capabilities : String = "", @seed : Int32? = nil,
                      @timeout : Time::Span? = nil,
                      @compression : Compression = Compression::None,
-                     @compression_level_request : Int32? = nil)
+                     @compression_level_request : Int32? = nil,
+                     @protect_args : Bool = false)
       end
 
       # Whether this side sends. A sender's #paths are its sources; a
@@ -262,13 +294,23 @@ module OpenRsyncCrystalCore
 
     # Reads a server command line. `words` is what the remote login shell
     # left after the program name, exactly as `ARGV` holds it in a peer.
-    def parse(words : Array(String)) : Invocation
+    #
+    # `arguments` is the connection, and it is read only when the command line
+    # carries `--secluded-args` (`-s`): that option moves the tail of the
+    # command line — the options that take values, the full stop and the paths —
+    # onto the connection, so those words arrive before the handshake. Measured
+    # against a stock rsync 3.5.0 client: `rsync -a --protect-args src/ host:dst/`
+    # starts its peer as `--server -slogDtpre.iLsfxCIvu` with no dot and no
+    # path at all, and the connection opens with `rsync\0.\0<path>\0\0` and
+    # only then the version banner — at 27, 29, 30 and 31 alike, so there is no
+    # version below which the words do not travel.
+    def parse(words : Array(String), arguments : IO? = nil) : Invocation
       unless words.first? == SERVER
         raise Error.new("not a server command line: expected #{SERVER} first, " \
                         "got #{words.first?.inspect}")
       end
 
-      Parse.new(words).invocation
+      Parse.new(words, arguments).invocation
     end
 
     # One pass over the words. Kept as its own object so a parse is a little
@@ -286,6 +328,12 @@ module OpenRsyncCrystalCore
       # command line.
       @checksum_choice : Checksum::Algorithm?
 
+      # `--max-alloc`: the ceiling on one allocation from a peer's length, and
+      # the spelling the peer wrote it with, which is what the *other* end is
+      # told when this side forwards the option.
+      @max_alloc : Int64?
+      @max_alloc_arg : String?
+
       # The alternate basis directories, in the order they were given, and the
       # family they belong to. They are the one thing on this command line that
       # repeats, so they do not live in `@values` with the single-valued ones:
@@ -297,8 +345,9 @@ module OpenRsyncCrystalCore
       # names arrive over the connection (the `-` form) or there is no list.
       @files_from_path : String?
 
-      def initialize(@words : Array(String))
+      def initialize(@words : Array(String), @arguments : IO? = nil)
         @sender = false
+        @protect_args = false
         @letters = Hash(Char, Int32).new(0)
         @switches = Set(String).new
         @values = Hash(String, String).new
@@ -310,6 +359,8 @@ module OpenRsyncCrystalCore
         @basedirs = [] of String
         @base_mode = BaseMode::Off
         @files_from_path = nil
+        @max_alloc = nil
+        @max_alloc_arg = nil
       end
 
       # The invocation the words describe, once every one has been read.
@@ -319,12 +370,77 @@ module OpenRsyncCrystalCore
           index = word(@words[index], index)
         end
 
+        read_secluded_arguments if @protect_args
         resolve_paths
 
         Invocation.new(mode: @sender ? :sender : :receiver, options: options,
           paths: @paths, capabilities: @capabilities, seed: seed,
           timeout: timeout, compression: compression,
-          compression_level_request: @compress_level)
+          compression_level_request: @compress_level, protect_args: @protect_args)
+      end
+
+      # The tail of the command line a client sent over the connection instead
+      # of putting it on this side's command line (`--secluded-args`).
+      #
+      # It is the same grammar as the command line: the words are options, the
+      # full stop and the paths, in the order the client would have written
+      # them. The first word is rsync's own placeholder for the program name
+      # (`send_protected_args()` writes the literal `rsync` there, and its
+      # parser skips `argv[0]` as every parser does), and the list ends with an
+      # empty word. They are parsed by the same loop, so an option the client
+      # sent this way is read exactly as one it wrote itself.
+      private def read_secluded_arguments : Nil
+        io = @arguments
+        unless io
+          raise Error.new("refusing --secluded-args: the arguments arrive over " \
+                          "the connection, and this command line was parsed " \
+                          "without one")
+        end
+
+        words = [] of String
+        total = 0
+        loop do
+          word = read_secluded_word(io)
+          total += word.bytesize + 1
+          if total > MAX_PROTECTED_BYTES
+            raise Error.new("the secluded arguments are longer than " \
+                            "#{MAX_PROTECTED_BYTES} bytes")
+          end
+
+          break if word.empty?
+
+          words << word
+        end
+
+        # One word is the program-name placeholder and nothing else, which is
+        # not a command line.
+        raise Error.new("the secluded arguments hold no command line") if words.size < 2
+
+        words.shift
+        @words = words
+        index = 0
+        while index < @words.size
+          index = word(@words[index], index)
+        end
+      end
+
+      # One word of that stream, up to its NUL. The ceiling is checked by the
+      # caller as the words accumulate, so a peer that never writes a NUL is
+      # stopped by the total rather than by an unbounded buffer here.
+      private def read_secluded_word(io : IO) : String
+        buffer = IO::Memory.new
+        loop do
+          byte = io.read_byte
+          raise Error.new("the secluded arguments ended mid-word") if byte.nil?
+          break if byte.zero?
+          if buffer.size >= FileList::MAX_PATH
+            raise Error.new("a secluded argument is longer than a file list's path")
+          end
+
+          buffer.write_byte(byte)
+        end
+
+        String.new(buffer.to_slice)
       end
 
       # The dot directory and the paths under it, checked and completed the
@@ -437,6 +553,13 @@ module OpenRsyncCrystalCore
 
           @sender = true
           return index + 1
+        when "secluded-args", "protect-args"
+          # rsync's two spellings of one switch, and either may be written
+          # after `-s` without changing what it says.
+          raise Error.new("--#{name} takes no value: #{word.inspect}") unless separator.empty?
+
+          @protect_args = true
+          return index + 1
         when "server"
           raise Error.new("--server appears twice: #{word.inspect}")
         end
@@ -503,6 +626,32 @@ module OpenRsyncCrystalCore
 
         if name == "checksum-choice"
           @checksum_choice = checksum_method(value)
+          return
+        end
+
+        # The one value that is a size rather than a name or a path. It is
+        # resolved here, so a value rsync would refuse is refused before a
+        # single byte moves, and its spelling is kept for the peer's command
+        # line.
+        if name == "max-alloc"
+          @max_alloc_arg = value
+          @max_alloc = SizeArg.parse_max_alloc(value)
+          return
+        end
+
+        # A log format is a format, not a name: it is parsed here so an escape
+        # this port cannot fill is refused with the option named, before a
+        # single byte moves, rather than written into a line a reader would
+        # believe. `--out-format` and `--log-format` are rsync's two spellings
+        # of the same switch, so they share one field.
+        case name
+        when "log-file-format"
+          LogFile::Format.parse(value, "--log-file-format")
+          @values[name] = value
+          return
+        when "out-format", "log-format"
+          LogFile::Format.parse(value, "--#{name}")
+          @values["out-format"] = value
           return
         end
 
@@ -602,6 +751,9 @@ module OpenRsyncCrystalCore
         unless ACCEPTED_LETTERS.includes?(letter)
           raise Error.new("unknown option -#{letter}: this port cannot act on it")
         end
+        # `-s` is not a flag the roles read: it says the command line continued
+        # over the connection, which is read once the words here are done.
+        @protect_args = true if letter == 's'
 
         # A doubled `-X` is not a second helping of the same flag: stock rsync
         # reads it as "copy rsync's own attribute names as data too", which is
@@ -938,6 +1090,26 @@ module OpenRsyncCrystalCore
           # flag and does nothing with it, which is what rsync's own sender does
           # with the one its pull carries.
           inplace: switch?("inplace"),
+          # The three options that shape how a received file is written. A
+          # stock client writes `--fsync` and `--preallocate` onto a receiving
+          # peer's command line only, and `--open-noatime` onto either end's,
+          # but all three are read in both roles: a sending end keeps the flag
+          # and has nothing to write, exactly as rsync's own sender does with
+          # the ones a pull hands it.
+          fsync: switch?("fsync"),
+          # The allocation ceiling, with rsync's own default when the client
+          # named none, and the caller's spelling kept for the peer's command
+          # line.
+          max_alloc: @max_alloc || Session::DEFAULT_MAX_ALLOC,
+          max_alloc_arg: @max_alloc_arg,
+          # The log file and the format its lines carry. `--log-file-format` and
+          # `--out-format` are the two formats rsync has: the file's and the
+          # caller's own output, which `Receiver#itemize_io` prints here.
+          log_file: @values["log-file"]?,
+          log_format: @values["log-file-format"]?,
+          out_format: @values["out-format"]?,
+          preallocate: switch?("preallocate"),
+          open_noatime: switch?("open-noatime"),
           preserve_gids: letter?('g'),
           preserve_links: letter?('l'),
           preserve_perms: letter?('p'),

@@ -96,6 +96,13 @@ module OpenRsyncCrystalCore
     SUPPORTED_MIN = 27
     SUPPORTED_MAX = 33
 
+    # rsync's own `DEFAULT_MAX_ALLOC` (`options.c`): the ceiling on one
+    # allocation, one gibibyte unless `--max-alloc` says otherwise. It lives
+    # here because the ceiling is a property of the connection — the lengths
+    # that reach it are the peer's — and both roles read it from the same place
+    # rather than each defaulting to its own number.
+    DEFAULT_MAX_ALLOC = 1024_i64 * 1024_i64 * 1024_i64
+
     # Bounds a peer's announced version must land in. The floor is the oldest
     # protocol rsync itself accepts. The ceiling exists because the handshake
     # reads the peer's version as a raw little-endian int, so a non-rsync
@@ -486,7 +493,17 @@ module OpenRsyncCrystalCore
     # Client side: announces our version, then learns the peer's version, its
     # compatibility flags, the negotiated method names (when this side asked for
     # compression) and the seed.
-    def client(session : Session) : Nil
+    #
+    # `arguments` is `--secluded-args`' word list, and it goes out **before the
+    # version banner**: measured against a stock rsync 3.5.0 client, the
+    # connection opens with `rsync\0.\0<path>\0\0` and only then the version,
+    # so a server reads its arguments before it reads anything else. The words
+    # travel raw even at protocol 30, because framing has not been turned on
+    # yet on either side. `ServerArgs.protected_arguments` is what builds them,
+    # and the two calls belong together: a client that asks for secluded
+    # arguments and writes none leaves its peer waiting.
+    def client(session : Session, *, arguments : Array(String)? = nil) : Nil
+      write_arguments(session.wire, arguments) if arguments
       session.wire.write_int(session.local_version)
       remote_version = session.wire.read_int
       session.negotiate(remote_version)
@@ -512,6 +529,25 @@ module OpenRsyncCrystalCore
       # would eat as a frame header. `Sender#run` and `Receiver#run` start the
       # fiber at the point their own framed reads begin, which is after that
       # window; `Server` does the same for its two roles.
+    end
+
+    # The secluded-arguments stream: one word per NUL, ended by an empty word,
+    # exactly as rsync's `send_protected_args()` writes it. `words` is
+    # `ServerArgs.protected_arguments`, which carries no terminator of its own.
+    private def write_arguments(wire : Wire, words : Array(String)) : Nil
+      words.each do |word|
+        # An empty word would end the list, and a control byte has no business
+        # in a word a shell never sees either.
+        raise Error.new("a secluded argument is empty") if word.empty?
+        if word.each_byte.any? { |byte| byte < 0x20 || byte == 0x7f }
+          raise Error.new("a secluded argument holds a control byte: #{word.inspect}")
+        end
+
+        wire.write_bytes(word.to_slice)
+        wire.write_byte(0_u8)
+      end
+      wire.write_byte(0_u8)
+      wire.flush
     end
 
     # Server side: reads the client's version, then answers with ours. From

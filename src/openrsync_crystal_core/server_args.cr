@@ -279,6 +279,52 @@ module OpenRsyncCrystalCore
     # receiving end acts on it, which is why `ServerArgs` writes it for both and
     # `ServerArgv` accepts it for either role.
     inplace : Bool = false,
+
+    # `--fsync`: flush every written file to the disk before it is renamed into
+    # place, or before an in-place write is finished. Only a receiving side
+    # writes a file, and stock rsync 3.5.0 writes this option onto a peer's
+    # command line for a push only — measured: a push carries `--fsync`, a pull
+    # does not, because a pull's peer sends and never writes.
+    fsync : Bool = false,
+
+    # `--preallocate`: reserve the destination file's eventual length before
+    # writing into it, with `fallocate(2)` and `FALLOC_FL_KEEP_SIZE`. The
+    # receiving side's, and forwarded for a push only, for the same reason as
+    # `--fsync`.
+    preallocate : Bool = false,
+
+    # `--open-noatime`: open files with `O_NOATIME`, so a transfer does not move
+    # an access time. Both ends open files — a sender reads its sources and a
+    # receiver writes the destination — and stock rsync 3.5.0 writes the option
+    # onto either end's command line (measured in both directions).
+    open_noatime : Bool = false,
+
+    # `--max-alloc`: the ceiling on any *single* allocation this process makes
+    # from a length the peer named, which is what rsync caps with the option
+    # (its own comment: "a sanity-check value for each individual allocation").
+    # The value is the resolved byte count, 0 for rsync's "no limit", and it
+    # defaults to rsync's own one gibibyte (`Session::DEFAULT_MAX_ALLOC`).
+    # Nothing about it travels on the wire; it travels on the peer's command
+    # line, which is why `max_alloc_arg` keeps the spelling the caller used.
+    max_alloc : Int64 = Session::DEFAULT_MAX_ALLOC,
+
+    # The `--max-alloc` value as it was written (`100M`, `0`), which is what
+    # the peer's command line carries: rsync forwards the argument it was
+    # given rather than the number it resolved, and only when the two ends
+    # would otherwise disagree (see `ServerArgs`).
+    max_alloc_arg : String? = nil,
+
+    # `--log-file=FILE`: the file a receiving side writes one line per item it
+    # acted on into, in `log_format`'s shape. Stock rsync 3.5.0 never puts the
+    # option on a peer's command line — measured, a `--log-file` run's remote
+    # argv carries no word for it — so `ServerArgs` writes none either: a
+    # server meets it only through the `-M--log-file=…` a client can pass.
+    log_file : String? = nil,
+
+    # `--log-file-format=FORMAT`: what those lines look like, with
+    # `LogFile::DEFAULT_FORMAT` (`%i %n%L`) when it was not named. A format this
+    # port cannot fill is refused rather than expanded into something else.
+    log_format : String? = nil,
     preserve_gids : Bool = false,
     preserve_links : Bool = false,
     preserve_perms : Bool = false,
@@ -433,6 +479,12 @@ module OpenRsyncCrystalCore
     # has to carry the `-e` capability string, which is the only thing here
     # that depends on it.
     #
+    # *protect_args* stops the command line where rsync stops it for
+    # `--secluded-args` (`-s`) and moves the rest of it onto the connection:
+    # `protected_arguments` is the words, `Handshake.client(arguments:)` writes
+    # them, and the two belong together or the peer waits for a list that never
+    # comes.
+    #
     # *inc_recurse* asks for a chunked file list, which is the `i` letter: a
     # pull asks its sending peer to write one, a push asks its receiving peer
     # whether it can read one. Like *protocol* it is a caller's choice rather
@@ -448,49 +500,9 @@ module OpenRsyncCrystalCore
               host : String? = nil,
               verbose : Int32 = 0,
               protocol : Int32 = Session::DEFAULT_PROTOCOL,
-              inc_recurse : Bool = false) : Array(String)
-      # Compression only exists over the protocol-30 negotiation (or a named
-      # method only a protocol-30 rsync knows), so a run below 30 would tell the
-      # peer to compress and then have no way to agree on a stream both ends
-      # can write.
-      if options.compression? && protocol < 30
-        raise Error.new(
-          "compression needs protocol 30 or higher, and this run announces #{protocol}")
-      end
-
-      # An attribute set is written with the byte-reduced integers protocol 30
-      # added, so a run below it would put a block on the peer's command line
-      # that this side cannot spell.
-      if options.carries_attributes? && protocol < 30
-        raise Error.new(
-          "extended attributes need protocol 30 or higher, and this run announces #{protocol}")
-      end
-
-      # An ACL block is spelled the same way, so the same gate applies to it.
-      if options.acls && protocol < 30
-        raise Error.new(
-          "access control lists need protocol 30 or higher, and this run announces #{protocol}")
-      end
-
-      # `--fuzzy` needs a change-flag word in every request, which is protocol
-      # 29's, so rsync refuses the option below it ("--fuzzy requires protocol
-      # 29 or higher") and this side does the same. It refuses in both
-      # directions, which is rsync's own behaviour: the check sits in its
-      # handshake, so a pull that keeps the option to itself is refused too.
-      if options.fuzzy? && protocol < 29
-        raise Error.new(
-          "--fuzzy needs protocol 29 or higher, and this run announces #{protocol}")
-      end
-
-      # `Options#ipf` holds only 0 (unspecified), 4 (`-4`) or 6 (`-6`); another
-      # value would put a nonsense `-N` on the remote command line. Checked
-      # here so no caller reaches argv with an out-of-range field.
-      validate_ipf!(options)
-
-      # A combination the transfer cannot mean is refused before a peer is
-      # spawned, which is where stock rsync 3.5.0 makes the same refusals: it
-      # parses its own command line first and exits 1 without connecting.
-      options.refuse_inplace_conflicts!
+              inc_recurse : Bool = false,
+              protect_args : Bool = false) : Array(String)
+      validate!(options, protocol)
 
       # `--files-from=[HOST:]FILE` names the host whose file the peer reads,
       # so the prefix has to be this transfer's far end. Stock rsync compares
@@ -515,20 +527,64 @@ module OpenRsyncCrystalCore
       append_update_flags(args, options, receiver)
       append_size_flags(args, options)
       append_wire_flags(args, options, receiver, verbose)
+      append_file_writing(args, options, receiver)
       # `v` asks for the negotiated strings, so it travels whenever this side
       # has a name to agree on: a checksum method nobody named, or any
       # compression at all.
       append_capabilities(args, protocol,
         options.compression? || options.checksum_choice.nil?, inc_recurse)
-      append_direction_flags(args, options, receiver)
-      append_list_flags(args, options, receiver)
 
-      args << DOT
-      append_paths(args, receiver, sources, sink)
+      # `--secluded-args` stops the command line here, which is where rsync
+      # stops it too (`options.c`: "unprotected args stop here"): everything it
+      # would have written next — the options that take values, the full stop
+      # and the paths — travels over the connection instead. The letter has to be
+      # on the command line or the peer never reads the rest, and the two calls
+      # belong together: `protected_arguments` builds the words and
+      # `Handshake.client` writes them.
+      args << "-s" if protect_args
+      unless protect_args
+        append_tail(args, options, receiver, sources: sources, sink: sink)
+      end
       # Only the remote form has a login shell between us and rsync; the
       # local form is exec'd with its argv intact.
       quote_remote_command(args, remote_start) if host
       args
+    end
+
+    # The words a client sends over the connection for `--secluded-args`: the
+    # same tail `build` would have written on the command line, in the same
+    # order, with rsync's own `rsync` placeholder in front. `Handshake.client`
+    # writes them and the empty word that ends them.
+    #
+    # Measured against stock rsync 3.5.0 through a logging stand-in for ssh: a
+    # push asking for `--bwlimit=100 --backup-dir D --suffix=.old --max-size=1000
+    # --temp-dir T` opened the connection with
+    # `rsync\0--bwlimit=100\0--backup-dir\0D\0--suffix=.old\0--max-size=1000\0--temp-dir\0T\0.\0<dest>\0\0`
+    # — every word rsync would have put on the command line, the full stop and
+    # the paths included, and `rsync` itself as the first word, which its own
+    # parser skips as `argv[0]`. Nothing is shell-quoted here: a login shell
+    # never sees these words, so a path with a space travels as it is.
+    def protected_arguments(options : Options, mode : Symbol, *,
+                            sources : Array(String) = [] of String,
+                            sink : String? = nil) : Array(String)
+      receiver = receiver?(mode)
+      words = [] of String
+      append_tail(words, options, receiver, sources: sources, sink: sink)
+      # The program's own name first, as rsync's writer puts it. The empty word
+      # that ends the list is written by the handshake, so the list here is the
+      # words themselves.
+      ["rsync"] + words
+    end
+
+    # The part of the command line a `--secluded-args` run sends over the
+    # connection instead: everything after the letter cluster.
+    private def append_tail(args : Array(String), options : Options, receiver : Bool,
+                            *, sources : Array(String) = [] of String,
+                            sink : String? = nil) : Nil
+      append_direction_flags(args, options, receiver)
+      append_list_flags(args, options, receiver)
+      args << DOT
+      append_paths(args, receiver, sources, sink)
     end
 
     # Whether this run asks for incremental recursion, which is the one
@@ -882,10 +938,19 @@ module OpenRsyncCrystalCore
     private def append_wire_flags(args : Array(String), options : Options, receiver : Bool, verbose : Int32) : Nil
       args << "--ignore-times" if options.ignore_times && !receiver
 
-      # Only the sender sends a log format, and only when it is not verbose:
-      # a verbose run has rsync pick its own.
-      if options.out_format && !receiver && verbose.zero?
-        args << "--log-format=X"
+      # Only a push carries a log format, and only the reduced form of it: the
+      # peer never prints our format, but it has to know whether the caller
+      # wants itemized output, because that is what it reports back. rsync's own
+      # comment says as much ("The server side doesn't use our log-format, but
+      # in certain circumstances they need to know a little about the option"),
+      # and its rule was measured: `--out-format=%i%n` on a push asks the peer
+      # for `--log-format=%i`, a format with neither `%i` nor `%o` asks for
+      # `--log-format=X` when the run is not verbose, and a pull asks for
+      # nothing at all, because its peer sends and never reports.
+      if (out_format = options.out_format) && !receiver
+        if hint = log_format_hint(out_format, verbose)
+          args << "--log-format=#{hint}"
+        end
       end
 
       # `-8` is `--8-bit-output`. openrsync `fargs.c` also emits `--dirs` for
@@ -898,6 +963,98 @@ module OpenRsyncCrystalCore
       args << "-B#{options.block_size}" if options.block_size > 0
       args << "--force" if options.force_delete
       args << "--ignore-errors" if options.ignore_errors
+    end
+
+    # The combinations and versions a command line cannot mean, refused before
+    # a peer is spawned — which is where stock rsync 3.5.0 makes the same
+    # refusals: it parses its own command line first and exits 1 without
+    # connecting. Kept out of `build` so that method stays one screen of words
+    # in order.
+    private def validate!(options : Options, protocol : Int32) : Nil
+      # Compression only exists over the protocol-30 negotiation (or a named
+      # method only a protocol-30 rsync knows), so a run below 30 would tell the
+      # peer to compress and then have no way to agree on a stream both ends
+      # can write.
+      if options.compression? && protocol < 30
+        raise Error.new(
+          "compression needs protocol 30 or higher, and this run announces #{protocol}")
+      end
+
+      # An attribute set is written with the byte-reduced integers protocol 30
+      # added, so a run below it would put a block on the peer's command line
+      # that this side cannot spell.
+      if options.carries_attributes? && protocol < 30
+        raise Error.new(
+          "extended attributes need protocol 30 or higher, and this run announces #{protocol}")
+      end
+
+      # An ACL block is spelled the same way, so the same gate applies to it.
+      if options.acls && protocol < 30
+        raise Error.new(
+          "access control lists need protocol 30 or higher, and this run announces #{protocol}")
+      end
+
+      # `--fuzzy` needs a change-flag word in every request, which is protocol
+      # 29's, so rsync refuses the option below it ("--fuzzy requires protocol
+      # 29 or higher") and this side does the same. It refuses in both
+      # directions, which is rsync's own behaviour: the check sits in its
+      # handshake, so a pull that keeps the option to itself is refused too.
+      if options.fuzzy? && protocol < 29
+        raise Error.new(
+          "--fuzzy needs protocol 29 or higher, and this run announces #{protocol}")
+      end
+
+      # `Options#ipf` holds only 0 (unspecified), 4 (`-4`) or 6 (`-6`); another
+      # value would put a nonsense `-N` on the remote command line. Checked
+      # here so no caller reaches argv with an out-of-range field.
+      validate_ipf!(options)
+
+      options.refuse_inplace_conflicts!
+    end
+
+    # The options that describe how a received file is written: whether it is
+    # flushed to the disk, and whether its length is reserved before the bytes
+    # arrive.
+    #
+    # Both are the *receiving* side's, so both are written for a push only —
+    # measured against stock rsync 3.5.0's own remote command line through a
+    # logging stand-in for ssh: `rsync -a --fsync --preallocate src/ host:dst/`
+    # asks its peer for `--fsync` and `--preallocate` and a pull asks for
+    # neither, because a pull's peer sends and never writes a file.
+    # `--open-noatime` is not one of those: a sender opens its sources too, so
+    # rsync writes it whichever end it is on, and so does this.
+    private def append_file_writing(args : Array(String), options : Options,
+                                    receiver : Bool) : Nil
+      unless receiver
+        args << "--fsync" if options.fsync
+        args << "--preallocate" if options.preallocate
+      end
+      args << "--open-noatime" if options.open_noatime
+
+      # `--max-alloc` travels in the spelling the caller used and only when the
+      # ceiling is not rsync's own default, which is its own rule: "you can
+      # override an environmental value by specifying --max-alloc=1g, which will
+      # make rsync avoid sending the option to the remote side (because "1G" is
+      # the default)". A peer that does not understand the option then never
+      # hears it.
+      if (arg = options.max_alloc_arg) &&
+         options.max_alloc != Session::DEFAULT_MAX_ALLOC
+        reject_control!("--max-alloc value", arg)
+        args << "--max-alloc=#{arg}"
+      end
+    end
+
+    # The reduced `--log-format=` a stock client writes onto its peer's command
+    # line, from the format the caller named: `%i` when it wants itemized
+    # output, `%o` when it only wants the operation, and a bare `X` — a format
+    # that expands to one letter and says nothing — when it wants neither and
+    # the run is quiet. Nil when there is nothing to say at all.
+    private def log_format_hint(format : String, verbose : Int32) : String?
+      parsed = LogFile::Format.parse(format, "--out-format")
+      return "%i" if parsed.has?('i')
+      return "%o" if parsed.has?('o')
+
+      verbose.zero? ? "X" : nil
     end
 
     # The `-e` capability string, from protocol 30 on. rsync packs it onto the

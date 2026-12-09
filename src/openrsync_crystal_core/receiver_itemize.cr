@@ -21,35 +21,80 @@ module OpenRsyncCrystalCore
   # to `Receiver` as it was before the split.
   class Receiver
     # Prints the `-i` line for every entry the sink does not already hold as
-    # the sender described it, comparing the state before anything is written.
-    # The sending side of a push has no such state to compare, so it has
+    # the sender described it, comparing the state before anything is written,
+    # and writes the same lines into the peer's log file when `--log-file` named
+    # one. The sending side of a push has no such state to compare, so it has
     # nothing to itemize.
+    #
+    # The two sinks take different formats: `--out-format` shapes the caller's
+    # own output and `--log-file-format` the file's, which is rsync's own split.
+    # With neither named, a printed line is `%i %n` — the eleven change
+    # characters and the name — which is what this port has always printed;
+    # rsync's default also appends `%L`, so a symlink's target appears here only
+    # when a caller asks for it.
     private def report_items(list : FileList, links : HardLinks?) : Nil
       io = @itemize_io
-      return unless io
+      log = @log
+      return unless io || log
+      io_format = LogFile::Format.parse(@options.out_format || "%i %n", "--out-format")
 
       list.entries.each do |entry|
-        next if entry.directory? && entry.name == "."
-        # A special entry this side cannot make is not reported as made.
-        next if skipped_special?(entry)
-        # A file an alternate basis directory already holds is not one this run
-        # touches, so it earns no line: stock rsync 3.5.0 prints none for one
-        # under `--compare-dest`, `--copy-dest` or `--link-dest` alike, even
-        # though two of the three do leave a copy or a link behind.
-        next if entry.regular? && basis_settles?(entry)
+        # The transfer root is a line of the log file and not of the `-i`
+        # report: rsync prints `.d..t...... ./` in both (measured on its own
+        # receiving server's log), where this port's `-i` has never printed it,
+        # and adding it there would change what every caller already sees.
+        root = entry.directory? && entry.name == "."
+        next if root && io
+        next if unearned?(entry)
+        next unless line = earned_line(entry, links)
 
-        path = path_for(entry)
-        stat = File.info?(path, follow_symlinks: false)
-        # A follower of a hard-link group has no data of its own to move: the
-        # name is linked to its leader at the end, which is what `h` says.
-        follower = links.try(&.follows?(entry.name)) || false
-        moved = entry.regular? && !follower &&
-                verdict(entry, stat, digest_readable?(entry)).transfer?
-        flags = item_flags(entry, stat, moved, path, follower)
-        next unless flags.changed?(entry.mode)
-
-        io.puts "#{flags.render(entry.mode)} #{entry.name}#{entry.directory? ? "/" : ""}"
+        io.try(&.puts(io_format.render(line)))
+        log.try(&.item(line))
       end
+    end
+
+    # Whether an entry earns no line at all, whatever happened to it.
+    private def unearned?(entry : FileEntry) : Bool
+      # A special entry this side cannot make is not reported as made.
+      return true if skipped_special?(entry)
+      # A file an alternate basis directory already holds is not one this run
+      # touches, so it earns no line: stock rsync 3.5.0 prints none for one
+      # under `--compare-dest`, `--copy-dest` or `--link-dest` alike, even
+      # though two of the three do leave a copy or a link behind.
+      entry.regular? && basis_settles?(entry)
+    end
+
+    # The line an entry earns, or nil when the sink already agrees with it.
+    private def earned_line(entry : FileEntry, links : HardLinks?) : LogFile::Line?
+      path = path_for(entry)
+      stat = File.info?(path, follow_symlinks: false)
+      # A follower of a hard-link group has no data of its own to move: the
+      # name is linked to its leader at the end, which is what `h` says.
+      follower = links.try(&.follows?(entry.name)) || false
+      moved = entry.regular? && !follower &&
+              verdict(entry, stat, digest_readable?(entry)).transfer?
+      flags = item_flags(entry, stat, moved, path, follower)
+      return unless flags.changed?(entry.mode)
+
+      leader = follower && links ? links.followers[entry.name]? : nil
+      log_line(entry, flags, follower, leader)
+    end
+
+    # One entry as a log line: everything an escape can name, taken from the
+    # entry rather than from the sink, because a line describes what the sender
+    # asked for. A hard-link follower names its leader, which is what `%L`
+    # prints with ` => ` where a symlink's target takes ` -> `.
+    private def log_line(entry : FileEntry, flags : Itemized,
+                         follower : Bool, leader : String?) : LogFile::Line
+      LogFile::Line.new(
+        name: entry.name,
+        mode: entry.mode,
+        length: entry.size,
+        mtime: entry.mtime,
+        link: entry.symlink? ? entry.link : leader,
+        hard: follower,
+        itemized: flags,
+        operation: "recv")
     end
 
     # Whether this pass may hash the copy the sink holds for `entry`, which is

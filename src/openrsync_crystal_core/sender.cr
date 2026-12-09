@@ -132,6 +132,9 @@ module OpenRsyncCrystalCore
       # The peer throttles what it sends itself (the flag is on its command
       # line); this keeps our own writes under the same cap.
       @session.wire.bwlimit = @options.bwlimit
+      # `--max-alloc` bounds every allocation this process makes from a
+      # length the peer named, so it is set before the first message is read.
+      @session.wire.max_alloc = @options.max_alloc
       send_rules unless @server
       # A push whose list lives on the far end is the one shape with no names
       # yet: the peer reads the file and forwards them, and nobody else can.
@@ -472,7 +475,7 @@ module OpenRsyncCrystalCore
         next unless node.entry.regular?
 
         digest = Checksum.file_stream(nil, checksum_algorithm)
-        Chunks.each(node.path) { |piece| digest.update(piece) }
+        Chunks.each(node.path, noatime: @options.open_noatime) { |piece| digest.update(piece) }
         node.entry.digest = digest.final
       end
     end
@@ -953,7 +956,7 @@ module OpenRsyncCrystalCore
     # that, which describes an entry the peer was never offered; here the
     # entry is counted instead.
     private def open_source(node : LocalTree::Node) : Chunks::Reader?
-      reader = Chunks::Reader.new(node.path)
+      reader = Chunks::Reader.new(node.path, @options.open_noatime)
       return reader if reader.size == node.entry.size
 
       reader.close
@@ -973,7 +976,7 @@ module OpenRsyncCrystalCore
     # as the first.
     private def file_digest(path : String) : Bytes
       digest = Checksum.file_stream(@session.checksum_seed, checksum_algorithm)
-      Chunks.each(path) { |piece| digest.update(piece) }
+      Chunks.each(path, noatime: @options.open_noatime) { |piece| digest.update(piece) }
       digest.final
     end
 

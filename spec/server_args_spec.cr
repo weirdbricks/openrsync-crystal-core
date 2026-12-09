@@ -233,10 +233,20 @@ class ServerArgsTest < Minitest::Test
     CommandCase.new(name: "ignore_times_receiver", mode: :receiver, options: Options.new(ignore_times: true),
       sources: ["src"], sink: "dst", expected: %w[ssh -- example.com rsync --server --sender . src]),
 
-    # --out-format only reaches the remote end when we are a quiet sender.
+    # --out-format only reaches the remote end when we are a quiet sender, and
+    # then only in the reduced form rsync writes: `%i` when the caller wants
+    # itemized output (measured: `--out-format=%i%n` asks the peer for
+    # `--log-format=%i`), `X` when it wants neither `%i` nor `%o`.
     CommandCase.new(name: "out_format_sender", options: Options.new(out_format: "%i %n"),
+      expected: %w[ssh -- example.com rsync --server --log-format=%i .]),
+    CommandCase.new(name: "out_format_without_itemize", options: Options.new(out_format: "%n"),
       expected: %w[ssh -- example.com rsync --server --log-format=X .]),
+    # A verbose run still tells the peer it wants itemized output — only the
+    # bare `X` form is dropped, because a verbose run has rsync pick a format of
+    # its own.
     CommandCase.new(name: "out_format_verbose", options: Options.new(out_format: "%i %n"), verbose: 1,
+      expected: %w[ssh -- example.com rsync --server -v --log-format=%i .]),
+    CommandCase.new(name: "out_format_verbose_without_itemize", options: Options.new(out_format: "%n"), verbose: 1,
       expected: %w[ssh -- example.com rsync --server -v .]),
     CommandCase.new(name: "out_format_receiver", mode: :receiver, options: Options.new(out_format: "%i %n"),
       sources: ["src"], sink: "dst", expected: %w[ssh -- example.com rsync --server --sender . src]),

@@ -1303,6 +1303,141 @@ used for everything else.
   ACL instead of the kernel and an ordinary source's ACLs never travel at all.
   A reference sink therefore needs `--fake-super` on its receiving side alone.
 
+- **`--fsync`, `--preallocate` and `--open-noatime` are three flags on the
+  write, and only the first two are the receiving side's.** A stock client
+  writes `--fsync` and `--preallocate` onto a *receiving* peer's command line
+  and onto nothing else (measured through a logging stand-in for ssh: a push
+  carries both, a pull neither), because a pull's peer sends and never writes a
+  file; `--open-noatime` is written onto either end's, because a sender opens
+  its sources too. `ServerArgs` follows that split and `ServerArgv` reads all
+  three in both roles, since a sending end that keeps a flag and does nothing
+  with it is what rsync's own sender does. `--fsync` is not swallowed: a failed
+  flush raises `File::Error`, which the server role answers with rsync's exit
+  11 (`rsync: fsync failed on ...`, `exit_cleanup(RERR_FILEIO)`) rather than
+  with the syntax code every other refusal gets. The flush sits where rsync's
+  own `receive_data()` puts it — after the length is settled and *before* the
+  digest is compared, so the attribute and ACL writes that follow are not
+  covered — and the in-place path is the one exception: there is no rename
+  there and the length is settled last, so that flush comes after
+  `ftruncate()`.
+- **A reservation is measured, not guessed.** `Preallocation` is
+  `fallocate(2)`, which Crystal binds none of, so the call is declared in
+  `preallocation.cr`. Two numbers come from rsync's own `do_fallocate()`
+  (`syscall.c`) and were checked with `strace`: the mode is
+  `FALLOC_FL_KEEP_SIZE` (so the file's length does not move until data is
+  written) and the length asked for is **never the file's own length** — a
+  100000-byte file is reserved with 99999 bytes, a 3-byte one with 4 — because
+  a reservation of exactly the final size would make the later `ftruncate()` to
+  that size a no-op. A filesystem that refuses the call is not fatal: measured
+  with an `LD_PRELOAD` shim failing `fallocate()` with `EOPNOTSUPP`, stock rsync
+  prints `do_fallocate "<path>": Operation not supported (95)` and writes the
+  file anyway, exit 0. This port does the same and then tries the *extending*
+  form (`mode` 0, which is what rsync itself uses when `--sparse` also asks for
+  holes to be punched) and trims the file back: a warning has no sink here, so
+  a reservation that silently did nothing would be a cost paid for nothing.
+  `--preallocate` reserves nothing for an in-place write whose destination is
+  already the longer of the two, which is rsync's own condition
+  (`!inplace_sizing || total_size > size_r`).
+- **`--open-noatime` falls back where stock rsync gives up.** The flag only
+  belongs to the file's owner or a holder of `CAP_FOWNER`: measured,
+  `rsync -a --open-noatime /etc/passwd dst/` as a non-root user answers
+  `[sender] send_files failed to open "/etc/passwd": Operation not permitted`
+  and exits 23, losing the entry. That is a deliberate divergence here:
+  `Chunks.open_descriptor` retries the open without the flag on `EPERM`, so a
+  file this side may read is read. The flag reaches every open of the transfer
+  paths — the receiver's temporary file and its in-place destination,
+  `Chunks.each` and `Chunks::Reader` for a basis, a source read and a digest —
+  and it is a flag on the open, not a policy: a descriptor opened without it
+  reads exactly the same bytes.
+
+- **`--max-alloc` is one ceiling on every peer-named length, and rsync's own
+  minimum is what refuses a small one.** rsync caps a *single*
+  `malloc`/`realloc` with it, so here it caps a single allocation made from a
+  length the peer chose: `Wire#max_alloc`, checked in `Wire#read_bytes` and in
+  `Mplex.read` for a frame's own payload, both *before* a buffer exists. Every
+  site that already bounds its own length (a literal run, a block size, a
+  pathname, an attribute value) keeps its bound; this sits on top of them, and
+  both roles set it from the options before the first message is read. The
+  value is parsed by `SizeArg`, the port of `parse_size_arg()`: the suffix
+  grammar (`1.5M`, `2g+1`, `1mb` for a decimal multiplier, `1MiB`) and the
+  refusals are rsync's own words, measured on its command line —
+  `--max-alloc=1` is "too small (min: 1.00M or 0 for unlimited)",
+  `--max-alloc=abc` and `--max-alloc=+5` are "invalid", `--max-alloc=-5` and a
+  value past a signed 64-bit count are "too large", and `0` is accepted as "the
+  largest limit this build supports", which for a ceiling is no limit. The
+  option travels on the peer's command line in the spelling it was given, in
+  both directions (measured), and only when the resolved value differs from
+  rsync's default gibibyte, because rsync deliberately leaves an explicit
+  `--max-alloc=1g` off so that a peer which never heard of the option is not
+  handed one.
+
+- **`--log-file` is one line per item, and the line was measured.** A
+  receiving side writes `<YYYY/MM/DD HH:MM:SS> [<pid>] <format>` into the file,
+  the format being `--log-file-format`'s or rsync's own default `%i %n%L`
+  (`LogFile`). Measured off stock rsync 3.5.0's receiving server — a push with
+  `-M--log-file=FILE` through a logging stand-in for ssh — the lines are
+  compared with a stock server's for the same tree in
+  `spec/interop_io_options_spec.cr`, and every per-file line matches it byte for
+  byte, the transfer root's `.d..t...... ./` included. Two of rsync's lines are
+  **not** written because they are not per-file: `receiving file list` when the
+  list arrives, and the closing `sent N bytes  received M bytes  total size T`.
+  The item set is the one `-i` reports, so a dry run logs nothing and creates no
+  file at all (rsync creates an empty one). A *sending* side logs nothing —
+  rsync's own sending server has no sink state to describe — and `--log-file`
+  never travels: measured, a `--log-file` run's remote command line carries no
+  word for it, which is why it reaches a server only through `-M--log-file=…`.
+  A line is **never** the peer's bytes unfiltered: a control byte, a C1 byte or
+  an existing `\#ddd` sequence in a received name is written as `\#ooo`, which
+  is rsync's own CWE-117 guard (`filtered_fwrite()`), and the file is opened
+  `O_APPEND|O_CREAT|O_NOFOLLOW` mode 0644 so a planted link cannot redirect it.
+- **A log format is expanded, not guessed at.** `LogFile::Format` fills `%i`
+  (the eleven change characters), `%n` (the name, with a directory's trailing
+  slash), `%L` (a link's ` -> target` or a hard link's ` => leader`, nothing
+  otherwise), `%l`, `%M` (the entry's stamp as `YYYY/MM/DD-HH:MM:SS`), `%o`
+  (`recv` from this side), `%p`, `%t`, `%B` (the nine permission characters) and
+  `%%` — and **refuses every other escape by name**, with a width or quote
+  modifier too, because it cannot fill it: `%b` is the bytes a file *cost*
+  rather than its length, `%f`/`%h`/`%m`/`%P`/`%u` are a daemon's, `%U`/`%G`
+  depend on whether the run carries ids, `%C` is the digest and `%I`/`%e` are
+  the two-field itemize forms. Writing something a reader would believe is worse
+  than refusing. `--out-format` and `--log-format` are one switch in rsync, and
+  they name the *caller's* sink: `Receiver#itemize_io` prints with it, where the
+  default stays `%i %n` — rsync's own `-i` default appends `%L`, which this port
+  has never printed, so a symlink's target appears only when asked for. The log
+  file keeps its own format; rsync's two sinks are two formats.
+- **A push tells its peer only whether it wants itemized output.** rsync's own
+  comment is the whole contract ("The server side doesn't use our log-format,
+  but in certain circumstances they need to know a little about the option"), and
+  its reduced hint was measured: `--out-format=%i%n` asks the peer for
+  `--log-format=%i`, a format with `%o` and no `%i` asks for `--log-format=%o`,
+  one with neither asks for `--log-format=X` when the run is not verbose, and a
+  pull asks for nothing, because its peer sends and never reports.
+
+- **`--secluded-args` (`-s`, once called `--protect-args`) moves the tail of
+  the command line onto the connection, and the words arrive first.** Measured
+  against a stock rsync 3.5.0 client through a logging stand-in for ssh: it
+  starts its peer as `--server -slogDtpre.iLsfxCIvu` — no full stop, no path —
+  and the connection opens with `rsync\0.\0<path>\0\0`, the version banner
+  coming only after it, at protocols 27, 29, 30 and 31 alike. So there is no
+  version gate on the *transport*; the one gate is that a server which was
+  given `-s` must read the words before it does anything else, which is why
+  `ServerArgv.parse` takes the connection and `Server#run` hands it `@streams`.
+  The words are the *tail of the same command line*: `rsync` first (rsync's own
+  writer puts its program name there and its parser skips `argv[0]`), one
+  option per word with a value in a word of its own, then the full stop and the
+  paths, and an empty word ends the list. They are parsed by the same loop as
+  the command line, so `--sender` may arrive in them too. `ServerArgs.build`
+  stops where rsync stops ("unprotected args stop here", `options.c`) and writes
+  `-s` as the last word; `ServerArgs.protected_arguments` builds the words and
+  `Handshake.client(arguments:)` writes them — **the two calls belong
+  together**, or the peer waits for a list that never comes. One divergence:
+  this port leaves the options that take values on the command line where rsync
+  moves them into the stream, which a peer reads the same way, because it parses
+  its command line before the words. Two bounds are this port's own — rsync
+  caps nothing here — at `MAX_PROTECTED_BYTES` (64 KiB) in total and
+  `FileList::MAX_PATH` per word, so a peer cannot make a parser hold an
+  unbounded list.
+
 - **Backups are rsync's too, and the rules were measured off it.** `Backup`
   owns the scheme: in place a replaced name becomes `name<suffix>` (default
   `~`), inside `--backup-dir` it becomes `dir/<same path>` with an empty default
@@ -1346,24 +1481,41 @@ used for everything else.
   1`, and stock rsync refuses a zero inode outright. `FileIdentity` reads the
   pair with `lstat()`, because Crystal's `File::Info` keeps it private.
 
+- **Four options stay refused, and three of them now say what was measured.**
+  `--delay-symlinks` and `--update-links` are not options rsync has at all:
+  measured, stock rsync 3.5.0 answers "unknown option" and exits 1 for both, so a
+  command line carrying one was not written by a stock client. `--copy-devices`
+  and `--write-devices` stay refused because a *server* here is the side a peer
+  drives: the first would read a device node the peer named out to it (rsync's
+  own manual says the option "is refused by default by an rsync daemon", which
+  is this position, and measured it describes the device as a regular file whose
+  length comes from `lseek(SEEK_END)` and whose mtime is "now"), and the second
+  would write a peer's bytes through a device node (measured, a stock client
+  writes `--inplace --write-devices`, and this port's in-place write refuses a
+  destination that is not a regular file — that refusal is what keeps a peer's
+  bytes out of a device). `--debug` is refused on principle rather than for lack
+  of an implementation: diagnostics are the caller's, not the peer's.
+
 - **The server refuses what it cannot act on instead of dropping it.**
   `ServerArgv` names every rsync option the roles cannot carry out — `--append`,
   batch files, iconv,
-  `--protect-args`, `--dirs`, a client-supplied rule file, and a compression
+  `--dirs`, a client-supplied rule file, and a compression
   method this port does not write (an unknown name, `auto`, or `lz4` where its
   library is absent) — and refuses the command line with the reason,
   because a dropped flag runs a different transfer than the one that was asked
   for. Backups (`-b`, `--backup-dir`, `--suffix`), `--temp-dir`, `--partial`,
-  `--partial-dir`, `--fake-super`, `-XX`, `--inplace`, `--mkpath`, `--fuzzy`
+  `--partial-dir`, `--fake-super`, `-XX`, `--inplace`, `--mkpath`, `--fuzzy`,
+  `--fsync`, `--preallocate`, `--open-noatime`, `--max-alloc`, `--log-file`,
+  `--log-file-format`, `--out-format`, `--secluded-args`/`-s`
   and the alternate basis directories
   (`--compare-dest`, `--copy-dest`, `--link-dest`) were on that list and are
   carried in both roles now. The options that are read and act on nothing are the ones
   where doing nothing *is* the faithful answer: `--skip-compress`, whose per-file
   skip logic rsync 3.5 compiles out so the list changes no bytes, `-J` and `-O`
   on a receiver, `-W` where the receiver always offers
-  blocks, `--stats`, `--info` and `--log-format`, which name output this shard
-  does not print, and a size filter on a receiving side, whose sender has
-  already dropped what the filter hides.
+  blocks, `--stats` and `--info`, which name output this shard does not print,
+  and a size filter on a receiving side, whose sender has already dropped what
+  the filter hides.
 
 - **A server sender's totals carry real file-list times.** Protocol 29 added
   them to the closing statistics, and this side measures both — how long the

@@ -150,6 +150,11 @@ module OpenRsyncCrystalCore
     # transfer may never reach.
     @partial_dir : String?
 
+    # The peer's log file (`--log-file`), or nil when the caller named none.
+    # Only a receiving side writes one: a sending side has no state of the sink
+    # to describe, which is why rsync's own sending server logs nothing.
+    @log : LogFile?
+
     # The names an in-place transfer has already copied aside for `--backup`.
     # The copy is taken before the first byte of an in-place write, so unlike
     # the rename path it cannot be taken again by the redo of a file that failed
@@ -194,7 +199,31 @@ module OpenRsyncCrystalCore
       @sink = fold_sink(sink)
       @temp_dir = Receiver.work_dir("--temp-dir", @options.temp_dir)
       @partial_dir = Receiver.work_dir("--partial-dir", @options.partial_dir)
+      @log = build_log
       check_temp_dir!
+    end
+
+    # Opens the peer's log file, or nil when none was named. A dry run opens
+    # nothing: no line would be written, and a run that changes nothing on disk
+    # should not leave an empty file behind (rsync does create one, which is the
+    # one thing about this that differs).
+    private def build_log : LogFile?
+      name = @options.log_file
+      return unless name
+      return unless @options.dry_run.disabled?
+
+      # The name comes from the peer's command line. A control byte would reach
+      # the open as something other than a path, and the open itself refuses a
+      # symlink, so a peer cannot redirect this run's log over a name it planted.
+      name.to_slice.each_with_index do |byte, index|
+        next unless byte < 0x20 || byte == 0x7f
+
+        code = byte.to_s(16).rjust(2, '0')
+        raise Error.new("--log-file holds a control byte (0x#{code}) at offset " \
+                        "#{index}: #{name.inspect}")
+      end
+
+      LogFile.open(name, @options.log_format)
     end
 
     # Refuses a `--temp-dir` this side cannot build a file in. It is not made
@@ -213,6 +242,9 @@ module OpenRsyncCrystalCore
     # Reads the file list and writes everything the sender offers.
     def run : Nil
       @session.wire.bwlimit = @options.bwlimit
+      # `--max-alloc` bounds every allocation this process makes from a
+      # length the peer named, so it is set before the first message is read.
+      @session.wire.max_alloc = @options.max_alloc
 
       if @server
         # A server receiver never writes its own list: the client sender sent
@@ -244,6 +276,10 @@ module OpenRsyncCrystalCore
       else
         run_single(forwarding)
       end
+    ensure
+      # Every line was flushed as it was written, so this is the descriptor
+      # rather than the log: a run that ends badly still leaves a whole file.
+      @log.try(&.close)
     end
 
     # The pull of a list that arrived in one piece, which is every transfer
@@ -1944,7 +1980,7 @@ module OpenRsyncCrystalCore
       temp, file = open_temp(entry, path)
       begin
         writer = SparseWriter.new(file, @options.sparse ? hole_size(file) : 0_i64)
-        Chunks.each(from) { |piece| writer.write(piece) }
+        Chunks.each(from, noatime: @options.open_noatime) { |piece| writer.write(piece) }
         writer.finish(entry.size)
         apply_temp_xattrs(entry, file, from)
         apply_temp_acls(entry, file)
@@ -2098,11 +2134,18 @@ module OpenRsyncCrystalCore
     # exclusivity the create just established. A regular file descriptor
     # always blocks, so wrapping it in an `IO::FileDescriptor` is the whole
     # adoption.
+    #
+    # `--open-noatime` adds `O_NOATIME` to the create; a file this side has
+    # just made is its own, so the fallback in `Chunks.open_descriptor` is only
+    # there for the case where the process is writing into somebody else's
+    # directory with an id it does not own.
     private def open_temp(entry : FileEntry, path : String) : {String, IO::FileDescriptor}
       loop do
         name = Receiver.temp_name(@temp_dir, path, entry.name,
           "openrsync.#{Random::Secure.hex(8)}")
-        fd = LibC.open(name, LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL, 0o600)
+        fd = Chunks.open_descriptor(name,
+          LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL, 0o600,
+          @options.open_noatime)
         if fd < 0
           next if Errno.value == Errno::EEXIST
 
@@ -2198,7 +2241,7 @@ module OpenRsyncCrystalCore
     # there.
     private def digest_at?(entry : FileEntry, path : String) : Bool
       digest = Checksum.file_stream(nil, checksum_algorithm)
-      Chunks.each(path) { |piece| digest.update(piece) }
+      Chunks.each(path, noatime: @options.open_noatime) { |piece| digest.update(piece) }
       digest.final == entry.digest
     rescue File::Error
       false
@@ -2242,7 +2285,7 @@ module OpenRsyncCrystalCore
       # A dry run reads the data so the stream stays in step and then drops it:
       # nothing on disk changes, and neither writer below runs.
       unless @options.dry_run.disabled?
-        basis = Basis.new(basis_path(entry, path), blocks)
+        basis = Basis.new(basis_path(entry, path), blocks, @options.open_noatime)
         begin
           write_tokens(Discard.new, blocks, basis, digest, entry.name)
           return matches_digest?(finished_digest(digest))
@@ -2285,7 +2328,7 @@ module OpenRsyncCrystalCore
       # the answer, however the answer ends. It is the same file the checksums
       # went out for: the destination's own copy when there is one, and a
       # partial copy a previous run kept otherwise.
-      basis = Basis.new(basis_path(entry, path), blocks)
+      basis = Basis.new(basis_path(entry, path), blocks, @options.open_noatime)
       begin
         temp, file = open_temp(entry, path)
         # What became of the temp file, for the settling below: `landed` says
@@ -2296,9 +2339,19 @@ module OpenRsyncCrystalCore
         redo = false
 
         begin
+          # The file is empty, so the reservation is for its full length and
+          # the trim the fallback would make is a no-op.
+          reserve_length(file, entry)
           writer = SparseWriter.new(file, @options.sparse ? hole_size(file) : 0_i64)
           write_tokens(writer, blocks, basis, digest, entry.name)
           writer.finish(entry.size)
+          # Flushed here rather than after the attributes go on, which is where
+          # stock rsync 3.5.0 does it: its `receive_data()` calls `fsync()` on
+          # the descriptor once the length is settled and before the digest is
+          # compared, so the attribute and ACL writes that follow are not
+          # covered — measured with `strace` on `rsync -a --fsync`, which shows
+          # one `fsync(3)` immediately before each `renameat()`.
+          sync_written(file, entry)
           intact = matches_digest?(finished_digest(digest))
           redo = true unless intact
 
@@ -2376,7 +2429,7 @@ module OpenRsyncCrystalCore
       # write below would otherwise follow it out of the sink.
       File.delete(path) if File.symlink?(path)
 
-      basis = Basis.new(source, blocks)
+      basis = Basis.new(source, blocks, @options.open_noatime)
       begin
         file = open_in_place(entry, path)
         begin
@@ -2385,6 +2438,10 @@ module OpenRsyncCrystalCore
           # them there. rsync punches a hole in the file it is overwriting, which
           # needs `fallocate`; writing the zeros says the same thing in the
           # destination's bytes, at the cost of a hole this port does not leave.
+          # A destination that already holds a longer file has nothing to
+          # reserve, which is rsync's own condition (`(!inplace_sizing ||
+          # total_size > size_r)`).
+          reserve_length(file, entry, current: in_place_length(file))
           writer = SparseWriter.new(file, 0_i64)
           write_tokens(writer, blocks, basis, digest, entry.name)
           writer.finish(entry.size)
@@ -2403,6 +2460,11 @@ module OpenRsyncCrystalCore
             apply_temp_xattrs(entry, file, source)
             apply_temp_acls(entry, file)
             set_length(file, entry.size, entry)
+            # There is no rename to flush before here, and the length is only
+            # settled by the line above, so the flush comes last: an in-place
+            # write that is flushed before its own truncate would leave the
+            # file's length unrecorded.
+            sync_written(file, entry)
           end
           intact
         ensure
@@ -2448,8 +2510,9 @@ module OpenRsyncCrystalCore
         # (measured: a fifo at the destination holds a regular file afterwards).
         clear_in_place_destination(entry, path)
 
-        fd = LibC.open(path, LibC::O_WRONLY | LibC::O_CREAT | LibC::O_NOFOLLOW |
-                             LibC::O_NONBLOCK, 0o600)
+        fd = Chunks.open_descriptor(path,
+          LibC::O_WRONLY | LibC::O_CREAT | LibC::O_NOFOLLOW | LibC::O_NONBLOCK,
+          0o600, @options.open_noatime)
         if fd >= 0
           return IO::FileDescriptor.new(fd) if regular_file?(fd)
 
@@ -2501,6 +2564,49 @@ module OpenRsyncCrystalCore
       return false unless LibC.fstat(fd, pointerof(stat)).zero?
 
       (stat.st_mode & FileEntry::FORMAT_MASK) == FileEntry::FORMAT_FILE
+    end
+
+    # Reserves the file's eventual length before any byte is written into it,
+    # `--preallocate`. Only the receiving side writes files, so this is the
+    # only place the option acts.
+    #
+    # A failure is not the transfer's: the reservation is an optimisation of
+    # the file's layout, so a filesystem that will not take it is written the
+    # ordinary way (`Preallocation` says what was measured of rsync's own
+    # answer to the same refusal).
+    private def reserve_length(file : IO::FileDescriptor, entry : FileEntry,
+                               current : Int64 = 0_i64) : Nil
+      return unless @options.preallocate
+      return if entry.size <= current
+
+      Preallocation.reserve(file.fd, entry.size, current)
+    end
+
+    # The length a name already has, for the only caller that asks: an in-place
+    # write reserves nothing when the destination is already the longer of the
+    # two. A name that cannot be measured counts as empty, which reserves.
+    private def in_place_length(file : IO::FileDescriptor) : Int64
+      file.info.size
+    rescue File::Error
+      0_i64
+    end
+
+    # Flushes a written file to the disk, `--fsync`.
+    #
+    # A failure is announced rather than swallowed: stock rsync 3.5.0 treats it
+    # as a file I/O error (`rsyserr(FERROR, errno, "fsync failed on %s")` then
+    # `exit_cleanup(RERR_FILEIO)`), and this port raises, which the server role
+    # reports as exit 11 and the client role hands to its caller. Continuing
+    # would promise a durability the transfer did not get.
+    private def sync_written(file : IO::FileDescriptor, entry : FileEntry) : Nil
+      return unless @options.fsync
+
+      file.fsync
+    rescue error : IO::Error
+      # `File::Error` is the port's own "a local file could not be reached",
+      # which the server role answers with rsync's exit 11; an `IO::Error` left
+      # as it is would be reported as a broken stream instead.
+      raise File::Error.new("fsync failed: #{error.message}", file: entry.name)
     end
 
     # Ends an in-place write at the length the sender described, `ftruncate`.
