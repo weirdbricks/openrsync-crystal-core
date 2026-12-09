@@ -291,6 +291,63 @@ class WalkShapeInteropTest < Minitest::Test
     end
   end
 
+  # A link's target is part of the line only when the run preserves links:
+  # stock rsync 3.5.0 prints `hello.link -> f.txt` under `-l` and the name alone
+  # without it, and this side printed the name alone either way (measured at 27,
+  # 30 and 31).
+  def test_list_only_names_a_link_target_when_it_preserves_links
+    PROTOCOLS.each do |protocol|
+      with_link_tree do |source, dest|
+        io = IO::Memory.new
+        pull(options(list_only: true), source, dest, protocol, io)
+
+        assert_includes io.to_s.lines.map(&.chomp),
+          reference_link_line(source, "-rl"), "at #{protocol}"
+
+        plain = IO::Memory.new
+        pull(linkless_options(list_only: true), source, dest, protocol, plain)
+        assert_includes plain.to_s.lines.map(&.chomp),
+          reference_link_line(source, "-r"), "without -l at #{protocol}"
+        refute_includes plain.to_s, "-> f.txt"
+      end
+    end
+  end
+
+  # The line stock rsync prints for the link in that tree, under the switches
+  # the run asked for.
+  private def reference_link_line(source : String, switches : String) : String
+    outcome = run_rsync(["--list-only", switches, "#{source}/"])
+    unless outcome.status.success?
+      raise Error.new("rsync --list-only failed: #{outcome.diagnostics}")
+    end
+
+    outcome.stdout.lines.map(&.chomp).find(&.includes?("hello.link")) ||
+      raise Error.new("the reference listed no link: #{outcome.stdout}")
+  end
+
+  # A tree holding exactly one link and its target.
+  private def with_link_tree(&)
+    root = File.join(Dir.tempdir, "openrsync-link-list-#{Random::Secure.hex(6)}")
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    begin
+      Dir.mkdir_p(source)
+      File.write(File.join(source, "f.txt"), "hi\n")
+      File.symlink("f.txt", File.join(source, "hello.link"))
+      Dir.mkdir_p(dest)
+      yield source, dest
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # The same options with links left alone, which is the shape a run has when
+  # `-l` is not on the command line.
+  private def linkless_options(list_only : Bool) : Options
+    Options.new(recursive: true, preserve_times: true, preserve_perms: true,
+      list_only: list_only)
+  end
+
   # --- a named source that does not exist --------------------------------
 
   # The same option on a pull: the *sender* is the side without the name, so it

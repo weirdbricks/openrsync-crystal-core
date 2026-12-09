@@ -1598,10 +1598,26 @@ module OpenRsyncCrystalCore
     # than left out of the list.
     protected def self.base_flag(entry : FileEntry, options : Options) : UInt32
       flag = NAME_LONG
-      flag |= TOP_LEVEL if entry.top_level?
+      flag |= TOP_LEVEL if entry.top_level? && FileList.writes_top_level?(entry, options)
       flag |= MOD_NSEC if options.protocol >= 31 && !entry.mtime_nsec.zero?
       flag |= NO_CONTENT_DIR if options.protocol >= 30 && entry.implied_dir?
       flag
+    end
+
+    # Whether the top-dir bit travels for this entry. An implied directory is
+    # marked by the *pair* `XMIT_TOP_DIR|XMIT_NO_CONTENT_DIR`, which is a
+    # protocol-30 form: below 30 the reference writes no flag bit at all for
+    # one. Measured, stock rsync 3.5.0's `-R ./a/b/c.txt` writes the implied
+    # `.` with a lone `NAME_LONG` at protocol 27 (receiver-side flags 0, where
+    # the same run at 30 and 31 arrives as `FLAG_IMPLIED_DIR`) and with the
+    # pair at 30 and 31. So an entry the walk marked implied keeps its top-dir
+    # meaning here — the delete scan reads `FileEntry#top_level?` before the
+    # flags are written — and drops only the wire bit. Every other entry's
+    # top-dir bit is unchanged, at every protocol.
+    protected def self.writes_top_level?(entry : FileEntry, options : Options) : Bool
+      return true unless entry.implied_dir?
+
+      options.protocol >= 30
     end
 
     # The two bits that say an owner's name follows its id, which only a chunk

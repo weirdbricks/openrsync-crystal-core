@@ -52,9 +52,62 @@ module OpenRsyncCrystalCore
     # described the same way whichever walk found it.
     module Steps
       # The name an entry travels under: its own last component, or the whole
-      # named path under --relative.
+      # named path under --relative, measured from the relative root rather
+      # than from this process's own directory.
       private def wire_name(source : String, relative : Bool) : String
-        relative ? normalise(source) : File.basename(source.rstrip('/'))
+        relative ? normalise(relative_path(source)) : File.basename(source.rstrip('/'))
+      end
+
+      # Where a `--relative` source path is split by the reference's
+      # relative-root marker, the first `/./` in it: everything above the
+      # marker names the directory the transfer is rooted at on this side, and
+      # only what follows it travels. Measured against stock rsync 3.5.0 at
+      # protocols 27, 30 and 31, on one tree:
+      #
+      #     -R a/./b/c.txt    two entries: `b`, `b/c.txt`
+      #     -R ./a/./b        two entries, the same two
+      #     -R ././a          one entry, `a`, and no `.` at all
+      #     -R a/././b/c.txt  `.`, `b` and `b/c.txt`: the marker leaves
+      #                       `./b/c.txt` behind, and a leading `./` is what
+      #                       implies the transfer root
+      #     -R a/./           the transfer root `.` itself, with the contents
+      #                       of `a` in the first chunk
+      #
+      # Only the first marker counts. The dot at the end of `a/./` leaves
+      # nothing to travel, which is the transfer root, so the wire name folds
+      # to "." there.
+      private def split_relative(source : String) : {String, String}
+        index = source.index("/./")
+        return {".", source} unless index
+
+        above = source[0, index]
+        {above.empty? ? "/" : above, source[(index + 3)..]}
+      end
+
+      # The local directory a `--relative` source's wire names hang off: the
+      # part above the marker, or this process's own directory when the source
+      # has no marker. Measured: for `-R a/././b/c.txt` the implied `.`
+      # describes `a` — a 0700 `a` beside a 0755 `.` travels as mode 0700 —
+      # and the implied `b` beside it describes `a/b`.
+      private def relative_root(source : String) : String
+        split_relative(source).first
+      end
+
+      # The part of a `--relative` source that travels: everything below the
+      # relative-root marker, and the source itself when it has none.
+      private def relative_path(source : String) : String
+        split_relative(source).last
+      end
+
+      # The marks an implied directory carries: no content of its own, and a
+      # top dir, the pair a receiving side reads as rsync's `FLAG_IMPLIED_DIR`.
+      # #implied_dirs marks the transfer root itself; this is for the
+      # directories a single list adds below it.
+      private def mark_implied(nodes : Array(Node)) : Nil
+        nodes.each do |node|
+          node.entry.implied_dir = true
+          node.entry.top_level = true
+        end
       end
 
       # The directories `name` hangs off, outermost first, each with its own
@@ -74,14 +127,16 @@ module OpenRsyncCrystalCore
       # `-R ./f` lists `.` before `f`, marked `XMIT_TOP_DIR|XMIT_NO_CONTENT_DIR`
       # — a directory entry for the transfer root, carrying no content of its
       # own). Its local directory is this process's, because that is what the
-      # argument's own `.` names, and the two marks are what a receiving side
-      # reads as `FLAG_IMPLIED_DIR`: the transfer root keeps its own attributes
-      # rather than taking the source's.
+      # argument's own `.` names — or the part above a relative-root marker,
+      # which is the same `.` of that directory — and the two marks are what a
+      # receiving side reads as `FLAG_IMPLIED_DIR`: the transfer root keeps its
+      # own attributes rather than taking the source's.
       private def implied_dirs(source : String, name : String) : Array(Node)
         nodes = [] of Node
         if implies_root?(source, name)
-          stat = File.info?(".")
-          if stat && (root = node(".", ".", stat))
+          local = relative_root(source)
+          stat = File.info?(local)
+          if stat && (root = node(".", local, stat))
             root.entry.implied_dir = true
             root.entry.top_level = true
             nodes << root
@@ -114,36 +169,45 @@ module OpenRsyncCrystalCore
       #
       # A `/./` inside the path is the reference's relative-root marker
       # (`rsync -R a/./b/c` sends `b/c`), and nothing above the marker is
-      # implied, so a path carrying one implies no root. Folding the marker's
-      # `.` components away is the only part of it reproduced here; a marker
-      # standing in front of real components is recorded as still open.
+      # implied, so a path carrying one implies no root — unless what the
+      # marker leaves behind still begins with `./`, which is what
+      # `-R a/././b/c.txt` leaves (`./b/c.txt`) and why the reference writes a
+      # `.` for it. So the question is asked of the travelling path rather
+      # than of the argument.
       private def implies_root?(source : String, name : String) : Bool
         return false if name == "."
-        return false unless source.starts_with?("./")
 
-        !source.includes?("/./")
+        relative_path(source).starts_with?("./")
       end
 
       # The same names, appended to a list that may already hold some of them:
-      # two sources that share a parent describe it once.
+      # two sources that share a parent describe it once. Each one added is
+      # marked as an implied parent: a single list names these directories and
+      # nothing else about them, so the mark is what tells the sink to leave
+      # their attributes alone and to leave them out of `--delete`'s reach.
       private def add_implied_dirs(nodes : Array(Node), source : String, name : String) : Nil
         seen = nodes.map(&.entry.name).to_set
         implied_dirs(source, name).each do |entry|
-          nodes << entry if seen.add?(entry.entry.name)
+          next unless seen.add?(entry.entry.name)
+
+          mark_implied([entry])
+          nodes << entry
         end
       end
 
       # The local path of the wire name `prefix`, a leading run of the folded
-      # components of `source`. The parent is folded the way #normalise folds
-      # the wire name, but a surplus `..` is kept here: the wire drops it because
-      # a name may not rise above the transfer root, while the stat still has to
-      # reach the real directory it names. The source's trailing slash is not
-      # counted, because otherwise the empty part after it would push every
-      # implied directory one level too deep.
+      # components of the part of `source` that travels, hung off the relative
+      # root. The parent is folded the way #normalise folds the wire name, but a
+      # surplus `..` is kept here: the wire drops it because a name may not rise
+      # above the transfer root, while the stat still has to reach the real
+      # directory it names. The source's trailing slash is not counted, because
+      # otherwise the empty part after it would push every implied directory one
+      # level too deep.
       private def local_prefix(source : String, prefix : String) : String
-        absolute = source.starts_with?('/')
+        travelling = relative_path(source)
+        absolute = travelling.starts_with?('/')
         folded = [] of String
-        File.dirname(source).split('/').each do |part|
+        File.dirname(travelling).split('/').each do |part|
           next if part.empty? || part == "."
 
           if part == ".."
@@ -163,7 +227,15 @@ module OpenRsyncCrystalCore
         end
         count = prefix.split('/').size
         joined = (folded[0, surplus] + folded[surplus, count]).join('/')
-        absolute ? "/#{joined}" : joined
+        joined = "/#{joined}" if absolute
+
+        # The tree's own root is this process's directory, which is what the
+        # wire name is relative to; a relative-root marker moves that below the
+        # marker instead, so the components above it stay on the path.
+        root = relative_root(source)
+        return joined if root == "."
+
+        root.ends_with?('/') ? "#{root}#{joined}" : "#{root}/#{joined}"
       end
 
       # Cleans a path the way `flist_path_normalize()` does: no leading slash or
@@ -388,11 +460,13 @@ module OpenRsyncCrystalCore
              walk_device : Int64? = nil, relative : Bool = false,
              no_implied_dirs : Bool = false, max_depth : Int32 = MAX_DEPTH,
              errors : Array(String)? = nil, dirs : Bool = false,
-             prune_empty : Bool = false) : Array(Node)
+             prune_empty : Bool = false,
+             protocol : Int32 = Session::DEFAULT_PROTOCOL) : Array(Node)
       nodes = [] of Node
       contents = Set(String).new
       settings = Settings.new(recursive, rules, follow, one_file_system,
-        walk_device, relative, no_implied_dirs, max_depth, dirs, prune_empty)
+        walk_device, relative, no_implied_dirs, max_depth, dirs, prune_empty,
+        protocol)
 
       sources.each do |source|
         add_source(nodes, contents, source, settings)
@@ -417,7 +491,8 @@ module OpenRsyncCrystalCore
       no_implied_dirs : Bool,
       max_depth : Int32,
       dirs : Bool,
-      prune_empty : Bool do
+      prune_empty : Bool,
+      protocol : Int32 do
       # Whether this scan lists directories without walking into them, which is
       # `-d` and only `-d`: `-r` makes the walk recursive.
       def bare_directories? : Bool
@@ -429,6 +504,20 @@ module OpenRsyncCrystalCore
       def walks_directories? : Bool
         recursive || dirs
       end
+
+      # Whether a single list names the directories `--relative` implied for an
+      # argument. Below protocol 30 `--no-implied-dirs` leaves them out, which
+      # is what the reference does there: its own sending side drops them and
+      # its receiving side then refuses the name they would have hung off
+      # (measured, stock rsync 3.5.0 against itself: `-aR --no-implied-dirs
+      # --protocol=27 a/b/c.txt` aborts with "ABORTING due to invalid path from
+      # sender" and exit 12). From 30 the mark carries the option instead — the
+      # parents are in the list, `implied_dir` is what the sink reads as "keep
+      # your own attributes for these", and the same run succeeds (measured: the
+      # same command at 30 and 31 exits 0 and creates `a`, `a/b`, `a/b/c.txt`).
+      def implies_parents? : Bool
+        !no_implied_dirs || protocol >= 30
+      end
     end
 
     # One source argument: the entry it becomes, the directories `--relative`
@@ -438,12 +527,12 @@ module OpenRsyncCrystalCore
       follow = settings.follow
       name = wire_name(source, settings.relative)
       stat = resolved(source, name, follow)
-      root = source.ends_with?('/') && stat.directory?
+      root = transfer_root?(source, name, stat)
       name = "." if root && !settings.relative
       return if skipped_directory?(stat, settings)
       return if hidden?(settings.rules, name, stat)
 
-      if settings.relative && !settings.no_implied_dirs
+      if settings.relative && settings.implies_parents?
         add_implied_dirs(nodes, source, name)
       end
 
@@ -459,6 +548,16 @@ module OpenRsyncCrystalCore
       return unless stat.directory?
 
       add_directory(nodes, source, name, root, settings)
+    end
+
+    # Whether this argument is the transfer root: a directory whose contents are
+    # the list's own, which a trailing slash asks for and which an argument
+    # spelled `.` already is (measured, stock rsync 3.5.0 lists `.` as a top dir
+    # for `-R .`, `-R ./` and `-a .` alike).
+    private def transfer_root?(source : String, name : String, stat : File::Info) : Bool
+      return false unless stat.directory?
+
+      source.ends_with?('/') || name == "."
     end
 
     # What one directory argument contributes: `-d`'s single level, `-r`'s whole
@@ -751,8 +850,7 @@ module OpenRsyncCrystalCore
     # sends exactly one entry for it — `mode=0`, size 0, mtime 0 — under the
     # name the argument had on the command line.
     def missing_node(source : String, relative : Bool = false) : Node
-      name = relative ? normalise(source) : File.basename(source.rstrip('/'))
-      Node.new(FileEntry.new(name, missing: true), source)
+      Node.new(FileEntry.new(wire_name(source, relative), missing: true), source)
     end
 
     # The entries one missing argument travels as: the directories `--relative`
@@ -766,13 +864,20 @@ module OpenRsyncCrystalCore
     # A parent that is not there either is nothing to describe: the reference
     # reports the name as vanished and sends nothing of the argument, so it is
     # collected into *errors* and left out.
+    #
+    # `--no-implied-dirs` drops the parents below protocol 30 and names them,
+    # marked, from 30 — measured: stock rsync 3.5.0's `-aR --no-implied-dirs
+    # --delete-missing-args --protocol=30 --no-inc-recursive a/ghost.txt`
+    # writes `a` with `XMIT_TOP_DIR|XMIT_NO_CONTENT_DIR` and then the typeless
+    # entry, and deletes the sink's copy.
     def missing_nodes(sources : Array(String), relative : Bool = false,
                       no_implied_dirs : Bool = false,
-                      errors : Array(String)? = nil) : Array(Node)
+                      errors : Array(String)? = nil,
+                      protocol : Int32 = Session::DEFAULT_PROTOCOL) : Array(Node)
       nodes = [] of Node
       sources.each do |source|
-        name = relative ? normalise(source) : File.basename(source.rstrip('/'))
-        if relative && !no_implied_dirs
+        name = wire_name(source, relative)
+        if relative && (!no_implied_dirs || protocol >= 30)
           implied = begin
             implied_dirs(source, name)
           rescue error : Error
@@ -780,6 +885,7 @@ module OpenRsyncCrystalCore
             next
           end
 
+          mark_implied(implied)
           seen = nodes.map(&.entry.name).to_set
           implied.each do |node|
             nodes << node if seen.add?(node.entry.name)
@@ -1042,13 +1148,14 @@ module OpenRsyncCrystalCore
       #
       # The transfer root is the one argument whose contents belong to the first
       # chunk (`send_file_list()` lists a `.` argument right where it reads it)
-      # and it is a `.` whatever the source was called. A *named* directory —
-      # `src/`, or `src/` under `--relative`, whose wire name is `src` — keeps
-      # its contents for a chunk of its own, even though a trailing slash is
-      # what asked for them. An argument that cannot be examined is skipped with
-      # the others, and one that vanished between being described and being read
-      # is left out: nothing can name it on the wire, so nothing can say where
-      # its contents belong.
+      # and it is a `.` whatever the source was called — `.` itself, `./`, or
+      # the empty path a relative-root marker leaves (`a/./`). A *named*
+      # directory — `src/`, or `src/` under `--relative`, whose wire name is
+      # `src` — keeps its contents for a chunk of its own, even though a
+      # trailing slash is what asked for them. An argument that cannot be
+      # examined is skipped with the others, and one that vanished between being
+      # described and being read is left out: nothing can name it on the wire,
+      # so nothing can say where its contents belong.
       private def add_source(entries : Array(Node), contents : Set(String),
                              source : String) : Nil
         fold(entries)
@@ -1056,7 +1163,7 @@ module OpenRsyncCrystalCore
         stat = resolved(source, name, @follow)
         return if stat.directory? && !@recursive && !@dirs
 
-        root = dot_directory?(source, stat) && (name == "." || !@relative)
+        root = stat.directory? && dot_directory?(source, name)
         name = "." if root && !@relative
         return if hidden?(@rules, name, stat)
 
@@ -1126,24 +1233,36 @@ module OpenRsyncCrystalCore
         @roots << frame unless @roots.includes?(frame)
       end
 
-      # Whether this argument is a directory named so that its contents travel
-      # in the first chunk, which is what a trailing slash says.
-      private def dot_directory?(source : String, stat : File::Info) : Bool
-        return false unless source.ends_with?('/')
+      # Whether this argument is the transfer root, so that its contents belong
+      # to the first chunk. A wire name of `.` says the argument *is* the root:
+      # `.`, `./` and the empty path a relative-root marker leaves (`a/./`) all
+      # name it, and measured, stock rsync 3.5.0's chunked `-R .` is the same
+      # walk as `-R ./`.
+      #
+      # A trailing slash asks for a directory's contents, which is not the same
+      # thing: it makes the argument the root only without `--relative`, where a
+      # named directory is renamed `.` and its own name is dropped. Under
+      # `--relative` a named directory keeps its contents for a chunk of its own
+      # however it was spelled — `-R src/` travels as `src` and lists its
+      # contents in src's chunk, and so does `-R a/./b/` as `b`.
+      private def dot_directory?(source : String, name : String) : Bool
+        return true if name == "."
 
-        stat.directory?
+        !@relative && source.ends_with?('/')
       end
 
       # The argument's own entry, the directories --relative implies for it,
       # and the transfer root it declares. Returns the entry, or nil when it
       # could not be described.
       #
-      # The implied parents are described even under `--no-implied-dirs`, which
-      # a single list honours by leaving them out: a chunked list has nowhere
-      # else to put a name below the transfer root, and the reference sends them
-      # too (`send_implied_dirs()` is not gated on the option while
-      # `inc_recurse` is on). What the option changes there is the flag they
-      # carry, which is what tells the sink to leave their attributes alone.
+      # The implied parents are described even under `--no-implied-dirs`: a
+      # chunked list has nowhere else to put a name below the transfer root, and
+      # the reference sends them too (`send_implied_dirs()` is not gated on the
+      # option while `inc_recurse` is on). What the option changes there is the
+      # flag they carry, which is what tells the sink to leave their attributes
+      # alone. A single list leaves them out below protocol 30 only
+      # (`Settings#implies_parents?`), because a peer below 30 would refuse the
+      # name they hang off.
       private def list_argument(entries : Array(Node), contents : Set(String),
                                 source : String, name : String, stat : File::Info,
                                 root : Bool) : Node?

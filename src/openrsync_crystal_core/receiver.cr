@@ -378,7 +378,7 @@ module OpenRsyncCrystalCore
       raise ProtocolError.new("peer reported #{errors} I/O errors") unless errors.zero?
 
       if io = @listing_io
-        Listing.write(io, list)
+        Listing.write(io, list, @options.preserve_links)
       end
 
       # Nothing is created, so the sink is never resolved and no name is ever
@@ -515,7 +515,7 @@ module OpenRsyncCrystalCore
 
         frames[frames.size - 1] = {chunk, cursor + 1}
         entry = entries[cursor]
-        Listing.write(io, entry) unless entry.folded?
+        Listing.write(io, entry, @options.preserve_links) unless entry.folded?
 
         child = chunks.chunks[index]?
         next unless child && listed_child?(chunks, child, entry)
@@ -534,7 +534,7 @@ module OpenRsyncCrystalCore
     private def write_listed_chunk(chunks : FileChunks, chunk : FileChunks::Chunk,
                                    io : IO) : Nil
       chunk_entries(chunks, chunk).each do |entry|
-        Listing.write(io, entry) unless entry.folded?
+        Listing.write(io, entry, @options.preserve_links) unless entry.folded?
       end
     end
 
@@ -563,6 +563,29 @@ module OpenRsyncCrystalCore
       @batch = nil
     end
 
+    # Whether this run stops after an empty list, which is rsync's own question
+    # about the list a client receiver is handed (`client_run()`:
+    # `if (flist->used > 0)`). Only a client takes this branch: a receiving
+    # *server* is answered by a client sender that serves the rounds whatever
+    # its list holds, which is what makes an empty-list push to stock's
+    # receiving server run them.
+    private def leaves_empty_list?(entries : Int32) : Bool
+      !@server && entries.zero?
+    end
+
+    # The chunked shape of the same question: the walk is empty only once it has
+    # also said that it is over, since an empty first chunk is a walk that still
+    # owes directories.
+    private def leaves_empty_list?(chunks : FileChunks) : Bool
+      leaves_empty_list?(chunks.entries.size) && chunks.eof?
+    end
+
+    # Leaves the way rsync's client does on an empty list: the list is read and
+    # that is all, because the peer has served its last message.
+    private def finish_empty_list : Nil
+      @stats.count_wire(@session.wire)
+    end
+
     # The pull of a list that arrived in one piece, which is every transfer
     # below protocol 30 and every one whose peer did not announce
     # `CF_INC_RECURSE`.
@@ -579,6 +602,17 @@ module OpenRsyncCrystalCore
       # id lists below it.
       errors = @session.protocol >= 30 ? list.io_error : @session.wire.read_int
       raise ProtocolError.new("peer reported #{errors} I/O errors") unless errors.zero?
+
+      # A client receiver with nothing to receive stops here, ported from
+      # rsync's `client_run()`: its transfer half runs only
+      # `if (flist->used > 0)`, and a peer whose own list was empty has already
+      # gone home (its `do_server_sender()` returns on the same condition, so it
+      # writes nothing more and serves no round). Measured against stock rsync
+      # 3.5.0 at protocols 27, 30 and 31: a pull of a `--files-from` list that
+      # names nothing finishes with exit 0 and an unchanged sink, where this
+      # side used to write a round into the peer's closed end (a `Broken pipe`
+      # in `#close_transfer`, the peer exiting 0).
+      return finish_empty_list if leaves_empty_list?(list.entries.size)
 
       # The peer indexes files by their sorted position, so the order has to
       # match the sender's before any request goes out.
@@ -722,12 +756,24 @@ module OpenRsyncCrystalCore
       @chunks = chunks
       @list = chunks.list
       chunks.read_chunk(@session.wire)
-      # rsync reads one more message when the first chunk holds a single entry:
-      # a walk whose first directory is empty would otherwise leave the
-      # generator with nothing to do and no way to learn that it is over.
-      chunks.read_extra(@session.wire) if chunks.entries.size == 1
+      # rsync reads one more message when the very first chunk holds fewer than
+      # two entries: a walk whose first directory is empty would otherwise leave
+      # the generator with nothing to do and no way to learn that it is over.
+      # Below two the walk can also be over entirely, which is the empty
+      # `--files-from` shape.
+      chunks.read_extra(@session.wire) if chunks.entries.size < 2
       wait_for(forwarding)
       refuse_io_errors(chunks)
+
+      # The same branch #run_single takes: nothing arrived and the walk said it
+      # was over, so the peer is not going to answer anything again and a marker
+      # written here would land in a closed stream.
+      if leaves_empty_list?(chunks)
+        @chunks_received = chunks.chunks.size
+        @stats.file_list_size = @session.wire.total_read - before
+        @stats.count_list(chunks.entries)
+        return finish_empty_list
+      end
 
       # No id lists travel with a chunked list — every entry carried its
       # owners' names — and each chunk was sorted as it was read, so there is

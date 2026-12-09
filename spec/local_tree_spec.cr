@@ -336,9 +336,9 @@ class LocalTreeTest < Minitest::Test
     assert_equal ["a.txt"], names(nodes)
   end
 
-  # --no-implied-dirs leaves the whole set out of a single list, the transfer
-  # root included: it is what tells the sink to make those directories for
-  # itself, which it cannot do for a name it was not given.
+  # --no-implied-dirs leaves the whole set out of a single list below protocol
+  # 30, the transfer root included: it is what tells the sink to make those
+  # directories for itself, which it cannot do for a name it was not given.
   def test_no_implied_dirs_leaves_the_implied_root_out
     nodes = in_root do
       LocalTree.scan(["./a.txt"], recursive: false, relative: true,
@@ -346,6 +346,108 @@ class LocalTreeTest < Minitest::Test
     end
 
     assert_equal ["a.txt"], names(nodes)
+  end
+
+  # From protocol 30 the parents are IN the list and the mark is what carries
+  # the option: a peer below 30 refuses a name whose parent is not there, and a
+  # peer from 30 reads the mark as "keep your own attributes for this
+  # directory". Measured, stock rsync 3.5.0 against itself:
+  # `-aR --no-implied-dirs --protocol=27 a/b/c.txt` aborts with "ABORTING due to
+  # invalid path from sender" (exit 12), while the same run at 30 and 31 exits 0
+  # and creates `a`, `a/b` and `a/b/c.txt`, and its single list at 30 holds `a`
+  # and `a/b` marked `XMIT_TOP_DIR|XMIT_NO_CONTENT_DIR`.
+  def test_no_implied_dirs_names_the_parents_marked_from_protocol_30
+    nodes = in_root do
+      LocalTree.scan(["./sub/b.txt"], recursive: false, relative: true,
+        no_implied_dirs: true, protocol: 30)
+    end
+
+    assert_equal [".", "sub", "sub/b.txt"], names(nodes)
+    ["sub"].each do |name|
+      parent = nodes.find! { |node| node.entry.name == name }.entry
+      assert parent.implied_dir?, "#{name} carries no content of its own"
+      assert parent.top_level?, "#{name} travels as an implied parent"
+    end
+
+    below = in_root do
+      LocalTree.scan(["./sub/b.txt"], recursive: false, relative: true,
+        no_implied_dirs: true, protocol: 27)
+    end
+    assert_equal ["sub/b.txt"], names(below), "below 30 the parents stay out"
+  end
+
+  # Without the option a single list names those parents too, and marks them
+  # the same way: the chunked walk has always done so (`Walk#imply`), and the
+  # two list shapes describe one tree.
+  def test_a_single_list_marks_the_directories_relative_implies
+    nodes = in_root do
+      LocalTree.scan(["./sub/b.txt"], recursive: false, relative: true,
+        protocol: 30)
+    end
+
+    assert_equal [".", "sub", "sub/b.txt"], names(nodes)
+    parent = nodes.find! { |node| node.entry.name == "sub" }.entry
+    assert parent.implied_dir?
+    assert parent.top_level?
+  end
+
+  # The relative-root marker: the first `/./` in an argument names the
+  # directory the transfer is rooted at on this side, and only what follows it
+  # travels. Measured, stock rsync 3.5.0's `-R a/./b/c.txt` writes exactly two
+  # entries — `b` (implied) and `b/c.txt` — and nothing above the marker, and
+  # its `--stats` counts "Number of files: 2 (reg: 1, dir: 1)".
+  def test_a_relative_root_marker_drops_everything_above_it
+    nodes = in_root do
+      LocalTree.scan(["sub/./deep/c.txt"], recursive: false, relative: true)
+    end
+
+    assert_equal ["deep", "deep/c.txt"], names(nodes)
+    assert_equal "sub/deep",
+      nodes.find! { |node| node.entry.name == "deep" }.path,
+      "the entry is read from the real path"
+    assert_equal "sub/./deep/c.txt",
+      nodes.find! { |node| node.entry.name == "deep/c.txt" }.path
+    parent = nodes.find! { |node| node.entry.name == "deep" }.entry
+    assert parent.implied_dir?, "the parent below the marker is implied"
+    assert parent.top_level?
+  end
+
+  # A marker standing in front of real components leaves nothing above it to
+  # imply, even when the argument once began with `./`.
+  def test_a_relative_root_marker_in_front_of_real_components_implies_no_root
+    nodes = in_root do
+      LocalTree.scan(["./sub/./b.txt"], recursive: false, relative: true)
+    end
+
+    assert_equal ["b.txt"], names(nodes)
+    assert_equal "./sub/./b.txt", nodes.first.path
+  end
+
+  # Two markers: the first one splits, so what travels still begins with `./`
+  # and the transfer root is implied after all. Measured, stock rsync 3.5.0's
+  # `-R a/././b/c.txt` writes `.`, `b` and `b/c.txt`, and the `.` it describes
+  # is `a` (a 0700 `a` beside a 0755 `.` travels as mode 0700).
+  def test_two_markers_leave_a_leading_dot_that_implies_the_root
+    nodes = in_root do
+      LocalTree.scan(["sub/././b.txt"], recursive: false, relative: true)
+    end
+
+    assert_equal [".", "b.txt"], names(nodes)
+    root = nodes.find! { |node| node.entry.name == "." }
+    assert_equal "sub", root.path, "the implied root is the marker's directory"
+    assert root.entry.implied_dir?
+    assert root.entry.top_level?
+  end
+
+  # A marker with nothing below it names the transfer root itself, so the
+  # argument holds its contents and no root is implied on top of it.
+  def test_a_relative_root_marker_with_nothing_below_it_is_the_transfer_root
+    nodes = in_root do
+      LocalTree.scan(["sub/./"], recursive: true, relative: true)
+    end
+
+    assert_equal [".", "b.txt", "deep", "deep/c.txt"], names(nodes)
+    refute nodes.find! { |node| node.entry.name == "." }.entry.implied_dir?
   end
 
   # The chunked walk places the same root, in the first chunk: a chunk may hold
@@ -392,6 +494,53 @@ class LocalTreeTest < Minitest::Test
       assert_equal %w[other sub sub/deep],
         chunks[1..].compact_map { |chunk| chunk.parent.try(&.entry.name) }.sort!
     end
+  end
+
+  # An argument spelled `.` with no trailing slash is the transfer root too, so
+  # its contents belong to the first chunk. Measured, stock rsync 3.5.0's
+  # chunked `-R .` is the same walk as `-R ./`: the root and its immediate
+  # contents in the first chunk, one chunk per directory below it.
+  def test_the_walk_treats_a_bare_dot_argument_as_the_transfer_root
+    in_root do
+      bare = walk_chunks(["."])
+      slash = walk_chunks(["./"])
+
+      assert_equal [".", "a.txt", "other", "skip.tmp", "sub"],
+        chunk_names(bare.first)
+      refute bare.first.entries.first.entry.implied_dir?
+      assert_equal chunk_names(slash.first), chunk_names(bare.first),
+        "`.` and `./` describe one list"
+      assert_equal slash.size, bare.size
+      assert_equal 4, bare.size, "the root, other, sub and sub/deep"
+    end
+  end
+
+  # The transfer root is a delete scan root however it was spelled, which is
+  # what the top-dir bit says.
+  def test_a_bare_dot_argument_is_a_top_level_directory
+    in_root do
+      nodes = LocalTree.scan(["."], recursive: true, relative: true)
+
+      assert_includes names(nodes), "."
+      assert_includes top_names(nodes), "."
+      refute nodes.find! { |node| node.entry.name == "." }.entry.implied_dir?
+    end
+  end
+
+  # The same shape with a relative-root marker in it: `sub/./deep/c.txt`
+  # travels as `deep/c.txt` with `deep` implied, so the first chunk holds
+  # `deep` and the second holds the file — measured, stock rsync 3.5.0's
+  # chunked `-R a/./b/c.txt` is two chunks of one entry each.
+  def test_the_walk_places_a_marker_relative_path_over_two_chunks
+    chunks = in_root { walk_chunks(["sub/./deep/c.txt"]) }
+
+    assert_equal 2, chunks.size
+    assert_equal ["deep"], chunks.first.entries.map(&.entry.name)
+    assert_equal "deep", chunks[1].parent.try(&.entry.name)
+    assert_equal ["deep/c.txt"], chunks[1].entries.map(&.entry.name)
+    parent = chunks.first.entries.first
+    assert_equal "sub/deep", parent.path, "the parent is read from the real path"
+    assert parent.entry.implied_dir?
   end
 
   # Two arguments below one root describe it once, and both names travel in the

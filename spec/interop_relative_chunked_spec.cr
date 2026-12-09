@@ -460,6 +460,118 @@ class InteropRelativeChunkedTest < Minitest::Test
     end
   end
 
+  # The relative-root marker: the first `/./` in an argument names the
+  # directory the transfer is rooted at, so everything above it stays behind and
+  # nothing above it is implied. Measured, stock rsync 3.5.0 at protocols 27, 30
+  # and 31: `-aR a/./b/c.txt DEST/` leaves exactly `b` and `b/c.txt` in DEST and
+  # its `--stats` says "Number of files: 2 (reg: 1, dir: 1)" — `b` IS in the
+  # list, as an implied parent, and heads a chunk of its own when the list is
+  # chunked.
+  def test_a_relative_root_marker_drops_the_path_above_it
+    PROTOCOLS.each do |protocol|
+      with_marker_tree do |root, source|
+        dest = prepare(root, "marker-#{protocol}")
+        sender = push(source, dest, ["a/./b/c.txt"], protocol)
+
+        assert_equal %w[b b/c.txt], tree(dest).keys.to_a.sort!
+        assert_equal 2, sender.chunks_written,
+          "the implied b, then the file in b's chunk at #{protocol}"
+        assert_equal 2, sender.stats.total_files
+        assert_equal 1, sender.stats.files_transferred
+
+        single = prepare(root, "marker-single-#{protocol}")
+        flat = push(source, single, ["a/./b/c.txt"], protocol, chunked: false)
+        assert_equal %w[b b/c.txt], tree(single).keys.to_a.sort!
+        assert_equal 1, flat.chunks_written
+        assert_equal 2, flat.stats.total_files, "the same entries in one list"
+
+        pulled = prepare(root, "marker-pull-#{protocol}")
+        receiver = pull(source, pulled, ["a/./b/c.txt"], protocol)
+        assert_equal %w[b b/c.txt], tree(pulled).keys.to_a.sort!
+        assert_equal 2, receiver.stats.total_files
+      end
+    end
+  end
+
+  # An argument spelled `.` with no trailing slash is the transfer root, so its
+  # contents belong to the first chunk: measured, stock rsync 3.5.0 gives the
+  # same list for `-R .` as for `-R ./` at 27, 30 and 31 — five entries over two
+  # chunks for this tree, the root's own contents in the first. A *named*
+  # directory keeps its contents for a chunk of its own, which is why the two
+  # pushes below are called with a `.`-shaped argument only.
+  def test_a_bare_dot_argument_is_the_transfer_root
+    PROTOCOLS.each do |protocol|
+      with_dot_tree do |root, source|
+        dest = prepare(root, "dot-bare-#{protocol}")
+        sender = push(source, dest, ["."], protocol)
+
+        assert_equal %w[plain.txt sub sub/y.txt x.txt], tree(dest).keys.to_a.sort!
+        assert_equal 2, sender.chunks_written, "at #{protocol}"
+        assert_equal 5, sender.stats.total_files
+
+        slash = prepare(root, "dot-slash-#{protocol}")
+        other = push(source, slash, ["./"], protocol)
+        assert_equal tree(dest), tree(slash), "`.` and `./` describe one sink"
+        assert_equal 2, other.chunks_written
+        assert_equal 5, other.stats.total_files
+
+        pulled = prepare(root, "dot-bare-pull-#{protocol}")
+        receiver = pull(source, pulled, ["."], protocol)
+        assert_equal tree(dest), tree(pulled)
+        assert_equal 5, receiver.stats.total_files
+      end
+    end
+  end
+
+  # A *single* list under `--relative --no-implied-dirs` names the parents from
+  # protocol 30: below that a stock receiver refuses a name whose parent is not
+  # in the list, which is why the reference's own sender omits them there.
+  # Measured, stock rsync 3.5.0 against itself:
+  # `-aR --no-implied-dirs --protocol=27 a/b/c.txt DEST/` aborts with exit 12
+  # ("ABORTING due to invalid path from sender"), while the same run at 30 and
+  # 31 exits 0, writes four entries — the three directories the path names and
+  # the file — and creates `a`, `a/b` and `a/b/c.txt`. The mark is what carries
+  # the option: the sink keeps its own attributes for those directories.
+  def test_a_single_list_under_no_implied_dirs_names_the_parents_from_30
+    PROTOCOLS.each do |protocol|
+      with_deep_tree do |root, _source|
+        dest = prepare(root, "single-noimp-#{protocol}")
+        sender = push(root, dest, ["source/src/sub/x.txt"], protocol,
+          options(noimpdirs: true), chunked: false)
+
+        assert_equal expected(root, "source/src/sub/x.txt"), tree(dest)
+        assert_equal 1, sender.chunks_written
+        assert_equal 4, sender.stats.total_files,
+          "source, source/src, source/src/sub and the file at #{protocol}"
+        assert_equal 1, sender.stats.files_transferred
+      end
+    end
+  end
+
+  # The same option on a missing argument: the parents are named from 30 and the
+  # typeless entry rides below them, so the sink really loses its copy.
+  # Measured, stock rsync 3.5.0 at 30 and 31 in one list: `.`, `sub` and
+  # `sub/ghost.txt`, "Number of files: 3 (reg: 1, dir: 2)", and the sink's file
+  # is gone.
+  def test_a_single_list_deletes_a_missing_argument_below_named_parents
+    PROTOCOLS.each do |protocol|
+      with_dot_tree do |root, source|
+        dest = prepare(root, "single-missing-noimp-#{protocol}")
+        ghost = File.join(dest, "sub", "ghost.txt")
+        Dir.mkdir_p(File.dirname(ghost))
+        File.write(ghost, "old\n")
+
+        sender = push(source, dest, ["./sub/ghost.txt"], protocol,
+          options(delete_missing_args: true, noimpdirs: true), chunked: false)
+
+        refute File.exists?(ghost), "the deletion did not happen at #{protocol}"
+        assert_equal 1, sender.chunks_written
+        assert_equal 3, sender.stats.total_files,
+          "the implied root, the implied parent and the deletion"
+      end
+    end
+  end
+
   # --- the harness ---------------------------------------------------------
 
   private def options(del : DeleteMode = DeleteMode::None,
@@ -550,6 +662,21 @@ class InteropRelativeChunkedTest < Minitest::Test
       File.write(File.join(source, "x.txt"), "x\n")
       File.write(File.join(source, "plain.txt"), "plain\n")
       File.write(File.join(source, "sub", "y.txt"), "y\n")
+      stamp(root)
+      yield root, source
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # A tree an argument can carry a relative-root marker in front of:
+  # `a/b/c.txt` below the directory the command line runs in.
+  private def with_marker_tree(&)
+    root = temp_root("marker")
+    begin
+      source = File.join(root, "source")
+      Dir.mkdir_p(File.join(source, "a", "b"))
+      File.write(File.join(source, "a", "b", "c.txt"), "hi\n")
       stamp(root)
       yield root, source
     ensure

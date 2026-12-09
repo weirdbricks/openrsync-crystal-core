@@ -170,6 +170,30 @@ class InteropFilesFromRemoteTest < Minitest::Test
     end
   end
 
+  # And it is a clean run from the receiving end too, which is rsync's own rule
+  # for the *client* half: `client_run()` runs its transfer only
+  # `if (flist->used > 0)`, because the peer's `do_server_sender()` returns on
+  # the same condition and serves no round afterwards. Measured against stock
+  # rsync 3.5.0 at 27, 30 and 31, chunked and in one piece: exit 0, empty
+  # stderr, an untouched sink, where this side used to write a round into the
+  # peer's closed end and report a `Broken pipe`.
+  def test_a_pull_of_an_empty_remote_list_finishes_cleanly
+    [27, 30, 31].each do |protocol|
+      [false, true].each do |chunked|
+        with_trees do |source, dest, _|
+          list = write_list("")
+
+          receiver = pull(source, dest, options(FilesFrom.parse_argument(":#{list}")),
+            protocol, inc_recurse: chunked)
+
+          assert_empty Dir.children(dest), "at #{protocol}, chunked=#{chunked}"
+          assert_equal 0, receiver.stats.total_files
+          assert_equal 0, receiver.errors
+        end
+      end
+    end
+  end
+
   # ---- names a transfer root cannot hold ----------------------------------
 
   # A name that arrives over the connection is refused when it would have to be
@@ -448,6 +472,116 @@ class InteropFilesFromRemoteTest < Minitest::Test
         end
     end
     entries
+  end
+
+  # ---- a listing a chunked push prints for itself -------------------------
+
+  # A chunked push prints its own `--list-only` listing now, and the lines are
+  # the ones a receiving peer would print: the same tree, listed by this side's
+  # own *receiver* from a stock sender, line for line and in the same order.
+  #
+  # Stock rsync's client prints nothing itself on a push — its receiving peer
+  # prints, and those lines cross back over the message channel, where this core
+  # keeps them bounded in `Wire#peer_messages` and no role turns one into a line
+  # (which is why the CLI refuses `-i` on a push). So `Sender#listing_io` is the
+  # only way a caller of a push sees its listing, and the peer's relayed copy is
+  # the peer's own business rather than a second copy of this side's lines.
+  def test_a_chunked_push_prints_the_listing_a_receiver_would
+    [30, 31].each do |protocol|
+      with_listing_trees do |source, dest|
+        expected = captured_listing(source, dest, protocol)
+        actual = pushed_listing(source, dest, protocol)
+
+        refute_empty expected, "the reference listing printed nothing"
+        assert_equal expected, actual,
+          "the push's own listing differs from the one this side's receiver reads"
+        assert_empty Dir.children(dest), "a listing created something at the destination"
+      end
+    end
+  end
+
+  # The tree the listing order has something to say about: a root file and two
+  # directories, one of them with a directory below it, so a listing that
+  # printed the chunks as they were written would put both directories ahead of
+  # either directory's contents. No symlink: stock prints a link's target in
+  # `--list-only` and this port's `Listing` prints its name alone, a divergence
+  # of its own and not this test's subject.
+  private def with_listing_trees(&)
+    root = File.join(Dir.tempdir, "openrsync-listing-push-#{Random::Secure.hex(5)}")
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    begin
+      {
+        "root.txt"         => "root\n",
+        "aaa/x.txt"        => "x\n",
+        "aaa/nested/n.txt" => "n\n",
+        "bbb/y.txt"        => "y\n",
+      }.each do |name, content|
+        path = File.join(source, name)
+        Dir.mkdir_p(File.dirname(path))
+        File.write(path, content)
+      end
+      old = Time.unix(1_600_000_000)
+      %w[. aaa aaa/nested bbb].each { |dir| File.utime(old, old, File.join(source, dir)) }
+      Dir.mkdir_p(dest)
+      yield source, dest
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # `--list-only` with nothing else: both directions ask the stock peer for a
+  # chunked list, so the only difference between the two runs is which role
+  # this side plays.
+  private def listing_options : Options
+    Options.new(recursive: true, preserve_times: true, preserve_perms: true,
+      list_only: true, ssh_prog: fake_shell)
+  end
+
+  # Stock rsync's own listing of the tree, captured through this side's
+  # *receiving* role: a client receiver reads the chunks and prints them.
+  private def captured_listing(source : String, dest : String,
+                               protocol : Int32) : Array(String)
+    transfer = listing_options
+    asks = ServerArgs.asks_for_inc_recurse?(transfer, protocol,
+      TransferRole::Receiver)
+    argv = ServerArgs.build(transfer, :receiver, sources: ["#{source}/"],
+      host: FAKE_HOST, protocol: protocol, inc_recurse: asks)
+    child = Transport::Child.new(argv)
+    listing = IO::Memory.new
+    begin
+      receiver = Receiver.new(handshake(child, protocol, asks), transfer, dest)
+      receiver.listing_io = listing
+      receiver.run
+      assert receiver.chunks_received > 1, "the listing was not chunked"
+    ensure
+      finish(child, "at protocol #{protocol}:")
+    end
+    listing.to_s.lines.map(&.chomp)
+  end
+
+  # The same tree pushed, with the sender printing what it sends: a receiving
+  # server creates nothing under `--list-only`, so the sink's own emptiness is
+  # part of what the run proves.
+  private def pushed_listing(source : String, dest : String,
+                             protocol : Int32) : Array(String)
+    transfer = listing_options
+    asks = ServerArgs.asks_for_inc_recurse?(transfer, protocol,
+      TransferRole::Sender)
+    argv = ServerArgs.build(transfer, :sender, sources: ["#{source}/"], sink: dest,
+      host: FAKE_HOST, protocol: protocol, inc_recurse: asks)
+    child = Transport::Child.new(argv)
+    listing = IO::Memory.new
+    begin
+      sender = Sender.new(handshake(child, protocol, asks), transfer,
+        ["#{source}/"])
+      sender.listing_io = listing
+      sender.run
+      assert sender.chunks_written > 1, "the push wrote its list as one chunk"
+    ensure
+      finish(child, "at protocol #{protocol}:")
+    end
+    listing.to_s.lines.map(&.chomp)
   end
 
   @root : String?

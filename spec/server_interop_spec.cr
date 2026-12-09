@@ -207,6 +207,34 @@ class ServerInteropTest < Minitest::Test
     end
   end
 
+  # A `--files-from` list with nothing in it is a transfer of nothing, and the
+  # reference's *sending server* stops the moment it has written the empty list:
+  # `do_server_sender()` returns on a first list with no entries in it, so no
+  # round is served and nothing more is read. Its client applies the same rule
+  # from its own end — a list with nothing in it never reaches `do_recv()` — so
+  # it writes no marker and reads no statistics, and asking it for one would
+  # leave both ends parked. Measured against stock rsync 3.5.0 at 27, 30 and 31,
+  # with and without `-n`, over a list this side reads itself
+  # (`--files-from=:FILE`) and one the client forwards (`--files-from=FILE`),
+  # and with the list chunked (`-a -r`) or whole (`-a`).
+  def test_a_stock_client_pulling_an_empty_list_finishes_cleanly
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, program|
+        list = File.join(dest, "..", "empty-#{protocol}")
+        File.write(list, "")
+        [["--files-from=:#{list}"], ["--files-from=#{list}"]].each do |form|
+          [["-a"], ["-a", "-r"], ["-a", "-r", "-n"]].each do |words|
+            run_rsync(words + form + ["--protocol=#{protocol}", "-e", program,
+                                      "--rsync-path=#{server_binary}", "host:#{source}/", "#{dest}/"])
+
+            assert_empty Dir.children(dest),
+              "an empty list at #{protocol} (#{(words + form).join(" ")}) wrote to the sink"
+          end
+        end
+      end
+    end
+  end
+
   # `-X` on a stock client's command line reaches both roles. The push proves
   # the argv parser accepts the flag and the list a stock client writes is read
   # and applied here, and it is the round's sending half: the stock receiver

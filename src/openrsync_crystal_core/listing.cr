@@ -20,18 +20,20 @@ module OpenRsyncCrystalCore
   #
   #     drwxrwxr-x             60 2026/12/08 21:43:53 other
   #     -rw-r--r--              3 2026/12/08 21:43:53 a.txt
-  #     lrwxrwxrwx              5 2026/12/08 21:48:08 alink
+  #     lrwxrwxrwx              5 2026/12/08 21:48:08 alink -> a.txt
   #     -rw-rw-r--      1,234,567 2026/12/08 21:48:08 big.bin
   #
   # which is rsync's `list_file_entry()`: the ten permission characters, one
   # space, the size right-aligned in fourteen columns, one space, the
   # modification time as `YYYY/MM/DD HH:MM:SS` and then the name. A size is the
   # entry's own — a directory's, a link's target length, zero for a fifo — and
-  # a link is printed by its name alone, without the `-> target` a look at the
-  # disk would add. The size is grouped in threes from the right with commas,
-  # which is what `do_big_num()` prints: measured, a 1,234,567-byte file is
-  # `      1,234,567`. The timestamp is always the long form, whatever the file's
-  # age: measured, a 2010 stamp prints with its seconds like any other.
+  # a link is printed with its target, `alink -> a.txt`, only when the run
+  # preserves links: measured at 27, 30 and 31, stock rsync 3.5.0 names the
+  # target under `-l` and prints the name alone without it. The size is grouped
+  # in threes from the right with commas, which is what `do_big_num()` prints:
+  # measured, a 1,234,567-byte file is `      1,234,567`. The timestamp is always
+  # the long form, whatever the file's age: measured, a 2010 stamp prints with
+  # its seconds like any other.
   #
   # A missing named source under `--delete-missing-args` is the one line that
   # does not fit that shape: rsync prints `*missing` left-aligned in the same
@@ -50,19 +52,36 @@ module OpenRsyncCrystalCore
     # indexes into but is not a second name, and stock's own listing prints the
     # entry once (measured: `-aR dir/ dir/file` is two lines there against a
     # "Number of files: 4").
-    def write(io : IO, list : FileList) : Nil
-      list.entries.each { |entry| write(io, entry) unless entry.folded? }
+    def write(io : IO, list : FileList, links : Bool = false) : Nil
+      list.entries.each { |entry| write(io, entry, links) unless entry.folded? }
     end
 
     # Prints one entry.
-    def write(io : IO, entry : FileEntry) : Nil
+    #
+    # *links* is `-l`: the reference names a symbolic link's target only when it
+    # is preserving links, printing `hello.link -> f.txt`, and prints the name
+    # alone otherwise — a run without `-l` still lists the link, with the link's
+    # own mode and size (measured at 27, 30 and 31). An entry a *followed* link
+    # describes is its target's, so it has no target of its own to name.
+    def write(io : IO, entry : FileEntry, links : Bool = false) : Nil
       if entry.missing? || entry.mode_less?
         io.puts "#{MISSING_LABEL.ljust(COLUMN)} #{entry.name}"
         return
       end
 
       io.puts "#{permissions(entry.mode)} #{grouped(entry.size).rjust(COLUMN)} " \
-              "#{stamp(entry)} #{entry.name}"
+              "#{stamp(entry)} #{name(entry, links)}"
+    end
+
+    # The name a line ends with: the entry's own, and the target a preserved
+    # link adds to it.
+    private def name(entry : FileEntry, links : Bool) : String
+      return entry.name unless links && entry.symlink?
+
+      target = entry.link
+      return entry.name if target.nil?
+
+      "#{entry.name} -> #{target}"
     end
 
     # A size in the listing's own form: its digits grouped in threes from the

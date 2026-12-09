@@ -137,6 +137,18 @@ module OpenRsyncCrystalCore
     # has gone by, so there is no round to ask about.
     @sent : Set(Int32)
 
+    # The chunks a `--list-only` listing is standing in, innermost last: a
+    # chunk and how far into its entries the lines have got. A listing prints a
+    # directory's contents where that directory stands, which is a tree walk
+    # over the chunks rather than the order they were written in
+    # (#advance_listing).
+    @listing_frames : Array({FlistWriter::Chunk, Int32})
+
+    # The chunk the listing has not reached yet, as a position in the chunks
+    # written so far. Asking whether the entry being printed owns that chunk is
+    # the whole of the ordering rule.
+    @listing_next : Int32
+
     def initialize(@session : Session, @options : Options, @sources : Array(String),
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil,
                    *, @server : Bool = false)
@@ -154,6 +166,8 @@ module OpenRsyncCrystalCore
       @plan = [] of Planned
       @sent = Set(Int32).new
       @batch = nil
+      @listing_frames = [] of {FlistWriter::Chunk, Int32}
+      @listing_next = 0
     end
 
     # Sends the file list and serves requests until the peer is done.
@@ -258,13 +272,24 @@ module OpenRsyncCrystalCore
       # exit 0). A listing is printed in the sorted order, because that is the
       # list a push has in hand by then.
       if io = @listing_io
-        nodes.each { |node| Listing.write(io, node.entry) }
+        nodes.each { |node| Listing.write(io, node.entry, @options.preserve_links) }
       end
       built = Time.instant
 
       send_file_list(nodes)
       @chunks_written = 1
       record_list_times(started, built)
+      # A sending server whose list names nothing stops right there, ported from
+      # the branch `do_server_sender()` takes on an empty first list. Stock rsync
+      # 3.5.0 writes the empty list and exits 0 without serving a single round:
+      # it never reaches `send_files()`, and its client — which reads an empty
+      # list and so never calls `do_recv()` — writes no marker and reads no
+      # statistics either. Measured against stock at protocols 27, 30 and 31: a
+      # stock client pulling with a `--files-from` list that is empty finishes
+      # with exit 0 and an unchanged sink, where this side used to wait for a
+      # round that the reference's client has no reason to send.
+      return leave_empty_list if exits_on_empty_list?(nodes.size)
+
       serve_requests
     end
 
@@ -305,11 +330,37 @@ module OpenRsyncCrystalCore
       if unfinished?(walk, planned)
         top_up(force: true) if first.size == 1
       else
-        chunks.eof!
+        finish_walk(chunks)
       end
 
       top_up
+      # The same empty-list branch #run_single takes, for the same reason: a
+      # sending server whose first chunk holds nothing has nothing to serve, and
+      # stock rsync 3.5.0 exits here (`do_server_sender()`'s `flist->used == 0`)
+      # with the end-of-walk marker already on the wire. Measured at 27, 30 and
+      # 31 against stock, whose server writes the empty list, then
+      # `NDX_FLIST_EOF`, then nothing.
+      return leave_empty_list if exits_on_empty_list?(first.size) && chunks.count == 1
+
       serve_requests
+    end
+
+    # Whether a sending server stops after an empty list, which is rsync's own
+    # question about the *first* list (`do_server_sender()`: `if (!flist ||
+    # flist->used == 0)`): the reference's client reads that list, finds it
+    # empty and skips the transfer phase altogether, so a server that waited for
+    # the rounds of a transfer nobody runs would wait forever. Only a sending
+    # *server* takes this branch: a client sender serves the rounds whatever its
+    # list holds, because its peer is a receiving server that walks through
+    # them.
+    private def exits_on_empty_list?(entries : Int32) : Bool
+      @server && entries.zero?
+    end
+
+    # Leaves the way that branch does: the list is on the wire, nothing else is
+    # written and nothing is read, so the stream is flushed and the run ends.
+    private def leave_empty_list : Nil
+      @session.wire.flush
     end
 
     # The walk a chunked transfer resumes, or nil when the whole list is
@@ -359,7 +410,7 @@ module OpenRsyncCrystalCore
 
       known = described.map(&.entry.name).to_set
       LocalTree.missing_nodes(missing, @options.relative, @options.noimpdirs,
-        @skipped).reject { |node| known.includes?(node.entry.name) }
+        @skipped, protocol: @session.protocol).reject { |node| known.includes?(node.entry.name) }
     end
 
     # The directory the first chunk's contents came from, which is the "."
@@ -385,7 +436,7 @@ module OpenRsyncCrystalCore
         force = false
         step = next_chunk
         unless step
-          chunks.eof!
+          finish_walk(chunks)
           break
         end
 
@@ -463,15 +514,117 @@ module OpenRsyncCrystalCore
 
     # Writes one chunk and counts it: the entries it holds, the bytes it cost,
     # and the I/O errors the walk has hit so far, which ride in its closing
-    # word.
+    # word. The `--list-only` lines the chunk makes printable go out with it
+    # (#advance_listing), so a caller's stream fills a directory at a time
+    # rather than at the end of the walk.
     private def write_chunk(chunks : FlistWriter, entries : Array(LocalTree::Node),
                             parent : LocalTree::Node?) : Nil
       @errors = @skipped.size.to_i64
       before = @session.wire.total_write
-      chunks.write(entries, parent, @errors.zero? ? 0 : 1)
+      written = chunks.write(entries, parent, @errors.zero? ? 0 : 1)
       @chunks_written = chunks.count
       @stats.count_list(entries.map(&.entry))
       @stats.file_list_size += @session.wire.total_write - before
+      add_listed_chunk(written)
+    end
+
+    # Writes the word that says the walk has no more chunks, and prints the
+    # listing lines that word settles: from here on, a directory with no chunk
+    # of its own is known to be a directory the walk never entered.
+    private def finish_walk(chunks : FlistWriter) : Nil
+      chunks.eof!
+      advance_listing(complete: true)
+    end
+
+    # ---- the `--list-only` listing of a chunked run ------------------------
+
+    # Records a chunk for the listing and prints whatever it has made
+    # printable.
+    private def add_listed_chunk(chunk : FlistWriter::Chunk) : Nil
+      return unless @listing_io
+
+      # The first chunk belongs to no directory, so it is where the walk
+      # starts: everything else is reached from it.
+      if @listing_frames.empty? && @listing_next.zero?
+        @listing_frames << {chunk, 0}
+        @listing_next = 1
+      end
+      advance_listing(complete: false)
+    end
+
+    # Prints the `--list-only` lines of a chunked list, a directory at a time.
+    #
+    # A directory's contents print where that directory stands, which is the
+    # order stock rsync prints and the order `Receiver#write_listed_tree`
+    # produces: measured on a tree of two directories, a stock client lists
+    # `other`, `other/x.txt`, `sub`, `sub/nested.txt`, …, so the order is the
+    # tree's and *not* the order the chunks went out in (which would put both
+    # directories before either directory's contents). Within one chunk the
+    # entries print in the order the chunk's own sort gave them, because that is
+    # how both ends number it.
+    #
+    # A chunk's directory entries sit last (the path comparison puts a file
+    # before its sibling directory), so the lines before them are always
+    # printable at once. The rest is held from the first directory whose chunk
+    # has not arrived: it may be the very next chunk written, and a directory
+    # the walk never enters — one `-d` describes or `--relative` implies — never
+    # gets one at all, which is a question only the end of the walk answers
+    # (*complete*). A chunk that belongs to no directory this side has stood on
+    # prints after the walk in arrival order, so a walk that does not nest loses
+    # no name; that is the receiving side's own rule.
+    private def advance_listing(complete : Bool) : Nil
+      io = @listing_io
+      chunks = @chunks
+      return if io.nil? || chunks.nil?
+
+      loop do
+        frame = @listing_frames.last?
+        unless frame
+          if complete
+            loop do
+              leftover = chunks.chunks[@listing_next]?
+              break unless leftover
+
+              print_listed_chunk(io, leftover)
+              @listing_next += 1
+            end
+          end
+          return
+        end
+
+        listed, cursor = frame
+        nodes = listed.nodes
+        if cursor >= nodes.size
+          @listing_frames.pop
+          next
+        end
+
+        entry = nodes[cursor].entry
+        child = chunks.chunks[@listing_next]?
+        if child && child.parent.try { |parent| parent.entry.name == entry.name }
+          print_listed_entry(io, entry)
+          @listing_next += 1
+          @listing_frames[@listing_frames.size - 1] = {listed, cursor + 1}
+          @listing_frames << {child, 0}
+          next
+        end
+
+        return if !complete && entry.directory? && child.nil?
+
+        print_listed_entry(io, entry)
+        @listing_frames[@listing_frames.size - 1] = {listed, cursor + 1}
+      end
+    end
+
+    # One chunk's entries, in the order its own sort gave them.
+    private def print_listed_chunk(io : IO, chunk : FlistWriter::Chunk) : Nil
+      chunk.nodes.each { |node| print_listed_entry(io, node.entry) }
+    end
+
+    # One line. A name a fold emptied keeps its place in the list the transfer
+    # indexes into but is not a second name, so it is not a second line either.
+    private def print_listed_entry(io : IO, entry : FileEntry) : Nil
+      Listing.write(io, entry, @options.preserve_links) unless entry.folded?
     end
 
     # The two file-list times a receiving peer reads back in the closing
@@ -523,7 +676,8 @@ module OpenRsyncCrystalCore
           walked = LocalTree.scan(sources, @options.recursive, @rules, follow,
             @options.one_file_system > 0, relative: @options.relative,
             no_implied_dirs: @options.noimpdirs, errors: skipped,
-            dirs: @options.dirs, prune_empty: @options.prune_empty)
+            dirs: @options.dirs, prune_empty: @options.prune_empty,
+            protocol: @session.protocol)
           walked.concat(missing_nodes(walked))
         end
 

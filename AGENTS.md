@@ -123,6 +123,18 @@ What 30 changes, in the order a transfer meets it:
   transfer root itself, so a `.` marked the same way travels in front of it
   (`LocalTree.implied_dirs`, `#implies_root?`); a `./` argument *is* that entry
   and travels unmarked, because its contents are the first chunk's.
+  The pair is a 30+ form: measured, the reference writes a lone `NAME_LONG` and
+  no semantic bit for an implied `.` at protocol 27, so
+  `FileList.writes_top_level?` drops the top-dir bit below 30 for an entry the
+  walk marked implied and leaves every other entry's bit alone.
+  `--no-implied-dirs` therefore *omits* the parents below 30
+  (`LocalTree::Settings#implies_parents?`) — no bit exists to carry the option
+  there, and a peer below 30 refuses a name whose parent is not in the list
+  (measured: stock rsync 3.5.0 against itself at 27 aborts with "ABORTING due to
+  invalid path from sender", exit 12; at 30 and 31 the same run exits 0) — and
+  names them, marked, from 30 on. An argument spelled `.` with no trailing slash
+  is the transfer root like `./`: `-R .` and `-R ./` are the same walk, with the
+  root's contents in the first chunk (`Walk#dot_directory?`).
 - **The strong checksum is negotiated, and its length is part of the wire.**
   The menu is rsync's own order, `xxh128 xxh3 xxh64 md5 md4`, and both ends
   take the first name the peer offered, so the order is the protocol
@@ -1248,6 +1260,25 @@ asked for `--no-relative`, and must remember the other half of rsync's rule:
 1) recurse = 0`, which leaves an *explicit* `-r` standing), so a list that names
 a directory is only walked into when `recursive` was asked for.
 
+**An empty list ends a sending server's run, and a client receiver's.** Both are
+rsync's own rule and both sides of it are here. `do_server_sender()` returns as
+soon as the first file list holds nothing, so the reference's server writes the
+list, writes `NDX_FLIST_EOF` and exits 0 without serving a round;
+`Sender#exits_on_empty_list?` (`@server && entries.zero?`, read by `#run_single`
+and `#run_chunked`) is that branch, and a client *sender* keeps serving the
+rounds because its peer is a receiving server that walks them (measured: a stock
+client's empty-list push to a stock receiving server exits 0). The client's own
+copy of the rule is `client_run()`'s `if (flist->used > 0)` around `do_recv()`:
+it writes no marker and reads no statistics either, which is
+`Receiver#leaves_empty_list?` (`#run_single`, and the chunked shape of it —
+`#run_chunked`, where the walk must also have said it is over). Measured at 27,
+30 and 31, with and without `-n`, chunked and whole, with the list read by the
+peer (`--files-from=:FILE`, whose wire is the empty chunk's closing word then
+`NDX_FLIST_EOF` and nothing else) or forwarded by the client
+(`--files-from=FILE`): exit 0, no stderr, an unchanged sink. A peek at the very
+first chunk reads one more message whenever it holds fewer than two entries, not
+only one, which is what makes an *empty* walk readable at all.
+
 ### The file-list shape: `-d`, `-m`, `-C`, `--force`, `--list-only`
 
 Five options change what the list holds rather than how it travels, and one of
@@ -1348,8 +1379,10 @@ tree its runs leave behind — and each has a spec of its own in
   (measured: empty destination, exit 0), so a sending side only has to accept
   the word. The listing is rsync's `list_file_entry()`: the ten permission
   characters, the size right-aligned in fourteen columns, `YYYY/MM/DD HH:MM:SS`
-  and the name — a link by name alone, no `-> target`; a `--delete-missing-args`
-  entry prints as `*missing` in the same column. Nothing prints unless a caller
+  and the name. A link's target is part of that line only when the run preserves
+  links — `alink -> a.txt` under `-l`, the name alone without it, measured at 27,
+  30 and 31 (`Listing#name`) — and a `--delete-missing-args` entry prints as
+  `*missing` in the same column. Nothing prints unless a caller
   hands over an IO (`Sender#listing_io`, `Receiver#listing_io`), like `-i`.
   **A listing is chunked like any other run, in both roles.** `--list-only` used
   to withhold the `i` letter here — the last narrowing that was this port's own —
@@ -1368,10 +1401,22 @@ tree its runs leave behind — and each has a spec of its own in
   also the order a one-piece listing prints, because the list's own order
   already groups a directory's contents with it — and the closing I/O error
   count is the one each chunk's end-of-list marker carries, added up across the
-  walk, with no word after the last chunk. A *push* is listed by its receiving
-  peer, which is what stock does (the lines come back over the message
-  channel), so `Sender#listing_io` is the one-piece shape's sink and a chunked
-  push leaves it empty.
+  walk, with no word after the last chunk.
+  **A push prints its own listing in both list shapes.** A chunked push prints a
+  directory at a time, in the order a receiving peer prints — a directory's
+  contents where that directory stands (`Sender#advance_listing`, the same walk
+  `Receiver#write_listed_tree` does over the chunks), never the order the
+  batches travelled in: measured at 30 and 31, `-r --list-only` over a root file
+  and two sibling directories prints `.`, `root.txt`, `aaa`, `aaa/x.txt`,
+  `aaa/nested`, `aaa/nested/n.txt`, `bbb`, `bbb/y.txt`, which is what this
+  side's own client receiver captures from a stock sender, line for line. A
+  directory whose chunk has not arrived holds the rest of its chunk until it
+  does, and the end-of-walk marker settles a directory the walk never enters
+  (`-d`, an implied parent), so every entry prints exactly once. Stock's client
+  prints nothing itself on a push — its receiving peer prints and the lines
+  cross back as `MSG_INFO` frames, which stay in `Wire#peer_messages` and which
+  no role turns into output — so the local print is the only copy a caller
+  gets.
 - **`--use-qsort` acts on nothing but is read, because it narrows the flag.**
   rsync's own sort is chosen at build time and only picks a routine over the
   same comparison, so the list is byte-identical either way; this port's list is
@@ -1895,12 +1940,10 @@ used for everything else.
   keeps the directory there and makes it — `-aR link link/sub/f`, where `link`
   is a symlink, leaves a directory — and a peer may not change what a path
   holds while naming it twice). A single list has no earlier chunk to guard and
-  no marker, so those two have no counterpart there. One thing still prints the
-  repeat: a one-piece `--list-only` listing walks the list it holds and does
-  not skip a folded copy, so `-aR dir/ dir/file` at 27 prints both copies where
-  stock prints the entry once (the chunked listing skips it,
-  `Receiver#write_listed_tree`; nothing is created either way, and stock's own
-  stats count both copies). This port's own *chunked* sending walk describes
+  no marker, so those two have no counterpart there. Neither listing shape
+  prints the repeat: `Listing.write` skips a folded copy, so
+  `-aR dir/ dir/file` at 27 prints the entry once, as stock does, while stock's
+  own stats still count both copies. This port's own *chunked* sending walk describes
   such a name once, so a chunked push is the two entries; its single-list walk
   does not — measured, `-aR dir/ dir/file` at 27 is `dir`, `dir/file`,
   `dir/file` (3 entries) and the two arguments reversed is 4 — which a stock
@@ -1969,12 +2012,16 @@ used for everything else.
   `./` in front of a path is folded the same way, and what it leaves behind is
   an *implied parent* rather than noise: `./name` names the transfer root, so
   the list carries a `.` entry for it (`LocalTree.implied_dirs`). A `/./`
-  inside the path is the reference's relative-root marker instead —
-  `rsync -R a/./b/c` sends `b/c` with nothing above it — and this side
-  reproduces the marker only where the part it drops is `.` components, which
-  the fold removes anyway: `././a` travels as `a` with no root implied, while
-  `a/./b/c` travels as `a/b/c` here where stock sends `b/c`. That last shape
-  is measured and still open.
+  inside the path is the reference's relative-root marker instead, and only the
+  *first* one splits: everything above it names the directory the transfer is
+  rooted at on this side and only what follows it travels, so `rsync -R a/./b/c`
+  sends `b` (implied) and `b/c`, `././a` travels as `a` with no root implied,
+  and `a/././b/c` leaves `./b/c` behind — a leading `./`, so the root *is*
+  implied, describing the directory above the marker. `a/./` leaves nothing to
+  travel, which makes the argument the transfer root itself.
+  `Steps#relative_root` / `#relative_path` are that split (measured at 27, 30 and
+  31); the local path an entry is read from still keeps the marker, only the
+  wire name is measured from it.
 
 - **Whole-file and delta both work, but the receiver always offers blocks.**
   It sends real block checksums when a copy exists, and the sender matches

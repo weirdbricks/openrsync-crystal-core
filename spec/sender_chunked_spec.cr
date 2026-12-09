@@ -56,7 +56,8 @@ class SenderChunkedTest < Minitest::Test
                             options : OpenRsyncCrystalCore::Options? = nil,
                             slash : Bool = true, server : Bool = false,
                             sources : Array(String)? = nil,
-                            chunked : Bool = true, &)
+                            names : Array(OpenRsyncCrystalCore::FilesFrom::Name)? = nil,
+                            listing : IO? = nil, chunked : Bool = true, &)
     transfer = options || sender_options
     ours_in, peer_out = IO.pipe
     peer_in, ours_out = IO.pipe
@@ -75,7 +76,8 @@ class SenderChunkedTest < Minitest::Test
 
     named = sources || [slash ? "#{source}/" : source]
     sender = OpenRsyncCrystalCore::Sender.new(session, transfer, named,
-      server: server)
+      names: names, server: server)
+    sender.listing_io = listing if listing
     done = Channel(Exception?).new(1)
     spawn do
       sender.run
@@ -783,6 +785,127 @@ class SenderChunkedTest < Minitest::Test
         end
       end
     end
+  end
+
+  # A `--list-only` listing of a chunked push is printed locally, a directory
+  # at a time, and in the order a receiving peer prints it: a directory's
+  # contents where that directory stands, so two sibling directories do not
+  # both come before either directory's contents.
+  #
+  # The order is the tree's rather than the order the chunks went out in.
+  # Measured against stock rsync 3.5.0 at 30 and 31, where `-r --list-only` over
+  # this shape prints `root.txt`, `aaa`, `aaa/x.txt`, `bbb`, `bbb/y.txt` — the
+  # same order `Receiver#write_listed_tree` produces. Every entry prints
+  # exactly once.
+  def test_a_chunked_push_prints_its_listing_in_the_walks_order
+    listing = IO::Memory.new
+    with_tree(dirs: 2, files: 1) do |source|
+      with_transfer(source, listing: listing) do |sender, transfer, peer, done|
+        chunks = chunks_reader(transfer)
+        chunks.read_chunk(peer)
+        answer_all(peer, chunks, done, MARKERS_31)
+
+        # One chunk for the arguments and one per directory, so a listing that
+        # printed the chunks as they were written would have both directories
+        # ahead of both directories' contents.
+        assert_equal 3, sender.chunks_written
+      end
+    end
+
+    assert_equal [".", "d0", "d0/f0.txt", "d1", "d1/f0.txt"], listed_names(listing)
+  end
+
+  # A list already in hand — a `--files-from` list — chunks one directory per
+  # chunk like a walk does, and its listing prints in that same order, because
+  # the plan's chunks are the ones a walk of the same tree would have written.
+  def test_a_chunked_push_of_a_list_in_hand_prints_its_listing_in_order
+    listing = IO::Memory.new
+    with_tree(dirs: 2, files: 1) do |source|
+      names = OpenRsyncCrystalCore::FilesFrom.parse_all("d0/\nd1/f0.txt\n")
+      with_transfer(source, names: names, listing: listing) do |sender, transfer, peer, done|
+        chunks = chunks_reader(transfer)
+        chunks.read_chunk(peer)
+        answer_all(peer, chunks, done, MARKERS_31)
+
+        assert_equal 3, sender.chunks_written
+      end
+    end
+
+    # No "." entry: a list in hand names no transfer root, which is the
+    # difference between this shape and a walk of the same tree.
+    assert_equal ["d0", "d0/f0.txt", "d1", "d1/f0.txt"], listed_names(listing)
+  end
+
+  # The lines do not wait for the transfer. The end of the walk settles the last
+  # question a listing asks — a directory the walk never enters gets no chunk of
+  # its own — so every line is out by the time the walk is on the wire, with the
+  # first request still to come.
+  def test_a_chunked_listing_is_complete_before_the_first_request
+    listing = IO::Memory.new
+    with_tree(dirs: 2, files: 1) do |source|
+      with_transfer(source, listing: listing) do |sender, transfer, peer, done|
+        chunks = chunks_reader(transfer)
+        chunks.read_chunk(peer)
+        drain_chunks(peer, chunks)
+
+        assert_equal [".", "d0", "d0/f0.txt", "d1", "d1/f0.txt"], listed_names(listing)
+
+        answer_all(peer, chunks, done, MARKERS_31)
+        assert_equal 3, sender.chunks_written
+      end
+    end
+  end
+
+  # A sending *server* whose first chunk holds nothing stops right there, which
+  # is the branch `do_server_sender()` takes on an empty list: stock rsync 3.5.0
+  # writes the empty list, writes the end-of-walk marker and exits 0 without
+  # serving a round. Its client knows the same rule from the other end — a list
+  # with nothing in it never reaches `do_recv()` — so no marker is owed and a
+  # server that waited for one would leave both ends parked. Here the peer
+  # writes nothing at all and the sender has to finish anyway.
+  def test_a_sending_server_stops_after_an_empty_list
+    with_tree(dirs: 1, files: 1) do |source|
+      with_transfer(source, server: true,
+        names: [] of OpenRsyncCrystalCore::FilesFrom::Name) do |sender, transfer, peer, done|
+        chunks = chunks_reader(transfer)
+        chunks.read_chunk(peer)
+        drain_chunks(peer, chunks)
+
+        assert chunks.eof?, "the walk did not end after an empty first chunk"
+        assert_equal 1, sender.chunks_written
+        assert_equal 0, sender.stats.total_files
+        error = select
+        when value = done.receive
+          value
+        when timeout(PATIENCE)
+          raise "a sending server with an empty list waited for a round nobody owes"
+        end
+        raise error if error
+      end
+    end
+  end
+
+  # A *client* sender is the other half of that rule: its peer is a receiving
+  # server, which walks through the rounds whatever the list holds, so an empty
+  # list is served like any other and answers every marker it is sent.
+  def test_a_client_sender_serves_the_rounds_of_an_empty_list
+    with_tree(dirs: 1, files: 1) do |source|
+      with_transfer(source, names: [] of OpenRsyncCrystalCore::FilesFrom::Name) do |sender, transfer, peer, done|
+        chunks = chunks_reader(transfer)
+        chunks.read_chunk(peer)
+        drain_chunks(peer, chunks)
+
+        assert_equal 1, sender.chunks_written
+        # One chunk, so the rounds are the phases' own: `(1 - 1) + MARKERS_31`.
+        assert_equal 4, answer_all(peer, chunks, done, MARKERS_31)
+      end
+    end
+  end
+
+  # The names a listing printed, in the order they went out: everything after
+  # the timestamp column, which is the entry's own name.
+  private def listed_names(io : IO) : Array(String)
+    io.to_s.lines.map(&.split(' ').last)
   end
 
   # Literal runs until the zero token, which is how a whole file arrives.

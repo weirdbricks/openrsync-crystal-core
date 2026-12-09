@@ -917,6 +917,40 @@ class FileListTest < Minitest::Test
     end
   end
 
+  # The implied pair `XMIT_TOP_DIR|XMIT_NO_CONTENT_DIR` is a protocol-30 form:
+  # below it the reference writes no flag bit at all for a directory it has no
+  # content for. Measured, stock rsync 3.5.0's `-R ./a/b/c.txt` writes the
+  # implied `.` with a lone `NAME_LONG` flag byte at protocol 27 (its own
+  # receiver reports flags 0) and with both bits at 30 and 31 (its receiver
+  # reports `FLAG_IMPLIED_DIR`). A top dir that is not implied keeps its bit at
+  # every protocol, which is what `-d src/` and `-R .` rely on.
+  def test_an_implied_directory_carries_no_flag_bit_below_protocol_30
+    implied = implied_root
+    plain = OpenRsyncCrystalCore::FileEntry.new(".", size: 4096_i64,
+      mode: OpenRsyncCrystalCore::FileEntry::FORMAT_DIR | 0o755_u32, top_level: true)
+
+    low = encode(options_numeric(protocol: 27), OpenRsyncCrystalCore::FileList.new([implied]))
+    assert_equal OpenRsyncCrystalCore::FileList::NAME_LONG, low[0].to_u32,
+      "the implied pair does not exist below protocol 30"
+    named = encode(options_numeric(protocol: 27), OpenRsyncCrystalCore::FileList.new([plain]))
+    assert_equal OpenRsyncCrystalCore::FileList::NAME_LONG |
+                 OpenRsyncCrystalCore::FileList::TOP_LEVEL, named[0].to_u32,
+      "a top dir that is not implied keeps its bit"
+
+    [30, 31].each do |protocol|
+      list = round_trip(OpenRsyncCrystalCore::FileList.new([implied]), protocol: protocol)
+      root = list.entries.first
+      assert root.top_level?, "the pair travels from 30, at #{protocol}"
+      assert root.implied_dir?, "the pair travels from 30, at #{protocol}"
+    end
+  end
+
+  private def implied_root : OpenRsyncCrystalCore::FileEntry
+    OpenRsyncCrystalCore::FileEntry.new(".", size: 4096_i64,
+      mode: OpenRsyncCrystalCore::FileEntry::FORMAT_DIR | 0o755_u32,
+      top_level: true, implied_dir: true)
+  end
+
   # A repeat that changes what the name *is* cannot be folded: a peer may not
   # change what a path holds while naming it twice. Stock keeps the directory
   # there and makes it (measured: `-aR link link/sub/f`, with `link` a symlink,
