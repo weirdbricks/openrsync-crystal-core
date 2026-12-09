@@ -86,6 +86,7 @@ module OpenRsyncCrystalCore
       "no-msgs2stderr",
       "stats",
       "acls",
+      "atimes",
       "xattrs",
       "fake-super",
       "backup",
@@ -153,7 +154,6 @@ module OpenRsyncCrystalCore
     # word is a transfer that did something other than what was asked for.
     REFUSED = {
       "append"                        => "an appended transfer is not implemented",
-      "atimes"                        => "access times are not preserved",
       "copy-devices"                  => "copying a device's contents is not implemented",
       "crtimes"                       => "creation times are not preserved",
       "cvs-exclude"                   => "the .cvsignore rules are not implemented",
@@ -193,13 +193,12 @@ module OpenRsyncCrystalCore
 
     # Short flags this side can act on, apart from `-e` and `-B`, which take
     # the rest of their cluster as a value and are read on their own.
-    ACCEPTED_LETTERS = "ABDbHIJKLORSWXcegklnoprtuxzy"
+    ACCEPTED_LETTERS = "ABDbUHIJKLORSWXcegklnoprtuxzy"
 
     # Short flags this port cannot act on, with the reason.
     REFUSED_LETTERS = {
       'd' => "a transfer has to be recursive",
       'm' => "pruning empty directories is not implemented",
-      'U' => "access times are not preserved",
       'N' => "creation times are not preserved",
       'E' => "executability-only permission handling is not implemented",
       'C' => "the .cvsignore rules are not implemented",
@@ -951,6 +950,11 @@ module OpenRsyncCrystalCore
           # (`-M--fake-super`), and then it is read here.
           fake_super: switch?("fake-super"),
           acls: letter?('A') || switch?("acls"),
+          # `-U` is counted, because a doubled `-UU` is a different request
+          # (`--open-noatime`, which this side refuses). A stock client writes
+          # the letter in both directions, since the field travels in every
+          # entry either way, so both roles read it here.
+          atimes: @letters['U'],
           recursive: letter?('r'),
           relative: relative?,
           safe_links: switch?("safe-links"),

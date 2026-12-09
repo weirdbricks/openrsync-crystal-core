@@ -285,6 +285,16 @@ module OpenRsyncCrystalCore
     preserve_times : Bool = false,
     preserve_uids : Bool = false,
 
+    # `-U`: carry and preserve access times. An access time is a field of every
+    # entry that is not a directory, so both command lines have to ask for it,
+    # and it needs protocol 28: below that the flag word is one byte and the bit
+    # that abbreviates a repeated access time has nowhere to go.
+    #
+    # The count is kept rather than a flag because a doubled `-UU` is stock
+    # rsync's other half — "open files without reading their access time"
+    # (`--open-noatime`) — which this port refuses by name.
+    atimes : Int32 = 0,
+
     # `-X`: carry extended attributes. It changes the file list itself, so
     # both command lines have to ask for it.
     xattrs : Bool = false,
@@ -339,6 +349,13 @@ module OpenRsyncCrystalCore
     # value rather than from what was typed.
     def preserve_perms? : Bool
       preserve_perms || acls
+    end
+
+    # Whether access times are carried and preserved (`-U`), which is one
+    # decision with two halves — the file-list field and the stamp the
+    # receiving side puts on a landed file — so nothing else asks `atimes`.
+    def preserve_atimes? : Bool
+      atimes > 0
     end
 
     # Whether the name list lives on the far end of the transfer, so that the
@@ -449,38 +466,7 @@ module OpenRsyncCrystalCore
               verbose : Int32 = 0,
               protocol : Int32 = Session::DEFAULT_PROTOCOL,
               inc_recurse : Bool = false) : Array(String)
-      # Compression only exists over the protocol-30 negotiation (or a named
-      # method only a protocol-30 rsync knows), so a run below 30 would tell the
-      # peer to compress and then have no way to agree on a stream both ends
-      # can write.
-      if options.compression? && protocol < 30
-        raise Error.new(
-          "compression needs protocol 30 or higher, and this run announces #{protocol}")
-      end
-
-      # An attribute set is written with the byte-reduced integers protocol 30
-      # added, so a run below it would put a block on the peer's command line
-      # that this side cannot spell.
-      if options.carries_attributes? && protocol < 30
-        raise Error.new(
-          "extended attributes need protocol 30 or higher, and this run announces #{protocol}")
-      end
-
-      # An ACL block is spelled the same way, so the same gate applies to it.
-      if options.acls && protocol < 30
-        raise Error.new(
-          "access control lists need protocol 30 or higher, and this run announces #{protocol}")
-      end
-
-      # `--fuzzy` needs a change-flag word in every request, which is protocol
-      # 29's, so rsync refuses the option below it ("--fuzzy requires protocol
-      # 29 or higher") and this side does the same. It refuses in both
-      # directions, which is rsync's own behaviour: the check sits in its
-      # handshake, so a pull that keeps the option to itself is refused too.
-      if options.fuzzy? && protocol < 29
-        raise Error.new(
-          "--fuzzy needs protocol 29 or higher, and this run announces #{protocol}")
-      end
+      refuse_protocol_gates!(options, protocol)
 
       # `Options#ipf` holds only 0 (unspecified), 4 (`-4`) or 6 (`-6`); another
       # value would put a nonsense `-N` on the remote command line. Checked
@@ -529,6 +515,59 @@ module OpenRsyncCrystalCore
       # local form is exec'd with its argv intact.
       quote_remote_command(args, remote_start) if host
       args
+    end
+
+    # The options whose wire format an older protocol cannot spell, refused by
+    # name with the version this run announces. Every one of them changes what
+    # an entry holds, so a run that carried the option at a protocol without it
+    # would either write a field the peer does not read or read one it wrote
+    # elsewhere.
+    private def refuse_protocol_gates!(options : Options, protocol : Int32) : Nil
+      # Compression only exists over the protocol-30 negotiation (or a named
+      # method only a protocol-30 rsync knows), so a run below 30 would tell the
+      # peer to compress and then have no way to agree on a stream both ends
+      # can write.
+      if options.compression? && protocol < 30
+        raise Error.new(
+          "compression needs protocol 30 or higher, and this run announces #{protocol}")
+      end
+
+      # An attribute set is written with the byte-reduced integers protocol 30
+      # added, so a run below it would put a block on the peer's command line
+      # that this side cannot spell.
+      if options.carries_attributes? && protocol < 30
+        raise Error.new(
+          "extended attributes need protocol 30 or higher, and this run announces #{protocol}")
+      end
+
+      # An ACL block is spelled the same way, so the same gate applies to it.
+      if options.acls && protocol < 30
+        raise Error.new(
+          "access control lists need protocol 30 or higher, and this run announces #{protocol}")
+      end
+
+      # An access time is a file-list field like the digest, but the bit that
+      # abbreviates a repeated one lives in the *high* byte of the flag word,
+      # which only protocol 28 has. Below that the bit is written away while the
+      # value it abbreviated is still left out, and the reader — seeing no bit —
+      # reads a value that was never written: measured at 27, two entries that
+      # share an access time desynchronise the list ("rejecting unrequested
+      # file-list name") and a host can hang. This port refuses rather than
+      # copy that.
+      if options.preserve_atimes? && protocol < 28
+        raise Error.new(
+          "access times need protocol 28 or higher, and this run announces #{protocol}")
+      end
+
+      # `--fuzzy` needs a change-flag word in every request, which is protocol
+      # 29's, so rsync refuses the option below it ("--fuzzy requires protocol
+      # 29 or higher") and this side does the same. It refuses in both
+      # directions, which is rsync's own behaviour: the check sits in its
+      # handshake, so a pull that keeps the option to itself is refused too.
+      return unless options.fuzzy? && protocol < 29
+
+      raise Error.new(
+        "--fuzzy needs protocol 29 or higher, and this run announces #{protocol}")
     end
 
     # Whether this run asks for incremental recursion, which is the one
@@ -777,22 +816,31 @@ module OpenRsyncCrystalCore
     end
 
     # Preservation and metadata flags, in openrsync's order: uids, perms,
-    # devices, recursion, times, directory times, sparse, hard links,
-    # updates. `-p` is asked of `preserve_perms?`, so a run that carries access
-    # control lists sends it too: an ACL's mask is the mode's group bits, and a
-    # peer that keeps its own mode ends up with the two disagreeing.
+    # devices, recursion, times, access times, directory times, sparse, hard
+    # links, updates. `-p` is asked of `preserve_perms?`, so a run that carries
+    # access control lists sends it too: an ACL's mask is the mode's group bits,
+    # and a peer that keeps its own mode ends up with the two disagreeing.
     private def append_attribute_flags(args : Array(String), options : Options) : Nil
       args << "-o" if options.preserve_uids
       args << "-p" if options.preserve_perms?
       args << "-D" if options.devices
       args << "-r" if options.recursive
       args << "-t" if options.preserve_times
+      append_atimes(args, options)
       args << "-O" if options.omit_dir_times
       args << "-S" if options.sparse
       args << "-H" if options.hard_links
       append_attribute_data(args, options)
       args << "-A" if options.acls
       args << "-u" if options.update
+    end
+
+    # `-U`, once per occurrence and right after `-t`, which is the place stock
+    # rsync 3.5.0 writes it in its own cluster (`-logDtUpre.iLsfxCIvu`). The
+    # count matters to the peer the same way it does to rsync's parser, so a
+    # doubled request travels doubled rather than as one flag.
+    private def append_atimes(args : Array(String), options : Options) : Nil
+      options.atimes.times { args << "-U" }
     end
 
     # The two attribute switches, in the order rsync writes them. The doubled

@@ -53,6 +53,7 @@ module OpenRsyncCrystalCore
         varint_flags: varint_flags,
         preserve_xattrs: carries_attributes?,
         preserve_acls: acls,
+        preserve_atimes: preserve_atimes?,
         checksum_length: checksum_length,
         xattr_policy: xattr_policy(rules),
       )

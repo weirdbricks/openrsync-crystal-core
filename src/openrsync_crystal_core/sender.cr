@@ -385,6 +385,7 @@ module OpenRsyncCrystalCore
       fill_digests(entries)
       fill_xattrs(entries)
       fill_acls(entries)
+      fill_atimes(entries)
     end
 
     # What this side has to offer: an explicit name list is resolved against
@@ -536,6 +537,29 @@ module OpenRsyncCrystalCore
 
       nodes.each do |node|
         node.entry.xattrs = Xattrs.collect(node.path, @options.copy_all_xattrs, @rules)
+      end
+    end
+
+    # `-U` puts each name's access time in the list, and only a name that is
+    # not a directory: rsync spends no wire field on a directory's access time,
+    # because writing a child puts its parent's back anyway.
+    #
+    # The value is read here rather than in the walk because it takes its own
+    # `lstat()` — `File::Info` publishes a file's modification time and not its
+    # access time — and only a run that asked for the field should pay for it.
+    # It is read *before* the file is read for its digest or its delta, which is
+    # what makes the value the sender describes the one the file had when the
+    # list was built; reading a file for the transfer sets its access time to
+    # the moment of the read, so the source's own stamp does not survive (rsync
+    # needs `--open-noatime` for that, which this port refuses by name).
+    private def fill_atimes(nodes : Array(LocalTree::Node)) : Nil
+      return unless @options.preserve_atimes?
+
+      follow = @options.link_following.enabled?
+      nodes.each do |node|
+        next if node.entry.directory?
+
+        node.entry.atime = Timestamps.atime(node.path, follow: follow)
       end
     end
 

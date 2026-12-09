@@ -147,6 +147,7 @@ module OpenRsyncCrystalCore
       apply_compression(session, invocation)
       apply_checksum(session, invocation)
       refuse_fuzzy(session, invocation)
+      refuse_atimes(session, invocation)
       session
     end
 
@@ -194,6 +195,22 @@ module OpenRsyncCrystalCore
 
       raise Error.new("refusing --fuzzy: it needs protocol 29 or higher, and " \
                       "this run settled on #{session.protocol}")
+    end
+
+    # `-U` is refused below protocol 28, where the flag word is one byte and the
+    # bit that abbreviates a repeated access time has nowhere to go, so the
+    # writer would leave out a value its reader still looks for. Stock rsync
+    # 3.5.0 writes that broken list rather than refusing (measured at 27: the
+    # peer's list desynchronises), which is why this side settles the question
+    # here, once the negotiated version is known, instead of trusting the
+    # client's command line.
+    private def refuse_atimes(session : Session,
+                              invocation : ServerArgv::Invocation) : Nil
+      return unless invocation.options.preserve_atimes?
+      return if session.protocol >= 28
+
+      raise Error.new("refusing --atimes: access times need protocol 28 or " \
+                      "higher, and this run settled on #{session.protocol}")
     end
 
     # The compression the argv asked for, as the session's stream. A `-z` and a

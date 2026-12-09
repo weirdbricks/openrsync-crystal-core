@@ -22,6 +22,12 @@ module OpenRsyncCrystalCore
     # The "leave this owner as it is" id, `(uid_t)-1` in the reference.
     NO_ID = UInt32::MAX
 
+    # `utimensat`'s "do not touch this one" sub-second marker, which the C
+    # library spells `UTIME_OMIT` and Crystal's bindings do not declare. The
+    # value is the `stat` ABI's: `(1 << 30) - 2`, next to `UTIME_NOW`'s
+    # `(1 << 30) - 1`.
+    UTIME_OMIT = 0x3ffffffe_i64
+
     # Longest literal run a single token may name. A sender reads a file in
     # chunks of this size, so it never writes a longer one; a bigger token is
     # a peer asking this side for a buffer the transfer could not need, and
@@ -2629,10 +2635,55 @@ module OpenRsyncCrystalCore
       apply_acls(entry, path) if acls
       apply_mode(entry, path)
       apply_fake_stat(entry, path)
-      return unless @options.preserve_times
+      stamp_entry(entry, path)
+    end
 
-      stamp = stamp_of(entry)
-      File.utime(stamp, stamp, path)
+    # The two stamps a landed entry carries, written with one `utimensat` so the
+    # pair goes on together: its modification time (with the sender's
+    # nanoseconds, which protocol 31 carries) and, under `-U`, its access time.
+    # A time the entry does not carry is `UTIME_OMIT`, which leaves the file's
+    # own value alone: a run without `-U` never disturbs an access time, which
+    # is what stock rsync does, and which is why `-U` is the only thing that has
+    # to be careful about *when* it stamps.
+    #
+    # The ordering that makes `-U` work is the caller's: every path that reaches
+    # here has finished reading the file it describes — the delta basis, the
+    # partial copy and the digest are all behind it — because reading a file
+    # sets its access time to the moment of the read. A stamp written before a
+    # read would be the value the run itself had just destroyed.
+    private def stamp_entry(entry : FileEntry, path : String,
+                            link : Bool = false) : Nil
+      times = entry_times(entry)
+      return unless times
+
+      flags = link ? LibC::AT_SYMLINK_NOFOLLOW : 0
+      # A refusal is not this pass's to report: the file has landed, and a
+      # stamp that could not be set is the sink's own file system saying so.
+      LibC.utimensat(LibC::AT_FDCWD, path, times, flags)
+    end
+
+    # The pair of timestamps `stamp_entry` writes, or nil when the caller keeps
+    # neither. A directory's access time is never one of them: the sender has no
+    # field for it and writing a child puts it back anyway, which is why the
+    # reference carries none either.
+    private def entry_times(entry : FileEntry) : LibC::Timespec[2]?
+      atime = @options.preserve_atimes? && !entry.directory?
+      mtime = @options.preserve_times
+      return unless atime || mtime
+
+      times = uninitialized LibC::Timespec[2]
+      times[0] = if atime
+                   LibC::Timespec.new(tv_sec: entry.atime.to_i64, tv_nsec: 0)
+                 else
+                   LibC::Timespec.new(tv_sec: 0, tv_nsec: UTIME_OMIT)
+                 end
+      times[1] = if mtime
+                   stamp = stamp_of(entry)
+                   LibC::Timespec.new(tv_sec: stamp.to_unix, tv_nsec: stamp.nanosecond)
+                 else
+                   LibC::Timespec.new(tv_sec: 0, tv_nsec: UTIME_OMIT)
+                 end
+      times
     end
 
     # The permission bits a landed entry carries.
@@ -2913,8 +2964,10 @@ module OpenRsyncCrystalCore
       return unless @options.preserve_times
       return if omit_dir_times?
 
-      stamp = stamp_of(entry)
-      File.utime(stamp, stamp, path)
+      # A directory is the one entry `-U` does not reach: the wire carries no
+      # access time for it, and writing a child below it puts its own back
+      # anyway.
+      stamp_entry(entry, path)
     end
 
     # Whether a directory keeps the sink's own stamp rather than the sender's.
@@ -2936,7 +2989,9 @@ module OpenRsyncCrystalCore
     # it follows the link and would set the target's time instead. rsync does
     # this whenever the receiving side can (`receiver_symlink_times`, which a
     # client receiver always is), and from protocol 31 the stamp carries the
-    # sender's nanoseconds too.
+    # sender's nanoseconds too. A link carries an access time as well as a
+    # modification time, so `-U` reaches it here even though the reference never
+    # reports one moving.
     #
     # Only a name whose parents are all real directories below the sink is
     # stamped: the same walk `guard_parents!` does before a link is created. A
@@ -2944,7 +2999,7 @@ module OpenRsyncCrystalCore
     # timestamp outside the sink, which is the write this port refuses
     # everywhere else.
     private def apply_symlink_times(list : FileList) : Nil
-      return unless @options.preserve_times
+      return unless @options.preserve_times || @options.preserve_atimes?
       return unless @options.dry_run.disabled?
 
       list.entries.each do |entry|
@@ -2954,11 +3009,7 @@ module OpenRsyncCrystalCore
         next unless File.symlink?(path)
         next unless parents_are_real?(entry.name)
 
-        stamp = stamp_of(entry)
-        times = uninitialized LibC::Timespec[2]
-        times[0] = LibC::Timespec.new(tv_sec: stamp.to_unix, tv_nsec: stamp.nanosecond)
-        times[1] = times[0]
-        LibC.utimensat(LibC::AT_FDCWD, path, times, LibC::AT_SYMLINK_NOFOLLOW)
+        stamp_entry(entry, path, link: true)
       end
     end
 

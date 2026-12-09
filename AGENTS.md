@@ -731,6 +731,65 @@ left.
   attributes-only update print `.f.......a.` or `.f........x` instead of
   nothing.
 
+### Access times (`-U`)
+
+Like `-A` and `-X`, an access time has no openrsync counterpart, so the wire
+came from stock rsync 3.5.0 measured (`spec/fixtures/atimes/p28-list.hex` is a
+captured `-rltU --numeric-ids` list) and both roles carry it.
+
+- **It is a field of the entry, right after the mode**, for every entry that is
+  not a directory: `XMIT_SAME_ATIME` (0x4000, in the flag word's high byte) says
+  the value repeats the last one that went out, and otherwise a four-byte
+  minimum `varlong` follows. `FileEntry#atime` holds it in seconds; there is no
+  nanosecond half, because the reference zeroes the sub-second count whenever it
+  writes one. A directory carries neither the bit nor the field — writing a
+  child puts its parent's access time back anyway — so `FileList.carries_atime?`
+  is the one predicate, and `entry.atime` is meaningless for a directory.
+- **The abbreviation is against the last value that went out, not the entry
+  before.** A directory between two files carries no access time and so leaves
+  the state alone, and the second file still repeats the first one's value;
+  `ListState#last_atime` is that state, on both sides, and it is the reference's
+  own static. Comparing `state.previous.atime` instead reads zero for the
+  directory, so the writer would spend four bytes the reference does not — and
+  in the one case where it did set the bit and the reader's previous entry was a
+  directory, the reader would hand the file the wrong value.
+- **Protocol 28 is the floor, and below it stock rsync 3.5.0 breaks its own
+  list.** The bit lives in the second flag byte, which only 28 has: at 27 the
+  writer drops the bit, still leaves out the value it abbreviated, and the
+  reader — seeing no bit — reads a value nobody wrote. Measured at 27, two
+  entries that share an access time desynchronise the list ("rejecting
+  unrequested file-list name") and a host can hang on the read. So
+  `ServerArgs.build` refuses `-U` below 28 with the version, and the server role
+  refuses it after the handshake (`Server#refuse_atimes`), where the negotiated
+  version is what decides.
+- **The receiving side stamps it late, in one call with the modification
+  time.** `Receiver#stamp_entry` writes both with `utimensat`, and the half the
+  run does not carry is `UTIME_OMIT` — so a run *without* `-U` no longer sets an
+  access time at all (it used to pass the mtime as both, which is not what stock
+  rsync does and would have made "the atime moved" untestable). Every caller is
+  after the reads that would undo it: the delta basis, the partial copy and the
+  digest are all behind `apply_metadata`, and the transfer root, a directory and
+  a symlink reach the same helper. A directory's is never stamped.
+- **Reading a file spends its access time, so `-U` cannot preserve a source's
+  own.** The walk describes the value it found and the sender then reads the
+  file to send it, which sets the source's access time to that moment; `readlink`
+  spends a symlink's the same way. Measured against stock rsync 3.5.0, which
+  behaves identically: a first run lands the value the walk saw, and every run
+  after it lands the moment of the previous run's read (one run behind). A
+  symlink is never stable at all, because the walk reads every link it meets.
+  `--open-noatime` is the option that avoids all of it, and this port refuses it
+  by name (`--open-noatime`, and a doubled `-UU`, are both still refused).
+- **A file whose data matches but whose access time moved is not transferred.**
+  `Verdict::Same` reaches `apply_metadata`, which stamps it, so the file keeps
+  its inode and `-i` prints `.f......u..`: `Itemized#atime` is the `u` slot, and
+  `Receiver#atime_moved?` fills it for a name that is neither a directory nor a
+  symlink — a link's stamp is written but never reported, which is the
+  reference's own pair of tests.
+- **`-U` travels as a letter in both directions**, after `-t`
+  (`-logDtUpre.iLsfxCIvu`), and it is *counted* rather than flagged because a
+  doubled `-UU` is a different option on stock rsync. `Options#preserve_atimes?`
+  reads the count and is the one place the decision is made.
+
 ### `--files-from`, and where its list lives
 
 openrsync has no `--files-from`, so all of this is measured against stock rsync

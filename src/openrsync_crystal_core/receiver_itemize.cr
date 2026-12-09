@@ -115,10 +115,27 @@ module OpenRsyncCrystalCore
                (entry.mode & 0o7777).to_i != stat.permissions.value.to_i,
         owner: @options.preserve_uids && stat.owner_id.to_u32 != entry.uid,
         group: @options.preserve_gids && stat.group_id.to_u32 != entry.gid,
+        atime: atime_moved?(entry, path),
         acl: acl_moved?(entry, path, stat),
         xattr: xattr_moved?(entry, path),
         preserving_times: times,
       )
+    end
+
+    # The report's access-time slot, which `-U` fills.
+    #
+    # A directory has no access time on the wire and a symlink's is never
+    # reported, which is the reference's own pair of tests: a link carries one
+    # and this side stamps it, but rsync's generator only ever sets
+    # `ITEM_REPORT_ATIME` for a name that is neither. So a link whose stamp this
+    # run puts right earns no line, exactly as it does there.
+    private def atime_moved?(entry : FileEntry, path : String) : Bool
+      return false unless @options.preserve_atimes?
+      return false if entry.directory? || entry.symlink?
+
+      Timestamps.atime(path, follow: false) != entry.atime
+    rescue File::Error
+      true
     end
 
     # The report's ACL slot: whether the sink's own `system.posix_acl_access`
