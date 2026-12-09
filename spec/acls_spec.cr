@@ -244,10 +244,40 @@ class AclWireTest < Minitest::Test
   end
 
   private def encode(acl : OpenRsyncCrystalCore::Acl,
-                     cache : Array(OpenRsyncCrystalCore::Acl) = [] of OpenRsyncCrystalCore::Acl) : String
+                     cache : Array(OpenRsyncCrystalCore::Acl) = [] of OpenRsyncCrystalCore::Acl,
+                     names : Hash({UInt32, Bool}, String?)? = nil) : String
     io = IO::Memory.new
-    OpenRsyncCrystalCore::Acls.write(OpenRsyncCrystalCore::Wire.new(io), acl, cache)
+    OpenRsyncCrystalCore::Acls.write(OpenRsyncCrystalCore::Wire.new(io), acl, cache, names)
     io.to_slice.hexstring
+  end
+
+  # The incremental-recursion form: a named entry carries its id's name inline,
+  # which is what a chunked list writes because no id list follows it. The name
+  # is looked up once per id, through the same cache an owner's name uses, and
+  # only a name this host has travels.
+  def test_the_encoder_writes_an_inline_name_when_it_is_asked_for
+    acl = OpenRsyncCrystalCore::Acl.new(
+      names: [OpenRsyncCrystalCore::Acl::Named.new(1_000_u32, 7_u8, true)])
+    names = Hash({UInt32, Bool}, String?).new
+    names[{1_000_u32, false}] = "someuser"
+
+    # The literal with the name after the entry's permission bits: the flags
+    # byte, the one named entry, its id, its permissions with both flag bits
+    # (`1f` is `7 << 2 | 2 | 1`), the length byte and the name.
+    assert_equal "001001" + "83e8" + "1f" + "08" + "someuser".to_slice.hexstring,
+      encode(acl, names: names)
+    # An id this host cannot name travels the way a single list writes it: the
+    # same permission bits without the "a name follows" flag (`1e`), and no
+    # bytes after them.
+    unnamed = OpenRsyncCrystalCore::Acl.new(
+      names: [OpenRsyncCrystalCore::Acl::Named.new(4_000_000_u32, 7_u8, true)])
+    looked_up = encode(unnamed, names: Hash({UInt32, Bool}, String?).new)
+    assert_equal encode(unnamed), looked_up,
+      "an id with no name here wrote one anyway"
+    assert looked_up.ends_with?("1e"), "the name-follows bit was set with no name"
+    # And with no cache at all no entry is named, whatever the system knows:
+    # that form is the one a single list writes, where the id lists do it.
+    assert_equal "001001" + "83e8" + "1e", encode(acl)
   end
 
   private def wire_for(hex : String) : OpenRsyncCrystalCore::Wire
@@ -546,21 +576,76 @@ class AclBoundTest < Minitest::Test
     assert_includes error.message.to_s, "permissions"
   end
 
-  # An inline name is the incremental-recursion form, which this port never
-  # negotiates: a peer that sends one is describing an entry this side would
-  # read as the next one's id.
-  def test_an_inline_name_is_refused
-    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
-      read(literal(OpenRsyncCrystalCore::Acl::NAME_LIST) do |writer|
-        writer.write_varint(1)
-        writer.write_varint(1000)
-        writer.write_varint((7 << 2) | 2 | 1)
-        writer.write_byte(6_u8)
-        writer.write_bytes("labros".to_slice)
-      end)
-    end
+  # An inline name is the incremental-recursion form: a chunked list carries no
+  # id list, so the name is the only way this side can find its own number for
+  # a named entry. The name is believed over the number, exactly as an owner's
+  # inline name is.
+  def test_an_inline_name_replaces_the_id_it_names
+    acl = read(inline_named(id: 1_000_u32, name: "root", user: true))
 
-    assert_includes error.message.to_s, "incremental recursion"
+    if local = OpenRsyncCrystalCore::Idents.resolve_name("root")
+      # "root" is id 0 on any Unix that has the name, and never 1000, so this is
+      # only true when the name really was looked up.
+      assert_equal local, acl.names.first.id
+    end
+    assert acl.names.first.user?
+  end
+
+  # A name this host does not know leaves the number the sender sent, which is
+  # what an id left out of an id list leaves it with too.
+  def test_an_inline_name_this_host_does_not_know_keeps_the_number
+    acl = read(inline_named(id: 1_000_u32, name: "openrsync-nobody-xyzzy", user: true))
+
+    assert_equal 1_000_u32, acl.names.first.id
+  end
+
+  # An empty name is the same as no name: the number stays.
+  def test_an_inline_name_of_no_bytes_keeps_the_number
+    acl = read(inline_named(id: 1_000_u32, name: "", user: false))
+
+    assert_equal 1_000_u32, acl.names.first.id
+    refute acl.names.first.user?
+  end
+
+  # A name is exactly as long as its length byte says, so the ACL that follows
+  # it is read from the right place. A name that ran on would take the next
+  # entry's bytes with it.
+  def test_an_inline_name_costs_exactly_its_length
+    cache = [] of OpenRsyncCrystalCore::Acl
+    io = IO::Memory.new
+    writer = OpenRsyncCrystalCore::Wire.new(io)
+    writer.write_varint(0)
+    writer.write_byte(OpenRsyncCrystalCore::Acl::NAME_LIST)
+    writer.write_varint(1)
+    writer.write_varint(1_000)
+    writer.write_varint((7 << 2) | 2 | 1)
+    writer.write_byte(7_u8)
+    writer.write_bytes("someone".to_slice)
+    # The ACL that follows: an owner permission and nothing else.
+    writer.write_varint(0)
+    writer.write_byte(OpenRsyncCrystalCore::Acl::USER_OBJ)
+    writer.write_varint(5)
+
+    reader = OpenRsyncCrystalCore::Wire.new(IO::Memory.new(io.to_slice))
+    first = read(reader, cache)
+    second = read(reader, cache)
+
+    assert_equal 1, first.names.size
+    assert_equal 1_000_u32, first.names.first.id
+    assert_equal 5_u8, second.user_obj,
+      "the ACL after an inline name was read from the middle of the name"
+  end
+
+  # A named entry with an inline name, as a chunked list writes it: the id, the
+  # permission bits with both flag bits, then a byte of length and the name.
+  private def inline_named(id : UInt32, name : String, user : Bool) : OpenRsyncCrystalCore::Wire
+    literal(OpenRsyncCrystalCore::Acl::NAME_LIST) do |writer|
+      writer.write_varint(1)
+      writer.write_varint(id.unsafe_as(Int32))
+      writer.write_varint((7 << 2) | (user ? 2 : 0) | 1)
+      writer.write_byte(name.bytesize.to_u8)
+      writer.write_bytes(name.to_slice)
+    end
   end
 
   # The count a peer may claim is bounded by the wire's own limit, but the

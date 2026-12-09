@@ -328,21 +328,18 @@ module OpenRsyncCrystalCore
       preserve_perms || acls
     end
 
-    # Whether a *receiving* run with these options honours incremental
-    # recursion, ported from rsync's `set_allow_inc_recurse()`.
+    # Whether a run with these options honours incremental recursion, ported
+    # from rsync's `set_allow_inc_recurse()`.
     #
     # It needs `-r`, since nothing chunks a directory tree that is not walked,
     # and it needs a delete timing that fits a list arriving mid-transfer.
-    # `-A` is refused here for a reason of this port's own: a chunked list
-    # carries the ids an ACL names inline, and `Acls` refuses an inline name
-    # rather than half-reading it, so a transfer that asked for both would fail
-    # on the first ACL. Leaving the letter off is what keeps that from
-    # happening; the peer then sends one list and the ACL block it contains is
-    # the one this side already reads.
+    # `-A` does not disarm it: a chunked list names an ACL's ids inline, and
+    # this side writes and reads that form (`Acls.write` with a name cache,
+    # `Acls#read_names` resolving one through `Idents`), which is exactly what
+    # stock rsync does whenever incremental recursion is on.
     def inc_recurse?(protocol : Int32 = Session::SUPPORTED_MAX) : Bool
       return false if protocol < 30
       return false unless recursive
-      return false if acls
 
       !del.disarms_inc_recurse?
     end
@@ -510,7 +507,7 @@ module OpenRsyncCrystalCore
     # whether it can read one, and writes them. rsync sends the letter whenever
     # its options allow it (`set_allow_inc_recurse()`), whichever side it is on,
     # and the answer to whether they allow it here is `Options#inc_recurse?`,
-    # which is also what disarms the letter for `-A`, `--delete-before`,
+    # which is also what disarms the letter for `--delete-before`,
     # `--delete-after` and a bare `--delete`.
     def asks_for_inc_recurse?(options : Options, protocol : Int32) : Bool
       options.inc_recurse?(protocol)

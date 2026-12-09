@@ -548,13 +548,13 @@ module OpenRsyncCrystalCore
       if leader = flagged.leader
         wire.write_varint(leader)
         if leader >= first_index
-          FileList.write_tail(wire, options, entry, chunk)
+          FileList.write_tail(wire, options, entry, chunk, names_inline)
           return
         end
       end
 
       FileList.write_fields(wire, options, entry, flagged.flag, chunk, names_inline)
-      FileList.write_tail(wire, options, entry, chunk)
+      FileList.write_tail(wire, options, entry, chunk, names_inline)
     end
 
     # Every field an entry carries after its name: its size, its stamp, its
@@ -601,8 +601,8 @@ module OpenRsyncCrystalCore
     # attribute set `-X` puts there after it. A follower reaches this with
     # nothing else before it.
     protected def self.write_tail(wire : Wire, options : Options, entry : FileEntry,
-                                  chunk : ChunkState) : Nil
-      FileList.write_acls(wire, entry, options, chunk.acls)
+                                  chunk : ChunkState, names_inline : Bool) : Nil
+      FileList.write_acls(wire, entry, options, chunk, names_inline)
       Xattrs.write(wire, entry.xattrs, chunk.xattrs) if options.preserve_xattrs
     end
 
@@ -622,13 +622,21 @@ module OpenRsyncCrystalCore
     # ACL a directory carries. A symlink has neither, because a link has no
     # permissions of its own. The block comes after every other field and
     # before the attribute block, which is the order stock rsync writes it in.
+    #
+    # *names_inline* is what a chunk sets, and it reaches the ACLs too: a chunk
+    # carries no id list, so a named entry carries the name its id has here
+    # (`Acls.write`) exactly as an owner does, and only the chunk's name cache
+    # keeps that from being one lookup per entry.
     protected def self.write_acls(wire : Wire, entry : FileEntry, options : Options,
-                                  caches : AclCaches) : Nil
+                                  chunk : ChunkState, names_inline : Bool) : Nil
       return unless options.preserve_acls
       return if entry.symlink?
 
-      Acls.write(wire, entry.access_acl || Acl.empty, caches.access)
-      Acls.write(wire, entry.default_acl || Acl.empty, caches.default) if entry.directory?
+      names = names_inline ? chunk.names : nil
+      Acls.write(wire, entry.access_acl || Acl.empty, chunk.acls.access, names)
+      if entry.directory?
+        Acls.write(wire, entry.default_acl || Acl.empty, chunk.acls.default, names)
+      end
     end
 
     # The word that ends the list: a bare zero, or the marker that carries the
