@@ -83,7 +83,10 @@ class InteropTest < Minitest::Test
 
   def test_pull_takes_only_the_names_an_explicit_list_holds
     with_trees do |source, dest|
-      pull = options(files_from: true)
+      # `--files-from` implies `-R` in rsync's own parser, so that is what a
+      # caller following rsync passes; without it the sender is told
+      # `--no-relative` and the names lose their place under the source.
+      pull = options(files_from: true, relative: true)
       names = OpenRsyncCrystalCore::FilesFrom.parse_all("hello.txt\nsub/\n")
 
       argv = OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver, sources: ["#{source}/"])
@@ -103,7 +106,7 @@ class InteropTest < Minitest::Test
   # not that forwarding, so both versions are checked.
   def test_pull_takes_only_the_names_an_explicit_list_holds_at_protocol_30
     with_trees do |source, dest|
-      pull = options(files_from: true)
+      pull = options(files_from: true, relative: true)
       names = OpenRsyncCrystalCore::FilesFrom.parse_all("hello.txt\nsub/\n")
 
       argv = OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,

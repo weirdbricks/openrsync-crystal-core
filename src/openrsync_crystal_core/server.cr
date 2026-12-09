@@ -218,14 +218,20 @@ module OpenRsyncCrystalCore
 
     # The role the command line asks for. A sending server reads the peer's
     # filter list before anything else, and the names of a `--files-from`
-    # list, both of which arrive unframed below protocol 31 — so the draining
-    # fiber starts after them, not before.
+    # list that arrives over the connection, both of which travel unframed
+    # below protocol 31 — so the draining fiber starts after them, not before.
+    #
+    # A `--files-from` list that names a *file* is this host's, and the side
+    # that reads it is whichever side that file is: a sending server uses the
+    # names for its own list, and a receiving server forwards them back to the
+    # client's sender, which is the side that builds a push's list
+    # (`do_server_recv` in `main.c`).
     private def run_role(session : Session, invocation : ServerArgv::Invocation) : Nil
       options = invocation.options
       rules = Rules.new
       if invocation.sender?
         rules.read(session.wire, session.protocol)
-        names = options.files_from ? read_names(session) : nil
+        names = list_names(session, options)
         session.wire.start_reader
         sender = Sender.new(session, options, invocation.paths, rules, names,
           server: true)
@@ -233,53 +239,54 @@ module OpenRsyncCrystalCore
         sender.run
         @status = sender.errors.zero? ? EXIT_OK : EXIT_PARTIAL
       else
+        names = list_names(session, options)
         session.wire.start_reader
         dest = invocation.paths.first
-        receiver = Receiver.new(session, options, dest, rules, server: true, dest: dest)
+        receiver = Receiver.new(session, options, dest, rules, names,
+          server: true, dest: dest)
         @receiver = receiver
         receiver.run
         @status = receiver.errors.zero? ? EXIT_OK : EXIT_PARTIAL
       end
     end
 
+    # The names a `--files-from` list on this side's command line holds, or
+    # nil when it holds none.
+    #
+    # A file the client named is read here, under the bounds `FilesFrom`
+    # keeps, and its entries are cleaned the way a list file's are (rsync
+    # applies `sanitize_path()` to a list *it* reads, and only a list that
+    # arrives over the connection is forwarded verbatim). A file that cannot
+    # be opened is a command line this side cannot act on, so it is rsync's
+    # own exit 1 rather than the 11 a failed transfer source gives.
+    private def list_names(session : Session, options : Options) : Array(FilesFrom::Name)?
+      return unless options.files_from
+
+      case path = options.files_from_path
+      when nil
+        read_names(session)
+      else
+        begin
+          FilesFrom.read_file(path, options.from_delimiter)
+        rescue error : File::Error
+          raise Error.new("--files-from: #{path}: #{error.message}")
+        end
+      end
+    end
+
     # The names a `--files-from` list carries, read from the connection the
     # way rsync's sender reads them: NUL separated, ended by an empty name,
-    # and unframed below protocol 31, where the client turns its framing off
-    # for exactly this stretch. The names are relative to the single source
+    # and unframed below protocol 31, where the peer turns its framing off for
+    # exactly this stretch. The names are relative to the single source
     # directory, which is what the caller resolves them against.
     private def read_names(session : Session) : Array(FilesFrom::Name)
       wire = session.wire
-      raw = session.protocol < 31
-      wire.multiplex_reads = false if raw
+      # Below protocol 31 the peer writes them unframed, so this side reads
+      # them unframed for the same stretch. The draining fiber is not running
+      # yet, which is what makes the window possible.
+      return wire.raw_reads { FilesFrom.read_connection(wire) } if session.protocol < 31
 
-      text = IO::Memory.new
-      loop do
-        name = read_name(wire)
-        break if name.empty?
-
-        text.write(name)
-        text.write_byte(0x0a_u8)
-      end
-
-      wire.multiplex_reads = true if raw && session.protocol >= 30
-      FilesFrom.parse_all(String.new(text.to_slice))
-    end
-
-    # One name from the connection, up to its NUL. A name longer than the
-    # longest one a file list may carry is refused before it is held.
-    private def read_name(wire : Wire) : Bytes
-      buffer = IO::Memory.new
-      loop do
-        byte = wire.read_byte
-        break if byte.zero?
-        if buffer.size >= FileList::MAX_PATH
-          raise ProtocolError.new("a forwarded name is longer than a file list carries")
-        end
-
-        buffer.write_byte(byte)
-      end
-
-      buffer.to_slice
+      FilesFrom.read_connection(wire)
     end
 
     # Reports a failure the way a server reports one: the diagnostic goes to

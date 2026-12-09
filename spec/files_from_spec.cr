@@ -95,4 +95,211 @@ class FilesFromTest < Minitest::Test
       FilesFrom.read_file("/nonexistent/files-from")
     end
   end
+
+  # ---- where the list lives ------------------------------------------------
+
+  # rsync's three spellings, and the field that says which end opens the file.
+  def test_a_plain_path_is_a_list_this_side_reads
+    source = FilesFrom.parse_argument("list.txt")
+
+    assert_equal FilesFrom::Origin::Local, source.origin
+    assert_equal "list.txt", source.path
+    assert_nil source.host
+    refute source.remote?
+  end
+
+  # A `/` before the `:` is rsync's own rule for "this is a path, not a host",
+  # which is the only way to name a local file that holds a colon.
+  def test_a_colon_after_a_slash_is_part_of_the_path
+    source = FilesFrom.parse_argument("./a:b")
+
+    assert_equal FilesFrom::Origin::Local, source.origin
+    assert_equal "./a:b", source.path
+  end
+
+  def test_the_short_prefix_names_the_far_end
+    source = FilesFrom.parse_argument(":/var/lists/files")
+
+    assert_equal FilesFrom::Origin::Remote, source.origin
+    assert_equal "/var/lists/files", source.path
+    assert_equal "", source.host
+    assert source.remote?
+  end
+
+  def test_a_host_prefix_names_the_far_end
+    source = FilesFrom.parse_argument("example.com:/var/lists/files")
+
+    assert_equal FilesFrom::Origin::Remote, source.origin
+    assert_equal "/var/lists/files", source.path
+    assert_equal "example.com", source.host
+  end
+
+  def test_a_user_and_an_address_prefix_survive
+    assert_equal "backup@example.com",
+      FilesFrom.parse_argument("backup@example.com:/lists").host
+    source = FilesFrom.parse_argument("[::1]:/lists")
+
+    assert_equal "[::1]", source.host
+    assert_equal "/lists", source.path
+  end
+
+  # A daemon URL and a daemon module name a transfer this port has no daemon
+  # for, so they are refused by name rather than turned into a path.
+  def test_the_daemon_spellings_are_refused
+    ["rsync://host/module/list", "RSYNC://host/module/list", "host::module/list"].each do |argument|
+      error = assert_raises(Error, "for #{argument}") do
+        FilesFrom.parse_argument(argument)
+      end
+      assert_includes error.message.to_s, "daemon"
+    end
+  end
+
+  # A remote name of `-` is rsync's own "Invalid --files-from remote filename":
+  # the peer's standard input is not a file this side can open.
+  def test_a_remote_list_cannot_be_standard_input
+    error = assert_raises(Error) { FilesFrom.parse_argument(":-") }
+    assert_includes error.message.to_s, "standard input"
+  end
+
+  def test_a_prefix_with_no_file_is_refused
+    ["", ":", "example.com:"].each do |argument|
+      assert_raises(Error, "for #{argument.inspect}") do
+        FilesFrom.parse_argument(argument)
+      end
+    end
+  end
+
+  def test_a_control_byte_in_the_argument_is_refused
+    error = assert_raises(Error) { FilesFrom.parse_argument(":/var/li\x01st") }
+    assert_includes error.message.to_s, "control byte"
+  end
+
+  # ---- names off the connection -------------------------------------------
+
+  # The list that travels over the wire is NUL separated and ended by an empty
+  # name, whatever `--from0` says, and a name that is the transfer root travels
+  # as `.` because an empty name is the terminator.
+  def test_a_forwarded_list_round_trips_unframed
+    names = [FilesFrom::Name.new("hello.txt", false),
+             FilesFrom::Name.new("sub", true),
+             FilesFrom::Name.new("", true)]
+
+    read = forwarded(names, framed: false)
+
+    assert_equal ["hello.txt", "sub", ""], read.map(&.path)
+    assert_equal [false, true, true], read.map(&.contents?)
+  end
+
+  def test_a_forwarded_list_round_trips_framed
+    names = [FilesFrom::Name.new("a.txt", false),
+             FilesFrom::Name.new("sub/nested.txt", false)]
+
+    assert_equal ["a.txt", "sub/nested.txt"], forwarded(names, framed: true).map(&.path)
+  end
+
+  # A list that arrives over the connection is not a list *file*: rsync clears
+  # `RL_DUMP_COMMENTS` for it, so a name that starts with `#` is a name.
+  def test_a_forwarded_name_may_look_like_a_comment
+    read = forwarded([FilesFrom::Name.new("#not a comment", false)], framed: true)
+
+    assert_equal ["#not a comment"], read.map(&.path)
+  end
+
+  # And a control byte is allowed in one, because the delimiter is a NUL: a
+  # name with a newline survives the trip, which is the only way such a file
+  # can travel.
+  def test_a_forwarded_name_may_hold_a_newline
+    read = forwarded([FilesFrom::Name.new("with\nnewline", false)], framed: true)
+
+    assert_equal ["with\nnewline"], read.map(&.path)
+  end
+
+  # A `./` component names the same entry the bare name does and cannot leave
+  # the root, so it is dropped rather than refused.
+  def test_a_dot_component_in_a_forwarded_name_is_dropped
+    assert_equal "a/b", FilesFrom.parse_connection("./a/./b").path
+  end
+
+  # Everything that would have to be rewritten to stay inside the transfer root
+  # is refused instead: the bytes are the peer's, and a name this side silently
+  # changed is a name the caller never asked for.
+  def test_a_forwarded_name_that_leaves_the_root_is_refused
+    {
+      "/etc/passwd" => "absolute",
+      "../up"       => "backtracks",
+      "a/../../up"  => "backtracks",
+      ".."          => "backtracks",
+      "a//b"        => "doubled slash",
+    }.each do |name, expected|
+      error = assert_raises(ProtocolError, "for #{name.inspect}") do
+        FilesFrom.parse_connection(name)
+      end
+      assert_includes error.message.to_s, expected, "for #{name.inspect}"
+    end
+  end
+
+  # The name length and the total are bounded before anything is held, so a
+  # peer cannot make this side allocate whatever it likes.
+  def test_a_forwarded_name_longer_than_a_file_list_carries_is_refused
+    name = "a" * (FilesFrom::MAX_NAME + 1)
+    error = assert_raises(ProtocolError) { forwarded([FilesFrom::Name.new(name, false)], framed: true) }
+    assert_includes error.message.to_s, "longer than a file list carries"
+  end
+
+  def test_a_forwarded_name_list_past_the_bound_is_refused
+    names = Array.new(40) { |index| FilesFrom::Name.new("name#{index}.txt", false) }
+    sink = IO::Memory.new
+    FilesFrom.write_connection(Wire.new(sink), names)
+    sink.rewind
+
+    error = assert_raises(ProtocolError) do
+      FilesFrom.read_connection(Wire.new(sink), limit: 64)
+    end
+    assert_includes error.message.to_s, "64 bytes"
+  end
+
+  # A list *file* is bounded by its size before it is read.
+  def test_a_name_list_file_past_the_bound_is_refused
+    path = File.join(Dir.tempdir, "openrsync-huge-list-#{Random::Secure.hex(4)}")
+    File.open(path, "w") do |file|
+      file.seek(FilesFrom::MAX_LIST.to_i64)
+      file.write_byte(0x0a_u8)
+    end
+    begin
+      error = assert_raises(Error) { FilesFrom.read_file(path) }
+      assert_includes error.message.to_s, "larger than"
+    ensure
+      File.delete(path)
+    end
+  end
+
+  # A line-delimited list may hold no control byte at all, and `--from0` flips
+  # exactly that: what was a delimiter becomes an ordinary byte of a name.
+  def test_a_line_delimited_name_may_hold_no_control_byte
+    ["a\tb", "a\x01b"].each do |entry|
+      error = assert_raises(Error, "for #{entry.inspect}") do
+        FilesFrom.parse_all("#{entry}\n")
+      end
+      assert_includes error.message.to_s, "control byte"
+    end
+  end
+
+  def test_a_nul_delimited_name_may_hold_a_control_byte
+    names = FilesFrom.parse_all("a\tb\0a\nb\0", '\0')
+
+    assert_equal ["a\tb", "a\nb"], names.map(&.path)
+  end
+
+  # Writes `names` as a forwarded list and reads them back, framed or raw.
+  private def forwarded(names : Array(FilesFrom::Name),
+                        framed : Bool) : Array(FilesFrom::Name)
+    sink = IO::Memory.new
+    writer = Wire.new(sink)
+    writer.multiplex_writes = true if framed
+    FilesFrom.write_connection(writer, names)
+    writer.flush
+    sink.rewind
+
+    FilesFrom.read_connection(Wire.new(sink, multiplexed: framed))
+  end
 end

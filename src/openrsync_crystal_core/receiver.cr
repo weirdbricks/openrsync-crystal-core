@@ -157,6 +157,10 @@ module OpenRsyncCrystalCore
     # over the copy the caller asked to keep.
     @in_place_backups : Set(String)
 
+    # The framing this side's writes had before a forwarded name list turned it
+    # off, so the window can close the way it opened.
+    @forwarded_framed : Bool
+
     def initialize(@session : Session, @options : Options, @sink : String,
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil,
                    *, @server : Bool = false, @dest : String? = nil)
@@ -167,6 +171,7 @@ module OpenRsyncCrystalCore
       @marker_seen = false
       @xattr_values_received = 0
       @in_place_backups = Set(String).new
+      @forwarded_framed = true
       # The entries whose request carried `ITEM_REPORT_XATTR`, so an answer's
       # own flag can be checked against a report this side really sent, and the
       # ones that asked for attributes alone, whose set is applied once the
@@ -220,8 +225,18 @@ module OpenRsyncCrystalCore
           @options.del_excl)
       end
 
+      # The peer frames everything it writes from here on, so a fiber can drain
+      # it while this side is busy with a file. Started here rather than at the
+      # handshake because a sender that is reading a forwarded name list needs
+      # that read to itself (`Sender#run`); a receiver only ever writes one.
+      @session.wire.start_reader
+
       # A pull with --files-from sends the names while the list comes back,
-      # so neither side can fill its pipe and block the other.
+      # so neither side can fill its pipe and block the other. A *server*
+      # receiver forwards the same way when the client's list is the remote
+      # one: the file is on this host, and the client's sender is the side that
+      # builds the list from them (`do_server_recv`'s
+      # `start_filesfrom_forwarding()`).
       forwarding = forward_names
 
       if @session.inc_recurse?
@@ -1100,17 +1115,22 @@ module OpenRsyncCrystalCore
     # bare text, so this side turns it off too for the length of the forward
     # (`start_filesfrom_forwarding()` in rsync's `io.c`). From 31 the list
     # travels inside a data frame like everything else.
+    #
+    # What the framing goes back to is whatever it was: a client receiver below
+    # protocol 30 never framed its writes, and a *server* receiver frames every
+    # one of them from protocol 23 on, so the window has to close the way it
+    # opened for the peer's next read to make sense.
     private def forward_names : Channel(Exception?)?
       names = @names
       return unless names
 
-      data = names_bytes(names)
       written = Channel(Exception?).new(1)
+      @forwarded_framed = @session.wire.multiplex_writes?
       @session.wire.multiplex_writes = false if forwarded_raw?
       spawn do
         exception = nil
         begin
-          @session.wire.write_bytes(data)
+          FilesFrom.write_connection(@session.wire, names)
         rescue error
           exception = error
         end
@@ -1132,22 +1152,7 @@ module OpenRsyncCrystalCore
       end
       # Every name is on the wire, which is what the peer waits for before it
       # takes frames again.
-      @session.wire.multiplex_writes = true if forwarded_raw? && @session.protocol >= 30
-    end
-
-    # The list as the remote sender reads it: one name per NUL, a directory's
-    # contents asked for by a trailing slash, and an empty entry that ends it.
-    # rsync always separates a list that arrives over the wire with NULs,
-    # whatever --from0 says.
-    private def names_bytes(names : Array(FilesFrom::Name)) : Bytes
-      io = IO::Memory.new
-      names.each do |name|
-        io << (name.path.empty? ? "." : name.path)
-        io << '/' if name.contents? && !name.path.empty?
-        io.write_byte(0_u8)
-      end
-      io.write_byte(0_u8)
-      io.to_slice
+      @session.wire.multiplex_writes = @forwarded_framed if forwarded_raw?
     end
 
     # Reads the marker that closes a phase, unless the answer loop above it

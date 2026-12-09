@@ -504,9 +504,14 @@ module OpenRsyncCrystalCore
       # receiving side turns multiplexed reads on before it reads the filter
       # list, so a raw write there would be read as a frame header.
       session.wire.multiplex_writes = true if session.protocol >= 30
-      # From here on the peer frames everything it writes, so a fiber can
-      # drain it while this side is busy with a file.
-      session.wire.start_reader
+      # The draining fiber is *not* started here. Who reads what, and when,
+      # depends on the role the caller is about to run, and one of those reads
+      # is raw: a push whose `--files-from` list lives on the far end reads the
+      # names off the connection below protocol 31 (`FilesFrom.read_connection`
+      # under `Wire#raw_reads`), which a fiber already parked in `Mplex.read`
+      # would eat as a frame header. `Sender#run` and `Receiver#run` start the
+      # fiber at the point their own framed reads begin, which is after that
+      # window; `Server` does the same for its two roles.
     end
 
     # Server side: reads the client's version, then answers with ours. From

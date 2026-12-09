@@ -29,6 +29,7 @@ require "../src/openrsync_crystal_core/server_args"
 class ServerArgsTest < Minitest::Test
   alias Options = OpenRsyncCrystalCore::Options
   alias ServerArgs = OpenRsyncCrystalCore::ServerArgs
+  alias FilesFrom = OpenRsyncCrystalCore::FilesFrom
 
   # One captured command line: the options that fed `fargs_cmdline()`, the
   # `struct fargs` fields around them and the argv it produced.
@@ -476,15 +477,88 @@ class ServerArgsTest < Minitest::Test
   # remote sender to read the names from the wire before building its list.
   # A push builds the list itself, so its command line is untouched.
   def test_files_from_only_reaches_the_remote_sender
-    options = Options.new(recursive: true, files_from: true)
+    options = Options.new(recursive: true, files_from: true, relative: true)
 
-    assert_equal %w[ssh -- example.com rsync --server --sender -r --files-from=- --from0 . src/],
+    assert_equal %w[ssh -- example.com rsync --server --sender -r --relative --files-from=- --from0 . src/],
       ServerArgs.build(options, :receiver, sources: ["src/"], host: REMOTE)
-    assert_equal %w[ssh -- example.com rsync --server -r . /var/www],
+    assert_equal %w[ssh -- example.com rsync --server -r --relative . /var/www],
       ServerArgs.build(options, :sender, sink: "/var/www", host: REMOTE)
 
     assert_rsync_parses("files_from_pull",
       ServerArgs.build(options, :receiver, sources: ["src/"], host: REMOTE))
+  end
+
+  # A list on the far end reaches the peer's command line in *either*
+  # direction, because the peer is the side that opens it: for a pull the
+  # remote sender builds the list from its own file, and for a push the remote
+  # receiving server reads it and forwards the names back. Measured against
+  # rsync 3.5.0 through a logging stand-in for ssh, which writes the path as a
+  # word of its own (`--files-from /path`).
+  def test_a_remote_list_is_named_on_the_peers_command_line
+    # A list that really exists, because `assert_rsync_parses` runs the peer
+    # and the peer is the side that opens the file.
+    path = File.join(Dir.tempdir, "openrsync-argv-list-#{Random::Secure.hex(4)}")
+    File.write(path, "names/\n")
+    begin
+      options = Options.new(recursive: true, files_from: true, relative: true,
+        files_from_source: FilesFrom.parse_argument(":#{path}"))
+
+      assert_equal ["ssh", "--", REMOTE, "rsync", "--server", "--sender", "-r",
+                    "--relative", "--files-from", path, ".", "src/"],
+        ServerArgs.build(options, :receiver, sources: ["src/"], host: REMOTE)
+      assert_equal ["ssh", "--", REMOTE, "rsync", "--server", "-r",
+                    "--relative", "--files-from", path, ".", "/var/www"],
+        ServerArgs.build(options, :sender, sink: "/var/www", host: REMOTE)
+
+      assert_rsync_parses("remote_list_pull",
+        ServerArgs.build(options, :receiver, sources: ["src/"], host: REMOTE))
+      assert_rsync_parses("remote_list_push",
+        ServerArgs.build(options, :sender, sink: "/var/www", host: REMOTE))
+    ensure
+      File.delete(path)
+    end
+  end
+
+  # `--from0` decides that file's own delimiters, so it rides along only when
+  # the caller asked for it — unlike the forwarded form, whose names are always
+  # NUL separated.
+  def test_from0_travels_with_a_remote_list_only_when_it_was_asked_for
+    with_from0 = Options.new(recursive: true, files_from: true, from0: true,
+      files_from_source: FilesFrom.parse_argument(":/lists/names"))
+
+    assert_equal %w[--server --sender -r --files-from /lists/names --from0 --no-relative . src/],
+      remote_argv(ServerArgs.build(with_from0, :receiver, sources: ["src/"],
+        host: REMOTE))
+  end
+
+  # `-R` is implied by `--files-from` on whichever side reads the command line,
+  # so a caller that turned it off has to say so or the peer puts it back.
+  def test_a_remote_list_without_relative_says_so
+    options = Options.new(recursive: true, files_from: true,
+      files_from_source: FilesFrom.parse_argument(":/lists/names"))
+
+    assert_equal %w[--server --sender -r --files-from /lists/names --no-relative . src/],
+      remote_argv(ServerArgs.build(options, :receiver, sources: ["src/"],
+        host: REMOTE))
+  end
+
+  # A prefix that names any other host, and a remote list on a transfer that
+  # has no far end, are refused before a peer is spawned — rsync's own two
+  # refusals, both exit 1.
+  def test_a_remote_list_has_to_name_the_transfer_host
+    other = Options.new(recursive: true, files_from: true,
+      files_from_source: FilesFrom.parse_argument("other.example.com:/lists/names"))
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      ServerArgs.build(other, :receiver, sources: ["src/"], host: REMOTE)
+    end
+    assert_includes error.message.to_s, "not the same as the transfer hostname"
+
+    local = Options.new(recursive: true, files_from: true,
+      files_from_source: FilesFrom.parse_argument(":/lists/names"))
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      ServerArgs.build(local, :receiver, sources: ["src/"])
+    end
+    assert_includes error.message.to_s, "cannot be remote when the transfer is local"
   end
 
   private def assert_rsync_parses(name : String, argv : Array(String)) : Nil
