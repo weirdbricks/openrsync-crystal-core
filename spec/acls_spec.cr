@@ -607,6 +607,23 @@ class AclBoundTest < Minitest::Test
     refute acl.names.first.user?
   end
 
+  # A name is handed to the system's user and group tables, where a C string
+  # ends at the first NUL: a peer that sends one inside a name has sent a field
+  # this side cannot look up, so the stream is refused rather than half-read.
+  def test_an_inline_name_with_a_nul_byte_is_refused
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      read(literal(OpenRsyncCrystalCore::Acl::NAME_LIST) do |writer|
+        writer.write_varint(1)
+        writer.write_varint(1_000)
+        writer.write_varint((7 << 2) | 2 | 1)
+        writer.write_byte(5_u8)
+        writer.write_bytes(Bytes[0x72_u8, 0x6f_u8, 0x00_u8, 0x6f_u8, 0x74_u8])
+      end)
+    end
+
+    assert_includes error.message.to_s, "NUL"
+  end
+
   # A name is exactly as long as its length byte says, so the ACL that follows
   # it is read from the right place. A name that ran on would take the next
   # entry's bytes with it.

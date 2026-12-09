@@ -568,8 +568,9 @@ left.
   is refused rather than clamped, a name count over 65536, an object permission
   over 7, a flag byte with a bit above `0x1f`, and a resulting kernel entry
   count over 4096 (checked before `setxattr`, so the kernel's `EINVAL` stays a
-  backstop). An inline name is bounded by its own length byte. The encoder is
-  held to the same numbers.
+  backstop). An inline name is bounded by its own length byte, and one carrying
+  a NUL is refused rather than handed to the system's user and group tables. The
+  encoder is held to the same numbers.
 - **The id lists travel with `-A` whatever `-o`/`-g` say**, because an ACL
   names users and groups by number: `sends_idents?` is now
   `preserve_uids || preserve_acls` and `preserve_gids || preserve_acls`. The

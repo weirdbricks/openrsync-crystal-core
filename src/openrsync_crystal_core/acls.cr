@@ -543,14 +543,19 @@ module OpenRsyncCrystalCore
 
     # One named entry's inline name — a byte of length and then the name — and
     # the id it has here. The length is a single byte, so nothing longer than
-    # 255 can arrive; an empty name and a name this host does not know both
-    # leave the id the sender sent.
+    # 255 can arrive and nothing has to be bounded beyond it; an empty name and a
+    # name this host does not know both leave the id the sender sent. A name
+    # carrying a NUL is refused rather than looked up, which is what an owner's
+    # inline name does: the bytes are handed to the system's user and group
+    # tables, and a C string ends at the first NUL.
     private def resolve_inline_name(wire : Wire, id : UInt32, is_gid : Bool) : UInt32
       length = wire.read_byte
       return id if length.zero?
 
-      name = String.new(wire.read_bytes(length))
-      Idents.resolve_name(name, is_gid: is_gid) || id
+      bytes = wire.read_bytes(length)
+      raise ProtocolError.new("an access control list name contains a NUL byte") if bytes.index(0_u8)
+
+      Idents.resolve_name(String.new(bytes), is_gid: is_gid) || id
     end
 
     # A set of named entries this side is about to write, held to the same

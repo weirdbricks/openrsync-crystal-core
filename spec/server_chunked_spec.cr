@@ -161,6 +161,28 @@ class ServerChunkedTest < Minitest::Test
     end
   end
 
+  # A name is looked up in this host's user and group tables, where a C string
+  # ends at the first NUL: an entry that carries one inside a name is refused
+  # rather than looked up, the same way an owner's inline name is.
+  def test_a_receiving_server_refuses_an_ident_name_with_a_nul_byte
+    with_server("rltpA") do |peer, status, diagnostics|
+      write_entry(peer, OpenRsyncCrystalCore::FileEntry.new("a.txt", size: 4_i64,
+        mtime: 1_500_000_000_u32, mode: 0o100644_u32))
+      peer.write_varint(0)
+      peer.write_byte(OpenRsyncCrystalCore::Acl::NAME_LIST)
+      peer.write_varint(1)
+      peer.write_varint(1_000)
+      peer.write_varint((7 << 2) | 2 | 1)
+      peer.write_byte(4_u8)
+      peer.write_bytes(Bytes[0x72_u8, 0x00_u8, 0x6f_u8, 0x74_u8])
+      write_end(peer)
+      peer.flush
+
+      assert_status status, OpenRsyncCrystalCore::Server::EXIT_PROTOCOL, diagnostics
+      assert_includes diagnostics.to_s, "NUL"
+    end
+  end
+
   # An index that is neither an answer nor a chunk marker is a peer talking a
   # layout this side never agreed to.
   def test_a_receiving_server_refuses_an_index_that_is_not_a_chunk_marker
@@ -260,10 +282,10 @@ class ServerChunkedTest < Minitest::Test
   # A receiving server over an IO pair, with the handshake already behind it: the
   # block is handed the client's wire, the status the run settles on, and the
   # diagnostics it wrote.
-  private def with_server(&)
+  private def with_server(letters : String = "rltp", &)
     dest_dir = File.join(temp_root, "dest")
     Dir.mkdir_p(dest_dir)
-    words = ["--server", "-rltp", "-e.ifxC", ".", dest_dir]
+    words = ["--server", "-#{letters}", "-e.ifxC", ".", dest_dir]
 
     to_server_r, to_server_w = IO.pipe
     to_client_r, to_client_w = IO.pipe
