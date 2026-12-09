@@ -78,10 +78,23 @@ module OpenRsyncCrystalCore
     # after the run, when there is no peer left to report to.
     @session : Session?
 
+    # The sending role this run performed, or nil when the command line named a
+    # receiving one or the run never started. A caller that reports on what a
+    # server did reads the counters here: `Sender#stats`, and the chunk count a
+    # chunked file list carries (`Sender#chunks_written`).
+    getter sender : Sender?
+
+    # The receiving role this run performed, or nil in a sending run. The same
+    # counters live on it, with `Receiver#chunks_received` for a list that
+    # arrived in chunks.
+    getter receiver : Receiver?
+
     def initialize(@words : Array(String), input : IO, output : IO,
                    @diagnostics : IO, @protocol : Int32 = DEFAULT_PROTOCOL)
       @streams = Streams.new(input, output)
       @session = nil
+      @sender = nil
+      @receiver = nil
       @status = EXIT_OK
     end
 
@@ -113,8 +126,20 @@ module OpenRsyncCrystalCore
     # names depends on the method and the level, and because nothing about it
     # travels: this side announces no `v` capability, so no name list crosses
     # and the peer has already decided for itself.
+    #
+    # Incremental recursion is the one capability this side answers rather than
+    # asks for, and two halves of one question decide it: the client's `i`
+    # letter (rsync's own test in `set_allow_inc_recurse()`) and the options on
+    # this side's own command line, since a receiving server cannot carry a list
+    # that arrives mid-transfer under a delete timing that needs the sink
+    # settled first. The session is built from that answer, because it is what
+    # lets it honour `CF_INC_RECURSE` (`Session#supported_flags`), and
+    # `Handshake.server_flags` announces the flag from the same field. A client
+    # that did not ask — or that asked for a timing this side cannot chunk — is
+    # answered with one whole list, in either role.
     private def open_session(invocation : ServerArgv::Invocation) : Session
-      session = Session.new(Wire.new(@streams), local_version: @protocol)
+      session = Session.new(Wire.new(@streams), local_version: @protocol,
+        inc_recurse_requested: announces_inc_recurse?(invocation))
       @session = session
       session.wire.timeout = invocation.timeout
       Handshake.server(session, invocation.seed || Server.pick_seed,
@@ -123,6 +148,21 @@ module OpenRsyncCrystalCore
       apply_checksum(session, invocation)
       refuse_fuzzy(session, invocation)
       session
+    end
+
+    # Whether this side may speak a chunked file list: the client's `i` letter
+    # *and* the options on this command line. rsync's server reads the same two
+    # halves — `set_allow_inc_recurse()` narrows `allow_inc_recurse` to zero when
+    # the client's letters hold no `i`, when the run is not recursive, and when a
+    # receiving side's delete timing needs the whole list before the first byte —
+    # and announces `CF_INC_RECURSE` from that one value.
+    private def announces_inc_recurse?(invocation : ServerArgv::Invocation) : Bool
+      # A chunked list is a protocol-30 layout, and a client below that version
+      # writes no capability string at all.
+      return false if @protocol < 30
+      return false unless CompatFlags.asks_inc_recurse?(invocation.capabilities)
+
+      invocation.options.inc_recurse?(@protocol)
     end
 
     # The digest the command line named, as the session's. This side announces
@@ -189,12 +229,14 @@ module OpenRsyncCrystalCore
         session.wire.start_reader
         sender = Sender.new(session, options, invocation.paths, rules, names,
           server: true)
+        @sender = sender
         sender.run
         @status = sender.errors.zero? ? EXIT_OK : EXIT_PARTIAL
       else
         session.wire.start_reader
         dest = invocation.paths.first
         receiver = Receiver.new(session, options, dest, rules, server: true, dest: dest)
+        @receiver = receiver
         receiver.run
         @status = receiver.errors.zero? ? EXIT_OK : EXIT_PARTIAL
       end

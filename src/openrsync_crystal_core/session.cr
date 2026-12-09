@@ -50,15 +50,33 @@ module OpenRsyncCrystalCore
     # The flag the `i` letter asks the peer to announce.
     INCREMENTAL = INC_RECURSE
 
+    # The letter of a client's `-e` capability string that asks for a chunked
+    # file list, and the one predicate both halves of this side's answer read.
+    # A server derives the session's own request from it (`Session#inc_recurse?`
+    # is what then lets the flag be honoured) *and* announces the matching flag
+    # from it, so a client that never asked cannot be handed a chunked stream by
+    # either half of the decision.
+    INC_RECURSE_LETTER = 'i'
+
+    # Whether a client's `-e` string asked for incremental recursion. It is
+    # rsync's own test on the server side (`set_allow_inc_recurse()` narrows
+    # `allow_inc_recurse` to zero when `am_server` and the client's letters hold
+    # no `i`), which is why the letter rather than the options is what a server
+    # reads.
+    def self.asks_inc_recurse?(capabilities : String) : Bool
+      capabilities.includes?(INC_RECURSE_LETTER)
+    end
+
     # The flags a peer may announce and this port can honour in any role. The
     # two symlink flags are tolerated because a stock server sets them
     # regardless of the client's letters and neither changes a byte this side
     # reads. The varint flag word is honoured because asking for compression
     # asks for it, since the negotiated strings and that flag word are the same
     # `v` capability. Incremental recursion is deliberately absent: it moves
-    # the whole list into the transfer phase, so only a receive that reads
-    # chunks may honour it (`Session#supported_flags`). Anything else would
-    # change the format of something this port parses.
+    # the whole list into the transfer phase, so only a session that asked for
+    # it — and was therefore built to read or write chunks — may honour it
+    # (`Session#supported_flags`). Anything else would change the format of
+    # something this port parses.
     SUPPORTED = SYMLINK_TIMES | SYMLINK_ICONV | SAFE_FLIST |
                 AVOID_XATTR_OPTIM | CHKSUM_SEED_FIX | VARINT_FLIST_FLAGS
   end
@@ -133,10 +151,13 @@ module OpenRsyncCrystalCore
     # compression list travels in the handshake at all.
     getter? wants_compression : Bool = false
 
-    # Whether this side's `-e` asked for incremental recursion, which is what
-    # lets a chunked file list be read *or* written. It is the caller's request
-    # and not a role: whichever side asked honours the flag, and a session that
-    # did not ask refuses it when a peer announces it anyway.
+    # Whether this side asked for incremental recursion, which is what lets a
+    # chunked file list be read *or* written. It is the caller's request and not
+    # a role: whichever side asked honours the flag, and a session that did not
+    # ask refuses it when a peer announces it anyway. A client sets it from its
+    # own options; a server sets it from the client's `i` letter together with
+    # its own command line (`Server#announces_inc_recurse?`), because that is
+    # also the answer the handshake announces.
     getter? inc_recurse_requested : Bool = false
 
     # The strong checksum the caller named with `--checksum-choice`, or nil when
@@ -500,7 +521,7 @@ module OpenRsyncCrystalCore
       session.negotiate(remote_version)
 
       if session.protocol >= 30
-        flags = server_flags(capabilities)
+        flags = server_flags(session, capabilities)
         session.negotiate_flags(flags)
         session.wire.write_varint(flags.to_i32)
       end
@@ -519,20 +540,26 @@ module OpenRsyncCrystalCore
     # end-of-file-list marker, the xattr optimization it does not want, and
     # the checksum seed order it computes. Every other letter names a format
     # this port would misread, so the matching flag is never announced and
-    # the peer leaves that format alone: no incremental recursion, no
-    # byte-reduced flag word, no id-0 names and no inplace-partial handling.
+    # the peer leaves that format alone: no byte-reduced flag word, no id-0
+    # names and no inplace-partial handling.
     #
-    # `i` is deliberately not one of them either: announcing
-    # `CF_INC_RECURSE` means moving the file list into the transfer phase,
-    # which a stock client's generator drives chunk by chunk, and this side's
-    # server role asks for no such thing. A stock client that asks for it is
-    # simply answered without the flag and reads a whole list, which is what it
-    # does with any server that does not chunk.
-    private def server_flags(capabilities : String) : UInt32
+    # `CF_INC_RECURSE` is the one flag whose *two* halves have to agree, and
+    # both read the same predicate. The client's `i` letter is the whole
+    # question (`CompatFlags.asks_inc_recurse?`, rsync's own test in
+    # `set_allow_inc_recurse()`), and the session was built from that answer,
+    # so a session that never asked still refuses the flag in
+    # `Session#supported_flags` and is answered with one whole list. When the
+    # two do agree this side then speaks the chunked framing in whichever role
+    # the command line named: a sending server writes the chunks (`Sender`), a
+    # receiving server reads them (`Receiver`).
+    private def server_flags(session : Session, capabilities : String) : UInt32
       flags = CompatFlags::SYMLINK_TIMES | CompatFlags::SYMLINK_ICONV
       flags |= CompatFlags::SAFE_FLIST if capabilities.includes?('f')
       flags |= CompatFlags::AVOID_XATTR_OPTIM if capabilities.includes?('x')
       flags |= CompatFlags::CHKSUM_SEED_FIX if capabilities.includes?('C')
+      if session.inc_recurse_requested? && CompatFlags.asks_inc_recurse?(capabilities)
+        flags |= CompatFlags::INCREMENTAL
+      end
       flags
     end
 
