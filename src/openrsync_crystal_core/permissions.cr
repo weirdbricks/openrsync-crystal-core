@@ -104,19 +104,55 @@ module OpenRsyncCrystalCore
     # when it is root, when `--super` says it should try, or when the group is
     # already one of its own. Without the test a non-root receiver would attempt
     # a change it cannot make and report a failure the reference does not.
+    #
+    # A run's group membership cannot change under it, so the list is read once
+    # and every entry asks the cached copy: rsync reads its groups at startup
+    # for the same reason, and 5000 landed files would otherwise cost 10000
+    # `getgroups` calls.
     def in_group?(gid : UInt32) : Bool
-      count = LibC.getgroups(0, nil)
-      return false if count <= 0
-
-      list = Slice(LibC::GidT).new(count)
-      return false unless LibC.getgroups(count.to_u64, list.to_unsafe) == count
-
-      list.includes?(gid.to_u64)
+      groups.includes?(gid.to_u64)
     end
 
     # The same question for a uid: only root may give a file away.
     def may_set_owner? : Bool
-      LibC.getuid.zero?
+      root?
+    end
+
+    # Whether this process runs as the super-user. The uid is read once: a
+    # run's privilege cannot change under it, and every landed file asks.
+    def root? : Bool
+      uid.zero?
+    end
+
+    @@uid : UInt32 = LibC.getuid.to_u32
+
+    # This process's user id, read once.
+    def uid : UInt32
+      @@uid
+    end
+
+    @@groups : Slice(LibC::GidT)?
+
+    # The groups this process belongs to, read once. A `getgroups` that fails
+    # caches the empty answer rather than asking again for every file.
+    private def groups : Slice(LibC::GidT)
+      if cached = @@groups
+        return cached
+      end
+
+      found = fetch_groups
+      @@groups = found
+      found
+    end
+
+    private def fetch_groups : Slice(LibC::GidT)
+      count = LibC.getgroups(0, nil)
+      return Slice(LibC::GidT).empty if count <= 0
+
+      list = Slice(LibC::GidT).new(count)
+      return Slice(LibC::GidT).empty unless LibC.getgroups(count.to_u64, list.to_unsafe) == count
+
+      list
     end
 
     # A landed file's whole mode — its kind and its permission bits — from the

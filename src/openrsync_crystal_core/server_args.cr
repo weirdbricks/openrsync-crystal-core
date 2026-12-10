@@ -676,9 +676,10 @@ module OpenRsyncCrystalCore
 
     # Whether this side should attempt super-user work, which is `--super` or a
     # process that really is root: rsync's `am_root` is one value for both, and
-    # every reader of it asks this question.
+    # every reader of it asks this question. The root test is the cached one
+    # (`Permissions.root?`), since every landed file asks it.
     def super_work? : Bool
-      super_user || LibC.getuid.zero?
+      super_user || Permissions.root?
     end
 
     # Whether a sending side removes each source file once the receiving side
