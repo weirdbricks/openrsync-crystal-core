@@ -46,6 +46,12 @@ module OpenRsyncCrystalCore
     # directions read and write.
     DIGEST_SIZE = 16
 
+    # The digest an entry carries until one is filled in. Shared and never
+    # written to: every path that fills an entry's digest replaces it instead,
+    # so a list of 5000 entries spends no buffers on a field most of them never
+    # carry.
+    ZERO_DIGEST = Bytes.new(DIGEST_SIZE)
+
     # Path as written on the wire, relative to the transfer root.
     property name : String
 
@@ -199,7 +205,7 @@ module OpenRsyncCrystalCore
       @device : Int64 = 0_i64,
       @inode : Int64 = 0_i64,
       @top_level : Bool = false,
-      @digest : Bytes = Bytes.new(DIGEST_SIZE),
+      @digest : Bytes = ZERO_DIGEST,
       @hard_linked : Bool = false,
       @nlink : Int32 = 1,
       @hard_link_leader : String? = nil,
@@ -1486,8 +1492,10 @@ module OpenRsyncCrystalCore
       unless shared.zero?
         name.to_unsafe.copy_from(last_name.to_slice.to_unsafe, shared)
       end
-      suffix = wire.read_bytes(length)
-      (name.to_unsafe + shared).copy_from(suffix.to_unsafe, length) unless length.zero?
+      # The suffix is read straight into the name's own buffer, where the copy
+      # the C makes of it lands: a second allocation and a copy per entry buy
+      # nothing.
+      wire.read_bytes_into(name[shared, length]) unless length.zero?
       # A NUL byte is not something a path can carry. `String.new` accepts it
       # happily, and the failure would surface later from `File.open` as an
       # ordinary filesystem error instead of a clean protocol refusal.
