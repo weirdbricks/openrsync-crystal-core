@@ -163,6 +163,9 @@ module OpenRsyncCrystalCore
     # of the transfer.
     @literal_buffer : Bytes?
 
+    # The codec one transfer's compressed files are written through, if any.
+    @token_sink : TokenSink?
+
     def initialize(@session : Session, @options : Options, @sources : Array(String),
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil,
                    *, @server : Bool = false)
@@ -184,6 +187,7 @@ module OpenRsyncCrystalCore
       @listing_frames = [] of {FlistWriter::Chunk, Int32}
       @listing_next = 0
       @literal_buffer = nil
+      @token_sink = nil
     end
 
     # Sends the file list and serves requests until the peer is done.
@@ -245,6 +249,7 @@ module OpenRsyncCrystalCore
         @session.wire.batch_sink = nil
         @batch.try(&.close(@session.wire, @stats))
       end
+      @token_sink.try(&.close)
     end
 
     # The names of a `--files-from` list that lives on the *far* end of a push,
@@ -1649,27 +1654,28 @@ module OpenRsyncCrystalCore
         # follows is what tells the peer the file did not arrive.
         end_stream(writer)
         false
-      ensure
-        writer.try(&.close)
       end
     end
 
     # The encoder a compressed transfer writes through, or nil for a plain one.
     # Every compressing session has settled on a method, so the zlibx branch is
-    # what remains after the ones with a codec of their own.
+    # what remains after the ones with a codec of their own. One writer serves
+    # the whole transfer and the run releases it: the writer's own `start_file`
+    # resets the codec between files, which is what its reuse path is for.
     private def compressed_writer : TokenSink?
-      case @session.compression
-      when .zstd?
-        ZstdTokenWriter.new(@session.zstd_encoder)
-      when .lz4?
-        Lz4TokenWriter.new(@session.wire)
-      when .zlib?
-        TokenWriter.new(@session.wire, @session.compression_level,
-          protocol: @session.protocol, legacy: true)
-      when .zlibx?
-        TokenWriter.new(@session.wire, @session.compression_level,
-          protocol: @session.protocol)
-      end
+      @token_sink ||=
+        case @session.compression
+        when .zstd?
+          ZstdTokenWriter.new(@session.zstd_encoder)
+        when .lz4?
+          Lz4TokenWriter.new(@session.wire)
+        when .zlib?
+          TokenWriter.new(@session.wire, @session.compression_level,
+            protocol: @session.protocol, legacy: true)
+        when .zlibx?
+          TokenWriter.new(@session.wire, @session.compression_level,
+            protocol: @session.protocol)
+        end
     end
 
     # The length of block `index`, which is the last block's remainder when it
