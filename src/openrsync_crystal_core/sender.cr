@@ -1473,15 +1473,16 @@ module OpenRsyncCrystalCore
       nil
     end
 
-    # The whole-file digest that closes an answer, over the file the tokens
-    # came from.
+    # The whole-file digest of a file whose bytes did not all pass through the
+    # token writer: an `--append-verify`, whose digest covers the destination's
+    # prefix beside what it sends. Every other answer is hashed as its tokens
+    # are written (#inline_digest?), so this pass runs for one spelling of one
+    # option.
     #
-    # openrsync hashes the mmap it just matched against, so the digest costs
-    # it nothing beyond the walk. Here the walk reads a window, which leaves
-    # the digest its own pass over the file: computing it inside the walk
-    # would put the hash of a literal run into a scan that has not found the
-    # run yet. The pass streams, so the second read is the same bounded cost
-    # as the first.
+    # openrsync hashes the mmap it just matched against and pays nothing extra;
+    # here the append's prefix is never read by the write path at all, which is
+    # what leaves it this pass. The pass streams, so the read is bounded the
+    # same way the walk's is.
     private def file_digest(path : String, from : Int64 = 0_i64) : Bytes
       digest = Checksum.file_stream(@session.checksum_seed, checksum_algorithm)
       if from <= 0
@@ -1548,7 +1549,7 @@ module OpenRsyncCrystalCore
     # entry is counted once.
     private def answered_digest(blocks : BlkSet, reader : Chunks::Reader,
                                 path : String, appending : Bool) : Bytes
-      inline = inline_digest?(blocks, appending) ? Checksum.file_stream(@session.checksum_seed, checksum_algorithm) : nil
+      inline = inline_digest?(appending) ? Checksum.file_stream(@session.checksum_seed, checksum_algorithm) : nil
       if send_tokens(blocks, reader, path, appending, inline)
         return inline.final if inline
 
@@ -1563,12 +1564,14 @@ module OpenRsyncCrystalCore
       Sender.mismatch_digest(@session.checksum_length)
     end
 
-    private def inline_digest?(blocks : BlkSet, appending : Bool) : Bool
-      if appending
-        !append_verifies?
-      else
-        blocks.blksz.zero?
-      end
+    # Whether the whole-file digest is hashed as the token stream is written,
+    # which every answer does now: a delta's literal runs are hashed where they
+    # are read and its matched blocks where they are read back, and the two
+    # partition the file in order. The one answer that cannot do it is an
+    # `--append-verify`, whose digest covers a prefix that never crosses this
+    # side's write path.
+    private def inline_digest?(appending : Bool) : Bool
+      !appending || !append_verifies?
     end
 
     # The buffer one file's literal runs are read through. It is reused for
@@ -1588,9 +1591,10 @@ module OpenRsyncCrystalCore
       # the same blocks. The buffer is the sender's own, reused for every file.
       buffer = literal_buffer
       writer = compressed_writer
-      # Only a codec that keeps matched data in its dictionary asks for the
-      # block bytes, so the read and its buffer exist only for those methods.
-      matched_buffer = if writer.try(&.wants_matched_bytes?)
+      # A codec that keeps matched data in its dictionary asks for the block
+      # bytes, and so does the digest: one read of a matched block serves the
+      # dictionary and the hash at once, and the two together cover the file.
+      matched_buffer = if writer.try(&.wants_matched_bytes?) || digest
                          Bytes.new(Math.max(blocks.len, 1))
                        end
 
@@ -1621,14 +1625,15 @@ module OpenRsyncCrystalCore
           @session.block_seed, path, checksum_algorithm, @session.block_seed_first?)
         loop do
           step = matcher.next_step
-          write_literals(reader, step.literal_offset, step.literal_size, buffer, writer)
+          write_literals(reader, step.literal_offset, step.literal_size, buffer, writer, digest)
           break if step.terminator?
 
           # The step's token is `-(index + 1)`, and the terminator, whose token
-          # is zero, has already left the loop. A codec that wants the matched
-          # bytes reads them where the matcher found them, which is the end of
-          # the literal run rather than the block's own position in the source:
-          # a delta match is found wherever the data sits.
+          # is zero, has already left the loop. The codec that keeps matched
+          # data and the digest both take the bytes where the matcher found
+          # them, which is the end of the literal run rather than the block's
+          # own position in the source: a delta match is found wherever the
+          # data sits.
           index = -(step.token + 1)
           matched = if target = matched_buffer
                       length = block_length(blocks, index)
@@ -1641,6 +1646,7 @@ module OpenRsyncCrystalCore
 
                       target[0, length]
                     end
+          digest.try(&.update(matched)) if matched
           token(index, matched, writer)
         end
 

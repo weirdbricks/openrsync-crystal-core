@@ -2500,11 +2500,14 @@ deltas like any other.
 transfer path calls it any more; treat it as the small-file convenience its doc
 comment says it is, not as a licence to reintroduce whole-file images.
 
-The sender's whole-file digest is a second streaming pass over the file, because
-the matcher no longer holds the bytes it hashed. A file modified between the two
-passes can therefore produce a digest describing bytes it did not send; the
-reference hashes the mmap it just walked and pays nothing extra, so this is the
-price of not having a mmap.
+The sender's whole-file digest is hashed as the token stream is written: a
+literal run is hashed where it is read, and a matched block where it is read
+back for the codec's dictionary, so the two together cover the file in order
+and there is no second pass. The one exception is `--append-verify`, whose
+digest covers a prefix that never crosses the write path and so keeps a pass
+of its own. A file modified under an answer can still produce a digest
+describing bytes no single version of it has; the redo phase settles that, as
+it did when every answer took the second pass.
 
 ## Smaller notes
 
