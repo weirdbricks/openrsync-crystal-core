@@ -42,6 +42,8 @@ module OpenRsyncCrystalCore
   module XXHash
     extend self
 
+    LITTLE_ENDIAN = (Bytes[1_u8, 0, 0, 0].to_unsafe.as(UInt32*))[0] == 1_u32
+
     # The primes the mixes are built from, named as the specification names
     # them.
     PRIME32_1 =         0x9E3779B1_u32
@@ -115,12 +117,14 @@ module OpenRsyncCrystalCore
 
     # One little-endian 32-bit word out of `data`.
     def read32(data : Bytes, offset : Int32) : UInt32
-      IO::ByteFormat::LittleEndian.decode(UInt32, data[offset, 4])
+      word = (data.to_unsafe + offset).as(UInt32*)
+      LITTLE_ENDIAN ? word[0] : word[0].byte_swap
     end
 
     # One little-endian 64-bit word out of `data`.
     def read64(data : Bytes, offset : Int32) : UInt64
-      IO::ByteFormat::LittleEndian.decode(UInt64, data[offset, 8])
+      word = (data.to_unsafe + offset).as(UInt64*)
+      LITTLE_ENDIAN ? word[0] : word[0].byte_swap
     end
 
     def rotl32(value : UInt32, count : Int32) : UInt32

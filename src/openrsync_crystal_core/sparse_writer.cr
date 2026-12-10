@@ -54,21 +54,30 @@ module OpenRsyncCrystalCore
     # Writes one chunk of the transfer, holding back a run of zeros until it
     # is known to be either a hole or too short to bother with.
     def write(chunk : Bytes) : Nil
+      if @hole_size <= 0
+        @file.write(chunk)
+        @written += chunk.size.to_i64
+        return
+      end
+
       index = 0
       while index < chunk.size
         if chunk[index].zero?
-          @zeros += 1
+          start = index
           index += 1
+          while index < chunk.size && chunk[index].zero?
+            index += 1
+          end
+          @zeros += index - start
           next
         end
 
         release_zeros
-        start = index
-        while index < chunk.size && !chunk[index].zero?
-          index += 1
-        end
-        @file.write(chunk[start, index - start])
-        @written += index - start
+        nxt = chunk.index(0_u8, index)
+        stop = nxt || chunk.size
+        @file.write(chunk[index, stop - index])
+        @written += stop - index
+        index = stop
       end
     end
 

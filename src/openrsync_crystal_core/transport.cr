@@ -42,6 +42,9 @@ module OpenRsyncCrystalCore
       # dying on its own.
       @killed_by_us : Bool
 
+      @wbuf : Bytes
+      @wcount : Int32
+
       def initialize(command : Array(String))
         raise ArgumentError.new("empty command") if command.empty?
 
@@ -56,6 +59,8 @@ module OpenRsyncCrystalCore
         @exit_code = nil
         @exit_signal = nil
         @killed_by_us = false
+        @wbuf = Bytes.new(256 * 1024)
+        @wcount = 0
       end
 
       # The peer's process id, for callers that need to signal or watch it.
@@ -68,7 +73,23 @@ module OpenRsyncCrystalCore
       end
 
       def write(slice : Bytes) : Nil
-        @process.input.write(slice)
+        if slice.size >= @wbuf.size
+          flush_buffered
+          @process.input.write(slice)
+          return
+        end
+        if @wcount + slice.size > @wbuf.size
+          flush_buffered
+        end
+        @wbuf[@wcount, slice.size].copy_from(slice)
+        @wcount += slice.size
+      end
+
+      private def flush_buffered : Nil
+        return if @wcount.zero?
+
+        @process.input.write(@wbuf[0, @wcount])
+        @wcount = 0
       end
 
       # Forwards a read deadline to the pipe the peer's output comes from, so
@@ -79,6 +100,7 @@ module OpenRsyncCrystalCore
 
       # Flushes the peer's input, the direction this side writes.
       def flush : Nil
+        flush_buffered
         @process.input.flush
       end
 
@@ -89,6 +111,7 @@ module OpenRsyncCrystalCore
 
       # Closes the peer's stdin, which is how a client says "no more requests".
       def close_write : Nil
+        flush_buffered
         @process.input.close
       end
 
@@ -100,6 +123,7 @@ module OpenRsyncCrystalCore
         return if @closed
         @closed = true
 
+        flush_buffered rescue nil
         @process.input.close unless @process.input.closed?
         @process.output.close unless @process.output.closed?
         @process.error.close unless @process.error.closed?

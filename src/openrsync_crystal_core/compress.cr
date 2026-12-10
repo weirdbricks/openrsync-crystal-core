@@ -943,8 +943,7 @@ module OpenRsyncCrystalCore
 
     @stream : LibZ::ZStream
     @state : State
-    @input : Bytes
-    @output : Bytes
+    @output : Bytes?
     @rx_token : Int32
     @rx_run : Int32
     @reset_done : Bool
@@ -965,13 +964,16 @@ module OpenRsyncCrystalCore
       @stream.zalloc = LibZ::AllocFunc.new { |_, items, size| GC.malloc(items * size) }
       @stream.zfree = LibZ::FreeFunc.new { |_, address| GC.free(address) }
       @state = State::Init
-      @input = Bytes.new(Compressed::MAX_DATA_COUNT)
-      @output = Bytes.new(OUT_SIZE)
+      @output = nil
       @rx_token = 0
       @rx_run = 0
       @reset_done = false
       @owns_zstd = @encoding.zstd? && @zstd.nil?
       @zstd = ZstdDecoder.new if @owns_zstd
+    end
+
+    private def output_buffer : Bytes
+      @output ||= Bytes.new(OUT_SIZE)
     end
 
     # The reader for the method a session settled on.
@@ -1053,8 +1055,8 @@ module OpenRsyncCrystalCore
           end
         end
 
-        @stream.next_out = @output.to_unsafe
-        @stream.avail_out = @output.size.to_u64
+        @stream.next_out = output_buffer.to_unsafe
+        @stream.avail_out = output_buffer.size.to_u64
         allow_buf_error(LibZ.inflate(pointerof(@stream), LibZ::Flush::SYNC_FLUSH))
         break if remaining.zero? && @stream.avail_out != 0
       end
@@ -1070,7 +1072,7 @@ module OpenRsyncCrystalCore
             "literal run of #{token} bytes, longer than the #{Sender::MAX_LITERAL} a sender writes")
         end
 
-        return TokenItem.literal(@wire.read_bytes(token))
+        return TokenItem.literal(@wire.read_transient(token) || @wire.read_bytes(token))
       end
 
       raise ProtocolError.new("token #{token} names no block") if token == Int32::MIN
@@ -1090,7 +1092,7 @@ module OpenRsyncCrystalCore
           if @stream.avail_out != 0
             @state = @stream.avail_in.zero? ? State::Inflated : State::Inflating
           end
-          return TokenItem.literal(@output[0, produced]) if produced > 0
+          return TokenItem.literal(output_buffer[0, produced]) if produced > 0
         when .running?
           return read_run
         end
@@ -1159,8 +1161,8 @@ module OpenRsyncCrystalCore
               raise ProtocolError.new("lz4 frame of #{length} bytes")
             end
 
-            produced = Lz4.decompress(@wire.read_bytes(length), @output)
-            return TokenItem.literal(@output[0, produced]) if produced > 0
+            produced = Lz4.decompress(@wire.read_bytes(length), output_buffer)
+            return TokenItem.literal(output_buffer[0, produced]) if produced > 0
 
             next
           end
@@ -1202,7 +1204,7 @@ module OpenRsyncCrystalCore
         @state = State::Inflating
         produced = inflate_step
         @state = State::Inflated if @stream.avail_out != 0 && @stream.avail_in.zero?
-        return TokenItem.literal(@output[0, produced]) if produced > 0
+        return TokenItem.literal(output_buffer[0, produced]) if produced > 0
 
         return read_compressed
       end
@@ -1289,14 +1291,14 @@ module OpenRsyncCrystalCore
 
     # One inflate call into the output buffer, returning how much it produced.
     private def inflate_step : Int32
-      @stream.next_out = @output.to_unsafe
-      @stream.avail_out = @output.size.to_u64
+      @stream.next_out = output_buffer.to_unsafe
+      @stream.avail_out = output_buffer.size.to_u64
       result = LibZ.inflate(pointerof(@stream), LibZ::Flush::NO_FLUSH)
       unless result.ok? || result.buf_error?
         raise ProtocolError.new("inflate failed: #{String.new(LibZ.zError(result))}")
       end
 
-      @output.size - @stream.avail_out.to_i32
+      output_buffer.size - @stream.avail_out.to_i32
     end
 
     # Begins a file: the decompressor is created once and reset for every file

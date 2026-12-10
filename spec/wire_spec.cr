@@ -301,4 +301,24 @@ class WireTest < Minitest::Test
     us.try(&.close)
     peer.try(&.close)
   end
+
+  def test_transient_read_falls_back_without_losing_pending_bytes
+    io = IO::Memory.new
+    writer = OpenRsyncCrystalCore::Wire.new(io, true)
+    writer.write_bytes("abcdef".to_slice)
+    writer.flush
+    reader = OpenRsyncCrystalCore::Wire.new(IO::Memory.new(io.to_slice), true)
+    assert_equal "abc".bytes, reader.read_transient(3).try(&.to_a)
+    assert_nil reader.read_transient(4)
+    assert_equal "def".bytes, reader.read_bytes(3).to_a
+  end
+
+  def test_transient_read_serves_a_whole_frame_without_copying
+    io = IO::Memory.new
+    writer = OpenRsyncCrystalCore::Wire.new(io, true)
+    writer.write_bytes("hello".to_slice)
+    writer.flush
+    reader = OpenRsyncCrystalCore::Wire.new(IO::Memory.new(io.to_slice), true)
+    assert_equal "hello".bytes, reader.read_transient(5).try(&.to_a)
+  end
 end

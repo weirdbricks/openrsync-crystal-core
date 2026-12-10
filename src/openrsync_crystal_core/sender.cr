@@ -1538,7 +1538,10 @@ module OpenRsyncCrystalCore
     # entry is counted once.
     private def answered_digest(blocks : BlkSet, reader : Chunks::Reader,
                                 path : String, appending : Bool) : Bytes
-      if send_tokens(blocks, reader, path, appending)
+      inline = inline_digest?(blocks, appending) ? Checksum.file_stream(@session.checksum_seed, checksum_algorithm) : nil
+      if send_tokens(blocks, reader, path, appending, inline)
+        return inline.final if inline
+
         begin
           return file_digest(path, digest_from(blocks, appending))
         rescue File::Error
@@ -1550,10 +1553,18 @@ module OpenRsyncCrystalCore
       Sender.mismatch_digest(@session.checksum_length)
     end
 
+    private def inline_digest?(blocks : BlkSet, appending : Bool) : Bool
+      if appending
+        !append_verifies?
+      else
+        blocks.blksz.zero?
+      end
+    end
+
     # Writes the token stream that rebuilds the file, and reports whether the
     # source was read to the end it was listed with.
     private def send_tokens(blocks : BlkSet, reader : Chunks::Reader, path : String,
-                            appending : Bool) : Bool
+                            appending : Bool, digest : Checksum::Stream? = nil) : Bool
       # One piece of the file at a time: the only image a sender holds is the
       # run it is writing right now, whatever the file's size. A compressed
       # transfer writes through an encoder, which sees the same runs and names
@@ -1576,7 +1587,7 @@ module OpenRsyncCrystalCore
           # run verifies it.
           prefix = Math.min(blocks.append_prefix, reader.size)
           @stats.unmatched += reader.size - prefix
-          write_literals(reader, prefix, reader.size - prefix, buffer, writer)
+          write_literals(reader, prefix, reader.size - prefix, buffer, writer, digest)
           end_stream(writer)
           return true
         end
@@ -1584,7 +1595,7 @@ module OpenRsyncCrystalCore
         if blocks.blksz.zero?
           # Nothing to match against: the whole file goes as one literal run.
           @stats.unmatched += reader.size
-          write_literals(reader, 0_i64, reader.size, buffer, writer)
+          write_literals(reader, 0_i64, reader.size, buffer, writer, digest)
           end_stream(writer)
           return true
         end
@@ -1685,7 +1696,8 @@ module OpenRsyncCrystalCore
     # A compressed transfer hands the same runs to the encoder, which frames
     # them itself, so nothing about the chunking changes.
     private def write_literals(reader : Chunks::Reader, offset : Int64, size : Int64,
-                               buffer : Bytes, writer : TokenSink?) : Nil
+                               buffer : Bytes, writer : TokenSink?,
+                               digest : Checksum::Stream? = nil) : Nil
       written = 0_i64
       while written < size
         count = Math.min(buffer.size.to_i64, size - written).to_i32
@@ -1694,6 +1706,7 @@ module OpenRsyncCrystalCore
           raise SourceShrank.new("#{reader.path}: file ended before its data was sent")
         end
 
+        digest.try(&.update(buffer[0, count]))
         if writer
           writer.literal(buffer[0, count])
         else

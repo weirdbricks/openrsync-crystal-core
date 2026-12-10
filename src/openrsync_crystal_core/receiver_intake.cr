@@ -49,7 +49,7 @@ module OpenRsyncCrystalCore
         # A symlink is not a copy to build on: the transfer replaces it, and
         # following it would let a link in the sink steer this read outside.
         reader =
-          if File.symlink?(path) || !File.file?(path)
+          if blocks.blksz.zero? || File.symlink?(path) || !File.file?(path)
             nil
           else
             Chunks::Reader.new(path, noatime)

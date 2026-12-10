@@ -143,7 +143,7 @@ module OpenRsyncCrystalCore
 
     def initialize(@blksz : Int32, @len : Int32, @csum : Int32, @rem : Int32,
                    @blks : Array(Blk) = [] of Blk, size : Int64? = nil,
-                   @append_prefix : Int64 = 0_i64)
+                   @append_prefix : Int64 = 0_i64, @raw_ack : Bytes? = nil)
       raise ArgumentError.new("negative block count #{@blksz}") if @blksz < 0
       raise ArgumentError.new("negative block length #{@len}") if @len < 0
       raise ArgumentError.new("negative remainder #{@rem}") if @rem < 0
@@ -208,6 +208,9 @@ module OpenRsyncCrystalCore
     # The C version also takes the file index, but only to keep the signature
     # symmetrical with its call site; it never looks at it, so neither do we.
     def ack_bytes : Bytes
+      raw = @raw_ack
+      return raw if raw
+
       bytes = Bytes.new(ACK_SIZE)
       IO::ByteFormat::LittleEndian.encode(@blksz, bytes[0, 4])
       IO::ByteFormat::LittleEndian.encode(@len, bytes[4, 4])
@@ -403,6 +406,7 @@ module OpenRsyncCrystalCore
 
     @wire : Wire
     @idx : Int32
+    @ack : Bytes?
 
     # Longest strong checksum this side can compare against, which is the
     # session's digest width. A peer that declares a longer one is describing a
@@ -426,6 +430,7 @@ module OpenRsyncCrystalCore
       @blks = [] of Blk
       @offs = 0_i64
       @idx = 0
+      @ack = nil
     end
 
     # Reads and validates the prologue. Idempotent once it has run.
@@ -472,9 +477,24 @@ module OpenRsyncCrystalCore
 
     # Reads every remaining block.
     def read_blocks : Nil
-      until @state.done?
-        read_block
+      row = 4 + @csum
+      while @idx < @blksz
+        count = Math.min(@blksz - @idx, 4096)
+        raw = @wire.read_bytes(count * row)
+        count.times do |i|
+          base = i * row
+          fast = IO::ByteFormat::LittleEndian.decode(UInt32, raw[base, 4])
+          strong = Bytes.new(@csum) { |j| raw[base + 4 + j] } if @csum > 0
+          length = (@idx == @blksz - 1 && !@rem.zero?) ? @rem : @len
+          blk = Blk.new(@offs, @idx, length, fast, strong || Bytes.empty)
+          @blks << blk
+          @offs += length
+          @idx += 1
+        end
       end
+      @state = State::Done
+    rescue IO::EOFError
+      raise ProtocolError.new("#{@path}: hangup awaiting block information")
     end
 
     # Reads the whole list and returns it.
@@ -488,14 +508,19 @@ module OpenRsyncCrystalCore
     # every call, with the total size only set once the list is complete.
     def block_set : BlkSet
       BlkSet.new(@blksz, @len, @csum, @rem, @blks.dup,
-        @state.done? ? @offs : 0_i64, @append ? append_prefix : 0_i64)
+        @state.done? ? @offs : 0_i64, @append ? append_prefix : 0_i64, @ack)
     end
 
     private def read_prologue : Nil
-      @blksz = @wire.read_size
-      @len = @wire.read_size
-      @csum = @wire.read_size
-      @rem = @wire.read_size
+      raw = @wire.read_bytes(16)
+      @ack = raw
+      @blksz = IO::ByteFormat::LittleEndian.decode(Int32, raw[0, 4])
+      @len = IO::ByteFormat::LittleEndian.decode(Int32, raw[4, 4])
+      @csum = IO::ByteFormat::LittleEndian.decode(Int32, raw[8, 4])
+      @rem = IO::ByteFormat::LittleEndian.decode(Int32, raw[12, 4])
+      [@blksz, @len, @csum, @rem].each do |value|
+        raise ProtocolError.new("negative size #{value}") if value < 0
+      end
 
       BlkSet.validate_prologue(@blksz, @len, @csum, @rem, "#{@path}: ")
       # A block checksum longer than the digest this session settled on would
@@ -578,7 +603,8 @@ module OpenRsyncCrystalCore
 
       def initialize(@reader : Chunks::Reader, block : Int32)
         @size = @reader.size
-        @buffer = Bytes.new(block + 1 + Chunks::SIZE)
+        full = block + 1 + Chunks::SIZE
+        @buffer = Bytes.new(@size < full ? Math.max(@size, 1_i64).to_i32 : full)
         @base = 0_i64
         @valid = 0
       end
@@ -708,7 +734,9 @@ module OpenRsyncCrystalCore
     @algorithm : Checksum::Algorithm
     @seed_first : Bool
     @path : String
-    @lengths : Set({UInt32, Int32})
+    @lengths : Set(UInt64)
+    @source_size : Int64
+    @block_len : Int32
     @digests : Hash({UInt32, Int32, UInt128}, Blk)
     @rolling : RollingChecksum
     @hint : Int32
@@ -738,10 +766,12 @@ module OpenRsyncCrystalCore
       @dirty = 0_i64
       @total = 0_i64
       @matched = 0_i64
-      @lengths = Set({UInt32, Int32}).new
+      @lengths = Set(UInt64).new
+      @source_size = source.size
+      @block_len = @blocks.len
       @digests = Hash({UInt32, Int32, UInt128}, Blk).new
       @blocks.blks.each do |blk|
-        @lengths.add({blk.chksum_short, blk.len})
+        @lengths.add(pack_len_key(blk.chksum_short, blk.len))
         key = {blk.chksum_short, blk.len, digest_key(blk.chksum_long, @blocks.csum)}
         @digests[key] = blk unless @digests.has_key?(key)
       end
@@ -788,17 +818,17 @@ module OpenRsyncCrystalCore
 
     # An empty file, or a receiver with no blocks: everything is a literal.
     private def whole_file_step : Step
-      @dirty = @source.size
-      @total = @source.size
+      @dirty = @source_size
+      @total = @source_size
       @done = true
-      Step.new(0_i64, @source.size, 0)
+      Step.new(0_i64, @source_size, 0)
     end
 
     private def match_step : Step
       # Stop searching at the length of the file minus the size of the last
       # block: an incremental hash inside the last block is pointless, since
       # if it does not match there, it does not match.
-      stop = @source.size + 1 - @blocks.blks.last.len
+      stop = @source_size + 1 - @blocks.blks.last.len
       last = @offs
       i = 0
 
@@ -821,7 +851,7 @@ module OpenRsyncCrystalCore
       end
 
       # Flush what is left and stop.
-      size = @source.size - last
+      size = @source_size - last
       @dirty += size
       @total += size
       @done = true
@@ -832,25 +862,21 @@ module OpenRsyncCrystalCore
     # rolling checksum one byte when nothing matches. Returns the block, or nil
     # after sliding.
     private def find(recompute : Bool) : Blk?
-      remain = @source.size - @offs
-      size = Math.min(remain, @blocks.len.to_i64).to_i32
-      window = @source.at(@offs, size)
+      remain = @source_size - @offs
+      size = Math.min(remain, @block_len.to_i64).to_i32
+      tail = @offs + size < @source_size
+      window = @source.at(@offs, size + (tail ? 1 : 0))
 
       if recompute
-        # `hash_fast()`, and the same sums #RollingChecksum needs to carry the
-        # window forward.
-        @rolling = RollingChecksum.of(window)
+        @rolling = RollingChecksum.of(window[0, size])
       end
       sum = @rolling.value
 
-      if blk = matched_block(size, sum)
+      if blk = matched_block(size, sum, window[0, size])
         return blk
       end
 
-      # Nothing matched: drop the first byte of the window and, if there is
-      # one, pull in the next byte.
-      tail = @offs + size < @source.size
-      @rolling.slide(window[0], tail ? @source.byte(@offs + size) : nil, size)
+      @rolling.slide(window[0], tail ? window[size] : nil, size)
       nil
     end
 
@@ -859,15 +885,15 @@ module OpenRsyncCrystalCore
     # hashed at all; the digest then either matches the hint (which keeps the
     # C's precedence) or names an existing candidate, and either way the walk
     # stays linear in the file even when the block list is hostile.
-    private def matched_block(size : Int32, sum : UInt32) : Blk?
+    private def matched_block(size : Int32, sum : UInt32, window : Bytes) : Blk?
       hint = @hint < @blocks.blksz ? @blocks.blks[@hint] : nil
       hint_possible = false
       if hint
         hint_possible = hint.chksum_short == sum && hint.len == size
       end
-      return unless hint_possible || @lengths.includes?({sum, size})
+      return unless hint_possible || @lengths.includes?(pack_len_key(sum, size))
 
-      digest = window_digest(size)
+      digest = window_digest(window)
       return hint if hint && hint_possible && strong_match?(digest, hint)
 
       @digests[{sum, size, digest_key(digest, @blocks.csum)}]?
@@ -878,9 +904,14 @@ module OpenRsyncCrystalCore
     # MD4 and MD5 hash its four bytes into the message on the side
     # `@seed_first` names, while the xxhash digests were created with it as
     # their own seed and have nothing to add here.
-    private def window_digest(size : Int32) : Bytes
+    private def pack_len_key(sum : UInt32, len : Int32) : UInt64
+      packed = (sum.to_u64 << 32) | len.to_u64
+      packed &* 0x9E3779B97F4A7C15_u64
+    end
+
+    private def window_digest(window : Bytes) : Bytes
       digest = Checksum.stream(@algorithm, @seed, @seed_first)
-      digest.update(@source.at(@offs, size))
+      digest.update(window)
       digest.final
     end
 

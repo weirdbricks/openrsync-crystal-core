@@ -20,13 +20,27 @@ module OpenRsyncCrystalCore
     # window whose weighted sum passes the `Int64` ceiling instead of
     # wrapping.
     def self.of(window : Bytes) : self
-      s1 = 0_i64
-      s2 = 0_i64
-      window.each do |byte|
-        s1 = (s1 + byte.unsafe_as(Int8).to_i64) & 0xffffffff_i64
-        s2 = (s2 + s1) & 0xffffffff_i64
+      s1 = 0_u32
+      s2 = 0_u32
+      i = 0
+      if window.size > 4
+        limit = window.size - 4
+        while i < limit
+          d0 = window[i].unsafe_as(Int8).to_i32.unsafe_as(UInt32)
+          d1 = window[i + 1].unsafe_as(Int8).to_i32.unsafe_as(UInt32)
+          d2 = window[i + 2].unsafe_as(Int8).to_i32.unsafe_as(UInt32)
+          d3 = window[i + 3].unsafe_as(Int8).to_i32.unsafe_as(UInt32)
+          s2 = s2 &+ ((4_u32 &* (s1 &+ d0)) &+ (3_u32 &* d1) &+ (2_u32 &* d2) &+ d3)
+          s1 = s1 &+ ((d0 &+ d1) &+ (d2 &+ d3))
+          i += 4
+        end
       end
-      new(s1.to_u32, s2.to_u32)
+      while i < window.size
+        s1 &+= window[i].unsafe_as(Int8).to_i32.unsafe_as(UInt32)
+        s2 = s2 &+ s1
+        i += 1
+      end
+      new(s1, s2)
     end
 
     # The 32-bit checksum of the current window, identical to
@@ -40,18 +54,14 @@ module OpenRsyncCrystalCore
     # is the window length before the slide, which the weighted sum needs to
     # drop the departing byte.
     def slide(dropped : UInt8, added : UInt8?, window : Int32) : Nil
-      departing = dropped.unsafe_as(Int8).to_i64
-      @s1 = wrap(@s1.to_i64 - departing)
-      @s2 = wrap(@s2.to_i64 - window.to_i64 * departing)
+      departing = dropped.unsafe_as(Int8).to_i32.unsafe_as(UInt32)
+      @s2 = @s2 &- (window.to_u32 &* departing)
+      @s1 = @s1 &- departing
 
       if next_byte = added
-        @s1 = wrap(@s1.to_i64 + next_byte.unsafe_as(Int8).to_i64)
-        @s2 = wrap(@s2.to_i64 + @s1.to_i64)
+        @s1 = @s1 &+ next_byte.unsafe_as(Int8).to_i32.unsafe_as(UInt32)
+        @s2 = @s2 &+ @s1
       end
-    end
-
-    private def wrap(value : Int64) : UInt32
-      (value & 0xffffffff_i64).to_u32
     end
   end
 end

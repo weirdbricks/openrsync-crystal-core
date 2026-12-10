@@ -2525,9 +2525,19 @@ module OpenRsyncCrystalCore
 
       basis = append_request?(index) ? append_head(entry, path_for(entry)) : basis_blocks(entry, csum)
       @session.wire.write_bytes(basis.ack_bytes)
-      basis.blks.each do |block|
-        @session.wire.write_int(block.chksum_short.unsafe_as(Int32))
-        @session.wire.write_bytes(block.chksum_long)
+      row = 4 + basis.csum
+      buffer = Bytes.new(Math.min(basis.blks.size, 4096) * row)
+      basis.blks.each_with_index do |block, i|
+        pos = (i % 4096) * row
+        value = block.chksum_short
+        buffer[pos] = (value & 0xff).to_u8
+        buffer[pos + 1] = ((value >> 8) & 0xff).to_u8
+        buffer[pos + 2] = ((value >> 16) & 0xff).to_u8
+        buffer[pos + 3] = ((value >> 24) & 0xff).to_u8
+        buffer[pos + 4, basis.csum].copy_from(block.chksum_long) if basis.csum > 0
+        if i % 4096 == 4095 || i == basis.blks.size - 1
+          @session.wire.write_bytes(buffer[0, ((i % 4096) + 1) * row])
+        end
       end
     end
 

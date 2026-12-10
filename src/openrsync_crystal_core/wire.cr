@@ -536,6 +536,74 @@ module OpenRsyncCrystalCore
       buffer
     end
 
+    def read_bytes_into(dest : Bytes) : Bytes
+      count = dest.size
+      flush if @write_pending
+      if @max_alloc > 0 && count.to_i64 > @max_alloc
+        raise ProtocolError.new("a #{count}-byte read is past the " \
+                                "#{@max_alloc}-byte allocation ceiling")
+      end
+      offset = 0
+      while offset < count
+        if @pending_pos < @pending.size
+          taken = Math.min(@pending.size - @pending_pos, count - offset)
+          piece = @pending[@pending_pos, taken]
+          (dest.to_unsafe + offset).copy_from(piece.to_unsafe, taken)
+          @batch_record.try(&.write(piece))
+          @pending_pos += taken
+          offset += taken
+          next
+        end
+        if @multiplex_reads
+          frame = next_frame
+          if frame.tag.data?
+            @pending = frame.payload
+            @pending_pos = 0
+          else
+            record_peer_message(frame)
+          end
+        else
+          piece = dest[offset, count - offset]
+          read_fully(piece)
+          @batch_record.try(&.write(piece))
+          offset = count
+        end
+      end
+      @total_read += count
+      dest
+    end
+
+    def read_transient(count : Int32) : Bytes?
+      flush if @write_pending
+      if @max_alloc > 0 && count.to_i64 > @max_alloc
+        raise ProtocolError.new("a #{count}-byte read is past the " \
+                                "#{@max_alloc}-byte allocation ceiling")
+      end
+      unless @multiplex_reads
+        return
+      end
+      if @pending.size - @pending_pos < count
+        if @pending_pos < @pending.size
+          return
+        end
+
+        frame = next_frame
+        unless frame.tag.data?
+          return
+        end
+        @pending = frame.payload
+        @pending_pos = 0
+        if @pending.size < count
+          return
+        end
+      end
+      slice = @pending[@pending_pos, count]
+      @batch_record.try(&.write(slice))
+      @pending_pos += count
+      @total_read += count
+      slice
+    end
+
     # Fills `slice` from the stream, turning a read deadline into the library's
     # own error so a stalled peer reads as a clear failure and not as the end
     # of the transfer.

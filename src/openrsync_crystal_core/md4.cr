@@ -29,6 +29,8 @@ module OpenRsyncCrystalCore
   # strong per-block checksum (`sum2`) at protocol 27. At higher protocols MD5
   # or a negotiated xxhash takes over, so callers pass the digest to use.
   class MD4
+    LITTLE_ENDIAN = (Bytes[1_u8, 0, 0, 0].to_unsafe.as(UInt32*))[0] == 1_u32
+
     # Size of the digest in bytes.
     DIGEST_SIZE = 16
 
@@ -145,11 +147,10 @@ module OpenRsyncCrystalCore
 
     private def transform(block : Bytes) : Nil
       words = StaticArray(UInt32, 16).new(0_u32)
+      ptr = block.to_unsafe.as(UInt32*)
       16.times do |i|
-        words[i] = block[i * 4].to_u32 |
-                   (block[i * 4 + 1].to_u32 << 8) |
-                   (block[i * 4 + 2].to_u32 << 16) |
-                   (block[i * 4 + 3].to_u32 << 24)
+        word = ptr[i]
+        words[i] = LITTLE_ENDIAN ? word : word.byte_swap
       end
 
       a = @state[0]
