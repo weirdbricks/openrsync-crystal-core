@@ -642,20 +642,23 @@ module OpenRsyncCrystalCore
     # still lists and makes ".", `cd+++++++++ ./`, for a source of empty
     # directories alone).
     private def prune_empty_dirs(nodes : Array(Node)) : Nil
-      kept = Set(String).new
+      kept = Set(Bytes).new
       nodes.each do |node|
         name = node.entry.name
         next if node.entry.directory?
 
-        kept << name
-        while slash = name.rindex('/')
-          name = name[0, slash]
-          kept << name
+        bytes = name.to_slice
+        kept << bytes
+        offset = 0
+        while slash = bytes.index('/'.ord.to_u8, offset)
+          kept << bytes[0, slash]
+          offset = slash + 1
         end
       end
 
       nodes.reject! do |node|
-        node.entry.directory? && node.entry.name != "." && !kept.includes?(node.entry.name)
+        node.entry.directory? && node.entry.name != "." &&
+          !kept.includes?(node.entry.name.to_slice)
       end
     end
 

@@ -220,6 +220,10 @@ module OpenRsyncCrystalCore
     # out as soon as it is made.
     @held_reports : Array(Int32)?
 
+    @path_name : String?
+    @path_sink : String?
+    @path_joined : String?
+
     def initialize(@session : Session, @options : Options, @sink : String,
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil,
                    *, @server : Bool = false, @dest : String? = nil)
@@ -1168,15 +1172,16 @@ module OpenRsyncCrystalCore
     # what stock rsync 3.5.0 does with a source of empty directories alone
     # (measured: it lists and makes ".", and nothing else).
     private def prune_empty_dirs(list : FileList) : Nil
-      kept = Set(String).new
+      kept = Set(Bytes).new
       list.entries.each do |entry|
         next if entry.directory? || entry.missing?
 
-        name = entry.name
-        kept << name
-        while slash = name.rindex('/')
-          name = name[0, slash]
-          kept << name
+        bytes = entry.name.to_slice
+        kept << bytes
+        offset = 0
+        while slash = bytes.index('/'.ord.to_u8, offset)
+          kept << bytes[0, slash]
+          offset = slash + 1
         end
       end
 
@@ -1184,7 +1189,7 @@ module OpenRsyncCrystalCore
         next unless entry.directory?
         next if entry.name == "."
 
-        entry.pruned = true unless kept.includes?(entry.name)
+        entry.pruned = true unless kept.includes?(entry.name.to_slice)
       end
     end
 
@@ -4529,7 +4534,18 @@ module OpenRsyncCrystalCore
     end
 
     private def path_for_name(name : String) : String
-      name == "." ? @sink : File.join(@sink, name)
+      return @sink if name == "."
+
+      if (key = @path_name) && key.same?(name) &&
+         (at = @path_sink) && at.same?(@sink) && (joined = @path_joined)
+        return joined
+      end
+
+      path = File.join(@sink, name)
+      @path_name = name
+      @path_sink = @sink
+      @path_joined = path
+      path
     end
   end
 end

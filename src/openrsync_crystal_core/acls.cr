@@ -88,8 +88,10 @@ module OpenRsyncCrystalCore
 
     # An ACL that says nothing the mode does not: the shape a file with no ACL
     # of its own travels as, and the one a sink's stale ACL is cleared with.
+    EMPTY = new
+
     def self.empty : Acl
-      new
+      EMPTY
     end
 
     # Whether this ACL carries nothing at all, which is the one shape the
@@ -278,7 +280,7 @@ module OpenRsyncCrystalCore
         raise ProtocolError.new("an access control list blob is not version #{VERSION}")
       end
 
-      acl = Acl.empty
+      acl = Acl.new
       names = [] of Acl::Named
       (4...bytes.size).step(8) do |offset|
         tag = IO::ByteFormat::LittleEndian.decode(UInt16, bytes[offset, 2])
