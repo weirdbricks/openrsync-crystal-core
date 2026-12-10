@@ -159,6 +159,10 @@ module OpenRsyncCrystalCore
     # the whole of the ordering rule.
     @listing_next : Int32
 
+    # The buffer one file's literal runs are read through, reused for every file
+    # of the transfer.
+    @literal_buffer : Bytes?
+
     def initialize(@session : Session, @options : Options, @sources : Array(String),
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil,
                    *, @server : Bool = false)
@@ -179,6 +183,7 @@ module OpenRsyncCrystalCore
       @batch = nil
       @listing_frames = [] of {FlistWriter::Chunk, Int32}
       @listing_next = 0
+      @literal_buffer = nil
     end
 
     # Sends the file list and serves requests until the peer is done.
@@ -1561,6 +1566,13 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # The buffer one file's literal runs are read through. It is reused for
+    # every file of the transfer: a run reaches the wire before the next one is
+    # read, so a tree of 5000 files costs one buffer rather than one per file.
+    private def literal_buffer : Bytes
+      @literal_buffer ||= Bytes.new(MAX_LITERAL)
+    end
+
     # Writes the token stream that rebuilds the file, and reports whether the
     # source was read to the end it was listed with.
     private def send_tokens(blocks : BlkSet, reader : Chunks::Reader, path : String,
@@ -1568,8 +1580,8 @@ module OpenRsyncCrystalCore
       # One piece of the file at a time: the only image a sender holds is the
       # run it is writing right now, whatever the file's size. A compressed
       # transfer writes through an encoder, which sees the same runs and names
-      # the same blocks.
-      buffer = Bytes.new(MAX_LITERAL)
+      # the same blocks. The buffer is the sender's own, reused for every file.
+      buffer = literal_buffer
       writer = compressed_writer
       # Only a codec that keeps matched data in its dictionary asks for the
       # block bytes, so the read and its buffer exist only for those methods.
