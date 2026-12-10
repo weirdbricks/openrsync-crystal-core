@@ -372,17 +372,21 @@ module OpenRsyncCrystalCore
     # Writes a 16-bit unsigned integer. The extended file-list flag word of
     # protocol 28 and above goes out this way.
     def write_short(value : UInt16, tag : IOTag = IOTag::Data) : Nil
-      write_bytes(short_bytes(value), tag)
+      buffer = StaticArray(UInt8, 2).new(0_u8)
+      IO::ByteFormat::LittleEndian.encode(value, buffer.to_slice)
+      write_bytes(buffer.to_slice, tag)
     end
 
     # Writes a 32-bit integer.
     def write_int(value : Int32, tag : IOTag = IOTag::Data) : Nil
-      write_bytes(int_bytes(value.unsafe_as(UInt32)), tag)
+      write_uint(value.unsafe_as(UInt32), tag)
     end
 
     # Writes a 32-bit unsigned integer.
     def write_uint(value : UInt32, tag : IOTag = IOTag::Data) : Nil
-      write_bytes(int_bytes(value), tag)
+      buffer = StaticArray(UInt8, 4).new(0_u8)
+      IO::ByteFormat::LittleEndian.encode(value, buffer.to_slice)
+      write_bytes(buffer.to_slice, tag)
     end
 
     # Writes a 64-bit integer, narrowing to a plain integer when it fits.
@@ -397,13 +401,17 @@ module OpenRsyncCrystalCore
         write_int(value.to_i32!, tag)
       else
         write_int(INT32_MARKER, tag)
-        write_bytes(long_bytes(value), tag)
+        buffer = StaticArray(UInt8, 8).new(0_u8)
+        IO::ByteFormat::LittleEndian.encode(value, buffer.to_slice)
+        write_bytes(buffer.to_slice, tag)
       end
     end
 
     # Writes a single byte.
     def write_byte(value : UInt8, tag : IOTag = IOTag::Data) : Nil
-      write_bytes(Bytes[value], tag)
+      buffer = StaticArray(UInt8, 1).new(0_u8)
+      buffer[0] = value
+      write_bytes(buffer.to_slice, tag)
     end
 
     # Writes a 32-bit integer in the byte-reduced form protocol 30 uses for
@@ -411,7 +419,8 @@ module OpenRsyncCrystalCore
     # byte carries its own size: a value below 0x80 is that one byte, and a
     # wider one sets its top bits to say how many bytes follow.
     def write_varint(value : Int32, tag : IOTag = IOTag::Data) : Nil
-      write_bytes(varint_bytes(value), tag)
+      buffer = StaticArray(UInt8, 5).new(0_u8)
+      write_bytes(varint_bytes(value, buffer.to_slice), tag)
     end
 
     # Writes a short string the way `write_vstring()` does: the length in one
@@ -425,9 +434,14 @@ module OpenRsyncCrystalCore
       end
 
       if bytes.size > 0x7f
-        write_bytes(Bytes[((bytes.size >> 8).to_u8 | 0x80), (bytes.size & 0xff).to_u8], tag)
+        length = StaticArray(UInt8, 2).new(0_u8)
+        length[0] = (bytes.size >> 8).to_u8 | 0x80
+        length[1] = (bytes.size & 0xff).to_u8
+        write_bytes(length.to_slice, tag)
       else
-        write_bytes(Bytes[bytes.size.to_u8], tag)
+        lead = StaticArray(UInt8, 1).new(0_u8)
+        lead[0] = bytes.size.to_u8
+        write_bytes(lead.to_slice, tag)
       end
       write_bytes(bytes, tag) unless bytes.empty?
     end
@@ -451,7 +465,8 @@ module OpenRsyncCrystalCore
     # its reader assembles, so a magnitude above 2^56 or so would travel
     # corrupt. No size, time or count a transfer carries comes near it.
     def write_varlong(value : Int64, min_bytes : Int32, tag : IOTag = IOTag::Data) : Nil
-      write_bytes(varlong_bytes(value, min_bytes), tag)
+      buffer = StaticArray(UInt8, 10).new(0_u8)
+      write_bytes(varlong_bytes(value, min_bytes, buffer.to_slice), tag)
     end
 
     # A protocol-30 value that was a `longint` before: `write_varlong30()`.
@@ -482,7 +497,8 @@ module OpenRsyncCrystalCore
         return
       end
 
-      write_bytes(ndx_bytes(index), tag)
+      buffer = StaticArray(UInt8, 6).new(0_u8)
+      write_bytes(ndx_bytes(index, buffer.to_slice), tag)
     end
 
     # Reads `count` bytes of payload, pulling frames from the wire as needed
@@ -726,7 +742,9 @@ module OpenRsyncCrystalCore
 
     # Reads a 16-bit unsigned integer.
     def read_short : UInt16
-      IO::ByteFormat::LittleEndian.decode(UInt16, read_bytes(2))
+      buffer = StaticArray(UInt8, 2).new(0_u8)
+      read_bytes_into(buffer.to_slice)
+      IO::ByteFormat::LittleEndian.decode(UInt16, buffer.to_slice)
     end
 
     # Reads a short string, ported from `read_vstring`: a length byte, a
@@ -763,10 +781,10 @@ module OpenRsyncCrystalCore
         raise ProtocolError.new("varint needs #{extra} more bytes than the form allows")
       end
 
-      buffer = Bytes.new(5)
-      read_bytes(extra).copy_to(buffer[0, extra])
+      buffer = StaticArray(UInt8, 5).new(0_u8)
+      read_bytes_into(buffer.to_slice[0, extra])
       buffer[extra] = first & ((1_u8 << (8 - extra)) - 1)
-      IO::ByteFormat::LittleEndian.decode(Int32, buffer[0, 4])
+      IO::ByteFormat::LittleEndian.decode(Int32, buffer.to_slice[0, 4])
     end
 
     # A protocol-30 value that was an `int` before: `read_varint30()`.
@@ -782,8 +800,9 @@ module OpenRsyncCrystalCore
         raise ArgumentError.new("varlong needs 1..8 minimum bytes, got #{min_bytes}")
       end
 
-      first = read_bytes(min_bytes)
-      buffer = Bytes.new(9)
+      first = StaticArray(UInt8, 8).new(0_u8)
+      read_bytes_into(first.to_slice[0, min_bytes])
+      buffer = StaticArray(UInt8, 9).new(0_u8)
       (min_bytes - 1).times { |index| buffer[index] = first[index + 1] }
 
       extra = INT_BYTE_EXTRA[first[0] >> 2]
@@ -794,11 +813,11 @@ module OpenRsyncCrystalCore
           raise ProtocolError.new("varlong needs #{min_bytes + extra} bytes, more than the form holds")
         end
 
-        read_bytes(extra).copy_to(buffer[min_bytes - 1, extra])
+        read_bytes_into(buffer.to_slice[min_bytes - 1, extra])
         buffer[min_bytes + extra - 1] = first[0] & ((1_u8 << (8 - extra)) - 1)
       end
 
-      IO::ByteFormat::LittleEndian.decode(Int64, buffer[0, 8])
+      IO::ByteFormat::LittleEndian.decode(Int64, buffer.to_slice[0, 8])
     end
 
     # A protocol-30 value that was a `longint` before: `read_varlong30()`.
@@ -833,7 +852,8 @@ module OpenRsyncCrystalCore
         high_or_second = read_byte
         other = read_byte
         if (high_or_second & 0x80) != 0
-          tail = read_bytes(2)
+          tail = StaticArray(UInt8, 2).new(0_u8)
+          read_bytes_into(tail.to_slice)
           value = (other.to_u32 |
                    (tail[0].to_u32 << 8) |
                    (tail[1].to_u32 << 16) |
@@ -863,7 +883,9 @@ module OpenRsyncCrystalCore
 
     # Reads a 32-bit unsigned integer.
     def read_uint : UInt32
-      IO::ByteFormat::LittleEndian.decode(UInt32, read_bytes(4))
+      buffer = StaticArray(UInt8, 4).new(0_u8)
+      read_bytes_into(buffer.to_slice)
+      IO::ByteFormat::LittleEndian.decode(UInt32, buffer.to_slice)
     end
 
     # Reads a 64-bit integer, rejecting negatives.
@@ -879,7 +901,9 @@ module OpenRsyncCrystalCore
       value = read_int
       return value.to_u64! unless value == INT32_MARKER
 
-      IO::ByteFormat::LittleEndian.decode(UInt64, read_bytes(8))
+      buffer = StaticArray(UInt8, 8).new(0_u8)
+      read_bytes_into(buffer.to_slice)
+      IO::ByteFormat::LittleEndian.decode(UInt64, buffer.to_slice)
     end
 
     # Reads a non-negative size, rejecting negatives.
@@ -892,25 +916,16 @@ module OpenRsyncCrystalCore
 
     # Reads a single byte.
     def read_byte : UInt8
-      read_bytes(1)[0]
-    end
-
-    private def int_bytes(value : UInt32) : Bytes
-      Bytes.new(4) { |i| ((value >> (8 * i)) & 0xff).to_u8 }
-    end
-
-    private def short_bytes(value : UInt16) : Bytes
-      Bytes.new(2) { |i| ((value >> (8 * i)) & 0xff).to_u8 }
-    end
-
-    private def long_bytes(value : UInt64) : Bytes
-      Bytes.new(8) { |i| ((value >> (8 * i)) & 0xff).to_u8 }
+      buffer = StaticArray(UInt8, 1).new(0_u8)
+      read_bytes_into(buffer.to_slice)
+      buffer[0]
     end
 
     # The bytes #write_varint sends: the value's significant bytes, low byte
-    # first after a lead byte whose own size is written into its top bits.
-    private def varint_bytes(value : Int32) : Bytes
-      buffer = Bytes.new(5)
+    # first after a lead byte whose own size is written into its top bits. They
+    # are built in the caller's scratch, at least five bytes of it, which keeps
+    # a scalar write off the heap.
+    private def varint_bytes(value : Int32, buffer : Bytes) : Bytes
       4.times { |index| buffer[index + 1] = ((value.unsafe_as(UInt32) >> (8 * index)) & 0xff).to_u8 }
 
       count = 4
@@ -932,12 +947,11 @@ module OpenRsyncCrystalCore
     end
 
     # The bytes #write_varlong sends, the same shape with a minimum width.
-    private def varlong_bytes(value : Int64, min_bytes : Int32) : Bytes
+    private def varlong_bytes(value : Int64, min_bytes : Int32, buffer : Bytes) : Bytes
       unless 1 <= min_bytes <= 8
         raise ArgumentError.new("varlong needs 1..8 minimum bytes, got #{min_bytes}")
       end
 
-      buffer = Bytes.new(10)
       8.times { |index| buffer[index + 1] = ((value.unsafe_as(UInt64) >> (8 * index)) & 0xff).to_u8 }
 
       count = 8
@@ -964,12 +978,12 @@ module OpenRsyncCrystalCore
 
     # The bytes #write_ndx sends: a lone zero for #NDX_DONE, a leading 0xff for
     # a negative index, then the distance from the last index of the same sign.
-    private def ndx_bytes(index : Int32) : Bytes
-      buffer = Bytes.new(6)
+    private def ndx_bytes(index : Int32, buffer : Bytes) : Bytes
       count = 0
 
       if index == NDX_DONE
-        return Bytes[0_u8]
+        buffer[0] = 0_u8
+        return buffer[0, 1]
       elsif index >= 0
         base = @ndx_write.positive
         @ndx_write = NdxState.new(positive: index, negative: @ndx_write.negative)
