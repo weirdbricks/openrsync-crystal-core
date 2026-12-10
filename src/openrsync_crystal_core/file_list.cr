@@ -969,7 +969,6 @@ module OpenRsyncCrystalCore
         break if flag.zero?
 
         entry = read_entry(wire, flag, state, options, list, xattrs, acls)
-        state.last_name = entry.name
         name_bytes += entry.name.bytesize
         check_size!(list.entries.size + 1, name_bytes)
 
@@ -1052,7 +1051,9 @@ module OpenRsyncCrystalCore
       xattrs : Array(Array(Xattr)),
       acls : AclCaches,
     ) : FileEntry
-      entry = FileEntry.new(read_name(wire, flag, state.last_name, options))
+      wire_name, sink_name = read_name(wire, flag, state.last_name, options)
+      state.last_name = wire_name
+      entry = FileEntry.new(sink_name)
       if follower?(flag, options)
         return read_follower(wire, flag, state, options, list, entry, xattrs, acls)
       end
@@ -1417,7 +1418,7 @@ module OpenRsyncCrystalCore
       flag : UInt32,
       last_name : String,
       options : Options,
-    ) : String
+    ) : {String, String}
       shared = flag?(flag, NAME_SAME) ? wire.read_byte.to_i32 : 0
       length = read_name_length(wire, flag, options)
 
@@ -1448,7 +1449,8 @@ module OpenRsyncCrystalCore
       # ordinary filesystem error instead of a clean protocol refusal.
       raise ProtocolError.new("pathname contains a NUL byte") if name.index(0_u8)
 
-      validate_path!(String.new(name), options)
+      wire_name = String.new(name)
+      {wire_name, validate_path!(wire_name, options)}
     end
 
     private def self.validate_path!(name : String, options : Options) : String

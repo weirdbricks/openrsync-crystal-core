@@ -339,7 +339,6 @@ module OpenRsyncCrystalCore
       entry = FileList.read_entry(wire, flag, @state, @options, self, @xattrs, @acls)
       entry.wire_index = chunk.ndx_start + chunk.count
 
-      @state.last_name = entry.name
       @name_bytes += entry.name.bytesize
       check_limits!
 

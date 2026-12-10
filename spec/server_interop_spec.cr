@@ -52,6 +52,41 @@ class ServerInteropTest < Minitest::Test
     end
   end
 
+  # A stock client's `-R` pull of an absolute source path: the client asks the
+  # server for the whole path and the list travels with stock's leading-slash wire
+  # names, which this side's reader strips to sink-relative names. The destination
+  # gains the full path below the sink, as stock-to-stock lands it.
+  def test_a_relative_pull_of_an_absolute_source_from_a_stock_client
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, program|
+        name = File.join(source, "sub", "nested.txt")
+        run_rsync(["-aR", "--protocol=#{protocol}", "-e", program,
+                   "--rsync-path=#{server_binary}", "host:#{name}", "#{dest}/"])
+
+        landed = File.join(dest, name)
+        assert File.file?(landed), "protocol #{protocol}: #{landed} missing"
+        assert_equal NESTED_TEXT, File.read(landed)
+      end
+    end
+  end
+
+  # The push half: a stock client's `-R` of an absolute source pushes wire names
+  # with a leading slash to this side's receiving server, which strips them the
+  # same way.
+  def test_a_relative_push_of_an_absolute_source_from_a_stock_client
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, program|
+        name = File.join(source, "sub", "nested.txt")
+        run_rsync(["-aR", "--protocol=#{protocol}", "-e", program,
+                   "--rsync-path=#{server_binary}", name, "host:#{dest}/"])
+
+        landed = File.join(dest, name)
+        assert File.file?(landed), "protocol #{protocol}: #{landed} missing"
+        assert_equal NESTED_TEXT, File.read(landed)
+      end
+    end
+  end
+
   # A stock client's full dry run against this side's *sending* server, in both
   # list shapes and at every protocol: `-n` is handed to this side too, which is
   # what makes the client's generator name the files it would have taken and put

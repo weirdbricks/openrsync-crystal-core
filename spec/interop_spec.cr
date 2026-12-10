@@ -704,6 +704,65 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # A `-R` pull of an absolute source path: the stock sender writes wire names
+  # with a leading slash, the receiver strips it and recreates the whole path
+  # below the sink. Measured against stock rsync 3.5.0 itself (`-aR
+  # /tmp/oar_src/sub/deep/f.txt` lands at `<dest>/tmp/oar_src/sub/deep/f.txt`).
+  # The shared-prefix byte counts the slash, so the reader measures it against
+  # the wire name rather than the stripped one.
+  def test_a_relative_pull_of_an_absolute_source_path
+    [27, 30, 31].each do |protocol|
+      with_trees do |source, dest|
+        name = File.join(source, "sub", "nested.txt")
+        run_client(OpenRsyncCrystalCore::ServerArgs.build(options(relative: true), :receiver,
+          sources: [name], protocol: protocol), protocol) do |session|
+          OpenRsyncCrystalCore::Receiver.new(session, options(relative: true), dest).run
+        end
+        landed = File.join(dest, name)
+        assert File.file?(landed), "protocol #{protocol}: #{landed} missing; tree=#{tree(dest).inspect}"
+        assert_equal NESTED_TEXT, File.read(landed)
+      end
+    end
+  end
+
+  # The same pull chunked (`i`): the chunk reader shares the wire-name fix.
+  def test_a_chunked_relative_pull_of_an_absolute_source_path
+    with_trees do |source, dest|
+      name = File.join(source, "sub", "nested.txt")
+      argv = OpenRsyncCrystalCore::ServerArgs.build(options(relative: true), :receiver,
+        sources: [name], protocol: 31, inc_recurse: true)
+      child = OpenRsyncCrystalCore::Transport::Child.new(argv)
+      session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
+        local_version: 31, inc_recurse_requested: true)
+      OpenRsyncCrystalCore::Handshake.client(session)
+      OpenRsyncCrystalCore::Receiver.new(session, options(relative: true), dest).run
+      child.close_write
+      stderr = child.stderr.gets_to_end
+      assert_equal 0, child.wait(30.seconds), stderr
+      assert_equal "", stderr
+      landed = File.join(dest, name)
+      assert File.file?(landed), "chunked: #{landed} missing; tree=#{tree(dest).inspect}"
+      assert_equal NESTED_TEXT, File.read(landed)
+    end
+  end
+
+  # The push half: this side's walk of an absolute `-R` source writes the same
+  # stripped names stock's sender writes, and a stock receiver recreates the
+  # whole path below the sink.
+  def test_a_relative_push_of_an_absolute_source_path
+    with_trees do |source, dest|
+      name = File.join(source, "sub", "nested.txt")
+      argv = OpenRsyncCrystalCore::ServerArgs.build(options(relative: true), :sender,
+        sink: dest, protocol: 31)
+      run_client(argv, 31) do |session|
+        OpenRsyncCrystalCore::Sender.new(session, options(relative: true), [name]).run
+      end
+      landed = File.join(dest, name)
+      assert File.file?(landed), "push: #{landed} missing; tree=#{tree(dest).inspect}"
+      assert_equal NESTED_TEXT, File.read(landed)
+    end
+  end
+
   # Below protocol 30 the peer leaves the implied parents out of the list and
   # this side makes them; from 30 it lists them marked as directories it
   # carries no content for, and the attributes stay the sink's own either way.

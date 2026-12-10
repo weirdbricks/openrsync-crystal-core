@@ -163,6 +163,46 @@ class FileListTest < Minitest::Test
     assert_equal "etc/passwd", list.entries[0].name
   end
 
+  # Stock rsync counts the leading slash in the shared-prefix byte: the first
+  # entry `/tmp` strips to `tmp`, and the second shares all four wire bytes
+  # (`/tmp`) plus its suffix. The reader has to measure the share against the
+  # wire name, not the stripped one, or an absolute `-R` pull dies on the
+  # second entry with "name shares more than the last one".
+  def test_relative_shared_prefix_counts_the_stripped_slash
+    io = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    # Entry 1: `/tmp`, a directory — the shape `write_plain` writes.
+    wire.write_byte(0x40_u8)
+    wire.write_int(4)
+    wire.write_bytes("/tmp".to_slice)
+    wire.write_long(1_i64)
+    wire.write_uint(0_u32)
+    wire.write_uint(0o040755_u32)
+    wire.write_uint(0_u32)
+    wire.write_uint(0_u32)
+    # Entry 2: shares `/tmp` (4), suffix `/oar_src` (8).
+    flag = OpenRsyncCrystalCore::FileList::NAME_LONG |
+           OpenRsyncCrystalCore::FileList::NAME_SAME |
+           OpenRsyncCrystalCore::FileList::TIME_SAME |
+           OpenRsyncCrystalCore::FileList::MODE_SAME |
+           OpenRsyncCrystalCore::FileList::UID_SAME |
+           OpenRsyncCrystalCore::FileList::GID_SAME
+    wire.write_byte(flag.to_u8)
+    wire.write_byte(4_u8)
+    wire.write_int(8)
+    wire.write_bytes("/oar_src".to_slice)
+    wire.write_long(1_i64)
+    wire.write_byte(0_u8)
+    wire.write_int(0)
+    wire.write_int(0)
+    wire.write_int(0)
+    io.rewind
+
+    options = options_numeric(relative: true)
+    list = OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io), options)
+    assert_equal ["tmp", "tmp/oar_src"], list.entries.map(&.name)
+  end
+
   def test_empty_link_names_are_rejected
     io = IO::Memory.new
     wire = OpenRsyncCrystalCore::Wire.new(io)
