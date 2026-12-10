@@ -19,6 +19,7 @@ module OpenRsyncCrystalCore
     # accumulators do; leaving them in a checked `Int64` would raise on a
     # window whose weighted sum passes the `Int64` ceiling instead of
     # wrapping.
+    @[AlwaysInline]
     def self.of(window : Bytes) : self
       s1 = 0_u32
       s2 = 0_u32
@@ -45,6 +46,7 @@ module OpenRsyncCrystalCore
 
     # The 32-bit checksum of the current window, identical to
     # `Checksum.fast` over the same bytes.
+    @[AlwaysInline]
     def value : UInt32
       ((@s2 & 0xffff) << 16) | (@s1 & 0xffff)
     end
@@ -53,6 +55,7 @@ module OpenRsyncCrystalCore
     # `added` is nil when the window has reached the end of the data. `window`
     # is the window length before the slide, which the weighted sum needs to
     # drop the departing byte.
+    @[AlwaysInline]
     def slide(dropped : UInt8, added : UInt8?, window : Int32) : Nil
       departing = dropped.unsafe_as(Int8).to_i32.unsafe_as(UInt32)
       @s2 = @s2 &- (window.to_u32 &* departing)

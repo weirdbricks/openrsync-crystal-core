@@ -566,6 +566,10 @@ module OpenRsyncCrystalCore
     # before asking for another.
     abstract def at(offset : Int64, count : Int32) : Bytes
 
+    # The most one call to #at can return: the window a file's reader keeps,
+    # and any count an image can answer from itself.
+    abstract def capacity : Int32
+
     # The byte at `offset`, or nil when that is at or past the end of the data.
     # The matcher uses it for the byte a sliding window pulls in, which is
     # absent only when the window is flush with the end of the file.
@@ -581,6 +585,10 @@ module OpenRsyncCrystalCore
 
       def at(offset : Int64, count : Int32) : Bytes
         @data[offset.to_i32, count]
+      end
+
+      def capacity : Int32
+        Int32::MAX
       end
 
       def byte(offset : Int64) : UInt8?
@@ -612,6 +620,10 @@ module OpenRsyncCrystalCore
       def at(offset : Int64, count : Int32) : Bytes
         fill(offset, count)
         @buffer[(offset - @base).to_i32, count]
+      end
+
+      def capacity : Int32
+        @buffer.size
       end
 
       def byte(offset : Int64) : UInt8?
@@ -738,9 +750,20 @@ module OpenRsyncCrystalCore
     @source_size : Int64
     @block_len : Int32
     @digests : Hash({UInt32, Int32, UInt128}, Blk)
-    @rolling : RollingChecksum
     @hint : Int32
     @done : Bool
+
+    # The bitmap the scan tests before it asks the set: one bit per bucket the
+    # packed (fast checksum, length) key can land in, set for every block that
+    # exists. A clear bit is the common case and costs one load, while a set
+    # one only means "ask the set", so nothing a bit hides can be a match.
+    @gate : Bytes
+
+    # The stretch of the source the scan is walking, and the file offset its
+    # first byte sits at. One source read covers a run of positions, which is
+    # what keeps the per-byte cost to the checksum and the lookup.
+    @stretch : Bytes
+    @stretch_base : Int64
 
     # Prepares the two lookups the C keeps in `struct blktab`: the set of
     # (fast checksum, length) pairs that have any candidate, and a map from a
@@ -767,15 +790,19 @@ module OpenRsyncCrystalCore
       @total = 0_i64
       @matched = 0_i64
       @lengths = Set(UInt64).new
+      @gate = Bytes.new(GATE_BYTES)
+      @stretch = Bytes.empty
+      @stretch_base = 0_i64
       @source_size = source.size
       @block_len = @blocks.len
       @digests = Hash({UInt32, Int32, UInt128}, Blk).new
       @blocks.blks.each do |blk|
-        @lengths.add(pack_len_key(blk.chksum_short, blk.len))
+        key = pack_len_key(blk.chksum_short, blk.len)
+        @lengths.add(key)
+        mark_gate(key)
         key = {blk.chksum_short, blk.len, digest_key(blk.chksum_long, @blocks.csum)}
         @digests[key] = blk unless @digests.has_key?(key)
       end
-      @rolling = RollingChecksum.new
       @hint = 0
       @done = false
     end
@@ -830,54 +857,81 @@ module OpenRsyncCrystalCore
       # if it does not match there, it does not match.
       stop = @source_size + 1 - @blocks.blks.last.len
       last = @offs
-      i = 0
+      rolling = RollingChecksum.new
 
       while @offs < stop
-        blk = find(i.zero?)
-        if blk.nil?
-          @offs += 1
-          i += 1
-          next
+        remain = @source_size - @offs
+        span = Math.min(remain, @block_len.to_i64).to_i32
+        tail = @offs + span < @source_size
+        count = span + (tail ? 1 : 0)
+
+        # The window is taken from the stretch the scan is walking and the
+        # stretch is fetched anew when the walk has passed its end. Both stay
+        # off the per-byte path where they can: the bytes are walked through
+        # one pointer, since a slice construction or a checked index per byte
+        # costs more than the checksum being computed beside it.
+        relative = @offs - @stretch_base
+        unless relative >= 0 && relative + count <= @stretch.size
+          fetch_stretch(@offs, count)
+          relative = 0_i64
+        end
+        ptr = @stretch.to_unsafe + relative
+
+        # The window is hashed from scratch where a step starts and slid one
+        # byte at a time from there on, which is the C's `blk_find()`. The
+        # state is the step's own: a match sends the walk past the window, and
+        # the next step hashes its own from scratch.
+        rolling = RollingChecksum.of(Slice.new(ptr, span)) if @offs == last
+
+        sum = rolling.value
+        key = pack_len_key(sum, span)
+        if @gate[((key >> 3) & GATE_MASK).to_i32] & (1_u8 << (key & 7)) != 0
+          if blk = matched_block(span, sum, Slice.new(ptr, span))
+            literal = @offs - last
+            @dirty += literal
+            @total += literal
+            @total += blk.len
+            @matched += blk.len
+            @offs += blk.len
+            @hint = blk.idx + 1
+            return Step.new(last, literal, Step.token_for(blk.idx))
+          end
         end
 
-        size = @offs - last
-        @dirty += size
-        @total += size
-        @total += blk.len
-        @matched += blk.len
-        @offs += blk.len
-        @hint = blk.idx + 1
-        return Step.new(last, size, Step.token_for(blk.idx))
+        rolling.slide(ptr[0], tail ? ptr[span] : nil, span)
+        @offs += 1
       end
 
       # Flush what is left and stop.
-      size = @source_size - last
-      @dirty += size
-      @total += size
+      literal = @source_size - last
+      @dirty += literal
+      @total += literal
       @done = true
-      Step.new(last, size, 0)
+      Step.new(last, literal, 0)
     end
 
-    # Looks for a block matching the window at the current offset, sliding the
-    # rolling checksum one byte when nothing matches. Returns the block, or nil
-    # after sliding.
-    private def find(recompute : Bool) : Blk?
-      remain = @source_size - @offs
-      size = Math.min(remain, @block_len.to_i64).to_i32
-      tail = @offs + size < @source_size
-      window = @source.at(@offs, size + (tail ? 1 : 0))
+    # The size of the bitmap #match_step tests before it asks #matched_block's
+    # set, and the number of bytes fetched behind one window. The bitmap is
+    # only a pre-filter (a set bit means "ask the set"), so its size trades a
+    # load for a set probe and nothing else.
+    GATE_BYTES   = 64 * 1024
+    SCAN_STRETCH = 64 * 1024
+    GATE_MASK    = (GATE_BYTES - 1).to_u64
 
-      if recompute
-        @rolling = RollingChecksum.of(window[0, size])
-      end
-      sum = @rolling.value
+    # Fetches the stretch the scan walks, one source read covering a run of
+    # positions behind it. The window at any position of the run is the bytes
+    # at its offset in the stretch, which is what the caller walks. A source
+    # that answers one window at a time gets asked for one window at a time.
+    private def fetch_stretch(offset : Int64, count : Int32) : Nil
+      span = Math.min(@source_size - offset, (count + SCAN_STRETCH).to_i64).to_i32
+      span = Math.min(span, @source.capacity)
+      @stretch = @source.at(offset, span)
+      @stretch_base = offset
+    end
 
-      if blk = matched_block(size, sum, window[0, size])
-        return blk
-      end
-
-      @rolling.slide(window[0], tail ? window[size] : nil, size)
-      nil
+    # Records the key's bucket as one a window could match.
+    private def mark_gate(key : UInt64) : Nil
+      @gate[((key >> 3) & GATE_MASK).to_i32] |= 1_u8 << (key & 7)
     end
 
     # Checks one window against the hint and then the table, hashing it at
@@ -899,16 +953,26 @@ module OpenRsyncCrystalCore
       @digests[{sum, size, digest_key(digest, @blocks.csum)}]?
     end
 
-    # The seeded strong digest of the window at #offs, identical to
-    # `Checksum.block` over the same bytes. The seed is the stream's to place:
-    # MD4 and MD5 hash its four bytes into the message on the side
-    # `@seed_first` names, while the xxhash digests were created with it as
-    # their own seed and have nothing to add here.
+    # A (fast checksum, length) pair as one key, for the set's membership and
+    # the bitmap's bucket alike. The mix has to carry the checksum into the low
+    # bits, which is where the bucket takes its index and its bit: the pair is
+    # the checksum above the length, and one multiply leaves the checksum's
+    # contribution above every bit the bucket reads. This is splitmix64's
+    # finalizer, so the key is still one-to-one with the pair and the set
+    # answers exactly as it did.
+    @[AlwaysInline]
     private def pack_len_key(sum : UInt32, len : Int32) : UInt64
-      packed = (sum.to_u64 << 32) | len.to_u64
-      packed &* 0x9E3779B97F4A7C15_u64
+      key = (sum.to_u64 << 32) | len.to_u64
+      key = (key ^ (key >> 30)) &* 0xBF58476D1CE4E5B9_u64
+      key = (key ^ (key >> 27)) &* 0x94D049BB133111EB_u64
+      key ^ (key >> 31)
     end
 
+    # The seeded strong digest of the window, identical to `Checksum.block`
+    # over the same bytes. The seed is the stream's to place: MD4 and MD5 hash
+    # its four bytes into the message on the side `@seed_first` names, while
+    # the xxhash digests were created with it as their own seed and have
+    # nothing to add here.
     private def window_digest(window : Bytes) : Bytes
       digest = Checksum.stream(@algorithm, @seed, @seed_first)
       digest.update(window)
