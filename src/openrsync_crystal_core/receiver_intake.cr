@@ -113,44 +113,48 @@ module OpenRsyncCrystalCore
     # A compressed transfer reads the same tokens through `TokenReader`, which
     # inflates the literal runs and decodes the reference flags; the sequence
     # of items and what each one costs is the same either way.
+    # The token reader for the method the session settled on, one per
+    # transfer: a compressed stream's decompressor is reset between files (the
+    # reader's own file boundary), so a reader per file would pay its setup for
+    # every file of a tree. The run's `ensure` releases it.
+    private def token_reader : TokenReader
+      @token_reader ||= TokenReader.build(@session, @session.wire)
+    end
+
     private def write_tokens(writer : SparseWriter | Discard, blocks : BlkSet, basis : Basis,
                              digest : Checksum::Stream, name : String) : Nil
-      tokens = TokenReader.build(@session, @session.wire)
+      tokens = token_reader
 
-      begin
-        loop do
-          item = tokens.read
-          break if item.end?
+      loop do
+        item = tokens.read
+        break if item.end?
 
-          chunk =
-            if item.literal?
-              # The plain reader has already refused a declared run longer
-              # than a sender writes; a compressed one is bounded by what the
-              # inflater produced rather than by anything the peer declared.
-              bytes = item.bytes
-              @stats.unmatched += bytes.size
-              bytes
-            else
-              index = item.index
-              unless index < blocks.blksz
-                raise ProtocolError.new("#{name}: token refers to a block that was never offered")
-              end
-
-              block = basis.block(blocks, index, name)
-              # The legacy `zlib` stream compressed this block into its own
-              # dictionary without sending it, so the history this side
-              # inflates against has to be rebuilt from the copy it is about to
-              # write from. Every other method does nothing here.
-              tokens.see_token(block)
-              @stats.matched += block.size
-              block
+        chunk =
+          if item.literal?
+            # The plain reader has already refused a declared run longer
+            # than a sender writes; a compressed one is bounded by what the
+            # inflater produced rather than by anything the peer declared.
+            bytes = item.bytes
+            @stats.unmatched += bytes.size
+            bytes
+          else
+            index = item.index
+            unless index < blocks.blksz
+              raise ProtocolError.new("#{name}: token refers to a block that was never offered")
             end
 
-          digest.update(chunk)
-          Chunks.each_piece(chunk) { |piece| writer.write(piece) }
-        end
-      ensure
-        tokens.close
+            block = basis.block(blocks, index, name)
+            # The legacy `zlib` stream compressed this block into its own
+            # dictionary without sending it, so the history this side
+            # inflates against has to be rebuilt from the copy it is about to
+            # write from. Every other method does nothing here.
+            tokens.see_token(block)
+            @stats.matched += block.size
+            block
+          end
+
+        digest.update(chunk)
+        Chunks.each_piece(chunk) { |piece| writer.write(piece) }
       end
     end
   end

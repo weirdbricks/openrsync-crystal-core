@@ -187,6 +187,10 @@ module OpenRsyncCrystalCore
     # The batch recording this run writes, or nil.
     @batch : Batch::Writer?
 
+    # The decoder one transfer's token streams are read through, built on first
+    # use and released when the run ends.
+    @token_reader : TokenReader?
+
     # The holding directory `--delay-updates` stages files in when the caller
     # named no `--partial-dir` of its own: rsync's `tmp_partialdir`.
     DELAY_DIR = ".~tmp~"
@@ -237,6 +241,7 @@ module OpenRsyncCrystalCore
       @delayed = [] of Tuple(FileEntry, String, String)
       @staged_path = nil
       @batch = nil
+      @token_reader = nil
       # The entries whose request carried `ITEM_REPORT_XATTR`, so an answer's
       # own flag can be checked against a report this side really sent, and the
       # ones that asked for attributes alone, whose set is applied once the
@@ -356,6 +361,10 @@ module OpenRsyncCrystalCore
       end
       close_batch
     ensure
+      # One reader serves the whole transfer (a compressed stream's
+      # decompressor is reset between files), so it is released here rather
+      # than per file.
+      @token_reader.try(&.close)
       # Every line was flushed as it was written, so this is the descriptor
       # rather than the log: a run that ends badly still leaves a whole file.
       @log.try(&.close)
