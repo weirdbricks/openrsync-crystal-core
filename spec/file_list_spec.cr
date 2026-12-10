@@ -885,6 +885,32 @@ class FileListTest < Minitest::Test
     assert_equal ["sub", "sub/deep", "sub/nested.txt"], list.entries.map(&.name)
   end
 
+  # The shapes a comparison of bare component names would get backwards: a
+  # name that is a prefix of another, a space against the slash a directory's
+  # position carries, and a file's own name against its sibling directory's,
+  # where the item sorts first whatever its bytes say.
+  def test_the_protocol_29_order_over_prefixes_and_sibling_kinds
+    dir = OpenRsyncCrystalCore::FileEntry::FORMAT_DIR
+    list = OpenRsyncCrystalCore::FileList.new([
+      OpenRsyncCrystalCore::FileEntry.new("sub/deep", mode: dir),
+      OpenRsyncCrystalCore::FileEntry.new("ab"),
+      OpenRsyncCrystalCore::FileEntry.new("a/g"),
+      OpenRsyncCrystalCore::FileEntry.new("a b", mode: dir),
+      OpenRsyncCrystalCore::FileEntry.new("."),
+      OpenRsyncCrystalCore::FileEntry.new("sub.txt"),
+      OpenRsyncCrystalCore::FileEntry.new("a", mode: dir),
+      OpenRsyncCrystalCore::FileEntry.new("a.txt"),
+      OpenRsyncCrystalCore::FileEntry.new("sub", mode: dir),
+      OpenRsyncCrystalCore::FileEntry.new("a b/c"),
+    ])
+
+    list.sort_by_name!(29)
+
+    assert_equal [".", "a.txt", "ab", "sub.txt", "a b", "a b/c", "a", "a/g",
+                  "sub", "sub/deep"],
+      list.entries.map(&.name)
+  end
+
   # === a pathname the peer writes twice ===
 
   # A stock sender names one path twice when one `--relative` argument implies a

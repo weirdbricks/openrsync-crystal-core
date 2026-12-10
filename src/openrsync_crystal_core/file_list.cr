@@ -833,70 +833,114 @@ module OpenRsyncCrystalCore
       a.to_slice <=> b.to_slice
     end
 
-    # The kind of one position in a wire name, which is what decides where a
-    # name sits in the list a protocol-29 peer sorts. A path component is a
-    # directory level, an item is a file's own name, and the trailing marker is
-    # the slash a directory carries after its name.
-    # The kind of one position in a wire name. A path position is a directory
-    # level and carries the slash that follows it; an item is a file's own last
-    # position, which has no slash.
-    private enum PieceKind
-      Item
-      Path
-    end
-
-    private record Piece, text : String, kind : PieceKind
+    # The slash a directory's name carries after its name, which the path order
+    # below compares as part of the text.
+    SLASH = '/'.ord.to_u8
 
     # Orders two entries the way the negotiated protocol sorts the list, which
     # is what turns a position into an index. Below 29 that is a plain byte
     # comparison of the names.
     #
     # From 29 rsync compares the two as paths, which is `f_name_cmp` written
-    # as a state machine: a directory's name is followed by a slash and a
-    # file's is not, an item sorts before a path (a file before a sibling
-    # directory of the same name), and the slash itself takes part in the
-    # byte comparison. That last part is not a detail: `a b/` sorts before
+    # as a walk over the two names: a name's positions are its components,
+    # each carrying the slash a directory's name has after it and a file's own
+    # last one carrying none, an item sorts before a path (a file before a
+    # sibling directory of the same name), and the slash itself takes part in
+    # the byte comparison. That last part is not a detail: `a b/` sorts before
     # `a/` because a space is below a slash, which a comparison of bare
     # component names would get backwards. The transfer root is the exception,
     # an item with no name at all, which is what puts it first.
+    #
+    # The walk compares the two names where they are, one component at a time.
+    # The state machine it replaces rebuilt both names into arrays of strings
+    # for every comparison, which a sort of 5000 entries paid for a million
+    # times over.
     def self.compare_entries(a : FileEntry, b : FileEntry, protocol : Int32) : Int32
       return compare_names(a.name, b.name) if protocol < 29
 
-      compare_pieces(pieces(a), pieces(b))
+      compare_paths(a, b)
     end
 
-    # The positions of one entry's name, each with the slash a directory
-    # carries after it.
-    private def self.pieces(entry : FileEntry) : Array(Piece)
-      return [Piece.new("", PieceKind::Item)] if entry.name == "."
+    # One position of a name in the path order: where its component ends, and
+    # whether it is the name's last position and an item rather than a path.
+    private record Position, stop : Int32, last : Bool, item : Bool
 
-      parts = entry.name.split('/')
-      unless entry.directory?
-        last = parts.pop
-        return path_pieces(parts) + [Piece.new(last, PieceKind::Item)]
-      end
-
-      path_pieces(parts)
+    # The position of the name's component at `pos`. The transfer root is one
+    # position: an item with no name at all, which is what puts it first
+    # whatever its mode says.
+    private def self.position_at(name : Bytes, pos : Int32, root : Bool,
+                                 directory : Bool) : Position
+      stop = name.index(SLASH, pos) || name.size
+      last = stop == name.size
+      Position.new(stop, last, last && (root || !directory))
     end
 
-    private def self.path_pieces(parts : Array(String)) : Array(Piece)
-      parts.map { |part| Piece.new("#{part}/", PieceKind::Path) }
-    end
+    # The two names compared position by position. A component that ended its
+    # name is that name's last position, and the name that ran out of positions
+    # first sorts first once everything shared agrees.
+    private def self.compare_paths(a : FileEntry, b : FileEntry) : Int32
+      aroot = a.name == "."
+      broot = b.name == "."
+      an = aroot ? Bytes.empty : a.name.to_slice
+      bn = broot ? Bytes.empty : b.name.to_slice
+      adir = a.directory?
+      bdir = b.directory?
+      apos = 0
+      bpos = 0
 
-    private def self.compare_pieces(a : Array(Piece), b : Array(Piece)) : Int32
-      index = 0
-      while index < a.size && index < b.size
-        left = a[index]
-        right = b[index]
-        return left.kind.value <=> right.kind.value if left.kind != right.kind
+      loop do
+        left = position_at(an, apos, aroot, adir)
+        right = position_at(bn, bpos, broot, bdir)
 
-        diff = compare_names(left.text, right.text)
+        return -1 if left.item && !right.item
+        return 1 if right.item && !left.item
+
+        diff = compare_component(an, apos, left.stop - apos, left.item,
+          bn, bpos, right.stop - bpos, right.item)
         return diff unless diff.zero?
+
+        return 0 if left.last && right.last
+        return -1 if left.last
+        return 1 if right.last
+
+        apos = left.stop + 1
+        bpos = right.stop + 1
+      end
+    end
+
+    # One position of each name compared: the component's bytes first and then
+    # the slash a path carries and an item does not, which is the trailing byte
+    # of the position's text rather than anything in the name.
+    private def self.compare_component(an : Bytes, apos : Int32, alen : Int32, aitem : Bool,
+                                       bn : Bytes, bpos : Int32, blen : Int32, bitem : Bool) : Int32
+      shared = Math.min(alen, blen)
+      index = 0
+      while index < shared
+        left = an[apos + index]
+        right = bn[bpos + index]
+        return -1 if left < right
+        return 1 if left > right
 
         index += 1
       end
 
-      a.size <=> b.size
+      return 0 if alen == blen
+
+      # One component is the other's prefix, so what follows it decides: the
+      # slash the position carries, or the other name's next byte.
+      if alen < blen
+        return -1 if aitem
+
+        left = SLASH
+        right = bn[bpos + alen]
+      else
+        return 1 if bitem
+
+        left = an[apos + blen]
+        right = SLASH
+      end
+
+      left == right ? 0 : (left < right ? -1 : 1)
     end
 
     # Sorts the entries into the order their wire indices refer to, and leaves
