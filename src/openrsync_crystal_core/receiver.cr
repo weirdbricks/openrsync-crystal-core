@@ -2312,9 +2312,9 @@ module OpenRsyncCrystalCore
     # Returns whether the name is free for what the list describes, so the
     # caller can leave the entry alone instead of asking for bytes it has
     # nowhere to put.
-    private def make_way!(entry : FileEntry, path : String) : Bool
+    private def make_way!(entry : FileEntry, path : String, info : File::Info?) : Bool
       return true if entry.directory? || entry.missing? || entry.pruned?
-      return true unless info = File.info?(path, follow_symlinks: false)
+      return true unless info
       return true unless info.directory?
 
       # A dirlink kept under `-K` is the sink's own, and the subtree is written
@@ -2426,7 +2426,7 @@ module OpenRsyncCrystalCore
       when Verdict::Transfer
         # A directory standing where the list describes a file has to go first.
         # An empty one always goes; a non-empty one only under `--force`.
-        return unless make_way!(entry, path)
+        return unless make_way!(entry, path, stat)
         # An appended transfer never makes a file shorter, so a destination that
         # is already at least as long as the source is left exactly as it is:
         # not transferred, not shortened, and — measured against stock rsync
@@ -2582,12 +2582,13 @@ module OpenRsyncCrystalCore
     # prologue that means "nothing to offer", which is what an empty image
     # produced.
     private def basis_blocks(entry : FileEntry, csum : Int32) : BlkSet
-      path = basis_path(entry, path_for(entry))
-      return empty_blocks unless File.file?(path)
+      path, known = basis_path(entry, path_for(entry))
       # A link is not a copy to offer either: the token that copied it back
       # would refuse it (see Basis), and offering its checksums would describe
       # a file outside the transfer, and carry its contents out as checksums.
-      return empty_blocks if File.symlink?(path)
+      # A name `basis_path` already looked at is answered from that look.
+      copy = known.nil? ? usable_copy?(path) : known
+      return empty_blocks unless copy
 
       blocks = BlkSet.build_file(path, @session.block_seed,
         block_size: @options.block_size.to_i32, csum: csum,
@@ -2658,19 +2659,29 @@ module OpenRsyncCrystalCore
     # `FuzzyBasis`). It comes after the caller's basis directories because
     # rsync looks for a copy of the arriving name there first, and only then
     # asks which name in the directory comes closest.
-    private def basis_path(entry : FileEntry, path : String) : String
-      return path if usable_copy?(path)
+    # Returns the name with what this method knows about it as a copy: `true`
+    # and `false` for a name it just probed, `nil` for one the basis
+    # directories or the fuzzy scan vouched for and this method did not look
+    # at, which a caller that needs the answer asks again.
+    private def basis_path(entry : FileEntry, path : String) : {String, Bool?}
+      return {path, true} if usable_copy?(path)
 
       partial = partial_path(entry, path)
       if partial && usable_copy?(partial) && resolves_inside?(partial, File.dirname(partial))
-        return partial
+        return {partial, true}
       end
 
       if basis = @basis.try(&.first_copy(entry.name))
-        return basis
+        return {basis, nil}
       end
 
-      @fuzzy.try(&.find(entry, path)) || path
+      if found = @fuzzy.try(&.find(entry, path))
+        return {found, nil}
+      end
+
+      # The destination's own name, which the question above already proved is
+      # no copy to read: the caller need not ask a third time.
+      {path, false}
     end
 
     # Whether a copy in an alternate basis directory is the file the sender
@@ -2877,9 +2888,10 @@ module OpenRsyncCrystalCore
     end
 
     # Whether the path is a copy this side may read as one: a regular file, and
-    # not a link to one.
+    # not a link to one. One `lstat` answers both questions, since a link's own
+    # kind is not a file's.
     private def usable_copy?(path : String) : Bool
-      !File.symlink?(path) && File.file?(path)
+      File.info?(path, follow_symlinks: false).try(&.file?) || false
     end
 
     # Whether `path` really lies in `dir` once both are resolved: the realpath
@@ -3157,7 +3169,8 @@ module OpenRsyncCrystalCore
       # A dry run reads the data so the stream stays in step and then drops it:
       # nothing on disk changes, and neither writer below runs.
       unless @options.dry_run.disabled?
-        basis = Basis.new(basis_path(entry, path), blocks, @options.open_noatime)
+        source, vetted = basis_path(entry, path)
+        basis = Basis.new(source, blocks, @options.open_noatime, vetted)
         begin
           write_tokens(Discard.new, blocks, basis, digest, entry.name)
           return matches_digest?(finished_digest(digest))
@@ -3212,7 +3225,8 @@ module OpenRsyncCrystalCore
       # the answer, however the answer ends. It is the same file the checksums
       # went out for: the destination's own copy when there is one, and a
       # partial copy a previous run kept otherwise.
-      basis = Basis.new(basis_path(entry, path), blocks, @options.open_noatime)
+      source, vetted = basis_path(entry, path)
+      basis = Basis.new(source, blocks, @options.open_noatime, vetted)
       begin
         temp, file = open_temp(entry, path)
         # What became of the temp file, for the settling below: `landed` says
@@ -3312,11 +3326,12 @@ module OpenRsyncCrystalCore
       # file instead of falling back to literals. Without a copy the basis is the
       # destination itself, which is what the block checksums already described.
       backup = @backup
-      source = basis_path(entry, path)
+      source, vetted = basis_path(entry, path)
       if backup && !@in_place_backups.includes?(entry.name)
         if backup.keep(entry.name, path, in_place: true)
           @in_place_backups << entry.name
           source = backup.path_for(entry.name)
+          vetted = nil
         end
       end
 
@@ -3325,7 +3340,7 @@ module OpenRsyncCrystalCore
       # write below would otherwise follow it out of the sink.
       File.delete(path) if File.symlink?(path)
 
-      basis = Basis.new(source, blocks, @options.open_noatime)
+      basis = Basis.new(source, blocks, @options.open_noatime, vetted)
       begin
         file = open_in_place(entry, path)
         begin

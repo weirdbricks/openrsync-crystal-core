@@ -36,7 +36,8 @@ module OpenRsyncCrystalCore
       @reader : Chunks::Reader?
       @buffer : Bytes
 
-      def initialize(path : String, blocks : BlkSet, noatime : Bool = false)
+      def initialize(path : String, blocks : BlkSet, noatime : Bool = false,
+                     vetted : Bool? = nil)
         # A set whose blocks claim no length can be parsed off the wire (the
         # C's ack reader accepts it), but no block of it can be served: the
         # remainder would read past a buffer sized to zero. Refuse it here,
@@ -48,12 +49,15 @@ module OpenRsyncCrystalCore
 
         # A symlink is not a copy to build on: the transfer replaces it, and
         # following it would let a link in the sink steer this read outside.
-        reader =
-          if blocks.blksz.zero? || File.symlink?(path) || !File.file?(path)
-            nil
-          else
-            Chunks::Reader.new(path, noatime)
-          end
+        # A caller that just proved the name is a plain file says so with
+        # *vetted*, which is what saves the second look; anything else is
+        # looked up here, one `lstat` answering both halves.
+        copy = vetted.nil? ? File.info?(path, follow_symlinks: false).try(&.file?) || false : vetted
+        reader = if blocks.blksz.zero? || !copy
+                   nil
+                 else
+                   Chunks::Reader.new(path, noatime)
+                 end
 
         @reader = reader
         @size = reader ? reader.size : 0_i64
