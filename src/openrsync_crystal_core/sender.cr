@@ -1591,12 +1591,6 @@ module OpenRsyncCrystalCore
       # the same blocks. The buffer is the sender's own, reused for every file.
       buffer = literal_buffer
       writer = compressed_writer
-      # A codec that keeps matched data in its dictionary asks for the block
-      # bytes, and so does the digest: one read of a matched block serves the
-      # dictionary and the hash at once, and the two together cover the file.
-      matched_buffer = if writer.try(&.wants_matched_bytes?) || digest
-                         Bytes.new(Math.max(blocks.len, 1))
-                       end
 
       begin
         if appending
@@ -1630,22 +1624,11 @@ module OpenRsyncCrystalCore
 
           # The step's token is `-(index + 1)`, and the terminator, whose token
           # is zero, has already left the loop. The codec that keeps matched
-          # data and the digest both take the bytes where the matcher found
-          # them, which is the end of the literal run rather than the block's
-          # own position in the source: a delta match is found wherever the
-          # data sits.
+          # data and the digest both take the bytes the matcher's own window
+          # held when it found the match: the file's own at that position, and
+          # still there while this step is worked through.
           index = -(step.token + 1)
-          matched = if target = matched_buffer
-                      length = block_length(blocks, index)
-                      read = reader.read(step.literal_offset + step.literal_size,
-                        target[0, length])
-                      if read < length
-                        raise SourceShrank.new(
-                          "#{path}: matched block ended before its data was read")
-                      end
-
-                      target[0, length]
-                    end
+          matched = step.matched
           digest.try(&.update(matched)) if matched
           token(index, matched, writer)
         end
@@ -1682,12 +1665,6 @@ module OpenRsyncCrystalCore
           TokenWriter.new(@session.wire, @session.compression_level,
             protocol: @session.protocol)
         end
-    end
-
-    # The length of block `index`, which is the last block's remainder when it
-    # has one.
-    private def block_length(blocks : BlkSet, index : Int32) : Int32
-      index == blocks.blksz - 1 && blocks.rem > 0 ? blocks.rem : blocks.len
     end
 
     # Ends a file's token stream: a zero token on the plain wire, the end flag

@@ -699,7 +699,15 @@ module OpenRsyncCrystalCore
       # `-(idx + 1)` for a matched block, `0` at end of file.
       getter token : Int32
 
-      def initialize(@literal_offset : Int64, @literal_size : Int64, @token : Int32)
+      # The bytes the token names, taken from the window the matcher was
+      # walking when it found the match. They are the file's own at this
+      # position, and they are still in that window while the caller works
+      # through the step, which is what lets the whole-file digest and a
+      # legacy zlib dictionary take them without a read of their own.
+      getter matched : Bytes?
+
+      def initialize(@literal_offset : Int64, @literal_size : Int64, @token : Int32,
+                     @matched : Bytes? = nil)
       end
 
       # Index of the block this step matches, or nil for the end of file.
@@ -894,7 +902,7 @@ module OpenRsyncCrystalCore
             @matched += blk.len
             @offs += blk.len
             @hint = blk.idx + 1
-            return Step.new(last, literal, Step.token_for(blk.idx))
+            return Step.new(last, literal, Step.token_for(blk.idx), Slice.new(ptr, span))
           end
         end
 
