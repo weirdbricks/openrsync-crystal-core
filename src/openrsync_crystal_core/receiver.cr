@@ -214,6 +214,12 @@ module OpenRsyncCrystalCore
     # there is no round boundary to hang the question on.
     @redone : Set(Int32)
 
+    # The per-file success reports held back while a round's requests are being
+    # written from a fiber, so that no wire message is ever half of one fiber's
+    # and half of another's. Nil outside such an exchange, when a report goes
+    # out as soon as it is made.
+    @held_reports : Array(Int32)?
+
     def initialize(@session : Session, @options : Options, @sink : String,
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil,
                    *, @server : Bool = false, @dest : String? = nil)
@@ -238,6 +244,7 @@ module OpenRsyncCrystalCore
       @in_place_backups = Set(String).new
       @forwarded_framed = true
       @redone = Set(Int32).new
+      @held_reports = nil
       @delayed = [] of Tuple(FileEntry, String, String)
       @staged_path = nil
       @batch = nil
@@ -704,10 +711,10 @@ module OpenRsyncCrystalCore
       prepare_links(list)
       prepare_specials(list)
 
-      requested = request_files(list, links)
-      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
-
-      failed = collect_files(requested)
+      failed = exchange_requests do |requests|
+        request_files(list, links, requests)
+        @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
+      end
       # The round is over, so the values it fetched are in hand: a file whose
       # own data already matched and a link that reported its set take it here,
       # which is later than X1 applied them because the answer could not have
@@ -746,12 +753,11 @@ module OpenRsyncCrystalCore
       @stats.count_wire(@session.wire)
     end
 
-    # How many requests of one chunk are written before their answers are
-    # read. The list keeps growing while requests are in flight, so the two
-    # directions have to take turns: a chunk's requests are written a window at
-    # a time and each window's answers are read before the next goes out. The
-    # bound is what keeps a directory with thousands of files from filling both
-    # pipes at once, which neither side could then drain.
+    # How many requests of one chunk go out in one batch. The requests are
+    # written from a fiber while their answers are read on this one, so the two
+    # directions move at once and neither pipe fills; the window is what bounds
+    # how much one batch holds in flight, which keeps a directory with thousands
+    # of files from being one batch of requests nobody has answered yet.
     WINDOW = 64
 
     # The pull of a list that arrives in chunks: incremental recursion.
@@ -919,7 +925,7 @@ module OpenRsyncCrystalCore
       prepare_links(view)
       prepare_specials(view)
       entries.each_slice(WINDOW) do |window|
-        request_window(chunks, window.to_a, links, failed)
+        request_window(window.to_a, links, failed)
       end
     end
 
@@ -930,32 +936,16 @@ module OpenRsyncCrystalCore
       chunks.entries[chunk.first, chunk.count]
     end
 
-    # One window of a chunk: the requests for what it holds, then the answers
-    # those requests and the window's attribute reports asked for.
-    private def request_window(chunks : FileChunks, entries : Array(FileEntry),
-                               links : HardLinks?, failed : Array(Int32)) : Nil
-      requested = [] of Int32
-      entries.each do |entry|
-        next if links.try(&.follows?(entry.name))
-        # A chunk carries nothing for an entry it does not describe as a name to
-        # write, which is a copy of a name a fold emptied: the copy that kept
-        # the name is the one window that asks for it.
-        next if undescribed?(entry)
-        guard_parents!(entry.name)
-
-        if entry.regular?
-          request_file(entry.wire_index, entry, requested)
-        else
-          report_placed(entry.wire_index, entry)
-          request_entry_xattrs(entry.wire_index, entry)
+    # One window of a chunk: the requests for what it holds and the answers
+    # those requests and the window's attribute reports asked for, written and
+    # read at the same time.
+    private def request_window(entries : Array(FileEntry), links : HardLinks?,
+                               failed : Array(Int32)) : Nil
+      failed.concat(exchange_requests do |requests|
+        entries.each do |entry|
+          request_entry(entry.wire_index, entry, links, requests)
         end
-      end
-
-      pending = requested.to_set
-      awaited = @xattr_deferred - @xattr_answered
-      return if pending.empty? && awaited.empty?
-
-      collect_answers(chunks, pending, failed, awaited)
+      end)
     end
 
     # Reads the answers to one round until the marker that ends it, doing with
@@ -1507,22 +1497,140 @@ module OpenRsyncCrystalCore
       @session.wire.read_varlong30(3, @session.protocol) # and how long that list took to cross
     end
 
+    # What one round of requests shares between the fiber that writes them and
+    # the one that reads their answers: the indexes asked for and not yet
+    # answered, and a nudge for the reader when it has gone to sleep on an
+    # empty queue. A request enters the set before its bytes go out, so an
+    # answer can never arrive ahead of the bookkeeping that validates it.
+    class Requests
+      getter pending = Set(Int32).new
+
+      def initialize
+        @nudge = Channel(Nil).new(1)
+        @finished = false
+        @error = nil
+      end
+
+      # Registers one request, before it is written.
+      def asked(index : Int32) : Nil
+        @pending.add(index)
+      end
+
+      # One request is on the wire. The reader is woken if it is asleep; a
+      # nudge already waiting carries the same news, and the set is what the
+      # reader consults when it wakes, so this never blocks the writer.
+      def sent : Nil
+        select
+        when @nudge.send(nil)
+        else
+          # Already queued; the reader will see the set when it takes it.
+        end
+      end
+
+      # The writer's last word: why it stopped, or nil when it wrote every
+      # request it set out to.
+      def finish(error : Exception?) : Nil
+        @error = error
+        @finished = true
+        @nudge.close
+      end
+
+      def finished? : Bool
+        @finished
+      end
+
+      def error : Exception?
+        @error
+      end
+
+      # Sleeps until another request goes out or the writer is done.
+      def wait : Nil
+        @nudge.receive
+      rescue Channel::ClosedError
+        # The writer is done; its queue is the caller's to look at again.
+      end
+
+      # Sleeps until the writer is done, whatever it has left to say.
+      def join : Nil
+        until @finished
+          wait
+        end
+      end
+    end
+
+    # Writes one round of requests and reads the answers to them at the same
+    # time, on two fibers: rsync's generator writes requests while a separate
+    # receiver child reads answers, and one process doing both has to keep the
+    # two directions moving at once. A batch written whole and read afterwards
+    # fills both pipes of a busy peer and parks both ends — a pull of a few
+    # thousand files, or of a handful of large ones whose requests carry every
+    # block checksum, used to end that way.
+    #
+    # The writer owns the wire for the length of the exchange: a per-file
+    # success report is held back until it is done, so no message is ever half
+    # of one fiber's and half of another's. A writer that cannot finish closes
+    # the stream, which is what wakes a reader that would else wait for answers
+    # that will never come.
+    private def exchange_requests(&write : Requests ->) : Array(Int32)
+      requests = Requests.new
+      held = @held_reports = [] of Int32
+      # The writer pushes what it writes, at the end of every message, so a
+      # read on this fiber leaves the shared buffer alone (Wire#writes_owned?):
+      # two fibers moving one buffer at once lose or repeat bytes mid-message.
+      @session.wire.writes_owned = true
+      failed = begin
+        spawn do
+          error = nil
+          begin
+            write.call(requests)
+            @session.wire.flush
+          rescue ex
+            error = ex
+            @session.wire.close rescue nil
+          end
+          requests.finish(error)
+        end
+
+        begin
+          collect_files(requests)
+        rescue error
+          @session.wire.close rescue nil
+          requests.join
+          writer = requests.error
+          # The writer closes the stream to wake a reader waiting for answers
+          # that will never come, so a stream failure here is often its reason
+          # arriving late. A refusal this side made stands on its own.
+          raise error unless writer && stream_failure?(error)
+
+          raise writer
+        end
+      ensure
+        requests.join
+        @held_reports = nil
+        @session.wire.writes_owned = false
+      end
+      if error = requests.error
+        raise error
+      end
+
+      held.each { |index| @session.wire.write_int(index, IOTag::Success) }
+      failed
+    end
+
+    # Whether an error is one of the stream's own, which a writer that closed
+    # it can be the real reason behind.
+    private def stream_failure?(error : Exception) : Bool
+      error.is_a?(IO::Error) || error.is_a?(StreamError)
+    end
+
     # Reads the answers to the requests that were sent, and reports the indexes
     # whose bytes did not survive their checksum.
-    #
-    # An answer is only good for a file this side really asked for: the index
-    # has to be a position in the list, it has to name a regular file, and it
-    # has to be one of the requests still waiting for its bytes. Crystal reads
-    # a negative index from the end of an array, so a peer answering `-2`
-    # would otherwise be handed a file nobody named and overwrite one that
-    # `--ignore-existing` or `--update` promised to leave alone; a directory
-    # index would reach the rename and the symlink calls.
-    private def collect_files(requested : Array(Int32)) : Array(Int32)
+    private def collect_files(requests : Requests) : Array(Int32)
       failed = [] of Int32
       # The entries that asked for their attributes alone are answered in the
       # same round, so the loop runs until both queues are empty: a report that
       # arrived last would otherwise be read as the round's closing marker.
-      collect_answers(@chunks, requested.to_set, failed, @xattr_deferred - @xattr_answered)
+      collect_answers(requests, failed)
       failed
     end
 
@@ -1536,11 +1644,20 @@ module OpenRsyncCrystalCore
     # would otherwise be handed a file nobody named and overwrite one that
     # `--ignore-existing` or `--update` promised to leave alone; a directory
     # index would reach the rename and the symlink calls.
-    private def collect_answers(chunks : FileChunks?, pending : Set(Int32),
-                                failed : Array(Int32), awaited : Set(Int32)) : Nil
+    private def collect_answers(requests : Requests,
+                                failed : Array(Int32)) : Nil
       reports = 0
+      pending = requests.pending
 
-      until pending.empty? && awaited.empty?
+      until requests.finished? && !answers_outstanding?(pending)
+        unless answers_outstanding?(pending)
+          # Nothing asked for is unanswered, so there is no answer to read and
+          # the round's marker is not this loop's to take. Asleep here, the
+          # writer's next request going out (or its end) is what wakes this.
+          requests.wait
+          next
+        end
+
         index = read_answer_index
         if index == Wire::NDX_DONE
           # A sender that cannot read a file leaves it unanswered and counts
@@ -1564,11 +1681,6 @@ module OpenRsyncCrystalCore
         # without ever answering, so they are counted: the peer can have one
         # report per entry it holds.
         if (flags & ITEM_TRANSFER).zero?
-          awaited.delete(index)
-          # A chunked pull collects one window at a time from a copy of the
-          # transfer-wide deferred set, so an answer taken here is recorded
-          # apart: the next window's awaited set is what is still unanswered,
-          # while #apply_reported_xattrs still finds every deferred entry.
           @xattr_answered << index
           reports += 1
           if reports > entry_limit + 1
@@ -1594,6 +1706,21 @@ module OpenRsyncCrystalCore
           failed << index
         end
       end
+    end
+
+    # Whether an entry is still owed its attribute values: a report-only
+    # request with no answer yet. What arrived is recorded apart from the
+    # transfer-wide deferred set — a chunked pull collects one window at a time
+    # and the next window has to find the previous windows' unanswered reports
+    # here too — while #apply_reported_xattrs still finds every deferred entry.
+    private def awaiting_xattrs? : Bool
+      @xattr_deferred.any? { |index| !@xattr_answered.includes?(index) }
+    end
+
+    # Whether the round still has an answer coming: a request with no answer
+    # yet, or a report-only request whose attribute values have not arrived.
+    private def answers_outstanding?(pending : Set(Int32)) : Bool
+      !pending.empty? || awaiting_xattrs?
     end
 
     # The entry a wire index names. One list's index is a position in the list
@@ -2274,30 +2401,39 @@ module OpenRsyncCrystalCore
       LibC.mknod(path, kind | (entry.mode & 0o7777).to_u, device).zero?
     end
 
-    # Asks for every regular file that is missing or differs, and for the
-    # attribute values the list could only describe, and returns the indexes of
-    # the file requests that went out, in the order they were sent, so the
-    # answers can be matched against them.
+    # Asks for every regular file of one batch that is missing or differs, and
+    # for the attribute values the batch could only describe. Each request is
+    # registered with *requests* before its bytes go out, which is what the
+    # fiber reading their answers matches them against.
     #
     # A copy that already matches is left as it is but still gets the
     # attributes the transfer asked for, which is what the reference does
     # with its "up to date" outcome; a file one of the skip options rules out
     # is left completely alone.
-    private def request_files(list : FileList, links : HardLinks?) : Array(Int32)
-      requested = [] of Int32
+    private def request_files(list : FileList, links : HardLinks?,
+                              requests : Requests) : Nil
       list.entries.each_with_index do |entry, index|
-        next if links.try(&.follows?(entry.name))
-        next if undescribed?(entry)
-        guard_parents!(entry.name)
-
-        if entry.regular?
-          request_file(index, entry, requested)
-        else
-          report_placed(index, entry)
-          request_entry_xattrs(index, entry)
-        end
+        request_entry(index, entry, links, requests)
       end
-      requested
+    end
+
+    # One entry's share of a batch: its transfer request, or its attribute
+    # values alone when it is not a regular file, or nothing at all when the
+    # list does not describe it as a name to write — which is a copy of a name
+    # a fold emptied, a directory `--prune-empty-dirs` took back out, or a
+    # missing argument that only asks for a deletion.
+    private def request_entry(index : Int32, entry : FileEntry, links : HardLinks?,
+                              requests : Requests) : Nil
+      return if links.try(&.follows?(entry.name))
+      return if undescribed?(entry)
+      guard_parents!(entry.name)
+
+      if entry.regular?
+        request_file(index, entry, requests)
+      else
+        report_placed(index, entry)
+        request_entry_xattrs(index, entry, requests)
+      end
     end
 
     # Whether the list carries this entry without describing a name to write:
@@ -2367,6 +2503,16 @@ module OpenRsyncCrystalCore
       return if entry.directory?
       return if confirmed && !@options.modern_removal?
 
+      # While a round's requests are written from a fiber, the wire is that
+      # fiber's: the report waits its turn. The sender drains these wherever it
+      # next reads, and the goodbye is the one point where every report is
+      # certainly in hand, so a report that waits for the writer is one the
+      # sender still acts on.
+      if held = @held_reports
+        held << index
+        return
+      end
+
       @session.wire.write_int(index, IOTag::Success)
     end
 
@@ -2398,7 +2544,7 @@ module OpenRsyncCrystalCore
     # the attribute values alone when it does. A dry run asks for neither, and
     # the attributes still follow locally when nothing has to be fetched.
     private def request_file(index : Int32, entry : FileEntry,
-                             requested : Array(Int32)) : Nil
+                             requests : Requests) : Nil
       path = path_for(entry)
       stat = File.info?(path, follow_symlinks: false)
       # What the sink held under this name before this run wrote to it, which
@@ -2429,8 +2575,9 @@ module OpenRsyncCrystalCore
           apply_metadata(entry, path)
           apply_xattrs(entry, path)
         else
-          request(index, entry, xattr_positions: positions, transfer: false)
           @xattr_deferred << index
+          request(index, entry, xattr_positions: positions, transfer: false)
+          request_sent(requests)
         end
       when Verdict::Transfer
         # A directory standing where the list describes a file has to go first.
@@ -2458,8 +2605,9 @@ module OpenRsyncCrystalCore
         # there is no file to write, and the sender is told -n too.
         return if @options.dry_run.full?
 
+        requests.asked(index)
         request(index, entry, xattr_positions: xattr_requests(entry, path))
-        requested << index
+        request_sent(requests)
       end
     end
 
@@ -2471,7 +2619,8 @@ module OpenRsyncCrystalCore
     # marked directory's attributes to the sink (measured: `rsync -dptAX` at 30
     # puts the source's default ACL *and* its `user.*` attributes on the listed
     # directory).
-    private def request_entry_xattrs(index : Int32, entry : FileEntry) : Nil
+    private def request_entry_xattrs(index : Int32, entry : FileEntry,
+                                     requests : Requests) : Nil
       return if entry.implied_dir? && @options.noimpdirs
       return unless entry.directory? || entry.symlink?
       # A link this run does not make is one there is nothing to dress.
@@ -2480,8 +2629,9 @@ module OpenRsyncCrystalCore
       positions = xattr_requests(entry, path_for(entry))
       return if positions.empty?
 
-      request(index, entry, xattr_positions: positions, transfer: false)
       @xattr_deferred << index
+      request(index, entry, xattr_positions: positions, transfer: false)
+      request_sent(requests)
     end
 
     # The values this side has to be given for one entry, as positions in the
@@ -2527,8 +2677,8 @@ module OpenRsyncCrystalCore
       # and before the block prologue, which the sender answers in the same
       # message as its own flags (`send_xattr_request()`).
       unless xattr_positions.empty?
-        Xattrs.write_request(@session.wire, xattr_positions)
         @xattr_reported << index
+        Xattrs.write_request(@session.wire, xattr_positions)
       end
       return unless transfer
 
@@ -2548,6 +2698,17 @@ module OpenRsyncCrystalCore
           @session.wire.write_bytes(buffer[0, ((i % 4096) + 1) * row])
         end
       end
+    end
+
+    # One request is complete on the wire. It is pushed out here rather than
+    # when the stream's buffer fills: its answer is what keeps the reading
+    # fiber of an exchange busy, and a request left in the buffer while that
+    # side waits for the answer to it is the deadlock the exchange exists to
+    # avoid. The reader is nudged in case it has gone to sleep on an empty
+    # queue.
+    private def request_sent(requests : Requests) : Nil
+      @session.wire.flush
+      requests.sent
     end
 
     # The values one answer carried, put in place of the digests the list

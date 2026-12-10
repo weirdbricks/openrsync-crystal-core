@@ -337,14 +337,24 @@ connection changes, so it is the one to be careful with.
   receiving side reads one more message before the transfer starts, which is
   either `NDX_FLIST_EOF` or the next chunk's marker. A single-file or
   single-empty-directory pull is exactly that shape.
-- **Requests are windowed, not batched.** The list grows while requests are in
-  flight, so `Receiver` writes a window of at most `WINDOW` requests, reads their
-  answers, and only then writes the next window. A directory of thousands of
-  files would otherwise fill both pipes at once and neither side could drain
-  the other. Known divergence: a *sender* that silently skips a requested file
-  (an unreadable source) leaves this side waiting for an answer in that window.
-  rsync does not have the problem, because its receiver is a separate process
-  that reads until the round's marker.
+- **Requests are written while their answers are read.** rsync's generator
+  writes every request while a separate receiver child reads the answers; one
+  process doing both has to keep the two directions moving at once, or the
+  requests fill the pipe to a peer whose answers fill the pipe back and both
+  ends park. `Receiver#exchange_requests` is that split: one round's requests
+  go out from a fiber of their own and their answers are read on the main one.
+  The redo round is the one round still written whole before it is read
+  (`redo_requests` and then `read_redo_answers`), which is the very shape this
+  replaces: a redo batch whose requests overflow the pipe parks both ends the
+  same way (see `PERF_OPPORTUNITIES.md` 7.3).
+  The list keeps growing while requests are in flight, so a chunk's requests go
+  out a `WINDOW` at a time, which is what bounds how much one batch holds that
+  nobody has answered yet. Known divergence: a *sender* that silently skips a
+  requested file (an unreadable source) leaves this side waiting for an answer
+  in that window. rsync does not have the problem, because its receiver is a
+  separate process that reads until the round's marker. A one-piece list is not
+  affected by that divergence: its round's marker is the last thing the sender
+  writes, so a skipped file is counted when the marker arrives.
 - **The sending side walks with a pause.** `LocalTree::Walk` is the same walk
   `LocalTree.scan` performs, handing its entries over a directory at a time:
   `#start` is the first chunk (each argument, the directories `--relative`
@@ -1676,17 +1686,20 @@ used for everything else.
 - **A chunked pull is not rsync's split process.** rsync's receiving side is a
   generator and a receiver child that talk over a socketpair, so its generator
   can write every request and let the child read the answers in parallel. This
-  port is one process, so a chunk's requests go out a window at a time
-  (`Receiver::WINDOW`) and each window's answers are read before the next goes
-  out. Two consequences: a sender that silently skips a requested file leaves
-  the window's reader waiting for an answer that never comes (rsync's child just
-  sees one fewer answer and stops at the round's marker), and a chunked pull's
-  deletions are applied after the last chunk instead of per directory. The
-  entries reached and the result are the same; the moment differs. The
-  receiving side of a *push* is not affected by either: its peer is a stock
-  client's sender and it deletes per chunk, as the reference does. The
-  single-list paths are unaffected too: their marker is always the last thing
-  the sender writes, so a skipped file is counted where it should be.
+  port is one process, so the same split is two fibers instead of two
+  (`Receiver#exchange_requests` writes a round's requests while their answers
+  are read), and a chunk's requests go out a window at a time
+  (`Receiver::WINDOW`) so that only so much of one chunk is ever in flight
+  unanswered. Two consequences of the one process remain: a sender that
+  silently skips a requested file leaves the window's reader waiting for an
+  answer that never comes (rsync's child just sees one fewer answer and stops at
+  the round's marker), and a chunked pull's deletions are applied after the last
+  chunk instead of per directory. The entries reached and the result are the
+  same; the moment differs. The receiving side of a *push* is not affected by
+  either: its peer is a stock client's sender and it deletes per chunk, as the
+  reference does. The single-list paths are unaffected by the skip too: their
+  marker is always the last thing the sender writes, so a skipped file is
+  counted where it should be.
 
 - **A chunked sender's lookahead is counted, not estimated.** rsync's
   `file_old_total` is adjusted in two places that do not quite agree (a chunk

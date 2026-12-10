@@ -186,29 +186,52 @@ deliberate pure-Crystal choice.
 
 ## 7. Correctness items found along the way
 
-1. **A cold pull of many small files deadlocks**, newly found by the driver
-   above: this side receiving from a stock `--server --sender` hangs in both
-   debug and release builds. All directories land, zero files do, and both
-   processes go idle. Reproduces at 4090 and 5000 files, fine at 2000 (10 or
-   50 dirs make no difference), so the trigger is the request volume.
+1. **A cold pull of many small files deadlocks** — fixed. This side receiving
+   from a stock `--server --sender` hung in both debug and release builds: all
+   directories landed, zero files did, and both processes went idle.
+   Reproduced at 4090 and 5000 files, fine at 2000 (10 or 50 dirs made no
+   difference), so the trigger was the request volume.
 
-   **Root cause**: `run_single` writes *every* request (and `NDX_DONE`) before
-   it reads a single answer (`receiver.cr:683-685`): `request_files` fills the
-   64 KiB pipe to the sender, the eager sender's answers fill the 64 KiB pipe
-   back (the reader fiber only drains 16 frames ahead, `Wire::READER_BUFFER`),
-   and both ends block on a full pipe. ~2000 requests fit under the pipe, more
-   do not. The chunked path already windows for exactly this reason
-   (`Receiver::WINDOW`, `request_window`) and its own comment says so; the
-   note in "Deliberate divergences" that "the single-list paths are
-   unaffected" is wrong for this shape. rsync has no such problem: its
-   generator writes requests while a separate receiver child reads answers.
-   Fix: run `request_files`/`collect_files` through the same 64-at-a-time
-   window the chunked path uses (or interleave reads with writes some other
-   way). The pass-2 near-cold pull deadlock (5 x 20 MiB) is likely the same
-   family: one process, two directions, bounded pipes.
+   **Root cause**: `run_single` wrote *every* request (and `NDX_DONE`) before
+   it read a single answer: `request_files` filled the 64 KiB pipe to the
+   sender, the eager sender's answers filled the 64 KiB pipe back (the reader
+   fiber only drains 16 frames ahead, `Wire::READER_BUFFER`), and both ends
+   blocked on a full pipe. ~2000 requests fit under the pipe, more did not.
+   rsync has no such problem: its generator writes requests while a separate
+   receiver child reads answers.
+
+   **Fix**: one round's requests now go out from a fiber while their answers
+   are read on the main one (`Receiver#exchange_requests`), which is rsync's
+   own split with two fibers in place of two processes. The chunked path uses
+   the same exchange (`Receiver#request_window`), and `Receiver::WINDOW` is now
+   only what bounds how much of one chunk is in flight unanswered.
+   Regression tests: `receiver_spec`'s "a large batch of requests moves while
+   its answers are read" (narrowed pipes, so a few hundred messages fill one)
+   and `interop_spec`'s "pull of thousands of small files keeps both pipes
+   moving" (the issue's own shape: 5000 x 4 KiB against stock rsync at 31).
 2. The pre-existing near-cold pull deadlock (5x20MiB, disjoint basis, chunked,
-   protocol 31) from the pass-2 notes is still open and blocks near-cold
-   benchmarking at scale.
+   protocol 31) from the pass-2 notes is the same mechanism — one window's
+   block-sum requests (~100 KB each) written whole before any answer is read —
+   and the exchange above removes the mechanism: a window's requests now cross
+   while its answers are read. Not reproduced on this host, before or after
+   the change: at 5 x 20 MiB, 5 x 20 MiB with forced full transfers, and 30 x
+   4 MiB (a ~360 KB stream of requests) the pull completes either way, in
+   ~2.5-3.5 s, because the requests fit whatever slack the peer's buffers and
+   the frame queue leave. The shape that reliably parks both ends is a request
+   stream past that slack (7.1's thousands of small files); the exchange is
+   what makes the question moot.
+3. **The redo round is still written whole before it is read**, the one round
+   the exchange does not cover: `redo_requests` writes every redo request (with
+   full-checksum block sums, so a large basis makes one request tens of KB) and
+   `NDX_DONE` before `read_redo_answers` reads anything. A redo batch whose
+   requests fill the pipe parks both ends exactly as 7.1 did. Triggered by a
+   batch of failed digests — a corrupt stream, or a source that changed under
+   the transfer — so it is rarer than 7.1 and no new way for a peer to hang
+   this side (a peer that goes silent hangs every wait point already), but the
+   fix is the same one: `redo_requests`/`read_redo_answers` through the
+   exchange, with `read_redo_answers`'s positional bookkeeping rewritten as a
+   cursor over the shared queue. The chunked shape of the same round
+   (`Receiver#close_chunk_round`) is covered by the same change.
 
 ## Suggested order
 
@@ -231,7 +254,7 @@ stock `rsync --server` as the peer over `Transport::Child`):
 | 100 MiB random push (this side sends) | 0.72 s | 0.13 s |
 | 100 MiB random pull (this side receives) | 0.77 s | 0.12 s |
 | 5000 x 4 KiB push | 0.36 s | 0.18 s |
-| 5000 x 4 KiB pull | deadlocks | deadlocks (see 7.1) |
+| 5000 x 4 KiB pull | 0.48 s | 0.21 s |
 
 The receiver review's own harness (stock client pushing into this side's
 `--server` receiver) puts 5000 x 4 KiB at 0.33 s vs stock's 0.20 s and 100 MiB

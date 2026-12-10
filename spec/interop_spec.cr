@@ -49,6 +49,23 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # A pull of a few thousand files is where the two pipes between the ends fill
+  # at once unless the requests go out while their answers are read: a stock
+  # sender answers each request as it reads one, so once its answers have
+  # nowhere to go it stops reading requests and both ends park. Measured: 2000
+  # files of 4 KiB used to pull fine and 4090 to hang both processes.
+  def test_pull_of_thousands_of_small_files_keeps_both_pipes_moving
+    with_trees do |source, dest|
+      5000.times { |i| File.write(File.join(source, "many#{i}.txt"), "x" * 4096) }
+      # `--delete-before` is one of the four options that narrow a receiving
+      # side to one whole list at any protocol, which is the shape under test.
+      pull_tree(options(del: OpenRsyncCrystalCore::DeleteMode::Before), source,
+        dest, protocol: 31)
+
+      assert_same_tree source, dest
+    end
+  end
+
   def test_push_honours_exclude_rules
     with_trees do |source, dest|
       rules = OpenRsyncCrystalCore::Rules.new

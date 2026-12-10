@@ -703,6 +703,33 @@ class ReceiverTest < Minitest::Test
     end
   end
 
+  # A batch of requests written whole and read afterwards fills both pipes of a
+  # peer that answers as it reads: its answers park once they have nowhere to
+  # go, it stops reading requests, and neither end moves again. The requests go
+  # out from a fiber while their answers are read on this one, which is what
+  # keeps a large batch moving. The pipes are narrowed so that a few hundred
+  # small requests fill one the way a few thousand do over an ordinary pipe.
+  def test_a_large_batch_of_requests_moves_while_its_answers_are_read
+    with_dest do |dest|
+      entries = (0...600).map { |i| file_entry("f#{i}.txt") }.to_a
+      owner, peer = scripted_pair(receiver_options, dest, entries,
+        (0...entries.size).to_a, pipe_size: 4096)
+      answered = spawn_scripted(peer)
+      received = spawn_watching { owner.run }
+      select
+      when error = received.receive
+        raise error if error
+      when timeout(30.seconds)
+        flunk "the pull parked with its requests and the answers both in flight"
+      end
+      if error = answered.receive
+        raise error
+      end
+
+      assert_equal entries.size, Dir.children(dest).size
+    end
+  end
+
   private def with_dest(&)
     dest = File.join(Dir.tempdir, "openrsync-receiver-#{Random::Secure.hex(6)}")
     Dir.mkdir_p(dest)
@@ -814,9 +841,10 @@ class ReceiverTest < Minitest::Test
   private def scripted_pair(options : OpenRsyncCrystalCore::Options, dest : String,
                             entries : Array(OpenRsyncCrystalCore::FileEntry),
                             answers : Array(Int32) = [] of Int32,
-                            hang_up : Bool = false) : {OpenRsyncCrystalCore::Receiver, ScriptedSender}
+                            hang_up : Bool = false,
+                            pipe_size : Int32? = nil) : {OpenRsyncCrystalCore::Receiver, ScriptedSender}
     seed = 0x1234_5678
-    receiver, peer_wire, peer_out = ends_of(options, dest, seed)
+    receiver, peer_wire, peer_out = ends_of(options, dest, seed, pipe_size)
     peer = ScriptedSender.new(peer_wire, entries, options.flist_options, seed,
       answers, peer_out, hang_up)
     {receiver, peer}
@@ -824,17 +852,31 @@ class ReceiverTest < Minitest::Test
 
   # Both ends of one transfer over a pair of pipes: the receiver, the wire the
   # peer writes to, and the peer's output, which a test closes to end the
-  # stream under the receiver.
+  # stream under the receiver. A *pipe_size* narrows both pipes, which is how a
+  # test of pipe capacity fills one with a few hundred messages rather than the
+  # few thousand an ordinary pipe holds.
   private def ends_of(options : OpenRsyncCrystalCore::Options, dest : String,
-                      seed : Int32) : {OpenRsyncCrystalCore::Receiver, OpenRsyncCrystalCore::Wire, IO}
+                      seed : Int32,
+                      pipe_size : Int32? = nil) : {OpenRsyncCrystalCore::Receiver, OpenRsyncCrystalCore::Wire, IO}
     ours_in, peer_out = IO.pipe
     peer_in, ours_out = IO.pipe
+    narrow_pipe(ours_in, pipe_size)
+    narrow_pipe(peer_in, pipe_size)
     session = OpenRsyncCrystalCore::Session.new(
       OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(ours_in, ours_out)))
     session.negotiate(OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL, seed)
 
     {OpenRsyncCrystalCore::Receiver.new(session, options, dest),
      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer_in, peer_out)), peer_out}
+  end
+
+  # `F_SETPIPE_SZ`: the kernel's own pipe capacity, asked of one end of a pipe
+  # pair. Failing to narrow one is not a test failure: the transfer then runs
+  # over ordinary pipes and still has to complete.
+  private def narrow_pipe(io : IO, size : Int32?) : Nil
+    return unless size
+
+    LibC.fcntl(io.as(IO::FileDescriptor).fd, 1031, size)
   end
 
   # The options a receiving test runs with: everything a plain recursive

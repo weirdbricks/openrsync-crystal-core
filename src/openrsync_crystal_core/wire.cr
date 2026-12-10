@@ -202,6 +202,13 @@ module OpenRsyncCrystalCore
     # this side *reads* into. A receiving recorder arms this one.
     property batch_record : IO?
 
+    # Whether a fiber of its own is writing this stream while other code reads
+    # it, which is how one round's requests go out while their answers are
+    # read. A read then leaves the output side alone — the writing fiber pushes
+    # what it writes, at the end of every message — because two fibers moving
+    # one buffer at once lose or repeat bytes mid-message.
+    property? writes_owned : Bool = false
+
     def initialize(@io : IO, multiplexed = false)
       @multiplex_reads = multiplexed
       @multiplex_writes = multiplexed
@@ -505,8 +512,10 @@ module OpenRsyncCrystalCore
     # and stashing anything that is not data.
     def read_bytes(count : Int32) : Bytes
       # A request written through a buffered stream has to reach the peer
-      # before we can wait for its answer, or both sides block.
-      flush if @write_pending
+      # before we can wait for its answer, or both sides block. When a fiber of
+      # its own writes this stream (#writes_owned?), that fiber pushes its own
+      # messages and this one leaves the buffer alone.
+      flush if @write_pending && !writes_owned?
       # The length is the peer's number: `--max-alloc` is the ceiling on what
       # one allocation may cost, and it is checked before one byte of buffer
       # exists. openrsync bounds each site instead (a literal token, a block
@@ -554,7 +563,7 @@ module OpenRsyncCrystalCore
 
     def read_bytes_into(dest : Bytes) : Bytes
       count = dest.size
-      flush if @write_pending
+      flush if @write_pending && !writes_owned?
       if @max_alloc > 0 && count.to_i64 > @max_alloc
         raise ProtocolError.new("a #{count}-byte read is past the " \
                                 "#{@max_alloc}-byte allocation ceiling")
@@ -590,7 +599,7 @@ module OpenRsyncCrystalCore
     end
 
     def read_transient(count : Int32) : Bytes?
-      flush if @write_pending
+      flush if @write_pending && !writes_owned?
       if @max_alloc > 0 && count.to_i64 > @max_alloc
         raise ProtocolError.new("a #{count}-byte read is past the " \
                                 "#{@max_alloc}-byte allocation ceiling")
