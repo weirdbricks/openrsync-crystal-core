@@ -1964,11 +1964,15 @@ used for everything else.
   that one list folds too.
 
 - **A missing named source whose parents are missing too.** Both sides send
-  nothing for the argument, but the reference reports it as vanished and settles
-  on exit 24 (`IOERR_VANISHED`), where this port counts a skipped source and
-  reaches rsync's 23 (`IOERR_GENERAL`). With `--relative` this is the shape of
-  `-R --delete-missing-args zzz/nope.txt` where `zzz` is not there either; the
-  run's result is the same — nothing travels for that argument.
+  nothing for the argument and both report it as vanished: the sender sets
+  `IOERR_VANISHED` (2) in its list's closing word and counts it in
+  `#vanished` rather than `#errors`, and a receiving side records the bit
+  (`Receiver#vanished?`) and carries on with the rest of the list instead of
+  stopping on it, settling exit 24 when nothing else failed and 23 beside a
+  general error (measured against stock rsync 3.5.0 at 27, 30 and 31, in both
+  directions and both list shapes). With `--relative` this is the shape of
+  `-R --delete-missing-args zzz/nope.txt` where `zzz` is not there either;
+  nothing travels for that argument.
 
 - **`--delete-during` deletes after the transfer on a pull.** openrsync
   interleaves the scan with the uploader's per-directory state machine. This

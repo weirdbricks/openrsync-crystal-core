@@ -88,6 +88,12 @@ module OpenRsyncCrystalCore
     # past every one of them.
     getter errors : Int64
 
+    # Whether the sending peer reported vanished files (`IOERR_VANISHED` in
+    # the word that closed its list): a name the walk found gone below a
+    # missing parent, which stock rsync settles on exit 24 when nothing else
+    # failed and on 23 beside a general error.
+    getter? vanished : Bool = false
+
     # How many file-list chunks this transfer read. One for a list that
     # arrived in one piece, and one per directory of a chunked pull, which is
     # what tells a spec that incremental recursion really happened.
@@ -222,6 +228,7 @@ module OpenRsyncCrystalCore
       # sink did not hold is given when `-p` is off (`Permissions.dest_mode`).
       @default_perms = Permissions.default_perms
       @errors = 0_i64
+      @vanished = false
       @marker_seen = false
       @xattr_values_received = 0
       @in_place_backups = Set(String).new
@@ -376,7 +383,7 @@ module OpenRsyncCrystalCore
       @stats.count_list(list.entries)
       wait_for(forwarding)
       errors = @session.protocol >= 30 ? list.io_error : @session.wire.read_int
-      raise ProtocolError.new("peer reported #{errors} I/O errors") unless errors.zero?
+      record_io_error(errors)
 
       if io = @listing_io
         Listing.write(io, list, @options.preserve_links)
@@ -602,7 +609,7 @@ module OpenRsyncCrystalCore
       # (when the safe marker was negotiated) and as a separate word after the
       # id lists below it.
       errors = @session.protocol >= 30 ? list.io_error : @session.wire.read_int
-      raise ProtocolError.new("peer reported #{errors} I/O errors") unless errors.zero?
+      record_io_error(errors)
 
       # A client receiver with nothing to receive stops here, ported from
       # rsync's `client_run()`: its transfer half runs only
@@ -1053,11 +1060,24 @@ module OpenRsyncCrystalCore
       apply_one_directory(entry)
     end
 
-    # Refuses a transfer the peer reported an I/O error in, which is the count
-    # a chunk's closing word may carry.
+    # Records a chunk's closing I/O-error word, which rides in the same field
+    # as a whole list's, without stopping the transfer on it.
     private def refuse_io_errors(chunks : FileChunks) : Nil
-      errors = chunks.list.io_error
-      raise ProtocolError.new("peer reported #{errors} I/O errors") unless errors.zero?
+      record_io_error(chunks.list.io_error)
+    end
+
+    # Records the `IOERR_*` bitmask a sending peer put in the closing word of
+    # its list, instead of stopping the transfer on it: stock rsync carries
+    # on with what the list holds and settles its exit code on the bits — the
+    # general bit counts as an error here (exit 23), and the vanished bit is
+    # remembered on its own (exit 24 when nothing else failed). A peer that
+    # stops the transfer at this point leaves the sender writing into a
+    # closed end, which is the exit-12 the reference never produces.
+    private def record_io_error(errors : Int32) : Nil
+      return if errors.zero?
+
+      @errors += 1 unless (errors & FileList::IOERR_GENERAL).zero?
+      @vanished = true unless (errors & FileList::IOERR_VANISHED).zero?
     end
 
     # The rounds that follow the redo, each one closed by a marker the sender

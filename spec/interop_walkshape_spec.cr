@@ -508,6 +508,62 @@ class WalkShapeInteropTest < Minitest::Test
     end
   end
 
+  # A missing name under a parent that is not there either is the one sender
+  # error stock rsync calls vanished: it sends nothing of the argument, sets
+  # `IOERR_VANISHED` in its list's closing word, and its receiving side exits
+  # 24 where every other walk error exits 23 (measured at 27, 30 and 31, in
+  # both directions; `--ignore-missing-args` alone stays silent at 0, and a
+  # general error beside the vanished one settles 23). On a pull this side is
+  # that receiving side, so the bit is recorded and the rest of the list
+  # still lands.
+  def test_a_missing_name_below_a_missing_parent_vanishes_on_a_pull
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        receiver = pull_receiver(options(delete_missing_args: true,
+          relative: true), source, dest, protocol,
+          ["a/ghost.txt", "a.txt"])
+
+        assert receiver.vanished?, "no vanished bit at #{protocol}"
+        assert_equal 0_i64, receiver.errors, "at #{protocol}"
+        assert_equal "a\n", File.read(File.join(dest, "a.txt")),
+          "the list beside the vanished name did not land at #{protocol}"
+      end
+    end
+  end
+
+  # The sending half: this side is the sender, and the word it closes its list
+  # with has to carry the vanished bit stock rsync's receiver settles 24 on —
+  # measured here through the peer's own exit status, and on this side's
+  # counter besides.
+  def test_a_missing_name_below_a_missing_parent_vanishes_on_a_push
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        sender = push_sender(options(delete_missing_args: true,
+          relative: true), source, ["a/ghost.txt", "a.txt"], dest, protocol)
+
+        assert_equal 1_i64, sender.vanished, "at #{protocol}"
+        assert_equal 0_i64, sender.errors, "at #{protocol}"
+        assert_equal "a\n", File.read(File.join(dest, "a.txt")),
+          "the list beside the vanished name did not land at #{protocol}"
+      end
+    end
+  end
+
+  # The chunked form of the same push: the vanished name is the walk's to
+  # place, and its chunk's closing word carries the bit.
+  def test_a_missing_name_below_a_missing_parent_vanishes_on_a_chunked_push
+    CHUNKED.each do |protocol|
+      with_trees do |source, dest|
+        sender = push_sender(options(delete_missing_args: true,
+          relative: true), source, ["a/ghost.txt", "a.txt"], dest, protocol,
+          chunked: true)
+
+        assert_equal 1_i64, sender.vanished, "at #{protocol}"
+        assert_equal 0_i64, sender.errors, "at #{protocol}"
+      end
+    end
+  end
+
   # `--ignore-missing-args` on its own is the *sender's* option: the name is
   # dropped in silence and nothing about it travels, so the peer is never told
   # the option and the sink's copy stays. This is the one shape where an
@@ -654,14 +710,14 @@ class WalkShapeInteropTest < Minitest::Test
   private def options(dirs : Bool = false, prune_empty : Bool = false,
                       cvs_exclude : Bool = false, force_delete : Bool = false,
                       list_only : Bool = false, ignore_missing_args : Bool = false,
-                      delete_missing_args : Bool = false,
+                      delete_missing_args : Bool = false, relative : Bool = false,
                       del : DeleteMode = DeleteMode::None,
                       dry_run : DryRun = DryRun::Disabled) : Options
     Options.new(recursive: !dirs, preserve_times: true, preserve_perms: true,
       preserve_links: true, dirs: dirs, prune_empty: prune_empty,
       cvs_exclude: cvs_exclude, force_delete: force_delete,
       list_only: list_only, ignore_missing_args: ignore_missing_args,
-      delete_missing_args: delete_missing_args, del: del, dry_run: dry_run)
+      delete_missing_args: delete_missing_args, relative: relative, del: del, dry_run: dry_run)
   end
 
   # A push this side sends with stock rsync receiving.
@@ -693,6 +749,62 @@ class WalkShapeInteropTest < Minitest::Test
       receiver.listing_io = io if io
       receiver.run
     end
+  end
+
+  # A pull whose receiver is the point: what it recorded about the list. The
+  # stock sender says the name vanished on its own stderr and settles on 24,
+  # so this runner insists only that this side did not raise and that the peer
+  # settled on one of its own codes.
+  private def pull_receiver(options : Options, source : String, dest : String,
+                            protocol : Int32,
+                            sources : Array(String)) : Receiver
+    argv = ServerArgs.build(options, :receiver, sources: sources,
+      protocol: protocol)
+    receiver : Receiver? = nil
+    Dir.cd(source) do
+      child = Transport::Child.new(argv)
+      session = Session.new(Wire.new(child), local_version: protocol)
+      session.wire.timeout = PEER_DEADLINE
+      begin
+        Handshake.client(session)
+        receiver = Receiver.new(session, options, dest)
+        receiver.run
+      ensure
+        child.close_write rescue nil
+      end
+      status = child.wait(PEER_DEADLINE)
+      assert_includes [0, 24], status,
+        "the stock sender settled on #{status}: #{(child.stderr.gets_to_end rescue "")}"
+    end
+    receiver || raise "the pull never built a receiver"
+  end
+
+  # A push whose sender is the point: what it counted while walking. The stock
+  # receiver settles on 24 for a vanished-only list, so the same tolerance as
+  # the pull helper applies.
+  private def push_sender(options : Options, source : String,
+                          sources : Array(String), dest : String,
+                          protocol : Int32, chunked : Bool = false) : Sender
+    argv = ServerArgs.build(options, :sender, sink: dest, protocol: protocol,
+      inc_recurse: chunked)
+    sender : Sender? = nil
+    Dir.cd(source) do
+      child = Transport::Child.new(argv)
+      session = Session.new(Wire.new(child), local_version: protocol,
+        inc_recurse_requested: chunked)
+      session.wire.timeout = PEER_DEADLINE
+      begin
+        Handshake.client(session)
+        sender = Sender.new(session, options, sources)
+        sender.run
+      ensure
+        child.close_write rescue nil
+      end
+      status = child.wait(PEER_DEADLINE)
+      assert_includes [0, 24], status,
+        "the stock receiver settled on #{status}: #{(child.stderr.gets_to_end rescue "")}"
+    end
+    sender || raise "the push never built a sender"
   end
 
   # The `-i` report of a pull, which is where a transfer whose tree is the same

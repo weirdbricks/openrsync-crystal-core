@@ -64,6 +64,12 @@ module OpenRsyncCrystalCore
     # reads `Receiver#errors` after a pull.
     getter errors : Int64
 
+    # How many names vanished below a parent that is not there, the
+    # `--delete-missing-args` shape stock rsync reports as `IOERR_VANISHED`
+    # and exit 24. Kept apart from #errors: a general error anywhere settles
+    # the run on 23, and only a vanished-only run exits 24 (measured).
+    getter vanished : Int64 = 0_i64
+
     # How many extended-attribute values this side answered with. A peer that
     # already holds a long value asks for nothing, so a transfer that resolved
     # one locally leaves this at zero; a spec reads it to tell that apart from
@@ -105,6 +111,10 @@ module OpenRsyncCrystalCore
     # them as it goes, so the count `@errors` holds is refreshed from here
     # before each chunk's closing word.
     @skipped : Array(String)
+
+    # The names that vanished below a missing parent, kept apart from
+    # @skipped so they travel as `IOERR_VANISHED` rather than a general error.
+    @vanished_names : Array(String) = [] of String
 
     # The named sources this side does not have, when a chunked transfer is the
     # one carrying them: they are not the walk's to describe.
@@ -154,6 +164,7 @@ module OpenRsyncCrystalCore
                    *, @server : Bool = false)
       @stats = TransferStats.new
       @errors = 0_i64
+      @vanished = 0_i64
       @progress = nil
       @listing_io = nil
       @xattr_values_answered = 0
@@ -389,7 +400,8 @@ module OpenRsyncCrystalCore
         relative: @options.relative, protocol: @session.protocol,
         errors: @skipped, dirs: @options.dirs,
         prune_empty: @options.prune_empty,
-        missing: @options.delete_missing_args ? missing : [] of String)
+        missing: @options.delete_missing_args ? missing : [] of String,
+        vanished: @vanished_names)
     end
 
     # The typeless entries this side owes for the named sources it does not
@@ -410,7 +422,7 @@ module OpenRsyncCrystalCore
 
       known = described.map(&.entry.name).to_set
       LocalTree.missing_nodes(missing, @options.relative, @options.noimpdirs,
-        @skipped, protocol: @session.protocol).reject { |node| known.includes?(node.entry.name) }
+        @skipped, protocol: @session.protocol, vanished: @vanished_names).reject { |node| known.includes?(node.entry.name) }
     end
 
     # The directory the first chunk's contents came from, which is the "."
@@ -520,8 +532,9 @@ module OpenRsyncCrystalCore
     private def write_chunk(chunks : FlistWriter, entries : Array(LocalTree::Node),
                             parent : LocalTree::Node?) : Nil
       @errors = @skipped.size.to_i64
+      @vanished = @vanished_names.size.to_i64
       before = @session.wire.total_write
-      written = chunks.write(entries, parent, @errors.zero? ? 0 : 1)
+      written = chunks.write(entries, parent, io_error_flag)
       @chunks_written = chunks.count
       @stats.count_list(entries.map(&.entry))
       @stats.file_list_size += @session.wire.total_write - before
@@ -682,6 +695,7 @@ module OpenRsyncCrystalCore
         end
 
       @errors += skipped.size
+      @vanished += @vanished_names.size.to_i64
       nodes
     end
 
@@ -925,22 +939,38 @@ module OpenRsyncCrystalCore
       listed_acl(node, default: true) || Acl.empty
     end
 
+    # The `IOERR_*` bitmask this side's walk has earned so far: the general
+    # bit for every source it could not read, and the vanished bit for a
+    # `--delete-missing-args` name below a parent that is not there. Stock
+    # rsync sends the same word (measured: a vanished-only walk writes 2), and
+    # its receiving side settles 24 on that bit alone and 23 when the general
+    # bit is set beside it.
+    private def io_error_flag : Int32
+      flag = 0
+      flag |= FileList::IOERR_GENERAL unless @errors.zero?
+      # Both walk shapes collect the names as they go (the chunked walk
+      # refreshes #vanished from them per chunk), so the names are the count
+      # that is never stale.
+      flag |= FileList::IOERR_VANISHED unless @vanished_names.empty?
+      flag
+    end
+
     # Sends the list, the word that closes it and the id lists, then the error
     # report. The list is missing every entry the walk could not read, and the
     # report is where the peer is told so: the reference sets it from
     # `total_errors` right here, before the first request is served. It is a
-    # flag rather than the count, `IOERR_GENERAL`, because stock rsync reads
-    # the word as a bitmask of its own `IOERR_*` bits, where 2 means "files
-    # vanished" and settles its exit code. Below protocol 30 the word follows
-    # the id lists; from 30 it rides in the closing marker when the peer
-    # announced the `f` capability. Errors met while answering come too late to
-    # travel and stay in `#errors` for the caller.
+    # bitmask rather than the count, because stock rsync reads the word as a
+    # bitmask of its own `IOERR_*` bits, where 2 means "files vanished" and
+    # settles its exit code. Below protocol 30 the word follows the id lists;
+    # from 30 it rides in the closing marker when the peer announced the `f`
+    # capability. Errors met while answering come too late to travel and stay
+    # in `#errors` for the caller.
     private def send_file_list(nodes : Array(LocalTree::Node)) : Nil
       list = FileList.new(nodes.map(&.entry))
       list.resolve_idents(flist_options)
 
       before = @session.wire.total_write
-      error_flag = @errors.zero? ? 0 : 1
+      error_flag = io_error_flag
       list.write(@session.wire, flist_options, error_flag)
       # Below protocol 30 the count is a word of its own after the id lists.
       @session.wire.write_int(error_flag) if @session.protocol < 30

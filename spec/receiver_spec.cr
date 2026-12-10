@@ -361,16 +361,18 @@ class ReceiverTest < Minitest::Test
     end
   end
 
-  # A sending peer says nothing here, but a peer that does is telling this side
-  # the list it just read is incomplete.
-  def test_a_peer_that_reports_io_errors_stops_the_transfer
+  # A sending peer that reports an I/O error in the word closing its list is
+  # telling this side the list is incomplete, and stock rsync's receiving side
+  # carries on with what the list holds and settles on exit 23 (measured: a
+  # locked directory's contents are walked past, never a protocol stop).
+  def test_a_peer_that_reports_io_errors_is_counted_and_the_transfer_carries_on
     with_dest do |dest|
       owner, peer = pair(Behaviour::ReportsErrors, dest)
       spawn_peer(peer)
 
-      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
-      assert_match(/peer reported 1 I\/O errors/, error.message)
-      assert_empty Dir.children(dest)
+      owner.run
+      assert_equal 1_i64, owner.errors
+      refute owner.vanished?
     end
   end
 

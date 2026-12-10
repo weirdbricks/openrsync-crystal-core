@@ -883,7 +883,7 @@ module OpenRsyncCrystalCore
     #
     # A parent that is not there either is nothing to describe: the reference
     # reports the name as vanished and sends nothing of the argument, so it is
-    # collected into *errors* and left out.
+    # collected into *vanished* and left out.
     #
     # `--no-implied-dirs` drops the parents below protocol 30 and names them,
     # marked, from 30 — measured: stock rsync 3.5.0's `-aR --no-implied-dirs
@@ -893,7 +893,8 @@ module OpenRsyncCrystalCore
     def missing_nodes(sources : Array(String), relative : Bool = false,
                       no_implied_dirs : Bool = false,
                       errors : Array(String)? = nil,
-                      protocol : Int32 = Session::DEFAULT_PROTOCOL) : Array(Node)
+                      protocol : Int32 = Session::DEFAULT_PROTOCOL,
+                      vanished : Array(String)? = nil) : Array(Node)
       nodes = [] of Node
       sources.each do |source|
         name = wire_name(source, relative)
@@ -901,7 +902,9 @@ module OpenRsyncCrystalCore
           implied = begin
             implied_dirs(source, name)
           rescue error : Error
-            errors.try(&.<<("#{source}: #{error.message}"))
+            # Vanished, not a general error: the reference reports the name as
+            # vanished (`IOERR_VANISHED`, exit 24) and sends nothing of it.
+            vanished.try(&.<<("#{source}: #{error.message}"))
             next
           end
 
@@ -1056,7 +1059,8 @@ module OpenRsyncCrystalCore
                      @max_depth : Int32 = MAX_DEPTH,
                      @errors : Array(String)? = nil, @dirs : Bool = false,
                      @prune_empty : Bool = false,
-                     @missing : Array(String) = [] of String)
+                     @missing : Array(String) = [] of String,
+                     @vanished : Array(String)? = nil)
         @roots = [] of Frame
         @stack = [] of Frame
         @deferred = Hash(String, Array(Node)).new
@@ -1208,8 +1212,8 @@ module OpenRsyncCrystalCore
           @relative ? implied_dirs(source, name) : [] of Node
         rescue error : Error
           # A parent that is not there either: the reference reports the name as
-          # vanished and sends nothing of the argument.
-          @errors.try(&.<<("#{source}: #{error.message}"))
+          # vanished (`IOERR_VANISHED`, exit 24) and sends nothing of it.
+          @vanished.try(&.<<("#{source}: #{error.message}"))
           return
         end
 

@@ -44,6 +44,7 @@ module OpenRsyncCrystalCore
     EXIT_FILEIO   = 11 # RERR_FILEIO: a local file could not be reached
     EXIT_STREAMIO = 12 # RERR_STREAMIO: the stream itself failed
     EXIT_PARTIAL  = 23 # RERR_PARTIAL: some entries did not transfer
+    EXIT_VANISHED = 24 # RERR_VANISHED: files vanished before transfer
 
     # The protocol this side announces unless a caller says otherwise. The
     # peer answers with its own and both settle on the lower one, so this is
@@ -279,7 +280,7 @@ module OpenRsyncCrystalCore
           server: true)
         @sender = sender
         sender.run
-        @status = sender.errors.zero? ? EXIT_OK : EXIT_PARTIAL
+        @status = sender.errors.zero? ? (sender.vanished.zero? ? EXIT_OK : EXIT_VANISHED) : EXIT_PARTIAL
       else
         names = list_names(session, options)
         session.wire.start_reader
@@ -288,7 +289,7 @@ module OpenRsyncCrystalCore
           server: true, dest: dest)
         @receiver = receiver
         receiver.run
-        @status = receiver.errors.zero? ? EXIT_OK : EXIT_PARTIAL
+        @status = receiver.errors.zero? ? (receiver.vanished? ? EXIT_VANISHED : EXIT_OK) : EXIT_PARTIAL
       end
     end
 
