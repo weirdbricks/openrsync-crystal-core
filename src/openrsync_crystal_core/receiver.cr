@@ -220,9 +220,9 @@ module OpenRsyncCrystalCore
     # out as soon as it is made.
     @held_reports : Array(Int32)?
 
-    @path_name : String?
-    @path_sink : String?
-    @path_joined : String?
+    # The one remembered join of the sink and a name, kept whole in one object
+    # (see #path_for_name).
+    @path_memo : PathMemo?
 
     def initialize(@session : Session, @options : Options, @sink : String,
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil,
@@ -260,6 +260,12 @@ module OpenRsyncCrystalCore
       @xattr_reported = Set(Int32).new
       @xattr_deferred = Set(Int32).new
       @xattr_answered = Set(Int32).new
+      # The bookkeeping the two fibers of a round's exchange share: the reported
+      # and deferred sets and the held success reports. The first are written by
+      # the fiber that writes the requests and read by the one that reads their
+      # answers, and the reports are appended by both, so each is touched under
+      # this lock the way a round's request set is touched under its own.
+      @share_lock = Mutex.new
       # Both are settled once the destination has, because a repeated
       # `--fuzzy` searches the alternate basis directories and a relative one
       # of those hangs off the sink.
@@ -1507,8 +1513,16 @@ module OpenRsyncCrystalCore
     # answered, and a nudge for the reader when it has gone to sleep on an
     # empty queue. A request enters the set before its bytes go out, so an
     # answer can never arrive ahead of the bookkeeping that validates it.
+    #
+    # The two fibers run at the same time, on the workers of the parallel
+    # execution context Crystal starts by default, so the set is only ever
+    # touched under the lock that guards it. An unguarded `Set` shared between
+    # two threads corrupts as it grows: a still-waiting index goes missing and
+    # its answer is then refused as one this side never asked for, or a slot
+    # never added shows up and is waited on forever.
     class Requests
-      getter pending = Set(Int32).new
+      @pending = Set(Int32).new
+      @lock = Mutex.new
 
       def initialize
         @nudge = Channel(Nil).new(1)
@@ -1518,7 +1532,24 @@ module OpenRsyncCrystalCore
 
       # Registers one request, before it is written.
       def asked(index : Int32) : Nil
-        @pending.add(index)
+        @lock.synchronize { @pending.add(index) }
+      end
+
+      # Takes one answered index out of the set and reports whether it was
+      # still waiting. An answer to an index that is not is a peer answering
+      # something this side never asked for, or answering one thing twice.
+      def answered?(index : Int32) : Bool
+        @lock.synchronize { @pending.delete(index) }
+      end
+
+      # Whether anything asked for is still unanswered.
+      def outstanding? : Bool
+        @lock.synchronize { !@pending.empty? }
+      end
+
+      # How many requests are still waiting for their answer.
+      def waiting : Int32
+        @lock.synchronize { @pending.size }
       end
 
       # One request is on the wire. The reader is woken if it is asleep; a
@@ -1535,17 +1566,19 @@ module OpenRsyncCrystalCore
       # The writer's last word: why it stopped, or nil when it wrote every
       # request it set out to.
       def finish(error : Exception?) : Nil
-        @error = error
-        @finished = true
+        @lock.synchronize do
+          @error = error
+          @finished = true
+        end
         @nudge.close
       end
 
       def finished? : Bool
-        @finished
+        @lock.synchronize { @finished }
       end
 
       def error : Exception?
-        @error
+        @lock.synchronize { @error }
       end
 
       # Sleeps until another request goes out or the writer is done.
@@ -1557,7 +1590,7 @@ module OpenRsyncCrystalCore
 
       # Sleeps until the writer is done, whatever it has left to say.
       def join : Nil
-        until @finished
+        until finished?
           wait
         end
       end
@@ -1652,10 +1685,9 @@ module OpenRsyncCrystalCore
     private def collect_answers(requests : Requests,
                                 failed : Array(Int32)) : Nil
       reports = 0
-      pending = requests.pending
 
-      until requests.finished? && !answers_outstanding?(pending)
-        unless answers_outstanding?(pending)
+      until requests.finished? && !answers_outstanding?(requests)
+        unless answers_outstanding?(requests)
           # Nothing asked for is unanswered, so there is no answer to read and
           # the round's marker is not this loop's to take. Asleep here, the
           # writer's next request going out (or its end) is what wakes this.
@@ -1669,7 +1701,7 @@ module OpenRsyncCrystalCore
           # an error instead of ending the transfer, so the end of the phase
           # turns up where an answer would have been. Whatever is still
           # pending at that point is what it gave up on.
-          @errors += pending.size
+          @errors += requests.waiting
           @marker_seen = true
           break
         end
@@ -1701,7 +1733,7 @@ module OpenRsyncCrystalCore
         unless entry.regular?
           raise ProtocolError.new("peer answered #{entry.name}, which is not a regular file")
         end
-        unless pending.delete(index)
+        unless requests.answered?(index)
           raise ProtocolError.new("peer answered #{entry.name}, which was not asked for")
         end
 
@@ -1718,14 +1750,19 @@ module OpenRsyncCrystalCore
     # transfer-wide deferred set — a chunked pull collects one window at a time
     # and the next window has to find the previous windows' unanswered reports
     # here too — while #apply_reported_xattrs still finds every deferred entry.
+    #
+    # The deferred set is written by the fiber that writes the requests while
+    # this one reads answers, so it is looked at under the lock that guards it.
     private def awaiting_xattrs? : Bool
-      @xattr_deferred.any? { |index| !@xattr_answered.includes?(index) }
+      @share_lock.synchronize do
+        @xattr_deferred.any? { |index| !@xattr_answered.includes?(index) }
+      end
     end
 
     # Whether the round still has an answer coming: a request with no answer
     # yet, or a report-only request whose attribute values have not arrived.
-    private def answers_outstanding?(pending : Set(Int32)) : Bool
-      !pending.empty? || awaiting_xattrs?
+    private def answers_outstanding?(requests : Requests) : Bool
+      requests.outstanding? || awaiting_xattrs?
     end
 
     # The entry a wire index names. One list's index is a position in the list
@@ -2512,9 +2549,10 @@ module OpenRsyncCrystalCore
       # fiber's: the report waits its turn. The sender drains these wherever it
       # next reads, and the goodbye is the one point where every report is
       # certainly in hand, so a report that waits for the writer is one the
-      # sender still acts on.
+      # sender still acts on. Both fibers of the exchange make reports, so the
+      # queue is appended under the lock that guards the shared bookkeeping.
       if held = @held_reports
-        held << index
+        @share_lock.synchronize { held << index }
         return
       end
 
@@ -2580,7 +2618,7 @@ module OpenRsyncCrystalCore
           apply_metadata(entry, path)
           apply_xattrs(entry, path)
         else
-          @xattr_deferred << index
+          @share_lock.synchronize { @xattr_deferred << index }
           request(index, entry, xattr_positions: positions, transfer: false)
           request_sent(requests)
         end
@@ -2634,7 +2672,7 @@ module OpenRsyncCrystalCore
       positions = xattr_requests(entry, path_for(entry))
       return if positions.empty?
 
-      @xattr_deferred << index
+      @share_lock.synchronize { @xattr_deferred << index }
       request(index, entry, xattr_positions: positions, transfer: false)
       request_sent(requests)
     end
@@ -2682,7 +2720,7 @@ module OpenRsyncCrystalCore
       # and before the block prologue, which the sender answers in the same
       # message as its own flags (`send_xattr_request()`).
       unless xattr_positions.empty?
-        @xattr_reported << index
+        @share_lock.synchronize { @xattr_reported << index }
         Xattrs.write_request(@session.wire, xattr_positions)
       end
       return unless transfer
@@ -2726,7 +2764,7 @@ module OpenRsyncCrystalCore
       entry = entry || raise ProtocolError.new(
         "peer answered attributes for file index #{index}, which the list does not hold")
 
-      unless @xattr_reported.includes?(index)
+      unless @share_lock.synchronize { @xattr_reported.includes?(index) }
         raise ProtocolError.new(
           "peer answered attributes for #{entry.name}, which this side never reported")
       end
@@ -4533,18 +4571,29 @@ module OpenRsyncCrystalCore
       path_for_name(entry.name)
     end
 
+    # One remembered join of the sink and the last name asked for. Both the
+    # fiber that writes a round's requests and the one that reads their answers
+    # build paths here, so the three fields travel in a single object and the
+    # cache is replaced whole, by one reference: separate fields could pair one
+    # name with another name's join and hand a caller the wrong path.
+    private class PathMemo
+      getter name : String
+      getter sink : String
+      getter joined : String
+
+      def initialize(@name : String, @sink : String, @joined : String)
+      end
+    end
+
     private def path_for_name(name : String) : String
       return @sink if name == "."
 
-      if (key = @path_name) && key.same?(name) &&
-         (at = @path_sink) && at.same?(@sink) && (joined = @path_joined)
-        return joined
+      if (memo = @path_memo) && memo.name.same?(name) && memo.sink.same?(@sink)
+        return memo.joined
       end
 
       path = File.join(@sink, name)
-      @path_name = name
-      @path_sink = @sink
-      @path_joined = path
+      @path_memo = PathMemo.new(name, @sink, path)
       path
     end
   end
