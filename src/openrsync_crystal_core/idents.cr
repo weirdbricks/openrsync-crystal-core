@@ -176,32 +176,49 @@ module OpenRsyncCrystalCore
       end
     end
 
+    @@id_names : Hash({UInt32, Bool}, String?)?
+    @@name_ids : Hash({String, Bool}, UInt32?)?
+
     # The name `id` carries on this host, or nil when it has none. A name the
-    # wire cannot carry is an error, as `idents_add()` makes it.
+    # wire cannot carry is an error, as `idents_add()` makes it. The answer is
+    # cached, misses included: a host's user and group tables do not change
+    # during a run, and a tree of 5000 files carries the same handful of
+    # owners, so an uncached reader pays two `getpwnam_r`-class lookups per
+    # file.
     private def lookup_name(id : UInt32, is_gid : Bool) : String?
+      cache = (@@id_names ||= {} of {UInt32, Bool} => String?)
+      key = {id, is_gid}
+      return cache[key] if cache.has_key?(key)
+
       name = if is_gid
                System::Group.find_by?(id: id.to_s).try(&.name)
              else
                System::User.find_by?(id: id.to_s).try(&.username)
              end
-      return unless name
+      return cache[key] = nil unless name
 
       raise Error.new("#{id}: identifier name is empty") if name.empty?
       raise Error.new("#{id}: identifier name is too long: #{name}") if name.bytesize > MAX_NAME
 
-      name
+      cache[key] = name
     end
 
-    # The local id `name` has, or nil when this host does not know it.
+    # The local id `name` has, or nil when this host does not know it. The
+    # miss is cached beside the hit, since the negative answer is the
+    # expensive one.
     private def lookup_id(name : String, is_gid : Bool) : UInt32?
       return if name.empty?
+
+      cache = (@@name_ids ||= {} of {String, Bool} => UInt32?)
+      key = {name, is_gid}
+      return cache[key] if cache.has_key?(key)
 
       found = if is_gid
                 System::Group.find_by?(name: name).try(&.id)
               else
                 System::User.find_by?(name: name).try(&.id)
               end
-      found.try(&.to_u32?)
+      cache[key] = found.try(&.to_u32?)
     end
   end
 end
