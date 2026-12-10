@@ -548,6 +548,59 @@ class InteropRelativeChunkedTest < Minitest::Test
     end
   end
 
+  # An implied parent takes the sender's attributes when the option did not
+  # disown it, which is what separates `--relative` from `--no-implied-dirs`:
+  # the mark says "this list carries none of its content", not "leave the sink's
+  # attributes alone". Measured on stock rsync 3.5.0 at 30 and 31: `-Rpt` gives
+  # an implied parent the source's 0775 and 2020-01-02 stamp, where
+  # `-Rpt --no-implied-dirs` leaves the sink's own 0755 and its 1999 stamp.
+  def test_an_implied_parent_takes_the_senders_attributes_without_the_option
+    PROTOCOLS.each do |protocol|
+      with_stamped_tree do |root, source|
+        dest = prepare(root, "implied-attrs-#{protocol}")
+        old_sink(File.join(dest, "source", "src"))
+
+        receiver = pull(root, dest, ["source/src/sub/x.txt"], protocol)
+
+        assert_equal 4, receiver.stats.total_files, "at #{protocol}"
+        assert_directory_matches(File.join(source, "src"),
+          File.join(dest, "source", "src"), "an implied parent at #{protocol}")
+      end
+    end
+  end
+
+  # The same rule for the rest of a directory's metadata: an ACL and an attribute
+  # set are as much the sender's as its mode and stamp. Measured, `rsync -dptAX`
+  # at 30 puts both the source's default ACL and its `user.*` attributes on the
+  # listed directory, and a `--relative` parent earns them the same way.
+  def test_an_implied_parent_takes_the_senders_acl_and_attributes
+    PROTOCOLS.each do |protocol|
+      with_stamped_tree do |root, source|
+        acl = [{ACL_TAG_USER_OBJ, 0o7_u8, ACL_ID_UNDEFINED},
+               {ACL_TAG_GROUP_OBJ, 0o5_u8, ACL_ID_UNDEFINED},
+               {ACL_TAG_OTHER, 0o5_u8, ACL_ID_UNDEFINED}]
+        spec_set_acl(File.join(source, "src"), acl, default: true)
+        # A value over 32 bytes travels only by asking for it: the list carries
+        # its digest, so the report-only request is what a short value would not
+        # need.
+        spec_set_xattr(File.join(source, "src"), "user.tag", "c" * 64)
+
+        dest = prepare(root, "implied-dfl-acl-#{protocol}")
+        pull(root, dest, ["source/src/sub/x.txt"], protocol,
+          options(acls: true, xattrs: true))
+
+        landed = spec_xattr(File.join(dest, "source", "src"),
+          "system.posix_acl_default")
+        refute_nil landed, "the implied parent kept no default ACL at #{protocol}"
+        assert_equal spec_xattr(File.join(source, "src"),
+          "system.posix_acl_default"), landed, "at #{protocol}"
+        assert_equal "c" * 64,
+          spec_xattr_text(File.join(dest, "source", "src"), "user.tag"),
+          "the implied parent kept no attribute set at #{protocol}"
+      end
+    end
+  end
+
   # The same option on a missing argument: the parents are named from 30 and the
   # typeless entry rides below them, so the sink really loses its copy.
   # Measured, stock rsync 3.5.0 at 30 and 31 in one list: `.`, `sub` and
@@ -576,10 +629,12 @@ class InteropRelativeChunkedTest < Minitest::Test
 
   private def options(del : DeleteMode = DeleteMode::None,
                       delete_missing_args : Bool = false,
-                      noimpdirs : Bool = false) : Options
+                      noimpdirs : Bool = false,
+                      acls : Bool = false,
+                      xattrs : Bool = false) : Options
     Options.new(recursive: true, preserve_times: true, preserve_perms: true,
       relative: true, del: del, delete_missing_args: delete_missing_args,
-      noimpdirs: noimpdirs)
+      noimpdirs: noimpdirs, acls: acls, xattrs: xattrs)
   end
 
   # A push from *cwd* with stock rsync receiving, and a clean exit insisted on:
@@ -682,6 +737,45 @@ class InteropRelativeChunkedTest < Minitest::Test
     ensure
       FileUtils.rm_rf(root)
     end
+  end
+
+  # A tree whose directories carry a mode and a stamp that are not a fresh
+  # mkdir's, so a run that gave a directory the sender's attributes is visible in
+  # both fields: `source/src/sub/x.txt` puts two implied parents below the root.
+  private def with_stamped_tree(&)
+    root = temp_root("implied attrs")
+    begin
+      source = File.join(root, "source")
+      Dir.mkdir_p(File.join(source, "src", "sub"))
+      File.write(File.join(source, "src", "sub", "x.txt"), "x\n")
+      File.chmod(File.join(source, "src"), 0o775)
+      File.chmod(File.join(source, "src", "sub"), 0o775)
+      stamp = Time.unix(1_577_934_245)
+      [File.join(source, "src"), File.join(source, "src", "sub")].each do |dir|
+        File.utime(stamp, stamp, dir)
+      end
+      yield root, source
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # A sink's copy of a directory the transfer will imply, with a mode and a stamp
+  # that are neither a fresh mkdir's nor the sender's.
+  private def old_sink(path : String) : Nil
+    Dir.mkdir_p(path)
+    File.chmod(path, 0o700)
+    old = Time.unix(1_500_000_000)
+    File.utime(old, old, path)
+  end
+
+  # The sender's mode and stamp on the sink's copy of one directory.
+  private def assert_directory_matches(source : String, dest : String,
+                                       what : String) : Nil
+    assert_equal File.info(source).permissions.value & 0o777,
+      File.info(dest).permissions.value & 0o777, "#{what} kept the sink's mode"
+    assert_equal File.info(source).modification_time.to_unix,
+      File.info(dest).modification_time.to_unix, "#{what} kept the sink's stamp"
   end
 
   # The transfer root of one case, empty and ready for the push.

@@ -453,7 +453,8 @@ here.
   index space, resolves the inline owners, resolves a follower whose leader
   arrived in an earlier chunk, and refuses a marker naming a directory this side
   never read, a second chunk for one directory, an index that is not a chunk
-  marker and a duplicate pathname — the same refusals a client's pull makes.
+  marker and the three duplicate-pathname shapes a fold cannot take (see "A
+  pathname named twice is folded") — the same refusals a client's pull makes.
   `--delete-during` is the timing that cleans per chunk
   (`Receiver#delete_chunk_directory`), and an untimed `--delete` is that same
   timing from protocol 30, where the flag is a during-run
@@ -1300,16 +1301,28 @@ tree its runs leave behind — and each has a spec of its own in
   flag is the same bit `--relative`'s implied parents use, because it means the
   same thing on the wire ("this directory has no content in this list"): the
   bit does not exist below 30, where a stock sender's `-d` list simply leaves
-  the contents out. Measured: `rsync --server --sender -de… . src/` marks every
-  directory of the list except the transfer root.
-- **Which is why the receiving side tells the two runs apart by its own
-  options.** `Receiver#apply_directory_metadata` skips a marked directory only
-  under `--relative`, where it is a parent a name reaches through and keeps the
-  sink's attributes; under `-d` it is an ordinary directory whose subdirectories
-  did not travel, and stock rsync gives it the sender's mode and time (measured:
-  a `-d` pull leaves `other`/`sub` with the source's `0775` and stamp, not a
-  fresh mkdir's). Metadata, the default ACL, the `-X` round and the per-chunk
-  delete scan still skip a marked directory — it has no content to carry them.
+  the contents out. Measured off stock rsync 3.5.0's own sender, byte for byte
+  at protocols 27, 28, 29, 30, 31 and 32 with `-p`/`-t` in every combination:
+  the root's word is `19` at every version, a subdirectory's is `98`/`1a` at 27,
+  28 and 29 (one byte, no bit to spare) and `9c 01`/`1e 01` from 30 — the high
+  byte's `0x01` is the mark — and a directory named as the argument itself is
+  marked too (`0x011c` at 30). `--debug=FLIST4` cannot settle this: its
+  `flags=` is not the wire word (it prints `0` for an entry whose word is
+  `1e 01` and `5` for the root's `19`, having dropped the "same as the entry
+  before" bits and renumbered the rest), so a reading taken from it says nothing
+  about this bit.
+- **Which is why the receiving side tells the two runs apart by the *option*,
+  not by the mark.** The mark says "this list carries none of its content", and
+  only `--no-implied-dirs` says "so leave the sink's copy alone":
+  `Receiver#apply_directory_metadata` and `#apply_dir_default_acl` therefore skip
+  a marked directory only under that option. Measured on stock rsync 3.5.0:
+  `-dpt` gives a listed directory the source's `0775` and stamp (not a fresh
+  mkdir's), `-Rpt` gives an implied parent the source's `0775` and
+  `2020-01-02` stamp, and `-Rpt --no-implied-dirs` leaves it at the sink's own
+  `0755` and its 1999 stamp — and `-dptA` at 30 puts the source's *default ACL*
+  and its 64-byte `user.*` attribute on the listed directory, which is why the
+  ACL path and `request_entry_xattrs` take the same gate. The per-chunk delete
+  scan still skips a marked directory: it has no content to carry it.
 - **The delete scan under `-d` compares one level.** `Delete.scan` runs when
   `Options#deletes_directories?` (`-r` or `-d`) and scans a top directory with
   `one_level: !recursive`: a directory the list *names* is never entered (its
@@ -1915,10 +1928,10 @@ used for everything else.
   is one the transfer has content for — including the implied mark, which the
   single-list fold clears when either copy was named, so a `-aR` sink takes the
   source's mode and stamp whichever order the two arguments came in (measured;
-  `FileChunks#fold` keeps the first copy's own mark instead, which leaves the
-  reversed order's directory implied and holding the sink's own attributes —
-  still open, out of this change's file). A request or a hard-link reference
-  that names an emptied index is answered with the copy that survived, and a
+  both folds clear the mark when either copy was named, so the reversed order's
+  directory takes the source's attributes too). A request or a hard-link
+  reference that names an emptied index is answered with the copy that
+  survived, and a
   single list's requests never name one: its fold leaves the survivor in the
   first slot of the run, which is the slot stock 3.5.0's own receiving side
   asks in (measured off the wire at protocol 27, in both argument orders —

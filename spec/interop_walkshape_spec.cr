@@ -69,6 +69,42 @@ class WalkShapeInteropTest < Minitest::Test
     end
   end
 
+  # What the mark costs a receiving side: nothing, for the attributes. A `-d`
+  # directory the list marks `NO_CONTENT_DIR` from protocol 30 is still an
+  # ordinary directory whose subdirectories did not travel, so the sender's mode
+  # and stamp land on the sink's own copy of it. Measured on stock rsync 3.5.0,
+  # `rsync -dpt src/ dst/` over a destination whose `sub` held 0700 and a 1999
+  # stamp left it at the source's 0775 and its 2020 stamp, at 27, 30 and 31.
+  def test_dirs_directories_take_the_senders_attributes_over_the_sinks
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        old_sink(File.join(dest, "sub"))
+
+        pull(options(dirs: true), source, dest, protocol)
+
+        assert_directory_matches(File.join(source, "sub"), File.join(dest, "sub"),
+          "a -d pull at #{protocol}")
+      end
+    end
+  end
+
+  # The same outcome with this side as the receiving server: a stock client's
+  # `-d` list marks its directories exactly as this side's does, and the
+  # attributes still land.
+  def test_a_stock_client_pushing_with_dirs_takes_the_senders_attributes
+    [30, 31].each do |protocol|
+      with_trees do |source, dest|
+        old_sink(File.join(dest, "sub"))
+
+        outcome = stock_push(source, dest, protocol, ["-d", "-tlp"])
+
+        assert outcome.status.success?, outcome.diagnostics
+        assert_directory_matches(File.join(source, "sub"), File.join(dest, "sub"),
+          "a stock client's -d push at #{protocol}")
+      end
+    end
+  end
+
   # `-d --delete` keeps what a directory the list names holds — its contents are
   # none of this run's business — and removes a directory the list does not
   # name, contents and all. Measured on stock rsync 3.5.0 first: `sub/extra.txt`
@@ -777,6 +813,25 @@ class WalkShapeInteropTest < Minitest::Test
       .map { |path| path[prefix.size..] }
     entries << "."
     entries.sort!
+  end
+
+  # A sink's copy of a directory a `-d` list will carry, with a mode and a stamp
+  # that are neither a fresh mkdir's nor the sender's, so a run that left it
+  # alone is visible in both fields.
+  private def old_sink(path : String) : Nil
+    Dir.mkdir_p(path)
+    File.chmod(path, 0o700)
+    old = Time.unix(1_500_000_000)
+    File.utime(old, old, path)
+  end
+
+  # The sender's mode and stamp on the sink's copy of one directory.
+  private def assert_directory_matches(source : String, dest : String,
+                                       what : String) : Nil
+    assert_equal File.info(source).permissions.value & 0o777,
+      File.info(dest).permissions.value & 0o777, "#{what} kept the sink's mode"
+    assert_equal File.info(source).modification_time.to_unix,
+      File.info(dest).modification_time.to_unix, "#{what} kept the sink's stamp"
   end
 
   # A source tree with one of everything these options have an opinion about.

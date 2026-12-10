@@ -75,6 +75,40 @@ class WalkShapeTest < Minitest::Test
     refute nodes.first.entry.top_level?
   end
 
+  # The mark is a 30+ form, so what the walk marks is only half of it: it has to
+  # travel from protocol 30 and stay off the wire below, where the flag word is
+  # one byte with no bit to spare. Measured on stock rsync 3.5.0's own sender,
+  # `--server --sender -dpt . src/` writes `1e 01` for a subdirectory at 30 and
+  # `1a` at 27, the high byte's `0x01` being `NO_CONTENT_DIR`, and never marks
+  # the transfer root at any version.
+  def test_dirs_write_the_mark_only_from_protocol_30
+    tree
+
+    nodes = LocalTree.scan(["#{@root}/"], recursive: false, dirs: true)
+
+    {27, 28, 29}.each do |protocol|
+      %w[empty filled gone sub].each do |name|
+        flag = written_flag(nodes, name, protocol)
+        assert_equal 0_u32, flag & FileList::NO_CONTENT_DIR,
+          "#{name} carried the mark at #{protocol}"
+      end
+    end
+
+    {30, 31, 32, 33}.each do |protocol|
+      %w[empty filled gone sub].each do |name|
+        flag = written_flag(nodes, name, protocol)
+        assert_equal FileList::NO_CONTENT_DIR, flag & FileList::NO_CONTENT_DIR,
+          "#{name} lost the mark at #{protocol}"
+      end
+
+      root = written_flag(nodes, ".", protocol)
+      assert_equal 0_u32, root & FileList::NO_CONTENT_DIR,
+        "the transfer root carried the mark at #{protocol}"
+      assert_equal FileList::TOP_LEVEL, root & FileList::TOP_LEVEL,
+        "the transfer root lost its top-dir bit at #{protocol}"
+    end
+  end
+
   # With neither `-r` nor `-d` the directory is skipped entirely, which is
   # rsync's "skipping directory" case: nothing of it is in the list, so nothing
   # of it is created.
@@ -409,6 +443,22 @@ class WalkShapeTest < Minitest::Test
 
   private def names(nodes : Array(LocalTree::Node)) : Array(String)
     nodes.map(&.entry.name)
+  end
+
+  # The flag word the walk's entry for *name* carries on the wire at *protocol*,
+  # read back the way a peer reads it. One entry per list, because the word
+  # alone is the question and the bits that abbreviate the entry before it would
+  # only make the answer depend on the walk's order.
+  private def written_flag(nodes : Array(LocalTree::Node), name : String,
+                           protocol : Int32) : UInt32
+    entry = nodes.find! { |node| node.entry.name == name }.entry
+    options = FileList::Options.new(preserve_uids: false, preserve_gids: false,
+      preserve_links: false, devices: false, specials: false, protocol: protocol)
+    io = IO::Memory.new
+    FileList.new([entry]).write(Wire.new(io), options)
+    io.rewind
+
+    FileList.read_flag(Wire.new(io), options)
   end
 
   private def parse(words : String) : ServerArgv::Invocation

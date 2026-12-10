@@ -236,6 +236,7 @@ module OpenRsyncCrystalCore
       # round's answers are in.
       @xattr_reported = Set(Int32).new
       @xattr_deferred = Set(Int32).new
+      @xattr_answered = Set(Int32).new
       # Both are settled once the destination has, because a repeated
       # `--fuzzy` searches the alternate basis directories and a relative one
       # of those hangs off the sink.
@@ -935,7 +936,7 @@ module OpenRsyncCrystalCore
       end
 
       pending = requested.to_set
-      awaited = @xattr_deferred.dup
+      awaited = @xattr_deferred - @xattr_answered
       return if pending.empty? && awaited.empty?
 
       collect_answers(chunks, pending, failed, awaited)
@@ -1044,7 +1045,10 @@ module OpenRsyncCrystalCore
       return if parent.nil?
 
       entry = chunks.directories[parent]
-      return if entry.implied_dir?
+      # The same option gate as the closing pass (#apply_directory_metadata):
+      # only `--no-implied-dirs` leaves a marked directory's attributes to the
+      # sink, so an ordinary implied parent is stamped here as anywhere else.
+      return if entry.implied_dir? && @options.noimpdirs
 
       apply_one_directory(entry)
     end
@@ -1489,7 +1493,7 @@ module OpenRsyncCrystalCore
       # The entries that asked for their attributes alone are answered in the
       # same round, so the loop runs until both queues are empty: a report that
       # arrived last would otherwise be read as the round's closing marker.
-      collect_answers(@chunks, requested.to_set, failed, @xattr_deferred.dup)
+      collect_answers(@chunks, requested.to_set, failed, @xattr_deferred - @xattr_answered)
       failed
     end
 
@@ -1532,6 +1536,11 @@ module OpenRsyncCrystalCore
         # report per entry it holds.
         if (flags & ITEM_TRANSFER).zero?
           awaited.delete(index)
+          # A chunked pull collects one window at a time from a copy of the
+          # transfer-wide deferred set, so an answer taken here is recorded
+          # apart: the next window's awaited set is what is still unanswered,
+          # while #apply_reported_xattrs still finds every deferred entry.
+          @xattr_answered << index
           reports += 1
           if reports > entry_limit + 1
             raise ProtocolError.new("peer sent #{reports} reports without the files they answer")
@@ -2428,10 +2437,13 @@ module OpenRsyncCrystalCore
     # A directory, a link or a special file has no data to ask for, but its
     # attributes can still be too long for the list: that is a report-only
     # request, and its answer arrives in the same round as the files' ones. A
-    # special file is left out because X1 applies no set to one, and an implied
-    # directory because it keeps the sink's own attributes.
+    # special file is left out because X1 applies no set to one, and a directory
+    # only under `--no-implied-dirs`, which is the one option that leaves a
+    # marked directory's attributes to the sink (measured: `rsync -dptAX` at 30
+    # puts the source's default ACL *and* its `user.*` attributes on the listed
+    # directory).
     private def request_entry_xattrs(index : Int32, entry : FileEntry) : Nil
-      return if entry.implied_dir?
+      return if entry.implied_dir? && @options.noimpdirs
       return unless entry.directory? || entry.symlink?
       # A link this run does not make is one there is nothing to dress.
       return if entry.symlink? && !@options.preserve_links
@@ -4046,7 +4058,13 @@ module OpenRsyncCrystalCore
     # described. The directory's own attributes still land late.
     private def apply_dir_default_acl(entry : FileEntry, path : String) : Nil
       return unless @options.acls
-      return if entry.implied_dir?
+      # A directory is the sink's own only under `--no-implied-dirs`; the mark
+      # on its own says the list carries none of its content, which is true of
+      # every subdirectory a `--dirs` listing names and of every `--relative`
+      # parent. Measured: `rsync -dptA src/ dst/` at 30 puts the source's default
+      # ACL on the listed `sub`, and `-rA` (which has no implied parent at all)
+      # always did here.
+      return if entry.implied_dir? && @options.noimpdirs
       return if File.symlink?(path) || !File.directory?(path)
 
       acl = entry.default_acl || Acl.empty
@@ -4116,13 +4134,16 @@ module OpenRsyncCrystalCore
         next unless entry.directory?
         next if entry.pruned? || entry.folded?
         # From protocol 30 a sender marks the directories it carries no content
-        # for. What that means depends on the run: under `--relative` they are
-        # the parents a name hangs off, which keep the sink's own attributes,
-        # while under `--dirs` they are ordinary directories whose subdirectories
-        # simply did not travel — and stock rsync 3.5.0 gives those the sender's
-        # mode and time (measured: a `-d` pull leaves `other`/`sub` with the
-        # source's 0775 and stamp, not a fresh mkdir's).
-        next if entry.implied_dir? && @options.relative
+        # for. What that means depends on the *option*, not on the mark: under
+        # `--no-implied-dirs` such a directory is one the sink keeps, and its
+        # attributes stay as they are, while every other run gives it the
+        # sender's mode and time — a `--dirs` listing's subdirectory, which
+        # merely did not travel, and a `--relative` parent the option did not
+        # disown alike. Measured on stock rsync 3.5.0: `-dpt` leaves `sub` with
+        # the source's 0775 and stamp, and `-Rpt` gives an implied parent the
+        # source's 0775 and 2020-01-02 stamp too, where `-Rpt --no-implied-dirs`
+        # leaves it at the sink's own 0755 and its 1999 stamp.
+        next if entry.implied_dir? && @options.noimpdirs
 
         apply_one_directory(entry)
       end

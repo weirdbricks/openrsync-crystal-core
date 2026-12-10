@@ -600,10 +600,30 @@ module OpenRsyncCrystalCore
     end
 
     # Marks every directory a `-d` list carries as one that holds no content,
-    # which is what a protocol-30 list says with `NO_CONTENT_DIR` (measured:
-    # `rsync --server --sender -de… . src/` marks every directory but the
-    # transfer root that way). The transfer root keeps its attributes because
-    # its contents really are in the list.
+    # which is what a protocol-30 list says with `NO_CONTENT_DIR`. The transfer
+    # root is the one directory left unmarked: its immediate contents really are
+    # in the list, so it is the one with some.
+    #
+    # Measured on stock rsync 3.5.0, its own sender's list read back byte for
+    # byte (`rsync --server --sender -d… . src/` at protocols 27, 28, 29, 30, 31
+    # and 32, with `-p` and `-t` in every combination): the root's word is `19`
+    # at every version, and a directory's is `98`/`1a` at 27, 28 and 29 — one
+    # byte, with no bit left to carry the mark — and `9c 01`/`1e 01` from 30,
+    # the second byte's `0x01` being `NO_CONTENT_DIR`. So the mark is a 30+ form,
+    # and `FileList.base_flag` writes it only from 30.
+    #
+    # `--debug=FLIST4` cannot settle this: its `flags=` is not the wire word. It
+    # prints `0` for a subdirectory whose word is `1e 01` and `5` for the root's
+    # `19`, having dropped the bits that abbreviate the entry before it and
+    # renumbered what is left, so a reading taken from it says nothing about
+    # this one.
+    #
+    # The mark means "this list holds none of this directory's content", not
+    # "keep the sink's attributes". A `-d` receiving side still gives such a
+    # directory the sender's mode and stamp (measured, `rsync -dpt src/ dst/`
+    # over a `dst/sub` holding 0700 and a 1999 stamp leaves it at the source's
+    # 0775 and its 2020 stamp, at 27, 30 and 31), which is why marking a `-d`
+    # directory this way costs a receiving side nothing.
     private def bare_dirs(nodes : Array(Node)) : Nil
       nodes.each do |node|
         next unless node.entry.directory?
