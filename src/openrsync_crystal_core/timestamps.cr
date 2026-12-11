@@ -1,9 +1,10 @@
 module OpenRsyncCrystalCore
   # The one timestamp the standard library does not publish.
   #
-  # `File::Info` carries a path's modification time and nothing else, and
-  # `-U` has to describe an access time, so this asks the kernel directly — the
-  # same way `FileIdentity` asks it for a device and inode. Both walk the file's
+  # `File::Info` carries a path's modification time and nothing else, so an
+  # access time has to come from the kernel: the sending walk reads it out of
+  # the one `stat()` that describes a name (`FileStat`), and this answers the
+  # same question for the receiving side's `-i` `u` slot. Both read the file's
   # own stat through `lstat()`, so a symlink is described by its own stamp and
   # never by its target's unless the caller asked for the follow.
   module Timestamps

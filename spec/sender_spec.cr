@@ -324,9 +324,10 @@ class SenderTest < Minitest::Test
       assert_equal linked.inode, twin.inode
       refute_equal linked.inode, lone.inode
 
-      # Nothing but a regular file is ever one of a group.
+      # Every name carries the link count the walk read, and nothing but a
+      # regular file is ever one of a group.
       root_entry = entries["."]
-      assert_equal 1, root_entry.nlink
+      assert_equal 2, root_entry.nlink
       refute root_entry.hard_linked?
     end
   end

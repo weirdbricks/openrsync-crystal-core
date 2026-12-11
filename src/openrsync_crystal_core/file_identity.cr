@@ -7,7 +7,9 @@ module OpenRsyncCrystalCore
   # numbers private, so this asks the kernel directly, the way the plan says
   # syscalls the stdlib lacks are reached. The link count rides along on the
   # same call: it says whether a name is one of a group at all, and a second
-  # `lstat()` per regular file would be a syscall the walk does not need.
+  # `lstat()` per regular file would be a syscall nobody needs. The sending
+  # walk takes all three out of the one stat that describes a name
+  # (`FileStat`); this is for the callers that want the pair on its own.
   module FileIdentity
     extend self
 

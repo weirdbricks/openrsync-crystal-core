@@ -2392,8 +2392,12 @@ used for everything else.
 
 - **Device and inode travel for every regular file.** At protocol 27 the
   identity is sent for all regular entries, not only for names with `nlink >
-  1`, and stock rsync refuses a zero inode outright. `FileIdentity` reads the
-  pair with `lstat()`, because Crystal's `File::Info` keeps it private.
+  1`, and stock rsync refuses a zero inode outright. The sending walk reads
+  the pair — with the link count and the access time — out of the one
+  `stat()` that describes each name (`FileStat`), because Crystal's
+  `File::Info` keeps them private, so a name is stated once whatever the
+  options ask for. `FileIdentity` answers the same question on its own for
+  the callers away from the walk.
 
 - **Four options stay refused, and three of them now say what was measured.**
   `--delay-symlinks` and `--update-links` are not options rsync has at all:

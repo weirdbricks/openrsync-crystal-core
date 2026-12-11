@@ -661,17 +661,16 @@ module OpenRsyncCrystalCore
       @stats.file_list_xfer_ms = Time.instant.duration_since(built).total_milliseconds.to_i64
     end
 
-    # Describes the entries of one list or one chunk: the identities `-H`
-    # groups by, the stat `--fake-super` reads out of an attribute, the digests
-    # `--checksum` puts in the list, and the two
-    # attribute blocks `-X` and `-A` put there.
+    # Describes the entries of one list or one chunk: the mark `-H` leaves on
+    # a name of a hard-link group (the identity itself is the walk's), the stat
+    # `--fake-super` reads out of an attribute, the digests `--checksum` puts
+    # in the list, and the two attribute blocks `-X` and `-A` put there.
     private def prepare(entries : Array(LocalTree::Node)) : Nil
       fill_identities(entries)
       fill_fake_super(entries)
       fill_digests(entries)
       fill_xattrs(entries)
       fill_acls(entries)
-      fill_atimes(entries)
     end
 
     # What this side has to offer: an explicit name list is resolved against
@@ -759,20 +758,18 @@ module OpenRsyncCrystalCore
     # is what says the name is one of a group at all, which the encoder reads
     # when the protocol has room for the flag; a name of a group of one is
     # left exactly as the walk described it.
+    #
+    # The walk read the pair and the count with the one stat that described
+    # the entry (a followed link is known by its target's identity, which is
+    # what that stat saw), so this only says what the count means: a regular
+    # file of a group of more than one is hard-linked, and nothing else is.
     private def fill_identities(nodes : Array(LocalTree::Node)) : Nil
       return unless @options.hard_links
 
-      follow = @options.link_following.enabled?
       nodes.each do |node|
         next unless node.entry.regular?
 
-        # A followed link is known by its target's identity, which is what the
-        # entry describes.
-        device, inode, nlink = FileIdentity.group(node.path, follow: follow)
-        node.entry.device = device
-        node.entry.inode = inode
-        node.entry.nlink = nlink
-        node.entry.hard_linked = nlink > 1
+        node.entry.hard_linked = node.entry.nlink > 1
       end
     end
 
@@ -852,29 +849,6 @@ module OpenRsyncCrystalCore
 
       nodes.each do |node|
         node.entry.xattrs = Xattrs.collect(node.path, @options.copy_all_xattrs, @rules)
-      end
-    end
-
-    # `-U` puts each name's access time in the list, and only a name that is
-    # not a directory: rsync spends no wire field on a directory's access time,
-    # because writing a child puts its parent's back anyway.
-    #
-    # The value is read here rather than in the walk because it takes its own
-    # `lstat()` — `File::Info` publishes a file's modification time and not its
-    # access time — and only a run that asked for the field should pay for it.
-    # It is read *before* the file is read for its digest or its delta, which is
-    # what makes the value the sender describes the one the file had when the
-    # list was built; reading a file for the transfer sets its access time to
-    # the moment of the read, so the source's own stamp does not survive (rsync
-    # needs `--open-noatime` for that, which this port refuses by name).
-    private def fill_atimes(nodes : Array(LocalTree::Node)) : Nil
-      return unless @options.preserve_atimes?
-
-      follow = @options.link_following.enabled?
-      nodes.each do |node|
-        next if node.entry.directory?
-
-        node.entry.atime = Timestamps.atime(node.path, follow: follow)
       end
     end
 

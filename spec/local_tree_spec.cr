@@ -624,6 +624,33 @@ class LocalTreeTest < Minitest::Test
     assert_equal (-100_000_i64 & 0xffff_ffff_i64), node.entry.mtime.to_i64
   end
 
+  # The one stat an entry is built from is where `-H`'s identity and `-U`'s
+  # field come from too: the walk describes a name's device, inode, link count
+  # and access time without looking at it a second time, which is what
+  # `Sender#fill_identities` and the wire's encoder then read.
+  def test_the_walk_describes_an_identity_and_an_access_time
+    first = File.join(@root, "first.txt")
+    File.write(first, "same\n")
+    File.link(first, File.join(@root, "second.txt"))
+    stamp = Time.unix(1_500_000_000)
+    File.utime(stamp, File.info(first).modification_time, first)
+
+    nodes = from_list("a.txt", "first.txt", "second.txt")
+    entries = nodes.to_h { |node| {node.entry.name, node.entry} }
+
+    twin = entries["first.txt"]
+    other = entries["second.txt"]
+    lone = entries["a.txt"]
+    assert_equal 2, twin.nlink
+    assert_equal 2, other.nlink
+    assert_equal twin.device, other.device
+    assert_equal twin.inode, other.inode
+    assert_equal 1, lone.nlink
+    refute_equal twin.inode, lone.inode
+    assert_equal stamp.to_unix.to_u32, twin.atime
+    assert_equal stamp.to_unix.to_u32, other.atime
+  end
+
   # A tree deeper than the walk's ceiling raises instead of exhausting the
   # fiber stack; the small cap stands in for the real bound, which no tree
   # that fits PATH_MAX can reach.
