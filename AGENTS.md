@@ -346,7 +346,7 @@ connection changes, so it is the one to be careful with.
   The redo round is the one round still written whole before it is read
   (`redo_requests` and then `read_redo_answers`), which is the very shape this
   replaces: a redo batch whose requests overflow the pipe parks both ends the
-  same way (see `PERF_OPPORTUNITIES.md` 7.3).
+  same way (see issue #20).
   The list keeps growing while requests are in flight, so a chunk's requests go
   out a `WINDOW` at a time, which is what bounds how much one batch holds that
   nobody has answered yet. Known divergence: a *sender* that silently skips a
