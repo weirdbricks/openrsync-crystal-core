@@ -143,7 +143,8 @@ module OpenRsyncCrystalCore
 
     def initialize(@blksz : Int32, @len : Int32, @csum : Int32, @rem : Int32,
                    @blks : Array(Blk) = [] of Blk, size : Int64? = nil,
-                   @append_prefix : Int64 = 0_i64, @raw_ack : Bytes? = nil)
+                   @append_prefix : Int64 = 0_i64, @raw_ack : Bytes? = nil,
+                   validated : Bool = false)
       raise ArgumentError.new("negative block count #{@blksz}") if @blksz < 0
       raise ArgumentError.new("negative block length #{@len}") if @len < 0
       raise ArgumentError.new("negative remainder #{@rem}") if @rem < 0
@@ -157,6 +158,17 @@ module OpenRsyncCrystalCore
       if @blksz > 0 && @len.zero? && !@blks.empty?
         raise ArgumentError.new("block set declares #{@blksz} blocks of zero length")
       end
+      # `validated` is the reader's word that these blocks were built one by
+      # one with the right indices, lengths and checksum widths, so the walk
+      # below -- linear in the list -- is skipped for a set it just built.
+      validate_blocks unless validated
+
+      @size = size || @blks.sum(0_i64, &.len.to_i64)
+    end
+
+    # Each block labelled with its place, non-empty, and carrying a checksum
+    # of the width the set declares.
+    private def validate_blocks : Nil
       @blks.each_with_index do |blk, i|
         unless blk.idx == i
           raise ArgumentError.new("block #{i} is labelled #{blk.idx}")
@@ -167,8 +179,6 @@ module OpenRsyncCrystalCore
                                   "set says #{@csum}")
         end
       end
-
-      @size = size || @blks.sum(0_i64, &.len.to_i64)
     end
 
     # The set an append transfer offers: the prologue a plain offer for the same
@@ -506,9 +516,18 @@ module OpenRsyncCrystalCore
 
     # The set as read so far. The C hands back its partially filled set from
     # every call, with the total size only set once the list is complete.
+    #
+    # The array is the reader's own, shared rather than copied: every block
+    # in it was built here with its index, length and checksum width already
+    # right (which is also why validation is skipped), and no caller in the
+    # transfer mutates a set's list -- the matcher only reads it. A set
+    # handed out mid-list therefore grows as reading continues, exactly as
+    # the C's partially filled list does; a caller that needs a snapshot
+    # keeps reading to the end, where the count is final.
     def block_set : BlkSet
-      BlkSet.new(@blksz, @len, @csum, @rem, @blks.dup,
-        @state.done? ? @offs : 0_i64, @append ? append_prefix : 0_i64, @ack)
+      BlkSet.new(@blksz, @len, @csum, @rem, @blks,
+        @state.done? ? @offs : 0_i64, @append ? append_prefix : 0_i64, @ack,
+        validated: true)
     end
 
     private def read_prologue : Nil
@@ -761,6 +780,14 @@ module OpenRsyncCrystalCore
     @hint : Int32
     @done : Bool
 
+    # The one strong-digest stream every candidate window is hashed through,
+    # reset between windows. Its seed and algorithm are this matcher's for
+    # its whole life, so resetting it replays the per-file seed placement
+    # (seed bytes first or last for MD4/MD5, the hash seed for xxhash) without
+    # rebuilding the state -- and, for a seeded XXH3, without rebuilding the
+    # custom secret that is a pure function of that seed.
+    @digest_stream : Checksum::Stream
+
     # The bitmap the scan tests before it asks the set: one bit per bucket the
     # packed (fast checksum, length) key can land in, set for every block that
     # exists. A clear bit is the common case and costs one load, while a set
@@ -813,6 +840,7 @@ module OpenRsyncCrystalCore
       end
       @hint = 0
       @done = false
+      @digest_stream = Checksum.stream(@algorithm, @seed, @seed_first)
     end
 
     # A matcher over an image the caller already holds, which is what a spec
@@ -980,20 +1008,32 @@ module OpenRsyncCrystalCore
     # over the same bytes. The seed is the stream's to place: MD4 and MD5 hash
     # its four bytes into the message on the side `@seed_first` names, while
     # the xxhash digests were created with it as their own seed and have
-    # nothing to add here.
+    # nothing to add here. The stream is this matcher's own, reset rather
+    # than rebuilt, so the per-file seed cost is paid once per file.
     private def window_digest(window : Bytes) : Bytes
-      digest = Checksum.stream(@algorithm, @seed, @seed_first)
-      digest.update(window)
-      digest.final
+      @digest_stream.reset
+      @digest_stream.update(window)
+      @digest_stream.final
     end
 
     # Packs the first `csum` bytes of a strong checksum into one map key.
     # Only those bytes are compared, so a short checksum must not let its
     # untouched tail split two otherwise equal keys.
+    #
+    # Eight bytes at a time where it can: two unaligned loads cover every
+    # width the protocol negotiates (2, 4, 8, 16), and any other width falls
+    # back to the byte tail, so the key is the same little-endian packing
+    # either way.
     private def digest_key(digest : Bytes, csum : Int32) : UInt128
       key = 0_u128
-      csum.times do |i|
-        key |= digest[i].to_u128 << (8 * i)
+      offset = 0
+      while offset + 8 <= csum
+        key |= (digest.to_unsafe + offset).as(UInt64*)[0].to_u128 << (8 * offset)
+        offset += 8
+      end
+      while offset < csum
+        key |= digest[offset].to_u128 << (8 * offset)
+        offset += 1
       end
       key
     end

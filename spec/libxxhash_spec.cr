@@ -125,11 +125,14 @@ class LibXxhashTest < Minitest::Test
     end
   end
 
-  def test_seed_array_is_the_seed_bytes_on_the_stack
-    [0, INT_SEED, -1, Int32::MIN].each do |seed|
+  def test_seed_array_is_little_endian_on_the_stack
+    # The four little-endian bytes of each seed, pinned directly on the stack
+    # array: `seed_array` is the only encoding, so no heap copy to compare to.
+    {0 => "00000000", 1 => "01000000", INT_SEED => "78563412",
+     -1 => "ffffffff", Int32::MIN => "00000080"}.each do |seed, hex|
       array = Checksum.seed_array(seed)
       assert_equal 4, array.to_slice.size, "seed #{seed}"
-      assert_equal Checksum.seed_bytes(seed).to_a, array.to_a, "seed #{seed}"
+      assert_equal hex, array.to_slice.hexstring, "seed #{seed}"
     end
   end
 

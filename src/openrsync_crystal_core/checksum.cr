@@ -135,6 +135,13 @@ module OpenRsyncCrystalCore
       abstract def update(data : Bytes) : Nil
 
       abstract def final : Bytes
+
+      # Returns this stream to the state it was constructed in, seed included,
+      # whether or not it was finalized: what the matcher needs is many short
+      # digests over one seed per file, and a fresh state each time pays for
+      # the seed again (a custom xxhash secret, an EVP context) on every
+      # candidate window. Resetting keeps the per-seed cost at construction.
+      abstract def reset : Nil
     end
 
     # The digests that hash the seed's four bytes into the message. Which end
@@ -147,19 +154,41 @@ module OpenRsyncCrystalCore
       @trailing : StaticArray(UInt8, 4)?
       @trailing_set : Bool
       @finalized : Bool
+      @seed : StaticArray(UInt8, 4)?
+      @seed_first : Bool
 
       def initialize(seed : Int32?, seed_first : Bool)
         @trailing = nil
         @trailing_set = false
         @finalized = false
+        @seed = nil
+        @seed_first = seed_first
         return unless seed
 
         encoded = Checksum.seed_array(seed)
+        @seed = encoded
         if seed_first
           absorb(encoded.to_slice)
         else
           @trailing = encoded
           @trailing_set = true
+        end
+      end
+
+      # Back to the constructed state: the underlying digest is reset and the
+      # seed is placed at its end again, so a reused stream digests exactly
+      # the message a fresh one would.
+      def reset : Nil
+        reset_digest
+        @finalized = false
+        @trailing_set = false
+        if encoded = @seed
+          if @seed_first
+            absorb(encoded.to_slice)
+          else
+            @trailing = encoded
+            @trailing_set = true
+          end
         end
       end
 
@@ -187,6 +216,9 @@ module OpenRsyncCrystalCore
       protected abstract def absorb(data : Bytes) : Nil
 
       protected abstract def finish : Bytes
+
+      # Returns the wrapped digest to its initial state.
+      protected abstract def reset_digest : Nil
     end
 
     # MD4, the digest below protocol 30.
@@ -203,6 +235,10 @@ module OpenRsyncCrystalCore
 
       protected def finish : Bytes
         @md4.final
+      end
+
+      protected def reset_digest : Nil
+        @md4.reset
       end
     end
 
@@ -221,6 +257,10 @@ module OpenRsyncCrystalCore
       protected def finish : Bytes
         @md5.final
       end
+
+      protected def reset_digest : Nil
+        @md5.reset
+      end
     end
 
     # XXH64, eight bytes, the digest rsync names `xxh64`. The seed is the
@@ -230,9 +270,29 @@ module OpenRsyncCrystalCore
     class XXH64Stream < Stream
       @state : XXHash::XXH64 | LibXxhash::NativeXXH64
       @finalized = false
+      @seed : UInt64
 
       def initialize(seed : Int32?)
-        @state = LibXxhash.xxh64_stream(Checksum.hash_seed(seed))
+        @seed = Checksum.hash_seed(seed)
+        @state = LibXxhash.xxh64_stream(@seed)
+      end
+
+      # The pure state re-seeds its accumulators in place. The library state
+      # was freed by `#final`, so it is created again and re-seeded: still one
+      # stream object for the matcher's life, without a shadow copy to keep
+      # two implementations' lifetimes in step.
+      def reset : Nil
+        @finalized = false
+        case state = @state
+        when LibXxhash::NativeXXH64
+          if state.finalized?
+            @state = LibXxhash.xxh64_stream(@seed)
+          else
+            state.reset(@seed)
+          end
+        else
+          state.reset
+        end
       end
 
       def update(data : Bytes) : Nil
@@ -265,9 +325,28 @@ module OpenRsyncCrystalCore
     class XXH3Stream < Stream
       @state : XXHash::XXH3 | LibXxhash::NativeXXH3
       @finalized = false
+      @seed : UInt64
 
       def initialize(@algorithm : Algorithm, seed : Int32?)
-        @state = LibXxhash.xxh3_stream(Checksum.hash_seed(seed), @algorithm.length * 8)
+        @seed = Checksum.hash_seed(seed)
+        @state = LibXxhash.xxh3_stream(@seed, @algorithm.length * 8)
+      end
+
+      # As XXH64Stream#reset: the custom secret a seeded pure XXH3 runs on is
+      # built once at construction and kept across resets, while a library
+      # state freed by `#final` is created again.
+      def reset : Nil
+        @finalized = false
+        case state = @state
+        when LibXxhash::NativeXXH3
+          if state.finalized?
+            @state = LibXxhash.xxh3_stream(@seed, @algorithm.length * 8)
+          else
+            state.reset(@seed)
+          end
+        else
+          state.reset
+        end
       end
 
       def update(data : Bytes) : Nil
@@ -326,13 +405,6 @@ module OpenRsyncCrystalCore
     # both this and the sliding window share, so the two cannot drift apart.
     def fast(data : Bytes) : UInt32
       RollingChecksum.of(data).value
-    end
-
-    # Little-endian wire encoding of the negotiated checksum seed.
-    def seed_bytes(seed : Int32) : Bytes
-      bytes = Bytes.new(4)
-      bytes.copy_from(seed_array(seed).to_slice[0, 4])
-      bytes
     end
 
     # The seed's four bytes on the stack, for the streams that hash them in.

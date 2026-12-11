@@ -261,6 +261,19 @@ module OpenRsyncCrystalCore
         @total = 0_u64
       end
 
+      # Back to the constructed state, keeping the seed.
+      def reset : Nil
+        seed = @seed
+        @accumulators = StaticArray[
+          seed &+ XXHash::PRIME64_1 &+ XXHash::PRIME64_2,
+          seed &+ XXHash::PRIME64_2,
+          seed,
+          seed &- XXHash::PRIME64_1,
+        ]
+        @buffered = 0
+        @total = 0_u64
+      end
+
       # The digest of `data` in one call, which is the form rsync's block
       # checksum uses.
       def self.digest(data : Bytes, seed : UInt64 = 0_u64) : UInt64
@@ -404,6 +417,16 @@ module OpenRsyncCrystalCore
         @stripes_per_block = @secret_limit // XXHash::SECRET_CONSUME_RATE
         @accumulators = INITIAL_ACCUMULATORS
         @buffer = Bytes.new(XXHash::INTERNAL_BUFFER_SIZE)
+        @buffered = 0
+        @stripes_so_far = 0
+        @total = 0_u64
+      end
+
+      # Back to the constructed state, keeping the seed and the secret built
+      # from it: that secret is the per-file cost a reused state must not pay
+      # again per window.
+      def reset : Nil
+        @accumulators = INITIAL_ACCUMULATORS
         @buffered = 0
         @stripes_so_far = 0
         @total = 0_u64

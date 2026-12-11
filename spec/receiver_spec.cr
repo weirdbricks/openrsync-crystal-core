@@ -193,6 +193,64 @@ class ReceiverTest < Minitest::Test
     end
   end
 
+  # A sender that answers every first-round request with the wrong bytes, so
+  # every file is redone, and every redo with the right ones. It answers as it
+  # reads, which is what fills a pipe whose other end is still writing: the
+  # redo batch going out whole parks both ends over narrowed pipes, exactly as
+  # the normal round once did, and the interleaved redo is what keeps it
+  # moving. The peer parses no block sums — each request's block-count word
+  # says how many to skip, so a batch of them is still a batch however the
+  # receiver slices it.
+  class CorruptFirstSender
+    def initialize(@wire : OpenRsyncCrystalCore::Wire,
+                   @entries : Array(OpenRsyncCrystalCore::FileEntry),
+                   @options : OpenRsyncCrystalCore::FileList::Options,
+                   @seed : Int32, @contents : Array(Bytes))
+      @attempts = Hash(Int32, Int32).new(0)
+    end
+
+    def run : Nil
+      raise "expected an empty rule list" unless @wire.read_int.zero?
+
+      OpenRsyncCrystalCore::FileList.new(@entries).write(@wire, @options)
+      @wire.write_int(0)
+
+      # Two phases: the round the redo rides in is the second one's.
+      markers = 0
+      while markers < 2
+        index = @wire.read_int
+        if index == -1
+          markers += 1
+          @wire.write_int(-1)
+          next
+        end
+
+        answer(index)
+      end
+
+      3.times { @wire.write_long(0_i64) }
+      raise "expected the end of the transfer" unless @wire.read_int == -1
+    end
+
+    private def answer(index : Int32) : Nil
+      ack = OpenRsyncCrystalCore::BlkSet.from_ack(
+        @wire.read_bytes(OpenRsyncCrystalCore::BlkSet::ACK_SIZE))
+      # Skip the block sums the request carried: their count is the prologue's.
+      @wire.read_bytes(ack.blksz * (4 + ack.csum)) if ack.blksz.positive?
+
+      @attempts[index] += 1
+      first = @attempts[index] == 1
+      data = first ? "baddzzzz".to_slice : @contents[index]
+
+      @wire.write_int(index)
+      @wire.write_bytes(ack.ack_bytes)
+      @wire.write_int(data.size)
+      @wire.write_bytes(data)
+      @wire.write_int(0)
+      @wire.write_bytes(OpenRsyncCrystalCore::Checksum.file(@contents[index], @seed))
+    end
+  end
+
   # A sender whose one answer copies its bytes out of the receiver's basis at
   # an offset past the whole-file limit, which is what a delta on a very large
   # file looks like. The basis is grown into its sparse size only after the
@@ -825,6 +883,40 @@ class ReceiverTest < Minitest::Test
       end
 
       assert_equal entries.size, Dir.children(dest).size
+    end
+  end
+
+  # The redo twin of the batch above: every first answer is corrupt, so every
+  # file is asked for again in the second phase, and a redo written whole —
+  # full-checksum block sums and all — before any of its answers is read parks
+  # both ends over the same narrowed pipes. The redo goes out from a fiber
+  # while its answers are read here, which is what keeps the batch moving.
+  def test_a_large_redo_batch_moves_while_its_answers_are_read
+    with_dest do |dest|
+      entries = (0...600).map { |i| file_entry("f#{i}.txt", size: 8_i64) }.to_a
+      contents = entries.map { "data".ljust(8, 'x').to_slice }
+      seed = 0x1234_5678
+      options = receiver_options
+      receiver, peer_wire, _ = ends_of(options, dest, seed, pipe_size: 4096)
+      peer = CorruptFirstSender.new(peer_wire, entries, options.flist_options, seed, contents)
+      answered = spawn_watching { peer.run }
+      received = spawn_watching { receiver.run }
+      select
+      when error = received.receive
+        raise error if error
+      when timeout(30.seconds)
+        flunk "the pull parked with its redo requests and the answers both in flight"
+      end
+      if error = answered.receive
+        raise error
+      end
+
+      assert_equal 0, receiver.errors
+      assert_equal entries.size, Dir.children(dest).size
+      entries.each_with_index do |entry, index|
+        assert_equal String.new(contents[index]), File.read(File.join(dest, entry.name)),
+          "redo file #{entry.name} did not land with its second answer's bytes"
+      end
     end
   end
 

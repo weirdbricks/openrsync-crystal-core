@@ -77,6 +77,21 @@ module OpenRsyncCrystalCore
       digest(data).hexstring
     end
 
+    # Back to the initial state, keeping the held-back block's buffer, so a
+    # caller digesting many short messages (the matcher's candidate windows)
+    # does not allocate per message.
+    def reset : Nil
+      @state = StaticArray[
+        0x67452301_u32,
+        0xefcdab89_u32,
+        0x98badcfe_u32,
+        0x10325476_u32,
+      ]
+      @block_len = 0
+      @byte_count = 0_u64
+      @finalized = false
+    end
+
     # Feeds `data` into the digest. May be called any number of times before
     # #final; the result does not depend on how the message is split.
     def update(data : Bytes) : Nil

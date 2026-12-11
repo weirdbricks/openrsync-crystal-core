@@ -56,10 +56,10 @@ class ChecksumTest < Minitest::Test
     assert_equal sum.to_u32, value & 0xffff
   end
 
-  def test_seed_bytes_are_little_endian
-    assert_equal "04030201", Checksum.seed_bytes(SEED).hexstring
-    assert_equal "00000000", Checksum.seed_bytes(0).hexstring
-    assert_equal "ffffffff", Checksum.seed_bytes(-1).hexstring
+  def test_seed_array_is_little_endian
+    assert_equal "04030201", Checksum.seed_array(SEED).to_slice.hexstring
+    assert_equal "00000000", Checksum.seed_array(0).to_slice.hexstring
+    assert_equal "ffffffff", Checksum.seed_array(-1).to_slice.hexstring
   end
 
   def test_file_stream_matches_one_shot
@@ -132,6 +132,32 @@ class ChecksumTest < Minitest::Test
       stream.update(data)
       stream.update(Bytes.empty)
       assert_equal Checksum.block(data, SEED, algorithm, true), stream.final, algorithm.name
+    end
+  end
+
+  # The matcher's candidate windows all hash through one stream, reset
+  # between them: a reset stream -- after a final, and mid-message alike --
+  # must digest exactly what a fresh stream with the same seed would, seed
+  # placement included, for every algorithm and both seed orders.
+  def test_a_reset_stream_redigests_like_a_fresh_one
+    data = pattern(4_096)
+    [Checksum::Algorithm::MD4, Checksum::Algorithm::MD5,
+     Checksum::Algorithm::XXH64, Checksum::Algorithm::XXH3,
+     Checksum::Algorithm::XXH128].each do |algorithm|
+      [true, false].each do |seed_first|
+        expected = Checksum.block(data, SEED, algorithm, seed_first)
+        stream = Checksum.stream(algorithm, SEED, seed_first)
+
+        stream.update(pattern(37))
+        stream.reset
+        stream.update(data)
+        assert_equal expected, stream.final, "#{algorithm.name} seed_first=#{seed_first}"
+
+        stream.reset
+        stream.update(data[0, 100])
+        stream.update(data[100, data.size - 100])
+        assert_equal expected, stream.final, "#{algorithm.name} split seed_first=#{seed_first}"
+      end
     end
   end
 

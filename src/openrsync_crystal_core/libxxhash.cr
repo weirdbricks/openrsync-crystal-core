@@ -126,6 +126,16 @@ module OpenRsyncCrystalCore
         entry.call(@state, data.to_unsafe, data.size.to_u64)
       end
 
+      # Re-seeds this state in place, so a finalized state is reusable without
+      # a create/free pair. The reset entry always exists here: the wrapper
+      # is only built when `xxh64_stream` resolved it.
+      def reset(seed : UInt64) : Nil
+        entry = LibXxhash.xxh64_reset
+        raise Error.new("the xxh64 digest needs libxxhash, which could not be loaded") if entry.nil?
+
+        entry.call(@state, seed)
+      end
+
       def final : UInt64
         raise FinalizedError.new("xxh64 digest is already finalized") if @state.null?
 
@@ -172,6 +182,15 @@ module OpenRsyncCrystalCore
         raise Error.new("the xxh3 digest needs libxxhash, which could not be loaded") if entry.nil?
 
         entry.call(@state, data.to_unsafe, data.size.to_u64)
+      end
+
+      # Re-seeds this state in place, through the entry for the form it was
+      # created in, so a reused stream needs no create/free pair.
+      def reset(seed : UInt64) : Nil
+        entry = @bits == 128 ? LibXxhash.xxh3_128_reset : LibXxhash.xxh3_64_reset
+        raise Error.new("the xxh3 digest needs libxxhash, which could not be loaded") if entry.nil?
+
+        entry.call(@state, seed)
       end
 
       def digest64 : UInt64
@@ -243,6 +262,18 @@ module OpenRsyncCrystalCore
 
     def xxh3_free : FreeState?
       @@xxh3_free
+    end
+
+    def xxh64_reset : Reset64?
+      @@xxh64_reset
+    end
+
+    def xxh3_64_reset : Reset3Seed?
+      @@xxh3_64_reset
+    end
+
+    def xxh3_128_reset : Reset3Seed?
+      @@xxh3_128_reset
     end
 
     # Resolves the streaming entry points once. A library that is not there

@@ -757,9 +757,7 @@ module OpenRsyncCrystalCore
       # where this side still expects a round: measured as an intermittent
       # "Broken pipe" on the goodbye, because that peer has already exited.
       expect_marker("the first phase")
-      remaining = redo_requests(failed)
-      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
-      @marker_seen = true if read_redo_answers(remaining)
+      @marker_seen = true if exchange_redo(failed)
       # The hard links are made once nothing else is going to rewrite a leader.
       link_followers(links) if links
       apply_directory_metadata(list)
@@ -912,9 +910,7 @@ module OpenRsyncCrystalCore
     # refused outright ("File-list index N not in 0 - -1 (read_ndx_and_attrs)",
     # measured against stock rsync 3.5.0 under `--append-verify`).
     private def close_chunk_round(chunks : FileChunks, failed : Array(Int32)) : Nil
-      remaining = redo_requests(failed)
-      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
-      return if read_redo_answers(remaining)
+      return if exchange_redo(failed)
 
       # The peer answered every redo before the marker, so the round's end is
       # still to come; anything else it sends here is a skipped request it gave
@@ -1541,6 +1537,11 @@ module OpenRsyncCrystalCore
         @lock.synchronize { @pending.add(index) }
       end
 
+      # Whether an index has been asked for and not yet answered.
+      def waiting?(index : Int32) : Bool
+        @lock.synchronize { @pending.includes?(index) }
+      end
+
       # Takes one answered index out of the set and reports whether it was
       # still waiting. An answer to an index that is not is a peer answering
       # something this side never asked for, or answering one thing twice.
@@ -1616,6 +1617,16 @@ module OpenRsyncCrystalCore
     # the stream, which is what wakes a reader that would else wait for answers
     # that will never come.
     private def exchange_requests(&write : Requests ->) : Array(Int32)
+      run_exchange(->(requests : Requests) { write.call(requests) },
+        ->(requests : Requests) { collect_files(requests) })
+    end
+
+    # Writes one round of requests from a fiber while this fiber runs `collect`
+    # over them: the exchange the normal round and a redo share, differing only
+    # in what the answers are collected into. The writer owns the wire for the
+    # length of the exchange (see #exchange_requests), and the success reports
+    # collected meanwhile wait their turn in the same held queue.
+    private def run_exchange(write : Requests ->, collect : Requests -> Array(Int32)) : Array(Int32)
       requests = Requests.new
       held = @held_reports = [] of Int32
       # The writer pushes what it writes, at the end of every message, so a
@@ -1636,7 +1647,7 @@ module OpenRsyncCrystalCore
         end
 
         begin
-          collect_files(requests)
+          collect.call(requests)
         rescue error
           @session.wire.close rescue nil
           requests.join
@@ -1659,6 +1670,17 @@ module OpenRsyncCrystalCore
 
       held.each { |index| @session.wire.write_int(index, IOTag::Success) }
       failed
+    end
+
+    # The success reports held back while an exchange's writer owned the wire,
+    # once that writer is done and the reports are this fiber's to send. The
+    # redo's collection reports a file it landed on the way through that same
+    # queue, so the flush is the exchange's to make and not the normal round's
+    # alone.
+    private def held_reports_flush : Nil
+      return unless held = @held_reports
+
+      held.each { |index| @session.wire.write_int(index, IOTag::Success) }
     end
 
     # Whether an error is one of the stream's own, which a writer that closed
@@ -1877,16 +1899,13 @@ module OpenRsyncCrystalCore
     # holds the index.
     #
     # This writes the second request for every file of one round whose digest did
-    # not match, and returns their indexes in the order they went out. A file
-    # asked for again is asked for as a whole copy, whatever the first round was
-    # doing with it: an append's destination has already been grown by the bytes
-    # that failed, so `@redone` is what turns the mode off for this entry alone
-    # (`--append` implies `--inplace`, so the copy is still written into the
-    # destination rather than built beside it).
-    private def redo_requests(failed : Array(Int32)) : Array(Int32)
-      asked = failed.dup
-      failed.clear
-      asked.each do |index|
+    # not match. A file asked for again is asked for as a whole copy, whatever
+    # the first round was doing with it: an append's destination has already been
+    # grown by the bytes that failed, so `@redone` is what turns the mode off
+    # for this entry alone (`--append` implies `--inplace`, so the copy is still
+    # written into the destination rather than built beside it).
+    private def redo_requests(failed : Array(Int32), requests : Requests) : Nil
+      failed.each do |index|
         entry = entry_at(index)
         raise ProtocolError.new("the redo names file index #{index}, which this side never read") unless entry
 
@@ -1895,22 +1914,81 @@ module OpenRsyncCrystalCore
         # file, which is what a redo of an entry the peer skipped entirely
         # needs; one it did answer is no longer abbreviated, so nothing is
         # named and no message goes out.
+        requests.asked(index)
         request(index, entry, full_csum_size, xattr_requests(entry, path_for(entry)))
+        request_sent(requests)
       end
-      asked
     end
 
-    # Reads the answers to a redo until every file asked for has been answered.
-    # Reports whether the marker that ends the round arrived inside the loop
-    # instead, which a peer that gave up on some of them ends the round with.
-    private def read_redo_answers(remaining : Array(Int32)) : Bool
-      asked = remaining.size
+    # Exchanges one redo: the requests go out from a fiber while their answers
+    # are read here, through the same exchange as the normal round, because a
+    # redo batch written whole first fills the pipe exactly as a normal round
+    # once did — every request carries full-checksum block sums. The round's
+    # closing marker goes out with the requests, as it always did, and the
+    # answers are read over the shared queue throughout. Reports whether the
+    # marker that ends the round arrived inside the exchange, which a peer
+    # that gave up on some of the redo sends instead of an answer.
+    private def exchange_redo(failed : Array(Int32)) : Bool
+      # Nothing failed, so there is nothing to exchange: the round's marker
+      # goes out alone and whatever the peer still has to say is the next
+      # round's business, not this one's.
+      if failed.empty?
+        @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
+        return false
+      end
+
+      asked = failed.dup
+      failed.clear
+      # `marker` is a reference the collector sets: a plain local read back
+      # after the exchange would never see it, because the collector runs as a
+      # proc, not as this method's own body.
+      marker = [false]
+      failed_redo = run_exchange(
+        ->(requests : Requests) {
+          redo_requests(asked, requests)
+          @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
+        },
+        ->(requests : Requests) { collect_redo_answers(requests, asked, marker) })
+      unless failed_redo.empty?
+        name = entry_at(failed_redo.first).try(&.name) || failed_redo.first.to_s
+        raise ProtocolError.new("#{name}: received data does not match the sender's checksum")
+      end
+
+      held_reports_flush
+      marker.first
+    end
+
+    # Reads the answers to a redo until every file asked for has been answered
+    # or the round's marker turns up where an answer would have been. The
+    # indexes asked for are the shared queue in the order they went out, and
+    # the cursor walks it: an answer names its place in that order, and every
+    # index before it that no answer named was skipped by the peer and is
+    # counted. A transfer answer is only good for a file this side really
+    # asked for again, which is still in the queue; a second failure of the
+    # digest is returned rather than raised here, so the exchange can finish
+    # draining the writer before the refusal goes out.
+    private def collect_redo_answers(requests : Requests, asked : Array(Int32),
+                                     marker : Array(Bool)) : Array(Int32)
+      failed = [] of Int32
       reports = 0
-      until remaining.empty?
+      cursor = 0
+      taken = Hash(Int32, Int32).new
+      # The loop runs until the writer is done *and* every redo is answered or
+      # the round's marker has been met: a marker read before the writer has
+      # written all its requests is the peer giving up on the rest, which the
+      # cursor already counts when the marker arrives. While the writer is
+      # still writing there may be nothing to read, and the writer's next
+      # request (or its end) is what wakes this side; once it is done the
+      # answers are the only thing coming — a skipped redo arrives as that
+      # marker, never as silence.
+      until requests.finished? && (cursor >= asked.size || marker.first)
+        next unless redo_answer_due?(requests, asked, cursor)
+
         answer = read_answer_index
         if answer == Wire::NDX_DONE
-          @errors += remaining.size
-          return true
+          @errors += asked.size - cursor
+          marker[0] = true
+          break
         end
 
         entry = entry_at(answer)
@@ -1922,26 +2000,89 @@ module OpenRsyncCrystalCore
         # and counted, since it never shortens the queue.
         if (flags & ITEM_TRANSFER).zero?
           reports += 1
-          raise ProtocolError.new("peer sent #{reports} reports without the redo they answer") if reports > asked + 1
+          raise ProtocolError.new("peer sent #{reports} reports without the redo they answer") if reports > asked.size + 1
+          @xattr_answered << answer
           next
         end
 
-        position = remaining.index(answer)
+        # An index can be asked for twice in one redo — the same file
+        # failing in two windows of a chunk, say — and each occurrence
+        # expects its own answer. An answer is taken for the earliest
+        # occurrence at or after the cursor nothing has answered yet; one
+        # naming only occurrences already passed is an answer to a question
+        # nobody is still asking.
+        position, occurrence = redo_position(asked, answer, cursor, taken)
         unless position
+          expected = cursor < asked.size ? asked[cursor].to_s : answer.to_s
           raise ProtocolError.new(
-            "peer answered #{answer} where the redo of #{remaining.first} was asked for")
+            "peer answered #{answer} where the redo of #{expected} was asked for")
         end
-        @errors += position
-        remaining = remaining[(position + 1)..]
+        @errors += position - cursor
+        cursor = position + 1
+        taken[answer] = (taken[answer]? || 0) + 1
 
         unless entry
           raise ProtocolError.new("peer answered unknown file index #{answer}")
         end
-        next if receive_file(entry, answer)
-
-        raise ProtocolError.new("#{entry.name}: received data does not match the sender's checksum")
+        collect_redo_file(entry, answer, requests, occurrence.zero?, failed)
       end
+      failed
+    end
+
+    # The place in the redo queue an answer belongs to: the earliest
+    # occurrence of its index at or after `cursor` that no earlier answer
+    # has settled. Returns that place and which occurrence of the index it
+    # is, or nothing when every occurrence has been passed or answered.
+    private def redo_position(asked : Array(Int32), answer : Int32, cursor : Int32,
+                              taken : Hash(Int32, Int32)) : Tuple(Int32?, Int32)
+      occurrence = 0
+      asked.each_with_index do |index, place|
+        next if index != answer
+        if place >= cursor && occurrence >= (taken[answer]? || 0)
+          return {place, occurrence}
+        end
+        occurrence += 1
+      end
+      {nil, occurrence}
+    end
+
+    # Whether an answer can be read now: while the writer is still writing
+    # there may be nothing to read and its next request (or its end) is what
+    # wakes this side; once it is done the answers are the only thing coming.
+    private def redo_answer_due?(requests : Requests, asked : Array(Int32), cursor : Int32) : Bool
+      return true if cursor < asked.size
+      return true unless requests.finished?
+
+      requests.wait
       false
+    end
+
+    # One redo answer taken off the shared queue: it has to name a request
+    # still waiting, and its bytes either land — and are reported — or come
+    # back as a second failure for the caller to refuse once the writer has
+    # been drained.
+    private def collect_redo_file(entry : FileEntry, answer : Int32, requests : Requests,
+                                  first_for_index : Bool, failed : Array(Int32)) : Nil
+      # The shared queue holds an index once however often the redo asked
+      # for it, so only the first answer for an index takes it out of the
+      # queue; a later occurrence's answer has nothing to take. The first
+      # waits for the writer to ask, which a recorded answer can outrun —
+      # the bytes are already there to read — and is refused when the writer
+      # is done and never asked.
+      if first_for_index
+        until requests.waiting?(answer) || requests.finished?
+          requests.wait
+        end
+        unless requests.answered?(answer)
+          raise ProtocolError.new(
+            "peer answered #{answer} where the redo of #{answer} was asked for")
+        end
+      end
+      if receive_file(entry, answer)
+        report_success(answer, entry)
+      else
+        failed << answer
+      end
     end
 
     # Starts writing the name list to the peer and returns the channel that

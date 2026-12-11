@@ -1,6 +1,41 @@
 require "./spec_helper"
 require "socket"
 
+# An IO whose writes are held back until it is flushed, and whose flush
+# is counted: a read-side flush, or the lack of one, is then visible as
+# a count, and the held bytes land only when it is flushed.
+private class PendingFlushIO < IO
+  include IO::Buffered
+
+  getter flushes : Int32 = 0
+
+  def initialize(@input : IO)
+    @output = IO::Memory.new
+  end
+
+  def written : Bytes
+    @output.to_slice
+  end
+
+  protected def unbuffered_read(slice : Bytes) : Int32
+    @input.read(slice)
+  end
+
+  protected def unbuffered_write(slice : Bytes) : Nil
+    @output.write(slice)
+  end
+
+  protected def unbuffered_flush : Nil
+    @flushes += 1
+  end
+
+  protected def unbuffered_close : Nil
+  end
+
+  protected def unbuffered_rewind : Nil
+  end
+end
+
 class WireTest < Minitest::Test
   # Captured from openrsync's `io.c` writing the same values with multiplexing
   # off: int 5, int -1, uint 0xdeadbeef, ulong 5, ulong 0x7fffffff,
@@ -300,6 +335,91 @@ class WireTest < Minitest::Test
   ensure
     us.try(&.close)
     peer.try(&.close)
+  end
+
+  # The same contract on a framed stream the peer answers from a second
+  # frame: the request is a whole message of its own, so it must reach the
+  # peer before the read waits through the info frame for the answer.
+  def test_a_buffered_stream_is_flushed_before_a_framed_read_waits
+    us, peer = UNIXSocket.pair
+    us.read_timeout = 3.seconds
+    peer.read_timeout = 3.seconds
+
+    wire = OpenRsyncCrystalCore::Wire.new(us, multiplexed: true)
+    wire.write_int(42)
+
+    spawn do
+      request = OpenRsyncCrystalCore::Wire.new(peer, multiplexed: true).read_int
+      answer = Bytes.new(4)
+      IO::ByteFormat::LittleEndian.encode(request, answer)
+      OpenRsyncCrystalCore::Mplex.write(peer, OpenRsyncCrystalCore::IOTag::Info, "noted".to_slice)
+      OpenRsyncCrystalCore::Mplex.write(peer, OpenRsyncCrystalCore::IOTag::Data, answer)
+      peer.flush
+    end
+
+    assert_equal 42, wire.read_int
+    assert_equal 1, wire.peer_messages.size
+    assert_equal "noted", String.new(wire.peer_messages[0].payload)
+  ensure
+    us.try(&.close)
+    peer.try(&.close)
+  end
+
+  # When a fiber of its own owns the writes, a read that must wait leaves
+  # the shared buffer alone: the owning fiber flushes when its message is
+  # done. The buffered bytes below therefore stay put across a read served
+  # from a frame already in hand, and one that must wait fails by timeout
+  # instead of flushing them out.
+  def test_a_read_leaves_the_buffer_alone_while_writes_are_owned
+    peer_io = IO::Memory.new("ping".to_slice)
+    stream = PendingFlushIO.new(peer_io)
+    wire = OpenRsyncCrystalCore::Wire.new(stream)
+    wire.writes_owned = true
+    wire.write_bytes("held".to_slice)
+
+    assert_equal "ping", String.new(wire.read_bytes(4))
+    assert_equal 0, stream.flushes
+    stream.flush
+    assert_equal "held", String.new(stream.written)
+  ensure
+    stream.try(&.close)
+  end
+
+  def test_a_waiting_read_leaves_the_buffer_alone_while_writes_are_owned
+    reader, writer_end = IO.pipe
+    reader.read_timeout = 200.milliseconds
+    stream = PendingFlushIO.new(reader)
+    wire = OpenRsyncCrystalCore::Wire.new(stream)
+    wire.writes_owned = true
+    wire.write_bytes("held".to_slice)
+
+    assert_raises(OpenRsyncCrystalCore::StreamError) { wire.read_bytes(4) }
+    assert_equal 0, stream.flushes
+    stream.flush
+    assert_equal "held", String.new(stream.written)
+  ensure
+    stream.try(&.close)
+    writer_end.try(&.close)
+  end
+
+  # Fields already gathered in a frame are served without waiting, so a
+  # pending write stays pending across them: only a read that must pull the
+  # next frame pushes it out (see the framed buffered-stream test above).
+  def test_fields_in_hand_are_served_without_flushing_pending_writes
+    io = IO::Memory.new
+    OpenRsyncCrystalCore::Mplex.write(io, OpenRsyncCrystalCore::IOTag::Data, "abcdefgh".to_slice)
+    stream = PendingFlushIO.new(IO::Memory.new(io.to_slice))
+    wire = OpenRsyncCrystalCore::Wire.new(stream, multiplexed: true)
+
+    # The first read pulls the frame in; only what follows is served from
+    # the payload in hand.
+    assert_equal "abc", String.new(wire.read_bytes(3))
+    wire.write_bytes("held".to_slice)
+
+    assert_equal "defgh", String.new(wire.read_bytes(5))
+    assert_equal 0, stream.flushes
+  ensure
+    stream.try(&.close)
   end
 
   def test_transient_read_falls_back_without_losing_pending_bytes

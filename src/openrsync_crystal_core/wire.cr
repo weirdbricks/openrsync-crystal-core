@@ -643,11 +643,6 @@ module OpenRsyncCrystalCore
     # Reads `count` bytes of payload, pulling frames from the wire as needed
     # and stashing anything that is not data.
     def read_bytes(count : Int32) : Bytes
-      # A request written through a buffered stream has to reach the peer
-      # before we can wait for its answer, or both sides block. When a fiber of
-      # its own writes this stream (#writes_owned?), that fiber pushes its own
-      # messages and this one leaves the buffer alone.
-      flush if @write_pending && !writes_owned?
       # The length is the peer's number: `--max-alloc` is the ceiling on what
       # one allocation may cost, and it is checked before one byte of buffer
       # exists. openrsync bounds each site instead (a literal token, a block
@@ -694,7 +689,6 @@ module OpenRsyncCrystalCore
 
     def read_bytes_into(dest : Bytes) : Bytes
       count = dest.size
-      flush if @write_pending && !writes_owned?
       if @max_alloc > 0 && count.to_i64 > @max_alloc
         raise ProtocolError.new("a #{count}-byte read is past the " \
                                 "#{@max_alloc}-byte allocation ceiling")
@@ -735,7 +729,6 @@ module OpenRsyncCrystalCore
     # The view is the caller's to keep: a payload handed out this way is
     # retired rather than recycled, so no later frame is ever read into it.
     def read_transient(count : Int32) : Bytes?
-      flush if @write_pending && !writes_owned?
       if @max_alloc > 0 && count.to_i64 > @max_alloc
         raise ProtocolError.new("a #{count}-byte read is past the " \
                                 "#{@max_alloc}-byte allocation ceiling")
@@ -778,10 +771,25 @@ module OpenRsyncCrystalCore
       @pending_held = false
     end
 
+    # Waits for the next framed message, pushing any buffered writes out
+    # first: a request written through a buffered stream has to reach the
+    # peer before we can wait for its answer, or both sides block. That push
+    # happens here, at the one point a framed read can block, rather than at
+    # every scalar read: fields already gathered in a frame's payload are
+    # served without touching the write side at all. When a fiber of its own
+    # writes this stream (#writes_owned?), that fiber pushes its own messages
+    # and this one leaves the buffer alone, because two fibers moving one
+    # buffer at once lose or repeat bytes mid-message.
+    private def flush_before_wait : Nil
+      flush if @write_pending && !@writes_owned
+    end
+
     # Fills `slice` from the stream, turning a read deadline into the library's
     # own error so a stalled peer reads as a clear failure and not as the end
-    # of the transfer.
+    # of the transfer. Like #next_frame, this is a point a read can block on,
+    # so buffered writes go out first (see #flush_before_wait).
     private def read_fully(slice : Bytes) : Nil
+      flush_before_wait
       @io.read_fully(slice)
     rescue ex : IO::TimeoutError
       raise StreamError.new("timed out reading #{slice.size} bytes from the peer", cause: ex)
@@ -861,6 +869,7 @@ module OpenRsyncCrystalCore
     # The next framed message, taken from the reader fiber when one is
     # running and straight off the stream otherwise.
     private def next_frame : Mplex::Frame
+      flush_before_wait
       unless reader = @reader
         return Mplex.read(@io, @max_alloc, @pool)
       end
