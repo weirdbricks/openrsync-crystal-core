@@ -622,6 +622,7 @@ module OpenRsyncCrystalCore
 
         frame = next_frame
         unless frame.tag.data?
+          record_peer_message(frame)
           return
         end
         adopt_payload(frame.payload)
