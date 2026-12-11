@@ -4179,7 +4179,7 @@ module OpenRsyncCrystalCore
         # the chmod ran — after the ACL, whose mask rewrites the mode's
         # group bits — so what it sees is the mode that would be moved from,
         # not the one the rename or the sink started with.
-        return if current_mode(path) == mode
+        return if current_mode(path).try { |held| (held & mask) == mode }
 
         File.chmod(path, mode.to_i)
         return
