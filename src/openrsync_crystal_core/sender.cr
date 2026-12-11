@@ -128,6 +128,13 @@ module OpenRsyncCrystalCore
     # chunked without a walk (`--files-from`).
     @plan : Array(Planned)
 
+    # Where the plan has got to: every entry before it is already written.
+    # #next_chunk reads through this cursor rather than shifting the front
+    # of the array off, which cost a copy of everything left per chunk;
+    # the entries the cursor has passed stay in the array until the run
+    # ends, so the run holds no more than the plan it built either way.
+    @plan_index : Int32
+
     # One chunk a list already in hand breaks into: the directory whose contents
     # it holds, and those contents.
     alias Planned = Tuple(LocalTree::Node, Array(LocalTree::Node))
@@ -182,6 +189,7 @@ module OpenRsyncCrystalCore
       @missing = nil
       @removal_diagnostics = [] of String
       @plan = [] of Planned
+      @plan_index = 0
       @sent = Set(Int32).new
       @batch = nil
       @listing_frames = [] of {FlistWriter::Chunk, Int32}
@@ -336,6 +344,7 @@ module OpenRsyncCrystalCore
         # produces them, so the same writer serves both.
         first, planned = plan_chunks(local_nodes)
         @plan = planned
+        @plan_index = 0
       end
 
       prepare(first)
@@ -470,16 +479,26 @@ module OpenRsyncCrystalCore
     # One chunk the transfer still owes: the next directory of the walk, or the
     # next one the plan holds, or nil when there is nothing left either way.
     private def next_chunk : LocalTree::Step?
-      if planned = @plan.shift?
+      if planned = planned_chunk
         return LocalTree::Step.new(planned.first, planned.last)
       end
 
       @walk.try(&.next_chunk)
     end
 
+    # The next chunk the plan holds, or nil when it has none left. Reading
+    # through @plan_index keeps the entries already written in place, so
+    # taking one is O(1) where `Array#shift?` copied the rest.
+    private def planned_chunk : Planned?
+      planned = @plan[@plan_index]?
+      @plan_index += 1 if planned
+      planned
+    end
+
     # Whether the transfer has chunks it has not written yet.
     private def unfinished?(walk : LocalTree::Walk?, planned : Array(Planned)?) : Bool
-      return true unless (planned || @plan).empty?
+      pending = planned ? planned.size > @plan_index : @plan_index < @plan.size
+      return true if pending
 
       walk ? !walk.finished? : false
     end

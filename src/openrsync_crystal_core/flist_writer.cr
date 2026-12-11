@@ -133,6 +133,13 @@ module OpenRsyncCrystalCore
     @dir_indices : Hash(String, Int32)
     @written : Int32
     @consumed : Int32
+    # The position of the first chunk the receiving side has not retired.
+    # Retirement is oldest-first, so everything before it is retired and
+    # everything at or after it is not: #pending? and #retire_oldest read
+    # this cursor instead of scanning every chunk written so far, which
+    # made a run with one chunk per directory quadratic in the directory
+    # count.
+    @first_unretired : Int32
 
     def initialize(@wire : Wire, @options : FileList::Options, @protocol : Int32)
       @chunks = [] of Chunk
@@ -141,6 +148,7 @@ module OpenRsyncCrystalCore
       @dir_indices = Hash(String, Int32).new
       @written = 0
       @consumed = 0
+      @first_unretired = 0
       @eof = false
     end
 
@@ -162,7 +170,7 @@ module OpenRsyncCrystalCore
 
     # Whether a chunk the receiving side has not retired is still held.
     def pending? : Bool
-      @chunks.any? { |chunk| !chunk.retired? }
+      @first_unretired < @chunks.size
     end
 
     # The wire index the next chunk's first entry will take: one past where the
@@ -221,11 +229,11 @@ module OpenRsyncCrystalCore
     # one: the caller answers the marker and moves the phase on only when this
     # was the last chunk.
     def retire_oldest : Bool
-      index = @chunks.index { |chunk| !chunk.retired? }
-      return false unless index
+      return false unless pending?
 
-      chunk = @chunks[index]
+      chunk = @chunks[@first_unretired]
       chunk.retired = true
+      @first_unretired += 1
       consume(chunk)
       true
     end
