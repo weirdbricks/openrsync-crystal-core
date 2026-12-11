@@ -4197,7 +4197,11 @@ module OpenRsyncCrystalCore
         @default_perms)
       # Only when it really moves: a chmod that changes nothing still costs a
       # syscall and, on a file system that keeps a change time, still moves it.
-      return if current_mode(path) == mode
+      # Both sides are compared under `CHMOD_BITS`, as in the `-p` branch
+      # above, because the target carries the sender's kind bits while the
+      # held mode carries the landed name's: a fake-super placeholder for a
+      # special file holds the target bits under a regular kind.
+      return if current_mode(path).try { |held| (held & Permissions::CHMOD_BITS) == (mode & Permissions::CHMOD_BITS) }
 
       File.chmod(path, mode.to_i)
     end
