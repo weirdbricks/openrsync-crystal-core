@@ -4221,7 +4221,12 @@ module OpenRsyncCrystalCore
     # them would be a second truth about it. That is the rule stock rsync 3.5.0
     # follows, measured over files, directories, symlinks and a placeholder for
     # a device, and it is what makes a second run of the same transfer leave
-    # the sink exactly as the first one did.
+    # the sink exactly as the first one did. Under `--fake-super` the landed
+    # set essentially never matches the described one, so the write decision
+    # falls to the stored attribute: `Xattrs.write_stat` leaves a value that
+    # already says what this run would store untouched, where stock rsync
+    # rewrites it whenever the run calls `set_file_attrs()` for any other
+    # reason (see "Deliberate divergences" in AGENTS.md).
     #
     # The comparison covers the *kind* as well, which is what makes a symlink
     # or a special always keep its stat: those land as a regular placeholder

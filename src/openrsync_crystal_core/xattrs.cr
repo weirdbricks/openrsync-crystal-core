@@ -397,13 +397,18 @@ module OpenRsyncCrystalCore
     end
 
     # Stores one path's stat, replacing a value that said something else, and
-    # returns whether the kernel took it. Nothing is removed here: a caller
-    # that finds the entry's stat landed as described asks for that on its own
-    # (#clear_stat), which is what keeps a sink free of attributes that only
-    # repeat what the file already says.
+    # returns whether the kernel took it. A value the path already stores is
+    # left alone: writing it again would move the name's change time for
+    # nothing, which is the same skip `Acls.store_path` makes for an unchanged
+    # ACL blob. Nothing is removed here: a caller that finds the entry's stat
+    # landed as described asks for that on its own (#clear_stat), which is
+    # what keeps a sink free of attributes that only repeat what the file
+    # already says.
     def write_stat(path : String, stat : Stat) : Bool
       text = stat.to_s
       value = text.to_slice
+      return true if value_at(path, STAT_NAME) == value
+
       LibC.lsetxattr(path, STAT_NAME, value.to_unsafe.as(Void*), value.size.to_u64, 0).zero?
     end
 

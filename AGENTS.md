@@ -2216,6 +2216,22 @@ used for everything else.
     does not write keeps both attributes on both sides. The ACL the file has is
     the same either way — only the attribute's presence differs, and a
     fake-super backup is better for keeping it.
+  - **An unchanged `%stat` is not rewritten.** Stock rsync 3.5.0 does not
+    reach the write on a re-run that changes nothing (measured: a second
+    `--fake-super -a` over an unchanged setuid file — stored
+    `104755 0,0 1000:1000`, landed `0755` — makes no `*setxattr` call at all),
+    but the moment a run reaches `set_file_attrs()` for any other reason — an
+    mtime-only update is enough (measured: the same file with only its stamp
+    moved, and again after a mode change to `2755` with only the stamp moved)
+    — it writes the identical `user.rsync.%stat` through an open descriptor
+    (`fsetxattr(fd, "user.rsync.%stat", "104755 0,0 1000:1000", 20, 0) = 0`),
+    moving the name's ctime for nothing and undoing the chmod skip that
+    keeps an unchanged mode's ctime put. This port compares against the
+    stored attribute instead (`Xattrs.write_stat`, the way
+    `Acls.store_path` skips an unchanged ACL blob), so a re-run over an
+    unchanged description leaves both the bytes and the attribute's ctime
+    alone (`spec/fake_super_stat_skip_spec.cr`). The stored value is the
+    same either way — only the redundant write is skipped.
 
 - **`--fsync`, `--preallocate` and `--open-noatime` are three flags on the
   write, and only the first two are the receiving side's.** A stock client
