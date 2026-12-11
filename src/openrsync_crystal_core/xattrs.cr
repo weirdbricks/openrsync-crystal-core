@@ -440,18 +440,61 @@ module OpenRsyncCrystalCore
       String.new(Chunks.read(path))
     end
 
+    # The sets one file list has sent or read, in the order they appeared,
+    # with a hash beside the ordered array so a sending side finds the set
+    # it already sent in one lookup rather than by comparing against every
+    # set so far. The array is the numbering the wire depends on — both
+    # sides append in the same order — and the hash only ever answers
+    # with a position in it, so the two cannot disagree about what a
+    # reference names.
+    class Cache
+      getter sets : Array(Array(Xattr))
+
+      @positions : Hash(Array(Xattr), Int32)
+
+      def initialize
+        @sets = [] of Array(Xattr)
+        @positions = Hash(Array(Xattr), Int32).new
+      end
+
+      def size : Int32
+        @sets.size
+      end
+
+      def [](index : Int32) : Array(Xattr)
+        @sets[index]
+      end
+
+      # The position of a set already held, or nil when this cache holds
+      # none equal to it.
+      def index_of(items : Array(Xattr)) : Int32?
+        @positions[items]?
+      end
+
+      # Joins a set to the cache at the next position, which is the number
+      # the peer uses to name it. The set always takes that position — a
+      # reader mirrors whatever literals arrived, duplicates included, so
+      # a later reference lands where the sender put it — while the hash
+      # keeps the first position a set appeared at, which is the one a
+      # sending side answers a repeat with.
+      def add(items : Array(Xattr)) : Nil
+        @positions[items] = @sets.size unless @positions.has_key?(items)
+        @sets << items
+      end
+    end
+
     # Writes one entry's set: the index of a set already sent, or a literal
     # set that joins the cache. `cache` is the file list's own, in the order
     # the sets appeared, so both sides number them the same way.
-    def write(wire : Wire, items : Array(Xattr), cache : Array(Array(Xattr))) : Nil
+    def write(wire : Wire, items : Array(Xattr), cache : Cache) : Nil
       check_set!(items)
 
-      if index = cache.index(items)
+      if index = cache.index_of(items)
         wire.write_varint(index + 1)
         return
       end
 
-      cache << items
+      cache.add(items)
       wire.write_varint(0)
       wire.write_varint(items.size)
       items.each { |item| write_item(wire, item) }
@@ -462,7 +505,7 @@ module OpenRsyncCrystalCore
     # sides count sets in the same order, so a peer that names one that does
     # not exist has lost track of the stream and every later entry would be
     # read out of the wrong set.
-    def read(wire : Wire, cache : Array(Array(Xattr)), policy : Policy = Policy.new) : Array(Xattr)
+    def read(wire : Wire, cache : Cache, policy : Policy = Policy.new) : Array(Xattr)
       reference = read_varint(wire, "extended-attribute set index")
       return read_set(wire, cache, policy) if reference.zero?
 
@@ -822,7 +865,7 @@ module OpenRsyncCrystalCore
     end
 
     # A literal set: how many names follow, then each one's name and value.
-    private def read_set(wire : Wire, cache : Array(Array(Xattr)), policy : Policy) : Array(Xattr)
+    private def read_set(wire : Wire, cache : Cache, policy : Policy) : Array(Xattr)
       count = read_bounded(wire, "extended-attribute count", MAX_COUNT)
       items = [] of Xattr
       total = 0
@@ -838,7 +881,7 @@ module OpenRsyncCrystalCore
 
         items << item
       end
-      cache << items
+      cache.add(items)
       items
     end
 

@@ -492,8 +492,8 @@ module OpenRsyncCrystalCore
     # The two ACL caches one file list reads or writes. Access ACLs and default
     # ACLs are numbered apart, so an index means a different ACL in one list
     # than in the other, and both are filled in the order the ACLs appeared.
-    record AclCaches, access : Array(Acl) = [] of Acl,
-      default : Array(Acl) = [] of Acl
+    record AclCaches, access : Acls::Cache = Acls::Cache.new,
+      default : Acls::Cache = Acls::Cache.new
 
     # Entries in the order they are sent.
     getter entries : Array(FileEntry)
@@ -631,7 +631,7 @@ module OpenRsyncCrystalCore
       getter groups : Hash({Int64, Int64}, Int32)
 
       # The attribute-set cache, filled in the order the sets go out.
-      getter xattrs : Array(Array(Xattr))
+      getter xattrs : Xattrs::Cache
 
       # The ACL caches, kept apart from each other: an index means a different
       # ACL in the access list than in the default one.
@@ -646,7 +646,7 @@ module OpenRsyncCrystalCore
       def initialize
         @list = ListState.new
         @groups = Hash({Int64, Int64}, Int32).new
-        @xattrs = [] of Array(Xattr)
+        @xattrs = Xattrs::Cache.new
         @acls = AclCaches.new
         @names = Hash({UInt32, Bool}, String?).new
       end
@@ -998,7 +998,7 @@ module OpenRsyncCrystalCore
       state = ListState.new
       seen = Hash(String, FileEntry).new
       name_bytes = 0
-      xattrs = [] of Array(Xattr)
+      xattrs = Xattrs::Cache.new
       acls = AclCaches.new
 
       loop do
@@ -1098,7 +1098,7 @@ module OpenRsyncCrystalCore
       state : ListState,
       options : Options,
       list : LeaderLookup,
-      xattrs : Array(Array(Xattr)),
+      xattrs : Xattrs::Cache,
       acls : AclCaches,
     ) : FileEntry
       wire_name, sink_name = read_name(wire, flag, state.last_name, options)
@@ -1179,7 +1179,7 @@ module OpenRsyncCrystalCore
     # reaches this: its entry stopped at the reference, and only its two blocks
     # followed.
     private def self.read_tail(wire : Wire, flag : UInt32, options : Options,
-                               entry : FileEntry, xattrs : Array(Array(Xattr)),
+                               entry : FileEntry, xattrs : Xattrs::Cache,
                                acls : AclCaches) : Nil
       entry.digest = wire.read_bytes(options.checksum_length) if sends_digest?(entry, options)
       read_acls(wire, options, entry, acls)
@@ -1222,7 +1222,7 @@ module OpenRsyncCrystalCore
     # first_ndx` upstream, and it is why the abbreviated and full forms differ.
     private def self.read_follower(wire : Wire, flag : UInt32, state : ListState,
                                    options : Options, list : LeaderLookup,
-                                   entry : FileEntry, xattrs : Array(Array(Xattr)),
+                                   entry : FileEntry, xattrs : Xattrs::Cache,
                                    acls : AclCaches) : FileEntry
       index = wire.read_varint
       if index < 0 || index > list.last_index
@@ -1251,7 +1251,7 @@ module OpenRsyncCrystalCore
     # are all the leader's, which is already read because a reference only
     # points backwards.
     private def self.copy_from_leader(wire : Wire, options : Options, entry : FileEntry,
-                                      leader : FileEntry, xattrs : Array(Array(Xattr)),
+                                      leader : FileEntry, xattrs : Xattrs::Cache,
                                       acls : AclCaches) : FileEntry
       entry.size = leader.size
       entry.mtime = leader.mtime

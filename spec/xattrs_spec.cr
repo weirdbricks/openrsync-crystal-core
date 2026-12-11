@@ -153,7 +153,7 @@ class XattrBoundTest < Minitest::Test
   end
 
   private def read(wire : OpenRsyncCrystalCore::Wire,
-                   cache : Array(Array(OpenRsyncCrystalCore::Xattr)) = [] of Array(OpenRsyncCrystalCore::Xattr)) : Array(OpenRsyncCrystalCore::Xattr)
+                   cache : OpenRsyncCrystalCore::Xattrs::Cache = OpenRsyncCrystalCore::Xattrs::Cache.new) : Array(OpenRsyncCrystalCore::Xattr)
     OpenRsyncCrystalCore::Xattrs.read(wire, cache)
   end
 
@@ -171,7 +171,8 @@ class XattrBoundTest < Minitest::Test
   # to a file and leave the rest of the stream in step, which is worse than
   # stopping.
   def test_a_set_index_past_the_cache_is_refused
-    cache = [[] of OpenRsyncCrystalCore::Xattr]
+    cache = OpenRsyncCrystalCore::Xattrs::Cache.new
+    cache.add([] of OpenRsyncCrystalCore::Xattr)
     error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
       read(wire(&.write_varint(2)), cache)
     end
@@ -285,7 +286,7 @@ class XattrBoundTest < Minitest::Test
 
     error = assert_raises(OpenRsyncCrystalCore::Error) do
       OpenRsyncCrystalCore::Xattrs.write(encoder, oversized,
-        [] of Array(OpenRsyncCrystalCore::Xattr))
+        OpenRsyncCrystalCore::Xattrs::Cache.new)
     end
     assert_includes error.message.to_s, "value is"
   end
@@ -297,13 +298,13 @@ class XattrBoundTest < Minitest::Test
     small = OpenRsyncCrystalCore::Xattr.value("user.small", "xy".to_slice)
     io = IO::Memory.new
     encoder = OpenRsyncCrystalCore::Wire.new(io)
-    cache = [] of Array(OpenRsyncCrystalCore::Xattr)
+    cache = OpenRsyncCrystalCore::Xattrs::Cache.new
     OpenRsyncCrystalCore::Xattrs.write(encoder, [big, small], cache)
     OpenRsyncCrystalCore::Xattrs.write(encoder, [big, small], cache)
     OpenRsyncCrystalCore::Xattrs.write(encoder, [] of OpenRsyncCrystalCore::Xattr, cache)
 
     back = OpenRsyncCrystalCore::Wire.new(IO::Memory.new(io.to_slice))
-    read_cache = [] of Array(OpenRsyncCrystalCore::Xattr)
+    read_cache = OpenRsyncCrystalCore::Xattrs::Cache.new
     first = OpenRsyncCrystalCore::Xattrs.read(back, read_cache)
     second = OpenRsyncCrystalCore::Xattrs.read(back, read_cache)
     third = OpenRsyncCrystalCore::Xattrs.read(back, read_cache)
@@ -335,7 +336,7 @@ class XattrNamespaceTest < Minitest::Test
       block_wire.write_bytes(value.to_slice)
     end
 
-    OpenRsyncCrystalCore::Xattrs.read(stream, [] of Array(OpenRsyncCrystalCore::Xattr))
+    OpenRsyncCrystalCore::Xattrs.read(stream, OpenRsyncCrystalCore::Xattrs::Cache.new)
   end
 
   def test_a_name_without_a_namespace_prefix_is_refused

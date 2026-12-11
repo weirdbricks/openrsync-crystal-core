@@ -155,7 +155,7 @@ module OpenRsyncCrystalCore
 
     # One attribute-set cache and one ACL cache for the whole session, for the
     # reason the class note gives.
-    @xattrs : Array(Array(Xattr))
+    @xattrs : Xattrs::Cache
     @acls : FileList::AclCaches
 
     # The entry that holds each name read so far, which is the copy that
@@ -183,7 +183,7 @@ module OpenRsyncCrystalCore
       @directories = [] of FileEntry
       @chunks = [] of Chunk
       @state = FileList::ListState.new
-      @xattrs = [] of Array(Xattr)
+      @xattrs = Xattrs::Cache.new
       @acls = FileList::AclCaches.new
       @names = Hash(String, FileEntry).new
       @name_bytes = 0

@@ -567,7 +567,7 @@ class XattrFilterFileSystemTest < Minitest::Test
     wire.write_byte(0_u8)
     wire.write_bytes(value.to_slice)
 
-    yield Wire.new(IO::Memory.new(io.to_slice)), [] of Array(Xattr)
+    yield Wire.new(IO::Memory.new(io.to_slice)), Xattrs::Cache.new
   end
 
   # A POSIX access control list as the kernel stores one: the version, then

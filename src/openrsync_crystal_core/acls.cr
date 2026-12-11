@@ -176,6 +176,49 @@ module OpenRsyncCrystalCore
     # entry belongs to (`UNDEFINED_ID` for the four object entries).
     record Entry, tag : UInt16, perm : UInt8, id : UInt32
 
+    # The ACLs one file list has sent or read, in the order they appeared,
+    # with a hash beside the ordered array so a sending side finds the ACL
+    # it already sent in one lookup rather than by comparing against every
+    # ACL so far. The array is the numbering the wire depends on — both
+    # sides append in the same order — and the hash only ever answers
+    # with a position in it, so the two cannot disagree about what a
+    # reference names.
+    class Cache
+      getter acls : Array(Acl)
+
+      @positions : Hash(Acl, Int32)
+
+      def initialize
+        @acls = [] of Acl
+        @positions = Hash(Acl, Int32).new
+      end
+
+      def size : Int32
+        @acls.size
+      end
+
+      def [](index : Int32) : Acl
+        @acls[index]
+      end
+
+      # The position of an ACL already held, or nil when this cache holds
+      # none equal to it.
+      def index_of(acl : Acl) : Int32?
+        @positions[acl]?
+      end
+
+      # Joins an ACL to the cache at the next position, which is the number
+      # the peer uses to name it. The ACL always takes that position — a
+      # reader mirrors whatever literals arrived, duplicates included, so
+      # a later reference lands where the sender put it — while the hash
+      # keeps the first position an ACL appeared at, which is the one a
+      # sending side answers a repeat with.
+      def add(acl : Acl) : Nil
+        @positions[acl] = @acls.size unless @positions.has_key?(acl)
+        @acls << acl
+      end
+    end
+
     # Writes one entry's ACL: the index of one already sent, or a literal ACL
     # that joins the cache. `cache` is the file list's own, in the order the
     # ACLs appeared, so both sides number them the same way.
@@ -187,14 +230,14 @@ module OpenRsyncCrystalCore
     # single list uses — there the id lists do the naming, once for the whole
     # list. Only the literal ACL carries names: a reference later in the list
     # points at the cache entry whose names the peer already resolved.
-    def write(wire : Wire, acl : Acl, cache : Array(Acl),
+    def write(wire : Wire, acl : Acl, cache : Cache,
               names : Hash({UInt32, Bool}, String?)? = nil) : Nil
-      if index = cache.index(acl)
+      if index = cache.index_of(acl)
         wire.write_varint(index + 1)
         return
       end
 
-      cache << acl
+      cache.add(acl)
       wire.write_varint(0)
       write_literal(wire, acl, names)
     end
@@ -204,7 +247,7 @@ module OpenRsyncCrystalCore
     # sides count ACLs in the same order, so a peer that names one that does
     # not exist has lost track of the stream and every later entry would be
     # read out of the wrong one.
-    def read(wire : Wire, cache : Array(Acl)) : Acl
+    def read(wire : Wire, cache : Cache) : Acl
       reference = read_varint(wire, "access control list index")
       return read_literal(wire, cache) if reference.zero?
 
@@ -750,7 +793,7 @@ module OpenRsyncCrystalCore
     # A literal ACL: the flag byte, the permissions it names in the order its
     # bits are set in (the four arguments below are evaluated in that order, so
     # the reads follow the wire), and then the named entries.
-    private def read_literal(wire : Wire, cache : Array(Acl)) : Acl
+    private def read_literal(wire : Wire, cache : Cache) : Acl
       flags = wire.read_byte
       unless (flags & ~Acl::KNOWN_FLAGS).zero?
         raise ProtocolError.new(
@@ -764,7 +807,7 @@ module OpenRsyncCrystalCore
         other_obj: (flags & Acl::OTHER_OBJ).zero? ? nil : read_perm(wire, "other permissions"),
       )
       acl.names = read_names(wire) unless (flags & Acl::NAME_LIST).zero?
-      cache << acl
+      cache.add(acl)
       acl
     end
 

@@ -236,7 +236,7 @@ class AclWireTest < Minitest::Test
   # point of the cache: a tree whose files share an ACL pays for it once.
   def test_the_encoder_reuses_an_acl_it_already_wrote
     list = read(CAPTURED_LIST)
-    cache = [] of OpenRsyncCrystalCore::Acl
+    cache = OpenRsyncCrystalCore::Acls::Cache.new
 
     assert_equal "00100183e912", encode(access_acl(list, "plain.txt"), cache)
     assert_equal "01", encode(access_acl(list, "plain.txt"), cache)
@@ -244,7 +244,7 @@ class AclWireTest < Minitest::Test
   end
 
   private def encode(acl : OpenRsyncCrystalCore::Acl,
-                     cache : Array(OpenRsyncCrystalCore::Acl) = [] of OpenRsyncCrystalCore::Acl,
+                     cache : OpenRsyncCrystalCore::Acls::Cache = OpenRsyncCrystalCore::Acls::Cache.new,
                      names : Hash({UInt32, Bool}, String?)? = nil) : String
     io = IO::Memory.new
     OpenRsyncCrystalCore::Acls.write(OpenRsyncCrystalCore::Wire.new(io), acl, cache, names)
@@ -499,7 +499,7 @@ class AclBoundTest < Minitest::Test
   end
 
   private def read(wire : OpenRsyncCrystalCore::Wire,
-                   cache : Array(OpenRsyncCrystalCore::Acl) = [] of OpenRsyncCrystalCore::Acl) : OpenRsyncCrystalCore::Acl
+                   cache : OpenRsyncCrystalCore::Acls::Cache = OpenRsyncCrystalCore::Acls::Cache.new) : OpenRsyncCrystalCore::Acl
     OpenRsyncCrystalCore::Acls.read(wire, cache)
   end
 
@@ -525,10 +525,11 @@ class AclBoundTest < Minitest::Test
   end
 
   def test_a_reference_into_the_cache_is_answered_with_that_acl
-    cache = [OpenRsyncCrystalCore::Acl.new(group_obj: 6_u8)]
+    cache = OpenRsyncCrystalCore::Acls::Cache.new
+    cache.add(OpenRsyncCrystalCore::Acl.new(group_obj: 6_u8))
     acl = read(wire(&.write_varint(1)), cache)
 
-    assert_same cache.first, acl
+    assert_same cache[0], acl
   end
 
   # The count is bounded before it can size an array.
@@ -628,7 +629,7 @@ class AclBoundTest < Minitest::Test
   # it is read from the right place. A name that ran on would take the next
   # entry's bytes with it.
   def test_an_inline_name_costs_exactly_its_length
-    cache = [] of OpenRsyncCrystalCore::Acl
+    cache = OpenRsyncCrystalCore::Acls::Cache.new
     io = IO::Memory.new
     writer = OpenRsyncCrystalCore::Wire.new(io)
     writer.write_varint(0)
@@ -802,7 +803,7 @@ class AclStripTest < Minitest::Test
   end
 
   private def encode(acl : OpenRsyncCrystalCore::Acl,
-                     cache : Array(OpenRsyncCrystalCore::Acl) = [] of OpenRsyncCrystalCore::Acl) : String
+                     cache : OpenRsyncCrystalCore::Acls::Cache = OpenRsyncCrystalCore::Acls::Cache.new) : String
     io = IO::Memory.new
     OpenRsyncCrystalCore::Acls.write(OpenRsyncCrystalCore::Wire.new(io), acl, cache)
     io.to_slice.hexstring
@@ -875,7 +876,7 @@ class AclStripTest < Minitest::Test
   # are one cache entry, which is the point of stripping before encoding: the
   # cache compares what travels, not what the kernel holds.
   def test_two_acls_that_strip_alike_share_one_cache_entry
-    cache = [] of OpenRsyncCrystalCore::Acl
+    cache = OpenRsyncCrystalCore::Acls::Cache.new
     first = strip(acl(user_obj: 6_u8, group_obj: 4_u8, other_obj: 4_u8),
       0o100644_u32)
     second = strip(acl(user_obj: 7_u8, group_obj: 4_u8, other_obj: 0_u8),
