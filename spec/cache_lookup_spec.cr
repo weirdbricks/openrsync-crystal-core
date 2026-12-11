@@ -1,3 +1,5 @@
+require "./spec_helper"
+
 # The `-X` and `-A` block caches answer a repeated set or ACL with the
 # position it first appeared at: a hash beside the ordered array finds it in
 # one lookup, and the array keeps the numbering both sides share. These specs

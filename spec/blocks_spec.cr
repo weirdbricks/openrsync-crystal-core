@@ -8,7 +8,6 @@ alias BlkSetReader = OpenRsyncCrystalCore::BlkSetReader
 alias BlkMatcher = OpenRsyncCrystalCore::BlkMatcher
 alias BlkSource = OpenRsyncCrystalCore::BlkSource
 alias Chunks = OpenRsyncCrystalCore::Chunks
-alias Wire = OpenRsyncCrystalCore::Wire
 
 # Block transfer (`blocks.c`): the ack/prologue codec, the block list reader,
 # and the sender's delta matcher.

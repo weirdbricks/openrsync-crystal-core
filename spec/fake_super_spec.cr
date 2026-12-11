@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "file_utils"
 
 # The `--fake-super` encoding of an entry's privileged metadata: the
 # `rsync.%stat` string a receiving side stores when it cannot put an owner, a

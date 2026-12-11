@@ -5,6 +5,7 @@ require "../src/openrsync_crystal_core"
 alias Checksum = OpenRsyncCrystalCore::Checksum
 alias MD4 = OpenRsyncCrystalCore::MD4
 alias RollingChecksum = OpenRsyncCrystalCore::RollingChecksum
+alias Wire = OpenRsyncCrystalCore::Wire
 
 # A duplex stream over two one-way IOs, standing in for a socket. A spec that
 # drives a peer in a fiber puts one of these on each end of a pair of pipes.
