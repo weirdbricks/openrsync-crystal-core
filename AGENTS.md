@@ -2067,12 +2067,11 @@ used for everything else.
 
 - **Extended attributes are rsync's, not openrsync's.** openrsync carries none
   at all, so the block and the request round follow stock rsync's format (see
-  "Extended attributes" above) and two things are this port's own: a name the
+  "Extended attributes" above) and one thing is this port's own: a name the
   sender did not send is only deleted from the namespaces this side may write —
   never `system.*`, and nothing outside `user.*` without root — so a file
-  system's own attribute is not `-X`'s to take away; and `-i` has no `x` slot,
-  so an attribute-only change is applied without printing the `.f........x`
-  line stock rsync prints. A followed symlink (`-L`, `-k`) carries its own
+  system's own attribute is not `-X`'s to take away. A followed symlink
+  (`-L`, `-k`) carries its own
   attributes rather than its target's, because the walk reads them with
   `llistxattr` the way rsync does.
 

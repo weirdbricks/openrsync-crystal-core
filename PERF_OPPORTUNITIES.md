@@ -1,5 +1,18 @@
 # Performance opportunities: full code pass (post-`6a3823f`)
 
+Status at `0f21ff6`: the opportunities below were implemented after this
+audit — wire scalar scratch (`720d54a`), owner-name cache (`b0a1f5a`),
+allocation-free list sort (`6ab18bc`), stat-once walk (`689629a`), destination
+probes (`3b0e527`), identity caches (`1334765`), per-entry list churn
+(`615005e`, `2783ff9`), matched-block window reuse (`b6d25e1`), matcher
+pointer walk (`35dec07`), digest-while-writing (`927aacf`), one codec/reader
+per transfer (`c9ba609`, `d181b8f`), literal-buffer reuse (`7864399`),
+frame-payload recycling (`22ebd64`), xattr/ACL cache lookup (`a8bba16`),
+parent-guard allocations (`cf44e68`), chunk/plan cursors (`3ab6c60`),
+chmod/chown skips (`ee9b3e4`, `20f4957`, `309e016`), libxxhash (`3b74ca8`),
+and wire-frame coalescing (`0f21ff6`). Kept as the record of the audit
+and its measurements; re-measure before acting on anything left here.
+
 Scope: everything after the two optimization passes recorded in issue #2.
 Method: full read of the data path (wire, mplex, transport, chunks, compress,
 blocks, sender, receiver, file list, digests) plus release-mode micro- and
