@@ -220,9 +220,14 @@ module OpenRsyncCrystalCore
     # out as soon as it is made.
     @held_reports : Array(Int32)?
 
+    SLASH_BYTE = '/'.ord.to_u8
+    DOT_BYTE   = '.'.ord.to_u8
+
     # The one remembered join of the sink and a name, kept whole in one object
     # (see #path_for_name).
     @path_memo : PathMemo?
+
+    @guard_buffer : Bytes?
 
     def initialize(@session : Session, @options : Options, @sink : String,
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil,
@@ -249,6 +254,7 @@ module OpenRsyncCrystalCore
       @forwarded_framed = true
       @redone = Set(Int32).new
       @held_reports = nil
+      @guard_buffer = nil
       @delayed = [] of Tuple(FileEntry, String, String)
       @staged_path = nil
       @batch = nil
@@ -2120,22 +2126,61 @@ module OpenRsyncCrystalCore
     # writes below the sink, and pinning a directory for the whole write needs
     # `openat2()` with `RESOLVE_BENEATH`, which this port does not have.
     private def guard_parents!(name : String) : Nil
-      current = @sink
-      components = name.split('/')
-      # The entry itself is the thing being created or replaced; only what it
-      # hangs off decides where that lands.
-      components.pop
+      bytes = name.to_slice
+      return unless bytes.index(SLASH_BYTE)
 
-      components.each do |component|
-        next if component.empty? || component == "."
-
-        current = File.join(current, component)
-        info = File.info?(current, follow_symlinks: false)
-        return unless info
-        next if info.directory? || keep_dirlink?(current)
-
-        raise ProtocolError.new("#{name}: #{component} is not a directory inside the sink")
+      sink_bytes = @sink.to_slice
+      buffer = guard_scratch(sink_bytes.size + bytes.size + 2)
+      buffer[0, sink_bytes.size].copy_from(sink_bytes)
+      used = sink_bytes.size
+      if used.zero? || buffer[used - 1] != SLASH_BYTE
+        buffer[used] = SLASH_BYTE
+        used += 1
       end
+
+      offset = 0
+      while at = bytes.index(SLASH_BYTE, offset)
+        length = at - offset
+        if length > 1 || (length == 1 && bytes[offset] != DOT_BYTE)
+          buffer[used, length].copy_from(bytes[offset, length])
+          buffer[used + length] = 0_u8
+          stat = LibC::Stat.new
+          if LibC.lstat(buffer.to_unsafe, pointerof(stat)) != 0
+            return if File::NotFoundError.os_error?(Errno.value)
+
+            raise File::Error.from_errno("Unable to get file info",
+              file: String.new(buffer.to_unsafe, used + length))
+          end
+          if (stat.st_mode & FileEntry::FORMAT_MASK) != FileEntry::FORMAT_DIR &&
+             !dirlink_component?(buffer.to_unsafe, used + length)
+            component = name.byte_slice(offset, length)
+            raise ProtocolError.new("#{name}: #{component} is not a directory inside the sink")
+          end
+          used += length + 1
+        end
+        offset = at + 1
+      end
+    end
+
+    private def guard_scratch(needed : Int32) : Bytes
+      buffer = @guard_buffer
+      return buffer if buffer && needed <= buffer.size
+
+      @guard_buffer = Bytes.new(needed)
+    end
+
+    private def dirlink_component?(path : UInt8*, length : Int32) : Bool
+      return false unless @options.keep_dirlinks
+
+      stat = LibC::Stat.new
+      return false unless LibC.lstat(path, pointerof(stat)).zero?
+      return false unless (stat.st_mode & FileEntry::FORMAT_MASK) == FileEntry::FORMAT_LINK
+
+      target = LibC::Stat.new
+      return false unless LibC.stat(path, pointerof(target)).zero?
+      return false unless (target.st_mode & FileEntry::FORMAT_MASK) == FileEntry::FORMAT_DIR
+
+      below_sink?(String.new(path, length))
     end
 
     private def prepare_links(list : FileList) : Nil
@@ -4585,6 +4630,21 @@ module OpenRsyncCrystalCore
       end
     end
 
+    private def join_sink(name : String) : String
+      return "/" if @sink.empty? && name.empty?
+      return name.dup if @sink.empty?
+
+      sink_slash = @sink.byte_at(@sink.bytesize - 1) == SLASH_BYTE
+      name_slash = !name.empty? && name.byte_at(0) == SLASH_BYTE
+      if sink_slash && name_slash
+        "#{@sink}#{name.byte_slice(1)}"
+      elsif sink_slash || name_slash
+        "#{@sink}#{name}"
+      else
+        "#{@sink}/#{name}"
+      end
+    end
+
     private def path_for_name(name : String) : String
       return @sink if name == "."
 
@@ -4592,7 +4652,7 @@ module OpenRsyncCrystalCore
         return memo.joined
       end
 
-      path = File.join(@sink, name)
+      path = join_sink(name)
       @path_memo = PathMemo.new(name, @sink, path)
       path
     end
