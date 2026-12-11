@@ -4169,7 +4169,19 @@ module OpenRsyncCrystalCore
     private def apply_mode(entry : FileEntry, path : String) : Nil
       if @options.preserve_perms?
         mask = @options.fake_super ? 0o777 : 0o7777
-        File.chmod(path, (entry.mode & mask).to_i)
+        mode = entry.mode & mask
+        # Only when it really moves: a chmod that changes nothing still costs
+        # a syscall and, on a file system that keeps a change time, still
+        # moves it. Stock rsync compares against the stat and skips the same
+        # way, which is what the cold path already relies on: the temporary
+        # file was made `0600`, so a file the sender describes as `0600`
+        # needs no chmod at all once it is in place. This read runs where
+        # the chmod ran — after the ACL, whose mask rewrites the mode's
+        # group bits — so what it sees is the mode that would be moved from,
+        # not the one the rename or the sink started with.
+        return if current_mode(path) == mode
+
+        File.chmod(path, mode.to_i)
         return
       end
 
@@ -4413,6 +4425,13 @@ module OpenRsyncCrystalCore
             end
       return true if uid == NO_ID && gid == NO_ID
 
+      # Only when it really moves, as with the chmod in `apply_mode`: a chown
+      # that restates the ids the name already holds still moves its change
+      # time, so stock rsync compares against the stat and skips it. A skip
+      # is a success like any other: the ids are the sender's already, so the
+      # rest of the file's metadata goes on and `-i` has nothing to report.
+      return true if owner_held?(uid, gid, FileStat.of?(path))
+
       status = LibC.lchown(path, uid, gid)
       return true if status.zero?
 
@@ -4423,6 +4442,18 @@ module OpenRsyncCrystalCore
       # it was created with.
       @errors += 1
       false
+    end
+
+    # Whether the name already holds every id this run may attempt: a `NO_ID`
+    # leaves that half of the name as it is, so only the other half is
+    # compared. A name that cannot be examined holds nothing certain, so it
+    # is not skipped on a guess: the chown is attempted, and its answer is
+    # what decides, exactly as it did before the skip existed.
+    private def owner_held?(uid : UInt32, gid : UInt32,
+                            held : FileStat::Info?) : Bool
+      return false unless held
+
+      (uid == NO_ID || held.uid == uid) && (gid == NO_ID || held.gid == gid)
     end
 
     # Sets the attributes the sender described on the directories of the
