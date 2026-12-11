@@ -116,51 +116,67 @@ module OpenRsyncCrystalCore
     ]
 
     # One little-endian 32-bit word out of `data`.
+    @[AlwaysInline]
     def read32(data : Bytes, offset : Int32) : UInt32
-      word = (data.to_unsafe + offset).as(UInt32*)
-      LITTLE_ENDIAN ? word[0] : word[0].byte_swap
+      if LITTLE_ENDIAN
+        (data.to_unsafe + offset).as(UInt32*)[0]
+      else
+        (data.to_unsafe + offset).as(UInt32*)[0].byte_swap
+      end
     end
 
     # One little-endian 64-bit word out of `data`.
+    @[AlwaysInline]
     def read64(data : Bytes, offset : Int32) : UInt64
-      word = (data.to_unsafe + offset).as(UInt64*)
-      LITTLE_ENDIAN ? word[0] : word[0].byte_swap
+      if LITTLE_ENDIAN
+        (data.to_unsafe + offset).as(UInt64*)[0]
+      else
+        (data.to_unsafe + offset).as(UInt64*)[0].byte_swap
+      end
     end
 
+    @[AlwaysInline]
     def rotl32(value : UInt32, count : Int32) : UInt32
       (value << count) | (value >> (32 - count))
     end
 
+    @[AlwaysInline]
     def rotl64(value : UInt64, count : Int32) : UInt64
       (value << count) | (value >> (64 - count))
     end
 
+    @[AlwaysInline]
     def xorshift64(value : UInt64, count : Int32) : UInt64
       value ^ (value >> count)
     end
 
+    @[AlwaysInline]
     def swap32(value : UInt32) : UInt32
       value.byte_swap
     end
 
+    @[AlwaysInline]
     def swap64(value : UInt64) : UInt64
       value.byte_swap
     end
 
     # The 128-bit product of two 64-bit values as `{low, high}`, which is what
     # both XXH3 mixes fold back into one word.
+    @[AlwaysInline]
     def mult64to128(left : UInt64, right : UInt64) : {UInt64, UInt64}
       product = left.to_u128! &* right.to_u128!
       {product.to_u64!, (product >> 64).to_u64!}
     end
 
     # The high and low halves of a product exclusive-ored together.
+    @[AlwaysInline]
     def mul128_fold64(left : UInt64, right : UInt64) : UInt64
       low, high = mult64to128(left, right)
       low ^ high
     end
 
     # XXH64's final mix.
+    @[AlwaysInline]
     def avalanche64(value : UInt64) : UInt64
       value = value ^ (value >> 33)
       value = value &* PRIME64_2
@@ -170,6 +186,7 @@ module OpenRsyncCrystalCore
     end
 
     # XXH3's stronger final mix, which it uses where XXH64 uses #avalanche64.
+    @[AlwaysInline]
     def avalanche3(value : UInt64) : UInt64
       value = xorshift64(value, 37)
       value = value &* PRIME_MX1
@@ -178,6 +195,7 @@ module OpenRsyncCrystalCore
 
     # The mix the 4-to-8-byte path uses: Pelle Evensen's rrmxmx, which
     # scrambles a short input harder than #avalanche3 can.
+    @[AlwaysInline]
     def rrmxmx(value : UInt64, length : UInt64) : UInt64
       value = value ^ rotl64(value, 49) ^ rotl64(value, 24)
       value = value &* PRIME_MX2
@@ -203,6 +221,7 @@ module OpenRsyncCrystalCore
 
     # The 16-byte mix every mid and short XXH3 path is built from:
     # `mul128_fold64(lo ^ (secret_lo + seed), hi ^ (secret_hi - seed))`.
+    @[AlwaysInline]
     def mix16(data : Bytes, offset : Int32, secret : Bytes, secret_offset : Int32,
               seed : UInt64) : UInt64
       input_lo = read64(data, offset)
@@ -292,12 +311,14 @@ module OpenRsyncCrystalCore
         bytes
       end
 
+      @[AlwaysInline]
       private def consume(data : Bytes, offset : Int32) : Nil
         4.times do |lane|
           @accumulators[lane] = round(@accumulators[lane], XXHash.read64(data, offset + lane * 8))
         end
       end
 
+      @[AlwaysInline]
       private def merge(accumulators : StaticArray(UInt64, 4)) : UInt64
         hash = XXHash.rotl64(accumulators[0], 1) &+ XXHash.rotl64(accumulators[1], 7) &+
                XXHash.rotl64(accumulators[2], 12) &+ XXHash.rotl64(accumulators[3], 18)
@@ -308,6 +329,7 @@ module OpenRsyncCrystalCore
         hash
       end
 
+      @[AlwaysInline]
       private def round(accumulator : UInt64, input : UInt64) : UInt64
         value = accumulator &+ input &* XXHash::PRIME64_2
         value = XXHash.rotl64(value, 31)
@@ -354,7 +376,7 @@ module OpenRsyncCrystalCore
     class XXH3
       # The accumulator lanes as the specification starts them: the primes in
       # an order that keeps one block's worth of input from cancelling out.
-      INITIAL_ACCUMULATORS = [
+      INITIAL_ACCUMULATORS = StaticArray[
         XXHash::PRIME32_3.to_u64,
         XXHash::PRIME64_1,
         XXHash::PRIME64_2,
@@ -369,7 +391,7 @@ module OpenRsyncCrystalCore
       @secret : Bytes
       @secret_limit : Int32
       @stripes_per_block : Int32
-      @accumulators : Array(UInt64)
+      @accumulators : StaticArray(UInt64, 8)
       @buffer : Bytes
       @buffered : Int32
       @stripes_so_far : Int32
@@ -380,7 +402,7 @@ module OpenRsyncCrystalCore
         @secret = seed.zero? ? XXHash::SECRET : XXHash.custom_secret(seed)
         @secret_limit = @secret.size - XXHash::STRIPE_LEN
         @stripes_per_block = @secret_limit // XXHash::SECRET_CONSUME_RATE
-        @accumulators = INITIAL_ACCUMULATORS.dup
+        @accumulators = INITIAL_ACCUMULATORS
         @buffer = Bytes.new(XXHash::INTERNAL_BUFFER_SIZE)
         @buffered = 0
         @stripes_so_far = 0
@@ -417,8 +439,8 @@ module OpenRsyncCrystalCore
           load = XXHash::INTERNAL_BUFFER_SIZE - @buffered
           @buffer[@buffered, load].copy_from(data[0, load])
           pos = load
-          @stripes_so_far = consume(@accumulators, @buffer, 0,
-            XXHash::INTERNAL_BUFFER_STRIPES, @stripes_so_far).last
+          @accumulators, _, @stripes_so_far = consume(@accumulators, @buffer, 0,
+            XXHash::INTERNAL_BUFFER_STRIPES, @stripes_so_far)
           @buffered = 0
         end
 
@@ -427,7 +449,7 @@ module OpenRsyncCrystalCore
         # separately.
         if data.size - pos > XXHash::INTERNAL_BUFFER_SIZE
           stripes = (data.size - 1 - pos) // XXHash::STRIPE_LEN
-          offset, @stripes_so_far = consume(@accumulators, data, pos, stripes, @stripes_so_far)
+          @accumulators, offset, @stripes_so_far = consume(@accumulators, data, pos, stripes, @stripes_so_far)
           @buffer[XXHash::INTERNAL_BUFFER_SIZE - XXHash::STRIPE_LEN, XXHash::STRIPE_LEN]
             .copy_from(data[offset - XXHash::STRIPE_LEN, XXHash::STRIPE_LEN])
           pos = offset
@@ -474,12 +496,12 @@ module OpenRsyncCrystalCore
       # The accumulators the long-input path leaves, which is the state the
       # digest works on. The live accumulators are copied, because taking a
       # digest must not stop the state from taking more input.
-      private def digest_long : Array(UInt64)
-        accumulators = @accumulators.dup
+      private def digest_long : StaticArray(UInt64, 8)
+        accumulators = @accumulators
         if @buffered >= XXHash::STRIPE_LEN
           stripes = (@buffered - 1) // XXHash::STRIPE_LEN
-          consume(accumulators, @buffer, 0, stripes, @stripes_so_far)
-          accumulate512(accumulators, @buffer, @buffered - XXHash::STRIPE_LEN,
+          accumulators, _ = consume(accumulators, @buffer, 0, stripes, @stripes_so_far)
+          accumulators = accumulate512(accumulators, @buffer, @buffered - XXHash::STRIPE_LEN,
             @secret_limit - XXHash::SECRET_LASTACC_START)
         else
           # Less than a stripe is buffered, so the last stripe is made of the
@@ -489,7 +511,7 @@ module OpenRsyncCrystalCore
           stripe[0, catchup].copy_from(
             @buffer[XXHash::INTERNAL_BUFFER_SIZE - catchup, catchup])
           stripe[catchup, @buffered].copy_from(@buffer[0, @buffered])
-          accumulate512(accumulators, stripe, 0,
+          accumulators = accumulate512(accumulators, stripe, 0,
             @secret_limit - XXHash::SECRET_LASTACC_START)
         end
         accumulators
@@ -498,16 +520,16 @@ module OpenRsyncCrystalCore
       # Consumes `stripes` stripes of `data` from `offset` into `accumulators`,
       # scrambling after every full block of them, and returns the offset after
       # them and how many stripes the current block has seen.
-      private def consume(accumulators : Array(UInt64), data : Bytes, offset : Int32,
-                          stripes : Int32, stripes_so_far : Int32) : {Int32, Int32}
+      private def consume(accumulators : StaticArray(UInt64, 8), data : Bytes, offset : Int32,
+                          stripes : Int32, stripes_so_far : Int32) : {StaticArray(UInt64, 8), Int32, Int32}
         secret_offset = stripes_so_far * XXHash::SECRET_CONSUME_RATE
         if stripes >= @stripes_per_block - stripes_so_far
           # The block this state is in finishes first, then whole blocks until
           # the stripes run out.
           this_iteration = @stripes_per_block - stripes_so_far
           loop do
-            accumulate(accumulators, data, offset, secret_offset, this_iteration)
-            scramble(accumulators)
+            accumulators = accumulate(accumulators, data, offset, secret_offset, this_iteration)
+            accumulators = scramble(accumulators)
             offset += this_iteration * XXHash::STRIPE_LEN
             stripes -= this_iteration
             this_iteration = @stripes_per_block
@@ -518,53 +540,69 @@ module OpenRsyncCrystalCore
         end
 
         if stripes > 0
-          accumulate(accumulators, data, offset, secret_offset, stripes)
+          accumulators = accumulate(accumulators, data, offset, secret_offset, stripes)
           offset += stripes * XXHash::STRIPE_LEN
           stripes_so_far += stripes
         end
 
-        {offset, stripes_so_far}
+        {accumulators, offset, stripes_so_far}
       end
 
-      private def accumulate(accumulators : Array(UInt64), data : Bytes, offset : Int32,
-                             secret_offset : Int32, stripes : Int32) : Nil
+      private def accumulate(accumulators : StaticArray(UInt64, 8), data : Bytes, offset : Int32,
+                             secret_offset : Int32, stripes : Int32) : StaticArray(UInt64, 8)
         stripes.times do |stripe|
-          accumulate512(accumulators, data, offset + stripe * XXHash::STRIPE_LEN,
+          accumulators = accumulate512(accumulators, data, offset + stripe * XXHash::STRIPE_LEN,
             secret_offset + stripe * XXHash::SECRET_CONSUME_RATE)
         end
+        accumulators
       end
 
       # One 64-byte stripe into the lanes: the data's own value goes into the
       # neighbouring lane and the product of the keyed value's two halves goes
       # into this one. The cross-lane add is what keeps a lane's result from
-      # cancelling against its own product alone.
-      private def accumulate512(accumulators : Array(UInt64), data : Bytes, offset : Int32,
-                                secret_offset : Int32) : Nil
-        XXHash::ACC_NB.times do |lane|
-          value = XXHash.read64(data, offset + lane * 8)
-          keyed = value ^ XXHash.read64(@secret, secret_offset + lane * 8)
-          accumulators[lane ^ 1] = accumulators[lane ^ 1] &+ value
-          accumulators[lane] = ((keyed & 0xffff_ffff_u64) &* (keyed >> 32)) &+
-                               accumulators[lane]
+      # cancelling against its own product alone. The endian branch is settled
+      # once per stripe, so the lane loop reads unswapped words directly.
+      @[AlwaysInline]
+      private def accumulate512(accumulators : StaticArray(UInt64, 8), data : Bytes, offset : Int32,
+                                secret_offset : Int32) : StaticArray(UInt64, 8)
+        if XXHash::LITTLE_ENDIAN
+          XXHash::ACC_NB.times do |lane|
+            value = (data.to_unsafe + offset + lane * 8).as(UInt64*)[0]
+            keyed = value ^ (@secret.to_unsafe + secret_offset + lane * 8).as(UInt64*)[0]
+            accumulators[lane ^ 1] = accumulators[lane ^ 1] &+ value
+            accumulators[lane] = ((keyed & 0xffff_ffff_u64) &* (keyed >> 32)) &+
+                                 accumulators[lane]
+          end
+        else
+          XXHash::ACC_NB.times do |lane|
+            value = XXHash.read64(data, offset + lane * 8)
+            keyed = value ^ XXHash.read64(@secret, secret_offset + lane * 8)
+            accumulators[lane ^ 1] = accumulators[lane ^ 1] &+ value
+            accumulators[lane] = ((keyed & 0xffff_ffff_u64) &* (keyed >> 32)) &+
+                                 accumulators[lane]
+          end
         end
+        accumulators
       end
 
       # Scrambles every lane between blocks, so a block's accumulators do not
       # simply keep adding up.
-      private def scramble(accumulators : Array(UInt64)) : Nil
+      @[AlwaysInline]
+      private def scramble(accumulators : StaticArray(UInt64, 8)) : StaticArray(UInt64, 8)
         XXHash::ACC_NB.times do |lane|
           value = XXHash.xorshift64(accumulators[lane], 47)
           value = value ^ XXHash.read64(@secret, @secret_limit + lane * 8)
           accumulators[lane] = value &* XXHash::PRIME32_1.to_u64
         end
+        accumulators
       end
 
-      private def finalize_long64(accumulators : Array(UInt64)) : UInt64
+      private def finalize_long64(accumulators : StaticArray(UInt64, 8)) : UInt64
         merge_accs(accumulators, XXHash::SECRET_MERGEACCS_START,
           @total &* XXHash::PRIME64_1)
       end
 
-      private def merge_accs(accumulators : Array(UInt64), secret_offset : Int32,
+      private def merge_accs(accumulators : StaticArray(UInt64, 8), secret_offset : Int32,
                              start : UInt64) : UInt64
         result = start
         4.times do |pair|

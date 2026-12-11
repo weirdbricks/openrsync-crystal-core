@@ -1,0 +1,290 @@
+module OpenRsyncCrystalCore
+  # The libxxhash calls the xxhash digests can be taken from, resolved when
+  # the library is first asked for.
+  #
+  # rsync links Cyan4973's xxHash library for `xxh64`, `xxh3` and `xxh128`;
+  # this port keeps pure-Crystal digests (`XXHash`) as the fallback and takes
+  # the shared library where a host has it, the way `Lz4` in `compress.cr`
+  # takes liblz4 for the `lz4` method. A host without the library still builds
+  # and still speaks every digest, at the pure-Crystal speed. The sonames
+  # rsync's own builds link against are looked up in turn, which also covers
+  # a host that installed only the runtime package and has no development
+  # symlink.
+  #
+  # The streaming entries are the ones that matter: one stream carries a
+  # whole file, hashed in whatever pieces the transfer reads it in. Their
+  # digests are the same values the pure-Crystal code produces, seeded
+  # included, which is what lets either implementation stand in for the
+  # other without a digest byte changing.
+  module LibXxhash
+    extend self
+
+    # The shared libraries rsync's builds carry the digests with, most
+    # specific first.
+    LIBRARIES = ["libxxhash.so.0", "libxxhash.so"]
+
+    # `XXH128_hash_t`, the 128-bit digest both XXH3-128 forms return: low
+    # half first, as the library lays it out.
+    struct Hash128
+      property low64 : UInt64
+      property high64 : UInt64
+
+      def initialize(@low64 : UInt64 = 0_u64, @high64 : UInt64 = 0_u64)
+      end
+    end
+
+    alias CreateState = () -> Pointer(Void)
+    alias FreeState = (Pointer(Void)) -> Int32
+    alias Reset64 = (Pointer(Void), UInt64) -> Int32
+    alias Reset3Seed = (Pointer(Void), UInt64) -> Int32
+    alias Update = (Pointer(Void), UInt8*, LibC::SizeT) -> Int32
+    alias Digest64 = (Pointer(Void)) -> UInt64
+    alias Digest128 = (Pointer(Void)) -> Hash128
+
+    @@xxh64_create : CreateState?
+    @@xxh64_free : FreeState?
+    @@xxh64_reset : Reset64?
+    @@xxh64_update : Update?
+    @@xxh64_digest : Digest64?
+    @@xxh3_create : CreateState?
+    @@xxh3_free : FreeState?
+    @@xxh3_64_reset : Reset3Seed?
+    @@xxh3_64_update : Update?
+    @@xxh3_64_digest : Digest64?
+    @@xxh3_128_reset : Reset3Seed?
+    @@xxh3_128_update : Update?
+    @@xxh3_128_digest : Digest128?
+    @@loaded : Bool = false
+
+    # Whether the streaming digests are here, loading the library the first
+    # time it is asked for. The stream constructors take the native path only
+    # when this is.
+    def available? : Bool
+      load
+      !@@xxh64_create.nil? && !@@xxh3_create.nil?
+    end
+
+    # A streaming XXH64 from the library, reset to `seed`, or the pure-Crystal
+    # state when the library (or any entry it needs) is not there.
+    def xxh64_stream(seed : UInt64) : XXHash::XXH64 | NativeXXH64
+      load
+      create = @@xxh64_create
+      reset = @@xxh64_reset
+      return XXHash::XXH64.new(seed) if create.nil? || reset.nil?
+
+      state = create.call
+      return XXHash::XXH64.new(seed) if state.null?
+
+      reset.call(state, seed)
+      NativeXXH64.new(state)
+    end
+
+    # A streaming XXH3 from the library, in the 64-bit or the 128-bit form
+    # `bits` names, reset to `seed`, or the pure-Crystal state when the
+    # library is not there.
+    def xxh3_stream(seed : UInt64, bits : Int32) : XXHash::XXH3 | NativeXXH3
+      load
+      create = @@xxh3_create
+      return XXHash::XXH3.new(seed) if create.nil?
+
+      if bits == 128
+        reset = @@xxh3_128_reset
+        return XXHash::XXH3.new(seed) if reset.nil?
+
+        state = create.call
+        return XXHash::XXH3.new(seed) if state.null?
+
+        reset.call(state, seed)
+        NativeXXH3.new(state, 128)
+      else
+        reset = @@xxh3_64_reset
+        return XXHash::XXH3.new(seed) if reset.nil?
+
+        state = create.call
+        return XXHash::XXH3.new(seed) if state.null?
+
+        reset.call(state, seed)
+        NativeXXH3.new(state, 64)
+      end
+    end
+
+    # One streaming XXH64 the library carries. The state is the library's;
+    # this holds it until `#final` frees it.
+    class NativeXXH64
+      @state : Pointer(Void)
+
+      def initialize(@state : Pointer(Void))
+      end
+
+      def update(data : Bytes) : Nil
+        return if data.empty?
+
+        entry = LibXxhash.xxh64_update
+        raise Error.new("the xxh64 digest needs libxxhash, which could not be loaded") if entry.nil?
+
+        entry.call(@state, data.to_unsafe, data.size.to_u64)
+      end
+
+      def final : UInt64
+        entry = LibXxhash.xxh64_digest
+        raise Error.new("the xxh64 digest needs libxxhash, which could not be loaded") if entry.nil?
+
+        value = entry.call(@state)
+        free
+        value
+      end
+
+      # Releases the library's state. A stream that is dropped without a
+      # final digest frees it here instead.
+      def free : Nil
+        return if @state.null?
+
+        entry = LibXxhash.xxh64_free
+        entry.call(@state) if entry
+        @state = Pointer(Void).null
+      end
+    end
+
+    # One streaming XXH3 the library carries, in whichever form it was reset
+    # for: the 128-bit reset state also answers the 64-bit digest, but the
+    # two are reset through their own entries so each matches the form the
+    # pure-Crystal state is in.
+    class NativeXXH3
+      @state : Pointer(Void)
+
+      def initialize(@state : Pointer(Void), @bits : Int32)
+      end
+
+      def update(data : Bytes) : Nil
+        return if data.empty?
+
+        entry = @bits == 128 ? LibXxhash.xxh3_128_update : LibXxhash.xxh3_64_update
+        raise Error.new("the xxh3 digest needs libxxhash, which could not be loaded") if entry.nil?
+
+        entry.call(@state, data.to_unsafe, data.size.to_u64)
+      end
+
+      def digest64 : UInt64
+        entry = LibXxhash.xxh3_64_digest
+        raise Error.new("the xxh3 digest needs libxxhash, which could not be loaded") if entry.nil?
+
+        entry.call(@state)
+      end
+
+      def digest128 : {UInt64, UInt64}
+        entry = LibXxhash.xxh3_128_digest
+        raise Error.new("the xxh128 digest needs libxxhash, which could not be loaded") if entry.nil?
+
+        value = entry.call(@state)
+        {value.low64, value.high64}
+      end
+
+      # Releases the library's state. A stream that is dropped without a
+      # final digest frees it here instead.
+      def free : Nil
+        return if @state.null?
+
+        entry = LibXxhash.xxh3_free
+        entry.call(@state) if entry
+        @state = Pointer(Void).null
+      end
+    end
+
+    # The resolved entry points, for the native stream wrappers above. Each
+    # is nil when the library is not there, which the constructors have
+    # already ruled out by the time a wrapper holding a state exists.
+    def xxh64_update : Update?
+      @@xxh64_update
+    end
+
+    def xxh64_digest : Digest64?
+      @@xxh64_digest
+    end
+
+    def xxh64_free : FreeState?
+      @@xxh64_free
+    end
+
+    def xxh3_64_update : Update?
+      @@xxh3_64_update
+    end
+
+    def xxh3_64_digest : Digest64?
+      @@xxh3_64_digest
+    end
+
+    def xxh3_128_update : Update?
+      @@xxh3_128_update
+    end
+
+    def xxh3_128_digest : Digest128?
+      @@xxh3_128_digest
+    end
+
+    def xxh3_free : FreeState?
+      @@xxh3_free
+    end
+
+    # Resolves the streaming entry points once. A library that is not there
+    # leaves them all nil, and every caller takes the pure-Crystal path
+    # instead rather than guessing.
+    private def load : Nil
+      return if @@loaded
+
+      @@loaded = true
+      # A build that defines `lib_xxhash_absent` never looks for the library,
+      # which is how the pure-Crystal fallback is exercised on a host that
+      # has it installed.
+      {% if flag?(:lib_xxhash_absent) %}
+        return
+      {% end %}
+      handle = Pointer(Void).null
+      LIBRARIES.each do |library|
+        handle = LibC.dlopen(library, LibC::RTLD_NOW)
+        break unless handle.null?
+      end
+      return if handle.null?
+
+      null = Pointer(Void).null
+      if address = LibC.dlsym(handle, "XXH64_createState")
+        @@xxh64_create = CreateState.new(address, null)
+      end
+      if address = LibC.dlsym(handle, "XXH64_freeState")
+        @@xxh64_free = FreeState.new(address, null)
+      end
+      if address = LibC.dlsym(handle, "XXH64_reset")
+        @@xxh64_reset = Reset64.new(address, null)
+      end
+      if address = LibC.dlsym(handle, "XXH64_update")
+        @@xxh64_update = Update.new(address, null)
+      end
+      if address = LibC.dlsym(handle, "XXH64_digest")
+        @@xxh64_digest = Digest64.new(address, null)
+      end
+      if address = LibC.dlsym(handle, "XXH3_createState")
+        @@xxh3_create = CreateState.new(address, null)
+      end
+      if address = LibC.dlsym(handle, "XXH3_freeState")
+        @@xxh3_free = FreeState.new(address, null)
+      end
+      if address = LibC.dlsym(handle, "XXH3_64bits_reset_withSeed")
+        @@xxh3_64_reset = Reset3Seed.new(address, null)
+      end
+      if address = LibC.dlsym(handle, "XXH3_64bits_update")
+        @@xxh3_64_update = Update.new(address, null)
+      end
+      if address = LibC.dlsym(handle, "XXH3_64bits_digest")
+        @@xxh3_64_digest = Digest64.new(address, null)
+      end
+      if address = LibC.dlsym(handle, "XXH3_128bits_reset_withSeed")
+        @@xxh3_128_reset = Reset3Seed.new(address, null)
+      end
+      if address = LibC.dlsym(handle, "XXH3_128bits_update")
+        @@xxh3_128_update = Update.new(address, null)
+      end
+      if address = LibC.dlsym(handle, "XXH3_128bits_digest")
+        @@xxh3_128_digest = Digest128.new(address, null)
+      end
+    end
+  end
+end

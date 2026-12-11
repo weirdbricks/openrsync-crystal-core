@@ -142,18 +142,22 @@ module OpenRsyncCrystalCore
     # rsync's `proper_seed_order`, set by a peer that announced
     # `CF_CHKSUM_SEED_FIX`.
     abstract class MessageDigest < Stream
-      # The seed bytes still to be hashed after the data, or nil.
-      @trailing : Bytes?
+      # The seed bytes still to be hashed after the data, or nil. Held in a
+      # `StaticArray` so a stream costs no allocation for its seed.
+      @trailing : StaticArray(UInt8, 4)?
+      @trailing_set : Bool
 
       def initialize(seed : Int32?, seed_first : Bool)
         @trailing = nil
+        @trailing_set = false
         return unless seed
 
-        encoded = Checksum.seed_bytes(seed)
+        encoded = Checksum.seed_array(seed)
         if seed_first
-          absorb(encoded)
+          absorb(encoded.to_slice)
         else
           @trailing = encoded
+          @trailing_set = true
         end
       end
 
@@ -162,9 +166,11 @@ module OpenRsyncCrystalCore
       end
 
       def final : Bytes
-        if trailing = @trailing
-          @trailing = nil
-          absorb(trailing)
+        if @trailing_set
+          @trailing_set = false
+          if trailing = @trailing
+            absorb(trailing.to_slice)
+          end
         end
         finish
       end
@@ -202,11 +208,13 @@ module OpenRsyncCrystalCore
 
     # XXH64, eight bytes, the digest rsync names `xxh64`. The seed is the
     # hash's own, so there is nothing to hash in before or after the data.
+    # The state comes from `LibXxhash` where the library is installed and
+    # from `XXHash` where it is not; the digest is the same either way.
     class XXH64Stream < Stream
-      @state : XXHash::XXH64
+      @state : XXHash::XXH64 | LibXxhash::NativeXXH64
 
       def initialize(seed : Int32?)
-        @state = XXHash::XXH64.new(Checksum.hash_seed(seed))
+        @state = LibXxhash.xxh64_stream(Checksum.hash_seed(seed))
       end
 
       def update(data : Bytes) : Nil
@@ -214,17 +222,28 @@ module OpenRsyncCrystalCore
       end
 
       def final : Bytes
-        @state.final_bytes
+        state = @state
+        case state
+        when LibXxhash::NativeXXH64
+          value = state.final
+          bytes = Bytes.new(8)
+          IO::ByteFormat::LittleEndian.encode(value, bytes)
+          bytes
+        else
+          state.final_bytes
+        end
       end
     end
 
     # XXH3, in both the 64-bit and the 128-bit form: one state, and a final
-    # that reads as many bytes as the algorithm's digest has.
+    # that reads as many bytes as the algorithm's digest has. The state
+    # comes from `LibXxhash` where the library is installed and from
+    # `XXHash` where it is not; the digest is the same either way.
     class XXH3Stream < Stream
-      @state : XXHash::XXH3
+      @state : XXHash::XXH3 | LibXxhash::NativeXXH3
 
       def initialize(@algorithm : Algorithm, seed : Int32?)
-        @state = XXHash::XXH3.new(Checksum.hash_seed(seed))
+        @state = LibXxhash.xxh3_stream(Checksum.hash_seed(seed), @algorithm.length * 8)
       end
 
       def update(data : Bytes) : Nil
@@ -232,7 +251,26 @@ module OpenRsyncCrystalCore
       end
 
       def final : Bytes
-        @algorithm.length == 8 ? @state.digest64_bytes : @state.digest128_bytes
+        state = @state
+        case state
+        when LibXxhash::NativeXXH3
+          if @algorithm.length == 8
+            value = state.digest64
+            state.free
+            bytes = Bytes.new(8)
+            IO::ByteFormat::LittleEndian.encode(value, bytes)
+            bytes
+          else
+            low, high = state.digest128
+            state.free
+            bytes = Bytes.new(16)
+            IO::ByteFormat::LittleEndian.encode(low, bytes[0, 8])
+            IO::ByteFormat::LittleEndian.encode(high, bytes[8, 8])
+            bytes
+          end
+        else
+          @algorithm.length == 8 ? state.digest64_bytes : state.digest128_bytes
+        end
       end
     end
 
@@ -255,42 +293,27 @@ module OpenRsyncCrystalCore
     # time. It is the same sum whatever strong checksum the session settled on:
     # rsync's `get_checksum1()` does not change with the choice.
     #
-    # The C carries both sums in a `uint32`, so they wrap modulo 2^32 on
-    # every step. Accumulating in a checked `Int64` instead would raise as
-    # soon as a window's weighted sum passed the `Int64` ceiling, which a few
-    # hundred megabytes of high-bit bytes reaches, where the reference merely
-    # wraps. Masking each step back to 32 bits keeps the low bits identical
-    # without ever approaching that ceiling.
+    # The sums are computed by `RollingChecksum.of`, the one implementation
+    # both this and the sliding window share, so the two cannot drift apart.
     def fast(data : Bytes) : UInt32
-      sum = 0_i64
-      partial = 0_i64
-
-      i = 0
-      if data.size > 4
-        limit = data.size - 4
-        while i < limit
-          d0 = signed(data[i])
-          d1 = signed(data[i + 1])
-          d2 = signed(data[i + 2])
-          d3 = signed(data[i + 3])
-          partial = (partial + (sum + d0) * 4 + d1 * 3 + d2 * 2 + d3) & 0xffffffff_i64
-          sum = (sum + d0 + d1 + d2 + d3) & 0xffffffff_i64
-          i += 4
-        end
-      end
-      while i < data.size
-        sum = (sum + signed(data[i])) & 0xffffffff_i64
-        partial = (partial + sum) & 0xffffffff_i64
-        i += 1
-      end
-
-      ((partial & 0xffff).to_u32 << 16) | (sum & 0xffff).to_u32
+      RollingChecksum.of(data).value
     end
 
     # Little-endian wire encoding of the negotiated checksum seed.
     def seed_bytes(seed : Int32) : Bytes
+      bytes = Bytes.new(4)
+      bytes.copy_from(seed_array(seed).to_slice[0, 4])
+      bytes
+    end
+
+    # The seed's four bytes on the stack, for the streams that hash them in.
+    def seed_array(seed : Int32) : StaticArray(UInt8, 4)
       value = seed.unsafe_as(UInt32)
-      Bytes.new(4) { |i| ((value >> (8 * i)) & 0xff).to_u8 }
+      array = StaticArray(UInt8, 4).new(0_u8)
+      4.times do |i|
+        array[i] = ((value >> (8 * i)) & 0xff).to_u8
+      end
+      array
     end
 
     # The 64-bit seed an xxhash digest is created with. rsync passes its `int`
@@ -336,10 +359,6 @@ module OpenRsyncCrystalCore
       digest = file_stream(seed, algorithm, seed_first)
       digest.update(data)
       digest.final
-    end
-
-    private def signed(byte : UInt8) : Int64
-      byte.unsafe_as(Int8).to_i64
     end
   end
 end
