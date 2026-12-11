@@ -424,6 +424,10 @@ module OpenRsyncCrystalCore
       relative = @run_start - @last_run_end
       count = @last_token - @run_start
 
+      if count.negative? || count >= Compressed::MAX_RUN
+        raise ProtocolError.new("compressed token run of #{count + 1} blocks cannot be carried")
+      end
+
       if relative >= 0 && relative <= 63
         wire.write_byte((count.zero? ? Compressed::TOKEN_REL : Compressed::TOKENRUN_REL) +
                         relative.to_u8)
@@ -433,7 +437,7 @@ module OpenRsyncCrystalCore
       end
 
       unless count.zero?
-        wire.write_byte(count.to_u8)
+        wire.write_byte((count & 0xff).to_u8)
         wire.write_byte((count >> 8).to_u8)
       end
 
