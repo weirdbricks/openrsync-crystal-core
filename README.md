@@ -24,30 +24,28 @@ shell — used by specs to drive a stock `rsync --server`.
 
 ## Status
 
-Protocols 27-33 (31+ features: nanosecond times, delete round; 33 block
-stats), negotiated down to the lower version; **default 27**. Everything
-version-specific hangs off `Session#protocol`.
-
-Carried in both roles/directions where applicable: delta (incl. ≥2 GiB by
-offset), chunked file lists / incremental recursion (`i`, protocol-gated),
-filter rules + dir-merge (`-F` refused), `-H`, `--checksum` /
-`--checksum-choice` (`xxh128 xxh3 xxh64 md5 md4`), compression
-(`zstd lz4 zlibx zlib`), `-A` ACLs, `-X`/`-XX` xattrs (incl. request round),
-`--fake-super`, `--usermap`/`--groupmap`, `--super`, `--modify-window`,
-`-E`, `-U` (≥28), `--files-from` (local, `-`, remote), `-d/-m/-C`,
-`--force`, `--list-only`, delete timings, `--remove-source-files`,
-`--fsync`/`--preallocate`/`--open-noatime`, `--max-alloc`, `-i`/log-file,
-inplace/partial/backup/fuzzy/basis-dest, batch files (record ≥30 only),
-`--secluded-args`, `--mkpath`.
-
-Not carried: daemon mode, iconv, `--crtimes`/`-N` (refused, as stock rsync
-on Linux), protocol 34+.
-
-Both peers are treated as hostile: wire lengths bounded before allocation,
-received names validated component-by-component below the sink, argv builder
-rejects option-shaped names. Details, protocol deltas, and deliberate
-divergences from openrsync/rsync: **`AGENTS.md`** (source of truth for
-agents/contributors) and `PERF_OPPORTUNITIES.md`.
+- **Protocols 27-33**, negotiated down to the lower version; **default 27**.
+  Everything version-specific hangs off `Session#protocol`.
+- **Carried in both roles/directions where applicable:**
+  - delta transfer (incl. ≥2 GiB by offset)
+  - chunked file lists / incremental recursion (`i`, protocol-gated)
+  - filter rules + dir-merge (`-F` refused), `-H`
+  - `--checksum` / `--checksum-choice` (`xxh128 xxh3 xxh64 md5 md4`)
+  - compression (`zstd lz4 zlibx zlib`)
+  - `-A` ACLs, `-X`/`-XX` xattrs (incl. request round), `--fake-super`
+  - `--usermap`/`--groupmap`, `--super`, `--modify-window`, `-E`, `-U` (≥28)
+  - `--files-from` (local, `-`, remote), `-d/-m/-C`, `--force`, `--list-only`
+  - delete timings, `--remove-source-files`
+  - `--fsync`/`--preallocate`/`--open-noatime`, `--max-alloc`, `-i`/log-file
+  - inplace/partial/backup/fuzzy/basis-dest
+  - batch files (record ≥30 only), `--secluded-args`, `--mkpath`
+- **Not implemented:** daemon mode, iconv, `--crtimes`/`-N` (refused, as
+  stock rsync on Linux), protocol 34+.
+- **Both peers are treated as hostile:** wire lengths bounded before
+  allocation, received names validated component-by-component below the
+  sink, argv builder rejects option-shaped names. Details, protocol
+  deltas, and deliberate divergences from openrsync/rsync: **`AGENTS.md`**
+  (source of truth for agents/contributors) and `PERF_OPPORTUNITIES.md`.
 
 ## Use
 
