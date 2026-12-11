@@ -172,6 +172,66 @@ class FilterRuleTest < Minitest::Test
       rule.original_modifiers
   end
 
+  def test_every_type_spells_its_letter_on_the_wire
+    {
+      RuleType::Exclude  => "- ",
+      RuleType::Include  => "+ ",
+      RuleType::Clear    => "! ",
+      RuleType::Merge    => ". ",
+      RuleType::DirMerge => ": ",
+      RuleType::Show     => "S ",
+      RuleType::Hide     => "H ",
+      RuleType::Protect  => "P ",
+      RuleType::Risk     => "R ",
+    }.each do |type, expected|
+      assert_equal expected, FilterRule.build(type, "x", RuleModifier::None).wire_command,
+        type.to_s
+    end
+  end
+
+  def test_an_unknown_type_is_refused_on_the_wire
+    rule = FilterRule.build(RuleType::None, "x", RuleModifier::None)
+    assert_raises(FilterError) { rule.wire_command }
+  end
+
+  def test_a_dir_merge_with_cvs_compat_spells_only_c
+    mods = RuleModifier::MergeCvsCompat | RuleModifier::MergeNoInherit |
+           RuleModifier::MergeExclude
+    rule = FilterRule.build(RuleType::DirMerge, ".cvsignore", mods, mods)
+    assert_equal ":C ", rule.wire_command
+  end
+
+  def test_modifier_letters_round_trip_through_parse
+    set = RuleModifier::Sending | RuleModifier::Receiving |
+          RuleModifier::Perishable | RuleModifier::Negate |
+          RuleModifier::Xattr | RuleModifier::CvsExclude
+    letters = FilterRule.modifier_letters(set)
+    parsed, remaining = FilterRule.parse_modifiers(letters.to_slice)
+    assert_equal 0, remaining
+    assert_equal set | RuleModifier::MergeCvsCompat, parsed
+    assert_equal "", FilterRule.modifier_letters(RuleModifier::None)
+  end
+
+  def test_a_plain_pattern_has_no_wire_postfix
+    rule = FilterRule.build(RuleType::Exclude, "foo", RuleModifier::None)
+    assert_equal "", rule.wire_postfix
+  end
+
+  def test_pattern_validity_for_the_remaining_types
+    assert FilterRule.pattern_valid?(RuleType::Include, RuleModifier::None, "x")
+    refute FilterRule.pattern_valid?(RuleType::Include, RuleModifier::None, "")
+    refute FilterRule.pattern_valid?(RuleType::Exclude, RuleModifier::CvsExclude, "x")
+    assert FilterRule.pattern_valid?(RuleType::Merge, RuleModifier::None, "f")
+    assert FilterRule.pattern_valid?(RuleType::DirMerge, RuleModifier::None, ".excl")
+  end
+
+  def test_promote_with_no_modifiers_is_identity
+    assert_equal({RuleType::Exclude, RuleModifier::None},
+      FilterRule.promote(RuleType::Exclude, RuleModifier::None))
+    assert_equal({RuleType::Include, RuleModifier::None},
+      FilterRule.promote(RuleType::Include, RuleModifier::None))
+  end
+
   private def assert_analysis(input : String, **expected)
     rule = FilterRule.build(RuleType::Exclude, input, RuleModifier::None)
     name = input.inspect

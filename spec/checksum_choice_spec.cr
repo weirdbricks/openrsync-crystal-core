@@ -469,6 +469,38 @@ class ChecksumChoiceTest < Minitest::Test
       local_version: protocol, checksum_choice: choice)
   end
 
+  def test_the_name_parser_is_exact_apart_from_case
+    assert_equal OpenRsyncCrystalCore::Checksum::Algorithm::MD4,
+      OpenRsyncCrystalCore::Checksum::Algorithm.parse("Md4")
+    assert_nil OpenRsyncCrystalCore::Checksum::Algorithm.parse(" md5")
+    assert_nil OpenRsyncCrystalCore::Checksum::Algorithm.parse("md5 ")
+    assert_nil OpenRsyncCrystalCore::Checksum::Algorithm.parse("xxh64x")
+    assert_nil OpenRsyncCrystalCore::Checksum::Algorithm.parse("xxhash64")
+  end
+
+  def test_the_pure_wire_forms
+    data = pattern(300)
+    xxh64 = OpenRsyncCrystalCore::XXHash::XXH64.new(SEED)
+    xxh64.update(data)
+    assert_equal wire_hex(OpenRsyncCrystalCore::XXHash::XXH64.digest(data, SEED)),
+      xxh64.final_bytes.hexstring
+
+    xxh3 = OpenRsyncCrystalCore::XXHash::XXH3.new(SEED)
+    xxh3.update(data)
+    assert_equal wire_hex(OpenRsyncCrystalCore::XXHash::XXH3.digest64(data, SEED)),
+      xxh3.digest64_bytes.hexstring
+    assert_equal wire_hex(OpenRsyncCrystalCore::XXHash::XXH3.digest128(data, SEED)),
+      xxh3.digest128_bytes.hexstring
+  end
+
+  def test_a_zero_seed_runs_the_default_secret
+    assert_equal OpenRsyncCrystalCore::XXHash::SECRET,
+      OpenRsyncCrystalCore::XXHash.custom_secret(0_u64)
+    refute_equal OpenRsyncCrystalCore::XXHash::SECRET,
+      OpenRsyncCrystalCore::XXHash.custom_secret(1_u64)
+    assert_equal 192, OpenRsyncCrystalCore::XXHash.custom_secret(1_u64).size
+  end
+
   # A client handshake against a scripted protocol-30 server that offers
   # `menu` as its checksum list, so the negotiation runs for real.
   private def negotiated_handshake(menu : String) : OpenRsyncCrystalCore::Session

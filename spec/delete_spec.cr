@@ -347,6 +347,63 @@ class DeleteTest < Minitest::Test
     assert_equal "*deleting stale.txt\n*deleting empty/\n", report.to_s
   end
 
+  # The counts an apply reports are per kind, and a name that left the sink
+  # between the scan and the removal is in none of them.
+  def test_the_counts_tally_each_kind_and_skip_what_is_gone
+    Dir.mkdir_p(File.join(@sink, "empty"))
+    File.write(File.join(@sink, "stale.txt"), "stale\n")
+    File.symlink(File.join(@sink, "stale.txt"), File.join(@sink, "link"))
+
+    counts = Delete.apply(scan(list("keep.txt")), Options.new(del: DeleteMode::Before))
+
+    assert_equal 1, counts.regular
+    assert_equal 1, counts.dirs
+    assert_equal 1, counts.symlinks
+    assert_equal 0, counts.devices
+    assert_equal 0, counts.specials
+    assert_equal 3, counts.total
+
+    gone = [Delete::Candidate.new("gone.txt", File.join(@sink, "gone.txt"), false)]
+    assert_equal 0, Delete.apply(gone, Options.new(del: DeleteMode::Before)).total
+  end
+
+  # `scan_one` judges one directory against the chunk that describes it: the
+  # root chunk knows the root's own children only, and a subdirectory's chunk
+  # removes that directory's stale children and nothing above or below it.
+  def test_scan_one_judges_a_directory_against_its_own_chunk
+    Dir.mkdir_p(File.join(@sink, "sub"))
+    File.write(File.join(@sink, "sub", "keep.txt"), "keep\n")
+    File.write(File.join(@sink, "sub", "stale.txt"), "stale\n")
+    File.write(File.join(@sink, "outside.txt"), "outside\n")
+    options = Options.new(recursive: true, del: DeleteMode::Before)
+
+    from_root = Delete.scan_one(@sink, ".",
+      FileList.new([
+        FileEntry.new(".", mode: FileEntry::FORMAT_DIR, top_level: true),
+        FileEntry.new("sub", mode: FileEntry::FORMAT_DIR),
+      ]),
+      Rules.new, options)
+    from_sub = Delete.scan_one(@sink, "sub",
+      FileList.new([
+        FileEntry.new("sub", mode: FileEntry::FORMAT_DIR, top_level: true),
+        FileEntry.new("sub/keep.txt"),
+      ]),
+      Rules.new, options)
+
+    assert_equal ["outside.txt"], from_root.map(&.name)
+    assert_equal ["sub/stale.txt"], from_sub.map(&.name)
+  end
+
+  # A non-recursive transfer has no one-directory scan to judge by: `scan_one`
+  # answers nothing and leaves the directory whole.
+  def test_scan_one_answers_nothing_without_recursion
+    File.write(File.join(@sink, "stale.txt"), "stale\n")
+    options = Options.new(del: DeleteMode::Before)
+
+    assert_empty Delete.scan_one(@sink, ".", list("keep.txt"), Rules.new, options)
+    assert File.exists?(File.join(@sink, "stale.txt"))
+  end
+
   private def list(*names : String) : FileList
     entries = [FileEntry.new(".", mode: FileEntry::FORMAT_DIR, top_level: true)]
     names.each { |name| entries << FileEntry.new(name) }

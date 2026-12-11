@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "file_utils"
 
 # `--atimes` / `-U` on the wire: the file-list field, the bit that abbreviates
 # it, and the refusals.
@@ -110,6 +111,37 @@ class AtimesTest < Minitest::Test
       FileList.read(Wire.new(IO::Memory.new(io.to_slice)), options(28))
     end
     assert_match(/access time 4294967296 is out of range/, error.message)
+  end
+
+  # `Timestamps.atime` is the `lstat` read the receiver's `-i` `u` slot
+  # asks: the link's own stamp without following, the target's with it,
+  # and a stamp outside the 32-bit clock wrapping the way the reference's
+  # `time_t` narrowing does rather than raising over one file.
+  def test_the_access_time_read_wraps_out_of_range_stamps
+    root = File.join(Dir.tempdir, "openrsync-atimes-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    begin
+      target = File.join(root, "target.txt")
+      link = File.join(root, "link.txt")
+      File.write(target, "x")
+      File.symlink("target.txt", link)
+      File.utime(Time.unix(1_500_000_000), Time.unix(1_500_000_000), target)
+      # The link's own stamp: `File.utime` follows, so this is `utimensat`
+      # with `AT_SYMLINK_NOFOLLOW` through the bindings the library uses.
+      times = uninitialized LibC::Timespec[2]
+      times[0] = LibC::Timespec.new(tv_sec: 1_600_000_000_i64, tv_nsec: 0)
+      times[1] = LibC::Timespec.new(tv_sec: 1_600_000_000_i64, tv_nsec: 0)
+      LibC.utimensat(LibC::AT_FDCWD, link, times, LibC::AT_SYMLINK_NOFOLLOW)
+
+      assert_equal 1_600_000_000_u32, Timestamps.atime(link)
+      assert_equal 1_500_000_000_u32, Timestamps.atime(link, follow: true)
+
+      File.utime(Time.unix(-1), Time.unix(-1), target)
+      assert_equal 0xffff_ffff_u32, Timestamps.atime(target),
+        "a pre-epoch stamp should wrap, not raise"
+    ensure
+      FileUtils.rm_rf(root)
+    end
   end
 
   private def fixture(name : String) : Bytes

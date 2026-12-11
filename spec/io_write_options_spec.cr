@@ -87,6 +87,9 @@ class IoWriteOptionsTest < Minitest::Test
     assert_equal 99_999_i64, OpenRsyncCrystalCore::Preallocation.reservation_length(100_000_i64)
     assert_equal 4_i64, OpenRsyncCrystalCore::Preallocation.reservation_length(3_i64)
     assert_equal 0_i64, OpenRsyncCrystalCore::Preallocation.reservation_length(0_i64)
+    assert_equal 0_i64, OpenRsyncCrystalCore::Preallocation.reservation_length(-5_i64),
+      "a negative size reserves nothing"
+    assert_equal 2_i64, OpenRsyncCrystalCore::Preallocation.reservation_length(1_i64)
   end
 
   # The reservation itself: the blocks are allocated and the file's length does

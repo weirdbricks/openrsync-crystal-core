@@ -46,6 +46,49 @@ class HardLinksTest < Minitest::Test
     assert_equal({"zzz.txt" => "aaa.txt"}, HardLinks.build(list).followers)
   end
 
+  # From protocol 30 the list names each follower's leader directly, so the
+  # groups come from the names the reader resolved rather than from any
+  # device or inode the entries still carry.
+  def test_a_named_leader_groups_without_an_identity
+    follower = entry("b.txt", 0, 0)
+    follower.hard_link_leader = "a.txt"
+
+    links = build(entry("a.txt", 0, 0), follower)
+
+    assert_equal({"b.txt" => "a.txt"}, links.followers)
+    assert links.follows?("b.txt")
+    refute links.follows?("a.txt")
+  end
+
+  # A follower naming itself as its leader is no follower at all: linking a
+  # name to itself would unlink the leader's own path first.
+  def test_a_name_that_names_itself_as_leader_stands_alone
+    named = entry("a.txt", 0, 0)
+    named.hard_link_leader = "a.txt"
+
+    assert_empty build(named).followers
+  end
+
+  # A name repeated on the list is never its own follower either, even when
+  # the repeat shares the group its first copy leads.
+  def test_a_repeat_never_follows_itself
+    links = build(entry("a.txt", 7, 11), entry("a.txt", 7, 11), entry("b.txt", 7, 11))
+
+    assert_equal({"b.txt" => "a.txt"}, links.followers)
+    refute links.follows?("a.txt")
+  end
+
+  # Two groups in one list lead independently: each group's first name takes
+  # its own followers and no other group's.
+  def test_two_groups_lead_independently
+    links = build(
+      entry("a.txt", 7, 11), entry("b.txt", 7, 11),
+      entry("x.txt", 7, 22), entry("y.txt", 7, 22),
+    )
+
+    assert_equal({"b.txt" => "a.txt", "y.txt" => "x.txt"}, links.followers)
+  end
+
   private def build(*entries : FileEntry) : HardLinks
     HardLinks.build(FileList.new(entries.to_a))
   end

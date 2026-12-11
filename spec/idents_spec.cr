@@ -156,6 +156,69 @@ class IdentsTest < Minitest::Test
     assert_empty list.uids
   end
 
+  def test_a_shared_acl_is_remapped_once_not_twice
+    acl = OpenRsyncCrystalCore::Acl.new(names: [
+      OpenRsyncCrystalCore::Acl::Named.new(1001_u32, 4_u8, true),
+    ])
+    first = entry("a", uid: 2001_u32)
+    first.access_acl = acl
+    second = entry("b", uid: 2002_u32)
+    second.access_acl = acl
+
+    OpenRsyncCrystalCore::Idents.assign([first, second], [
+      OpenRsyncCrystalCore::FileList::Ident.new(1001_u32, "root"),
+      OpenRsyncCrystalCore::FileList::Ident.new(2001_u32, "root"),
+      OpenRsyncCrystalCore::FileList::Ident.new(2002_u32, "root"),
+    ], acls: true)
+
+    assert_equal 0_u32, acl.names[0].id
+    assert_equal 0_u32, first.uid
+    assert_equal 0_u32, second.uid
+  end
+
+  def test_an_acl_id_with_no_listed_name_keeps_its_number
+    acl = OpenRsyncCrystalCore::Acl.new(names: [
+      OpenRsyncCrystalCore::Acl::Named.new(4242_u32, 4_u8, true),
+    ])
+    entry = entry("a", uid: 1001_u32)
+    entry.access_acl = acl
+
+    OpenRsyncCrystalCore::Idents.assign([entry], [
+      OpenRsyncCrystalCore::FileList::Ident.new(1001_u32, "root"),
+    ], acls: true)
+
+    assert_equal 4242_u32, acl.names[0].id
+  end
+
+  def test_collect_skips_acl_ids_of_the_other_kind
+    user = me
+    skip "no user entry for the current id" unless user
+
+    acl = OpenRsyncCrystalCore::Acl.new(names: [
+      OpenRsyncCrystalCore::Acl::Named.new(LibC.getuid, 4_u8, true),
+      OpenRsyncCrystalCore::Acl::Named.new(LibC.getuid, 4_u8, false),
+    ])
+    entry = entry("a", uid: 0_u32, gid: 0_u32)
+    entry.access_acl = acl
+
+    assert_equal [LibC.getuid],
+      OpenRsyncCrystalCore::Idents.collect([entry], acls: true).map(&.id)
+    assert_empty OpenRsyncCrystalCore::Idents.collect([entry])
+  end
+
+  def test_resolve_name_refuses_a_name_the_wire_cannot_carry
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      OpenRsyncCrystalCore::Idents.resolve_name("a" * 256)
+    end
+    assert_includes error.message.to_s, "too long"
+    assert_nil OpenRsyncCrystalCore::Idents.resolve_name("no-such-user-openrsync")
+  end
+
+  def test_name_of_an_unknown_id_is_nil
+    assert_nil OpenRsyncCrystalCore::Idents.name_of(4_294_967_294_u32)
+    assert_nil OpenRsyncCrystalCore::Idents.name_of(4_294_967_294_u32, is_gid: true)
+  end
+
   private def entry(name : String, uid : UInt32 = 0_u32, gid : UInt32 = 0_u32) : OpenRsyncCrystalCore::FileEntry
     OpenRsyncCrystalCore::FileEntry.new(name, size: 1_i64, mode: 0o100644_u32, uid: uid, gid: gid)
   end

@@ -98,6 +98,43 @@ class ChecksumTest < Minitest::Test
     assert_equal reference_fast(data), Checksum.fast(data)
   end
 
+  def test_the_algorithm_predicates_split_by_family
+    md4 = Checksum::Algorithm::MD4
+    md5 = Checksum::Algorithm::MD5
+    {
+      Checksum::Algorithm::XXH64,
+      Checksum::Algorithm::XXH3,
+      Checksum::Algorithm::XXH128,
+    }.each do |algorithm|
+      assert algorithm.hash_seeded?, algorithm.name
+      refute algorithm.seed_order_matters?, algorithm.name
+    end
+    refute md4.hash_seeded?
+    refute md5.hash_seeded?
+    assert md5.seed_order_matters?
+    refute md4.seed_order_matters?
+  end
+
+  def test_md4_stream_refuses_a_second_final_and_more_data
+    stream = Checksum.stream(Checksum::Algorithm::MD4)
+    stream.update("x".to_slice)
+    stream.final
+
+    assert_raises(OpenRsyncCrystalCore::FinalizedError) { stream.final }
+    assert_raises(OpenRsyncCrystalCore::FinalizedError) { stream.update("y".to_slice) }
+  end
+
+  def test_an_empty_update_changes_no_digest
+    data = pattern(64)
+    [Checksum::Algorithm::MD4, Checksum::Algorithm::MD5].each do |algorithm|
+      stream = Checksum.stream(algorithm, SEED, true)
+      stream.update(Bytes.empty)
+      stream.update(data)
+      stream.update(Bytes.empty)
+      assert_equal Checksum.block(data, SEED, algorithm, true), stream.final, algorithm.name
+    end
+  end
+
   # The plain uint32 recurrence the C's fast checksum computes. `&+` is the
   # wrapping add that models the C's unsigned overflow.
   private def reference_fast(data : Bytes) : UInt32

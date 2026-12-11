@@ -104,4 +104,65 @@ class FileIdentityTest < Minitest::Test
     error = assert_raises(File::Error) { FileIdentity.links(File.join(@root, "gone")) }
     assert_includes error.message.to_s, "ENOENT"
   end
+
+  # One `stat()` describes a name: the walk since the stat-once perf work
+  # reads size, stamps, ids and links out of `FileStat` instead of asking
+  # the kernel separately for each, so the fields have to agree with the
+  # calls they replaced.
+  def test_one_stat_describes_the_name_the_walk_sends
+    path = File.join(@root, "one.txt")
+    File.write(path, "hello\n")
+    File.chmod(path, 0o4750)
+    File.utime(Time.unix(1_500_000_000), Time.unix(1_600_000_000), path)
+
+    info = OpenRsyncCrystalCore::FileStat.of(path)
+
+    assert info.type.file?
+    assert_equal 0o4750_u32, info.permissions
+    assert_equal 6_i64, info.size
+    assert_equal 1_600_000_000_i64, info.mtime_sec
+    assert_equal 1_500_000_000_i64, info.atime_sec
+    assert_equal LibC.getuid.to_u32, info.uid
+    assert_equal OpenRsyncCrystalCore::FileStat.of(@root).gid, info.gid
+    assert_equal 1, info.links
+    refute info.directory?
+    refute info.symlink?
+  end
+
+  # A directory is described by the same read, with its kind saying so: the
+  # walk's entry for it comes out of this stat, and `-x` reads the device
+  # from it.
+  def test_one_stat_describes_a_directory
+    info = OpenRsyncCrystalCore::FileStat.of(@root)
+
+    assert info.directory?
+    assert info.type.directory?
+    assert_equal OpenRsyncCrystalCore::FileIdentity.of(@root), {info.device, info.inode}
+  end
+
+  # The nil-returning twin is what a receiver asks when a name should be
+  # examined without being a failure to miss: a copy that is not there
+  # holds nothing certain, and a caller that guessed at its ids would skip
+  # work it still owes.
+  def test_the_optional_stat_of_a_missing_name_is_nil
+    assert_nil OpenRsyncCrystalCore::FileStat.of?(File.join(@root, "gone"))
+    assert OpenRsyncCrystalCore::FileStat.of?(@root)
+  end
+
+  # A link read without following is the link itself, in kind and in size:
+  # its target's path length, not the target's contents.
+  def test_one_stat_of_a_link_is_the_link
+    target = File.join(@root, "target.txt")
+    link = File.join(@root, "link.txt")
+    File.write(target, "target\n")
+    File.symlink("target.txt", link)
+
+    info = OpenRsyncCrystalCore::FileStat.of(link)
+    followed = OpenRsyncCrystalCore::FileStat.of(link, follow: true)
+
+    assert info.symlink?
+    assert_equal "target.txt".bytesize.to_i64, info.size
+    assert followed.type.file?, "the followed stat should describe the target"
+    assert_equal 7_i64, followed.size
+  end
 end

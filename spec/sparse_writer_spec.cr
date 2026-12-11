@@ -187,6 +187,35 @@ class SparseWriterTest < Minitest::Test
     end
   end
 
+  # A stream that stopped short is refused on the exact path too, where no
+  # hole can hide the difference.
+  def test_an_under_run_is_refused_without_a_hole
+    path = File.join(@root, "under.bin")
+    File.open(path, "w") do |file|
+      writer = OpenRsyncCrystalCore::SparseWriter.new(file, BLOCK)
+      writer.write("abc".to_slice)
+
+      error = assert_raises(OpenRsyncCrystalCore::Error) { writer.finish(5) }
+      assert_match(/bytes arrived where the sender described/, error.message)
+    end
+  end
+
+  # The trailing-hole path is lenient only on the short side and only because
+  # the length comes from `size`; a stream longer than that length is still
+  # refused there.
+  def test_an_over_run_before_a_trailing_hole_is_refused
+    hole = BLOCK * 4
+    path = File.join(@root, "over-tail.bin")
+    File.open(path, "w") do |file|
+      writer = OpenRsyncCrystalCore::SparseWriter.new(file, BLOCK)
+      writer.write(Bytes.new(hole))
+      writer.write("tail".to_slice)
+
+      error = assert_raises(OpenRsyncCrystalCore::Error) { writer.finish(hole) }
+      assert_match(/bytes arrived where the sender described/, error.message)
+    end
+  end
+
   # Blocks the file actually occupies, in bytes.
   private def allocated(path : String) : Int64
     stat = LibC::Stat.new

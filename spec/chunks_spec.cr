@@ -56,6 +56,39 @@ class ChunksTest < Minitest::Test
     assert_equal [4, 4, 2], pieces
   end
 
+  def test_each_piece_at_the_limit_is_one_piece_and_empty_is_one_empty_piece
+    pieces = [] of Int32
+    OpenRsyncCrystalCore::Chunks.each_piece(Bytes.new(4), 4) { |piece| pieces << piece.size }
+    assert_equal [4], pieces
+
+    pieces.clear
+    OpenRsyncCrystalCore::Chunks.each_piece(Bytes.empty, 4) { |piece| pieces << piece.size }
+    assert_equal [0], pieces
+  end
+
+  def test_a_reader_refuses_a_missing_file_as_a_file_error
+    error = assert_raises(File::Error) do
+      OpenRsyncCrystalCore::Chunks::Reader.new(File.join(@root, "missing.bin"))
+    end
+    assert_includes error.message.to_s, "Cannot open"
+  end
+
+  def test_a_reader_reads_nothing_from_an_empty_buffer_or_past_the_end
+    path = File.join(@root, "four.bin")
+    File.write(path, "abcd")
+
+    OpenRsyncCrystalCore::Chunks::Reader.open(path) do |reader|
+      assert_equal 4_i64, reader.size
+      assert_equal path, reader.path
+      assert_equal 0, reader.read(0_i64, Bytes.empty)
+      assert_equal 0, reader.read(99_i64, Bytes.new(4))
+      assert_equal 0, reader.read(4_i64, Bytes.new(4))
+
+      buffer = Bytes.new(4)
+      assert_equal 2, reader.read(2_i64, buffer)
+    end
+  end
+
   # The whole-file image is an `Int32`-sized `Bytes`, so a file at or above
   # 2 GiB cannot be returned. The guard has to fail up front with a clear
   # error rather than inside the buffer's growth during a transfer.

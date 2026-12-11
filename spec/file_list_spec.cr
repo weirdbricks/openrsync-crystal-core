@@ -1048,6 +1048,75 @@ class FileListTest < Minitest::Test
     OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io), options_numeric)
   end
 
+  # Every kind bit of the mode answers its own predicate, and a mode with no
+  # kind bits is mode-less: that is the shape a missing argument travels in.
+  def test_every_kind_answers_its_own_predicate
+    kinds = {
+      OpenRsyncCrystalCore::FileEntry::FORMAT_FILE   => :regular?,
+      OpenRsyncCrystalCore::FileEntry::FORMAT_DIR    => :directory?,
+      OpenRsyncCrystalCore::FileEntry::FORMAT_LINK   => :symlink?,
+      OpenRsyncCrystalCore::FileEntry::FORMAT_BLOCK  => :block_device?,
+      OpenRsyncCrystalCore::FileEntry::FORMAT_CHAR   => :char_device?,
+      OpenRsyncCrystalCore::FileEntry::FORMAT_FIFO   => :fifo?,
+      OpenRsyncCrystalCore::FileEntry::FORMAT_SOCKET => :socket?,
+    }
+
+    kinds.each do |bits, predicate|
+      entry = OpenRsyncCrystalCore::FileEntry.new("x", mode: bits | 0o777_u32)
+      assert(
+        case predicate
+        when :regular?      then entry.regular?
+        when :directory?    then entry.directory?
+        when :symlink?      then entry.symlink?
+        when :block_device? then entry.block_device?
+        when :char_device?  then entry.char_device?
+        when :fifo?         then entry.fifo?
+        else                     entry.socket?
+        end,
+        "#{predicate} refused #{bits.to_s(8)}")
+      refute entry.mode_less?
+    end
+
+    plain = OpenRsyncCrystalCore::FileEntry.new("x", mode: 0o777_u32)
+    refute plain.regular?
+    assert plain.mode_less?
+  end
+
+  # A single list's index space has no gaps and starts at zero, so the entry
+  # an index names is the entry at that position, and nothing past the end or
+  # below zero.
+  def test_a_single_list_names_its_entries_by_position
+    list = OpenRsyncCrystalCore::FileList.new([
+      OpenRsyncCrystalCore::FileEntry.new("a.txt"),
+      OpenRsyncCrystalCore::FileEntry.new("b.txt"),
+    ])
+
+    assert_equal "a.txt", list.entry_at(0).try(&.name)
+    assert_equal "b.txt", list.entry_at(1).try(&.name)
+    assert_equal "b.txt", list.leader_at(1).try(&.name)
+    assert_nil list.entry_at(2)
+    assert_nil list.entry_at(-1)
+    assert_nil list.leader_at(-1)
+    assert_equal 1, list.last_index
+    assert_equal 0, list.wire_base
+    assert_equal(-1, OpenRsyncCrystalCore::FileList.new.last_index)
+  end
+
+  # makedev and its halves are inverses across the values the wire splits by
+  # the byte and by the word, and a major past the twelve bits the layout
+  # holds is masked rather than spilling into the minor.
+  def test_a_device_number_round_trips_through_its_halves
+    [{0, 0}, {1, 1}, {7, 255}, {7, 256}, {0xFFF, 0}, {0x123, 0x1_0000},
+     {0xFFF, 0xFFFF}].each do |major, minor|
+      rdev = OpenRsyncCrystalCore::FileList.makedev(major, minor)
+      assert_equal({major, minor}, OpenRsyncCrystalCore::FileList.rdev_halves(rdev),
+        "makedev(#{major}, #{minor})")
+    end
+
+    overflow = OpenRsyncCrystalCore::FileList.makedev(0x1_234, 5)
+    assert_equal({0x234, 5}, OpenRsyncCrystalCore::FileList.rdev_halves(overflow))
+  end
+
   # One entry whose size is the argument, so a fold can be seen to keep the copy
   # that arrived first rather than the last one read.
   private def write_plain_size(wire : OpenRsyncCrystalCore::Wire, name : String,

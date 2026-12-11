@@ -290,6 +290,47 @@ class FilesFromTest < Minitest::Test
     assert_equal ["a\tb", "a\nb"], names.map(&.path)
   end
 
+  def test_a_forwarded_root_and_directory_spellings
+    assert_equal "", FilesFrom.parse_connection(".").path
+    assert FilesFrom.parse_connection(".").contents?
+    assert_equal "sub", FilesFrom.parse_connection("sub/").path
+    assert FilesFrom.parse_connection("sub/").contents?
+    assert_equal "a/b", FilesFrom.parse_connection("a/./b").path
+    refute FilesFrom.parse_connection("a/b").contents?
+  end
+
+  def test_a_forwarded_empty_name_is_refused
+    error = assert_raises(ProtocolError) { FilesFrom.parse_connection("") }
+    assert_includes error.message.to_s, "empty"
+    error = assert_raises(ProtocolError) { FilesFrom.parse_connection("/") }
+    assert_includes error.message.to_s, "empty"
+  end
+
+  def test_a_user_at_an_address_prefix_survives
+    source = FilesFrom.parse_argument("backup@[::1]:/lists")
+    assert_equal "backup@[::1]", source.host
+    assert_equal "/lists", source.path
+    assert_equal FilesFrom::Origin::Remote, source.origin
+  end
+
+  def test_an_unclosed_bracket_is_a_local_path
+    source = FilesFrom.parse_argument("[::1/lists")
+    assert_equal FilesFrom::Origin::Local, source.origin
+    assert_equal "[::1/lists", source.path
+  end
+
+  def test_a_parse_of_a_comment_or_blank_is_nil
+    assert_nil FilesFrom.parse("# comment")
+    assert_nil FilesFrom.parse("; comment")
+    assert_nil FilesFrom.parse("")
+    assert_nil FilesFrom.parse("# comment", '\0')
+  end
+
+  def test_a_from0_name_keeps_its_carriage_return
+    names = FilesFrom.parse_all("a\r\nb\0", '\0')
+    assert_equal ["a\r\nb"], names.map(&.path)
+  end
+
   # Writes `names` as a forwarded list and reads them back, framed or raw.
   private def forwarded(names : Array(FilesFrom::Name),
                         framed : Bool) : Array(FilesFrom::Name)

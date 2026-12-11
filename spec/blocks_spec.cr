@@ -537,6 +537,110 @@ class BlocksTest < Minitest::Test
     assert_equal 2, BlkSet.new(2, 8, 16, 0).blksz
   end
 
+  def test_block_length_is_capped_by_the_peers_protocol
+    builder = OpenRsyncCrystalCore::BlockBuilder
+
+    assert_equal OpenRsyncCrystalCore::BlkSet::MAX_BLOCK_LEN,
+      builder.block_length(1000_i64, 5_000_000, 27)
+    assert_equal OpenRsyncCrystalCore::BlockBuilder::MAX_BLOCK_LEN_30,
+      builder.block_length(1000_i64, 5_000_000, 30)
+    assert_equal OpenRsyncCrystalCore::BlkSet::MAX_BLOCK_LEN,
+      builder.block_length(1_i64 << 40, 0, 29)
+    assert_equal OpenRsyncCrystalCore::BlockBuilder::MAX_BLOCK_LEN_30,
+      builder.block_length(1_i64 << 40, 0, 30)
+    assert_equal 700, builder.block_length(-5_i64)
+    assert_equal 1000, builder.block_length(1_000_000_i64, -1)
+  end
+
+  def test_a_built_set_caps_its_checksums_at_the_digest
+    data = Bytes.new(100, &.to_u8)
+    xxh64 = OpenRsyncCrystalCore::Checksum::Algorithm::XXH64
+    set = OpenRsyncCrystalCore::BlockBuilder.build(data, 7_i32,
+      block_size: 10, csum: 16, algorithm: xxh64)
+    assert_equal 8, set.csum
+    assert_equal 8, set.blks.first.chksum_long.size
+
+    xxh128 = OpenRsyncCrystalCore::Checksum::Algorithm::XXH128
+    full = OpenRsyncCrystalCore::BlockBuilder.build(data, 7_i32,
+      block_size: 10, csum: 16, algorithm: xxh128)
+    assert_equal 16, full.csum
+  end
+
+  def test_block_cutter_counts_empty_exact_and_short_files
+    cutter = OpenRsyncCrystalCore::BlockCutter
+    assert_equal 0_i64, cutter.block_count(0_i64, 700)
+    assert_equal 0, cutter.remainder(0_i64, 700)
+    assert_equal 2_i64, cutter.block_count(1400_i64, 700)
+    assert_equal 0, cutter.remainder(1400_i64, 700)
+    assert_equal 3_i64, cutter.block_count(1401_i64, 700)
+    assert_equal 1, cutter.remainder(1401_i64, 700)
+
+    seen = [] of Tuple(Int64, Int32, Int32)
+    cutter.each_block(10_i64, 4) { |offset, index, room| seen << {offset, index, room} }
+    assert_equal [{0_i64, 0, 4}, {4_i64, 1, 4}, {8_i64, 2, 2}], seen
+  end
+
+  def test_a_memory_source_answers_past_its_end_with_nothing
+    source = BlkSource::Memory.new("abcd".to_slice)
+    assert_equal Int32::MAX, source.capacity
+    assert_equal 4_i64, source.size
+    assert_nil source.byte(4_i64)
+    assert_equal 0x64_u8, source.byte(3_i64)
+  end
+
+  def test_a_set_rejects_a_negative_remainder_or_checksum_length
+    assert_raises(ArgumentError) { BlkSet.new(0, 700, 0, -1) }
+    assert_raises(ArgumentError) { BlkSet.new(0, 700, -1, 0) }
+  end
+
+  def test_the_append_prefix_rebuilds_the_length_from_the_geometry
+    assert_equal 0_i64, BlkSet.prefix_length(0, 700, 0)
+    assert_equal 5_i64, BlkSet.prefix_length(1, 700, 5)
+    assert_equal 1400_i64, BlkSet.prefix_length(2, 700, 0)
+
+    empty = BlkSet.append_head(0_i64, protocol: 31)
+    assert_equal 0, empty.blksz
+    assert_equal 2, empty.csum
+    assert_equal 0_i64, empty.append_prefix
+    assert_raises(ArgumentError) { BlkSet.append_head(0_i64, csum: 17, protocol: 31) }
+  end
+
+  def test_a_block_list_longer_than_the_session_digest_is_refused
+    io = IO::Memory.new
+    {1, 700, 16, 0}.each { |value| io.write_bytes(value, IO::ByteFormat::LittleEndian) }
+    reader = BlkSetReader.new(Wire.new(IO::Memory.new(io.to_slice)), "file", 8)
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { reader.read_meta }
+    assert_includes error.message.to_s, "longer than this session's 8-byte digest"
+  end
+
+  def test_a_negative_block_list_value_is_refused
+    io = IO::Memory.new
+    {-1, 700, 16, 0}.each { |value| io.write_bytes(value, IO::ByteFormat::LittleEndian) }
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { read_list(io.to_slice) }
+    assert_includes error.message.to_s, "negative size"
+  end
+
+  def test_a_hangup_mid_list_names_the_file_and_the_phase
+    io = IO::Memory.new
+    {1, 700, 16, 0}.each { |value| io.write_bytes(value, IO::ByteFormat::LittleEndian) }
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      BlkSetReader.new(Wire.new(IO::Memory.new(io.to_slice)), "myfile").read
+    end
+    assert_includes error.message.to_s, "myfile: hangup awaiting block information"
+
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      BlkSetReader.new(Wire.new(IO::Memory.new(Bytes.new(8))), "myfile").read
+    end
+    assert_includes error.message.to_s, "myfile: hangup awaiting block prologue"
+  end
+
+  def test_a_list_read_off_the_wire_echoes_its_prologue_bytes
+    stream = IO::Memory.new
+    {0, 0, 0, 0}.each { |value| stream.write_bytes(value, IO::ByteFormat::LittleEndian) }
+    set = BlkSetReader.new(Wire.new(IO::Memory.new(stream.to_slice))).read
+    assert_equal stream.to_slice, set.ack_bytes
+  end
+
   # The geometry the receiver offers is what the sender matches against, so
   # the block length and the count have to be the reference's.
   def test_block_length_follows_the_size_unless_one_was_given

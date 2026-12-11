@@ -34,4 +34,29 @@ class LinkTargetTest < Minitest::Test
     assert LinkTarget.unsafe?("sub/../hello.txt", "link")
     assert LinkTarget.unsafe?("sub/deep/../../hello.txt", "sub/link")
   end
+
+  # Only a component followed by a slash is a directory: the link's own last
+  # component never counts toward what a leading `..` may climb.
+  def test_the_links_own_name_is_not_a_directory_depth
+    assert LinkTarget.unsafe?("../secret", "link")
+    refute LinkTarget.unsafe?("../secret", "sub/link")
+    refute LinkTarget.unsafe?("../../secret", "sub/deep/link")
+  end
+
+  # A target that is nothing but steps up, or that climbs exactly to the
+  # transfer root and no further, stays on the safe side of the line.
+  def test_a_target_that_only_climbs_to_the_root_is_safe
+    refute LinkTarget.unsafe?("..", "sub/link")
+    refute LinkTarget.unsafe?("../", "sub/link")
+    refute LinkTarget.unsafe?("../../", "sub/deep/link")
+    assert LinkTarget.unsafe?("..", "link")
+  end
+
+  # Empty components are noise the depth counter skips, in the link's path
+  # and in the target alike.
+  def test_doubled_slashes_do_not_change_the_depth
+    refute LinkTarget.unsafe?("../hello.txt", "sub//link")
+    refute LinkTarget.unsafe?("sub//hello.txt", "link")
+    assert LinkTarget.unsafe?("..//secret", "link")
+  end
 end

@@ -332,6 +332,15 @@ class SenderTest < Minitest::Test
     end
   end
 
+  def test_a_mismatch_digest_is_sized_to_the_session_digest
+    assert_equal 8, OpenRsyncCrystalCore::Sender.mismatch_digest(8).size
+    assert_equal 16, OpenRsyncCrystalCore::Sender.mismatch_digest(16).size
+    assert_equal 1_u8, OpenRsyncCrystalCore::Sender.mismatch_digest(16)[0]
+    assert_equal Bytes.new(16) { |i| i.zero? ? 1_u8 : 0_u8 },
+      OpenRsyncCrystalCore::Sender.mismatch_digest(16)
+    assert_empty OpenRsyncCrystalCore::Sender.mismatch_digest(0)
+  end
+
   private def with_tree(&)
     root = File.join(Dir.tempdir, "openrsync-sender-#{Random::Secure.hex(6)}")
     Dir.mkdir_p(root)

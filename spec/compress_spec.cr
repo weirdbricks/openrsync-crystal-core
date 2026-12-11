@@ -362,6 +362,130 @@ class CompressionLevelTest < Minitest::Test
     assert_equal 0, (resolve(OpenRsyncCrystalCore::Compression::Lz4, 7) || -1)
     assert_equal 0, (resolve(OpenRsyncCrystalCore::Compression::Lz4, 0) || -1)
   end
+
+  def test_the_unspecified_sentinel_is_the_default_for_every_method
+    unspecified = OpenRsyncCrystalCore::CompressionLevel::NOT_SPECIFIED
+    assert_equal Int32::MIN, unspecified
+    assert_equal 6, resolve(OpenRsyncCrystalCore::Compression::Zlib, unspecified)
+    assert_equal 6, resolve(OpenRsyncCrystalCore::Compression::Zlibx, unspecified)
+    assert_equal 3, resolve(OpenRsyncCrystalCore::Compression::Zstd, unspecified)
+  end
+
+  def test_no_method_resolves_to_no_level
+    assert_nil resolve(OpenRsyncCrystalCore::Compression::None, nil)
+    assert_nil resolve(OpenRsyncCrystalCore::Compression::None, 5)
+  end
+
+  def test_a_negative_zstd_level_is_inside_its_range
+    assert_equal(-5, resolve(OpenRsyncCrystalCore::Compression::Zstd, -5))
+    assert_equal(-1, resolve(OpenRsyncCrystalCore::Compression::Zstd, -1))
+    assert_equal LibZstd.ZSTD_minCLevel,
+      resolve(OpenRsyncCrystalCore::Compression::Zstd, -200_000)
+  end
+end
+
+# The plain (uncompressed) token stream and the compressed stream's refusals
+# of token numbers a peer made up: an index that names no block, a negative
+# absolute index, and a run that announces no blocks.
+class PlainTokenTest < Minitest::Test
+  private def int_bytes(value : Int32) : Bytes
+    bytes = Bytes.new(4)
+    IO::ByteFormat::LittleEndian.encode(value, bytes)
+    bytes
+  end
+
+  private def plain_reader(bytes : Bytes) : OpenRsyncCrystalCore::TokenReader
+    OpenRsyncCrystalCore::TokenReader.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new(bytes)),
+      OpenRsyncCrystalCore::TokenReader::Encoding::Plain)
+  end
+
+  def test_plain_tokens
+    reader = plain_reader(int_bytes(-1) + int_bytes(3) + "abc".to_slice + int_bytes(0))
+    block = reader.read
+    assert block.block?
+    assert_equal 0, block.index
+
+    literal = reader.read
+    assert literal.literal?
+    assert_equal "abc", String.new(literal.bytes)
+    assert reader.read.end?
+    reader.close
+  end
+
+  def test_a_plain_token_naming_no_block_is_refused
+    reader = plain_reader(int_bytes(Int32::MIN))
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { reader.read }
+    assert_includes error.message.to_s, "names no block"
+    reader.close
+  end
+
+  def test_a_plain_literal_longer_than_a_sender_writes_is_refused
+    reader = plain_reader(int_bytes(OpenRsyncCrystalCore::Sender::MAX_LITERAL + 1))
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { reader.read }
+    assert_includes error.message.to_s, "a sender writes"
+    reader.close
+  end
+
+  def test_a_negative_compressed_token_is_refused_by_the_writer
+    io = IO::Memory.new
+    writer = OpenRsyncCrystalCore::TokenWriter.new(OpenRsyncCrystalCore::Wire.new(io))
+    assert_raises(OpenRsyncCrystalCore::ProtocolError) { writer.token(-1) }
+    assert_raises(OpenRsyncCrystalCore::ProtocolError) { writer.token(-100) }
+    writer.close
+  end
+
+  def test_an_absolute_negative_token_is_refused_on_the_wire
+    reader = OpenRsyncCrystalCore::TokenReader.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new(Bytes[0x20_u8] + int_bytes(-1))),
+      OpenRsyncCrystalCore::TokenReader::Encoding::Zlibx)
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { reader.read }
+    assert_includes error.message.to_s, "invalid token number"
+    reader.close
+  end
+
+  def test_a_run_of_no_blocks_is_refused_on_the_wire
+    [Bytes[0x21_u8] + int_bytes(5) + Bytes[0_u8, 0_u8],
+     Bytes[0xc0_u8] + Bytes[0_u8, 0_u8]].each do |bytes|
+      reader = OpenRsyncCrystalCore::TokenReader.new(
+        OpenRsyncCrystalCore::Wire.new(IO::Memory.new(bytes)),
+        OpenRsyncCrystalCore::TokenReader::Encoding::Zlibx)
+      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { reader.read }
+      assert_includes error.message.to_s, "invalid token run"
+      reader.close
+    end
+  end
+
+  def test_a_session_builds_the_reader_its_method_settles_on
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new), local_version: 31)
+    plain = OpenRsyncCrystalCore::TokenReader.build(
+      session, OpenRsyncCrystalCore::Wire.new(IO::Memory.new(int_bytes(0))))
+    assert plain.read.end?
+    plain.close
+
+    session.settle_compression(OpenRsyncCrystalCore::Compression::Zlibx)
+    zlibx = OpenRsyncCrystalCore::TokenReader.build(
+      session, OpenRsyncCrystalCore::Wire.new(IO::Memory.new(Bytes[0_u8])))
+    assert zlibx.read.end?
+    zlibx.close
+  end
+
+  def test_matched_bytes_are_ignored_outside_the_legacy_stream
+    reader = OpenRsyncCrystalCore::TokenReader.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new(Bytes[0_u8])),
+      OpenRsyncCrystalCore::TokenReader::Encoding::Zlibx)
+    reader.see_token("matched".to_slice)
+    reader.see_token(Bytes.empty)
+    assert reader.read.end?
+    reader.close
+  end
+
+  def test_a_zstd_decoder_closes_twice
+    decoder = OpenRsyncCrystalCore::ZstdDecoder.new
+    decoder.close
+    decoder.close
+  end
 end
 
 # The same stream over the lz4 method: the framing is the zlibx one and each

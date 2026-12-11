@@ -650,6 +650,104 @@ class ReceiverTest < Minitest::Test
     end
   end
 
+  # `apply_metadata` restates what the copy already holds: with `-p` on and
+  # the sender's mode already the copy's, the chmod is skipped, so the
+  # change time the setup left behind stands. The held mode carries the
+  # file-type bits and the entry's does not, so the skip only fires when
+  # both sides are compared under the same mask.
+  def test_a_mode_the_copy_already_holds_is_not_chmodded_again
+    with_dest do |dest|
+      target = seed_copy(dest, 0o644)
+      before = change_time(target)
+
+      run_attribute_only(dest, receiver_options, file_entry("hello.txt", size: 5_i64, mode: 0o100644_u32))
+
+      assert_equal 0o644, landed_mode(target)
+      assert_equal before, change_time(target),
+        "a chmod that changed nothing still moved the change time"
+    end
+  end
+
+  # The other side of that skip: a mode the copy does not hold is still
+  # applied. Setuid bits are part of the four-digit mask `-p` compares
+  # under, so a copy that differs only there moves too.
+  def test_a_mode_the_copy_does_not_hold_is_applied
+    with_dest do |dest|
+      target = seed_copy(dest, 0o644)
+
+      run_attribute_only(dest, receiver_options, file_entry("hello.txt", size: 5_i64, mode: 0o104644_u32))
+
+      assert_equal 0o4644, landed_mode(target),
+        "a mode the copy did not hold was left alone"
+    end
+  end
+
+  # Under `--fake-super` the mask narrows to `0777`, so a copy that already
+  # holds the access bits is not chmodded for the special bits the run
+  # cannot put on it anyway: they travel in the stored stat instead.
+  def test_a_fake_super_mode_the_copy_already_holds_is_not_chmodded_again
+    with_dest do |dest|
+      target = seed_copy(dest, 0o644)
+      options = OpenRsyncCrystalCore::Options.new(recursive: true,
+        preserve_times: true, preserve_perms: true, fake_super: true)
+      entry = file_entry("hello.txt", size: 5_i64, mode: 0o104644_u32)
+
+      run_attribute_only(dest, options, entry)
+
+      # No ctime pin here: `apply_fake_stat` rewrites `rsync.%stat` whenever
+      # the landed stat differs from the described one, which under
+      # `--fake-super` is always (the copy's mode and ids are this
+      # process's, the described ones the sender's), and that xattr write
+      # moves the change time after the chmod decision. The mode itself is
+      # the pin: the setuid bit stayed in the stored stat, not on the file.
+      assert_equal 0o644, landed_mode(target),
+        "the setuid bit landed on a fake-super copy"
+      stored = OpenRsyncCrystalCore::Xattrs.read_stat(target)
+      assert stored, "a fake-super copy keeps the stat it could not apply"
+      assert_equal 0o104644_u32, stored.try(&.mode)
+    end
+  end
+
+  # The chown twin of the chmod skip: `-g` asks for the group the copy
+  # already holds, and restating it would move the change time for nothing.
+  # Root would set it anyway, so the pin is only meaningful off root, as
+  # the cannot-be-set test below is.
+  def test_a_group_the_copy_already_holds_is_not_chowned_again
+    skip "root can set any group" if LibC.getuid.zero?
+
+    with_dest do |dest|
+      skip "the sink group is not one this process holds" unless OpenRsyncCrystalCore::Permissions.in_group?(own_gid(dest))
+      target = seed_copy(dest, 0o644)
+      before = change_time(target)
+      entry = file_entry("hello.txt", size: 5_i64).tap(&.gid = (own_gid(dest)))
+
+      run_attribute_only(dest, receiver_options(preserve_gids: true), entry)
+
+      assert_equal own_gid(dest), OpenRsyncCrystalCore::FileStat.of(target).gid
+      assert_equal before, change_time(target),
+        "a chown that changed nothing still moved the change time"
+    end
+  end
+
+  # Without `-p` a name the sink already held keeps its own bits, which is
+  # the eligibility guard above `dest_mode`: a copy it did not cover would
+  # be re-moded to the sender's bits by the fallback below it.
+  def test_without_preserve_perms_an_existing_copy_keeps_its_mode
+    with_dest do |dest|
+      target = seed_copy(dest, 0o600)
+      before = change_time(target)
+      options = OpenRsyncCrystalCore::Options.new(recursive: true,
+        preserve_times: true, preserve_gids: true)
+      entry = file_entry("hello.txt", size: 5_i64, mode: 0o100755_u32).tap(&.gid = (own_gid(dest)))
+
+      run_attribute_only(dest, options, entry)
+
+      assert_equal 0o600, landed_mode(target),
+        "a name the sink held took the sender's mode without -p"
+      assert_equal before, change_time(target)
+    end
+  end
+
   # A non-root run cannot give a file away, and the reference treats that as a
   # warning rather than a failure: the bytes still land.
   def test_an_owner_that_cannot_be_set_is_not_fatal
@@ -899,9 +997,10 @@ class ReceiverTest < Minitest::Test
     [file_entry("a.txt"), file_entry("b.txt"), file_entry("c.txt")]
   end
 
-  private def file_entry(name : String, size : Int64 = 4_i64) : OpenRsyncCrystalCore::FileEntry
+  private def file_entry(name : String, size : Int64 = 4_i64,
+                         mode : UInt32 = 0o100644_u32) : OpenRsyncCrystalCore::FileEntry
     OpenRsyncCrystalCore::FileEntry.new(name, size: size, mtime: 1_700_000_000_u32,
-      mode: 0o100644_u32)
+      mode: mode)
   end
 
   # A regular file that shares a device and inode with its neighbour, so the
@@ -914,5 +1013,55 @@ class ReceiverTest < Minitest::Test
   private def directory_entry(name : String) : OpenRsyncCrystalCore::FileEntry
     OpenRsyncCrystalCore::FileEntry.new(name, mtime: 1_700_000_000_u32,
       mode: 0o040755_u32)
+  end
+
+  # The group of the directory the suite's temp names live in, which is a
+  # group this process may always be given a file of its own in: the one id
+  # a test can name both sides of the chown skip with.
+  private def own_gid(dest : String) : UInt32
+    OpenRsyncCrystalCore::FileStat.of(dest).gid
+  end
+
+  # The change time of a name, in nanoseconds, which is what a chmod or a
+  # chown that changed nothing would still move.
+  private def change_time(path : String) : Int64
+    stat = LibC::Stat.new
+    raise "could not stat #{path}" unless LibC.lstat(path, pointerof(stat)).zero?
+
+    stat.st_ctim.tv_sec * 1_000_000_000_i64 + stat.st_ctim.tv_nsec
+  end
+
+  # The four-digit mode a landed name holds.
+  private def landed_mode(path : String) : Int32
+    stat = LibC::Stat.new
+    raise "could not stat #{path}" unless LibC.lstat(path, pointerof(stat)).zero?
+
+    (stat.st_mode & 0o7777).to_i32
+  end
+
+  # A copy of the file the peer will send, already holding the bytes and the
+  # sender's stamp, so the run settles it as an attributes-only update and
+  # never asks for data. Returns the copy's path.
+  private def seed_copy(dest : String, mode : Int32) : String
+    target = File.join(dest, "hello.txt")
+    File.write(target, "hello")
+    File.chmod(target, mode)
+    seed_stamp(target)
+    target
+  end
+
+  # The sender's stamp on a seeded copy, whose last write sets the change
+  # time a ctime assertion measures from.
+  private def seed_stamp(path : String) : Nil
+    File.utime(Time.unix(1_700_000_000), Time.unix(1_700_000_000), path)
+  end
+
+  # One transfer of one entry the sink already holds in full: the receiver
+  # applies its metadata and asks for nothing.
+  private def run_attribute_only(dest : String, options : OpenRsyncCrystalCore::Options,
+                                 entry : OpenRsyncCrystalCore::FileEntry) : Nil
+    owner, peer = scripted_pair(options, dest, [entry])
+    run_scripted(owner, peer)
+    assert_equal 0, owner.errors, "the attributes-only update was reported as failed"
   end
 end

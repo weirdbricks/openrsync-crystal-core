@@ -78,6 +78,58 @@ class ItemizedTest < Minitest::Test
   end
 
   # A symlink's own timestamp cannot be set either, so it is always T.
+  # An access-time move fills the `u` slot and nothing else, and an
+  # attributes-only line is worth printing for it alone. The slot is
+  # rsync's own `-U` report, which no other test here names.
+  def test_an_access_time_has_its_own_slot
+    flags = OpenRsyncCrystalCore::Itemized.new(atime: true)
+
+    assert_equal ".f......u..", flags.render(FILE)
+    assert flags.changed?(FILE), "an access-time-only update has to print its line"
+  end
+
+  # Two actions at once: the hard-link letter wins over the transfer one,
+  # which is the order stock rsync prints a repeated-name file its own
+  # receiver made a link of.
+  def test_a_hard_link_outranks_a_transfer
+    flags = OpenRsyncCrystalCore::Itemized.new(hard_link: true, local_change: true,
+      transfer: true)
+
+    assert_equal "hf         ", flags.render(FILE)
+  end
+
+  # A local change of a regular file is the one `c` action whose unchanged
+  # slots still blank: a file made locally with nothing moved prints
+  # `.f`-shaped blanks under `c`, while a directory or link of the same
+  # shape keeps its dots. That asymmetry is the C's own.
+  def test_a_local_change_of_a_file_blanks_when_unchanged
+    flags = OpenRsyncCrystalCore::Itemized.new(local_change: true)
+
+    assert_equal "cf         ", flags.render(FILE)
+    assert flags.changed?(FILE), "the local-change action itself is the change"
+    assert_equal "cd.........", flags.render(DIR)
+    assert flags.changed?(DIR)
+  end
+
+  # A transferred file whose attributes all stayed put still prints its
+  # line: the `>` action is the change, and the blanking rule does not
+  # apply to it.
+  def test_a_transfer_with_no_attribute_change_still_reports
+    flags = OpenRsyncCrystalCore::Itemized.new(transfer: true)
+
+    assert_equal ">f.........", flags.render(FILE)
+    assert flags.changed?(FILE)
+  end
+
+  # A time on a file the transfer does not keep times for is `T` even when
+  # the mode is a directory's: the preserving check comes first, so a
+  # directory under `preserve_times: false` is not downgraded to `t`.
+  def test_a_non_preserved_time_is_capitalised_for_a_directory_too
+    flags = OpenRsyncCrystalCore::Itemized.new(time: true, preserving_times: false)
+
+    assert_equal ".d..T......", flags.render(DIR)
+  end
+
   def test_a_link_reports_its_time_as_unsupported
     flags = OpenRsyncCrystalCore::Itemized.new(time: true)
 

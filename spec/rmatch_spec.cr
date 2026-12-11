@@ -35,4 +35,54 @@ class RMatchTest < Minitest::Test
     assert OpenRsyncCrystalCore::RMatch.matches?("\\*literal", "*literal")
     refute OpenRsyncCrystalCore::RMatch.matches?("\\*literal", "xliteral")
   end
+
+  def test_an_empty_pattern_matches_only_an_empty_path
+    assert OpenRsyncCrystalCore::RMatch.matches?("", "")
+    refute OpenRsyncCrystalCore::RMatch.matches?("", "a")
+    refute OpenRsyncCrystalCore::RMatch.matches?("a", "")
+  end
+
+  def test_a_star_matches_an_empty_run_of_characters
+    assert OpenRsyncCrystalCore::RMatch.matches?("a*c", "ac")
+    assert OpenRsyncCrystalCore::RMatch.matches?("***", "abc")
+  end
+
+  def test_a_star_does_not_cross_a_separator_but_starstar_does
+    refute OpenRsyncCrystalCore::RMatch.matches?("a*c", "a/bc")
+    refute OpenRsyncCrystalCore::RMatch.matches?("a?c", "a/c")
+    assert OpenRsyncCrystalCore::RMatch.matches?("a**c", "a/b/c")
+    assert OpenRsyncCrystalCore::RMatch.matches?("**", "a/b/c")
+  end
+
+  def test_a_question_mark_takes_exactly_one_non_separator
+    assert OpenRsyncCrystalCore::RMatch.matches?("a?c", "abc")
+    refute OpenRsyncCrystalCore::RMatch.matches?("a?c", "ac")
+    refute OpenRsyncCrystalCore::RMatch.matches?("?", "")
+  end
+
+  def test_bracket_ranges_negation_and_a_leading_bracket
+    assert OpenRsyncCrystalCore::RMatch.matches?("[a-c]x", "bx")
+    refute OpenRsyncCrystalCore::RMatch.matches?("[a-c]x", "dx")
+    assert OpenRsyncCrystalCore::RMatch.matches?("[!a-c]x", "dx")
+    refute OpenRsyncCrystalCore::RMatch.matches?("[!a-c]x", "bx")
+    assert OpenRsyncCrystalCore::RMatch.matches?("[]a]x", "]x")
+    assert OpenRsyncCrystalCore::RMatch.matches?("[]a]x", "ax")
+  end
+
+  def test_an_unclosed_bracket_is_a_literal
+    assert OpenRsyncCrystalCore::RMatch.matches?("[a", "[a")
+    refute OpenRsyncCrystalCore::RMatch.matches?("[a", "a")
+  end
+
+  def test_a_backslash_escapes_the_next_character
+    assert OpenRsyncCrystalCore::RMatch.matches?("a\\?c", "a?c")
+    refute OpenRsyncCrystalCore::RMatch.matches?("a\\?c", "abc")
+    assert OpenRsyncCrystalCore::RMatch.matches?("a\\\\c", "a\\c")
+    assert OpenRsyncCrystalCore::RMatch.matches?("a\\", "a\\")
+  end
+
+  def test_leading_dir_matches_once_the_pattern_is_consumed_at_a_separator
+    assert OpenRsyncCrystalCore::RMatch.matches?("foo", "foo/", leading_dir: true)
+    refute OpenRsyncCrystalCore::RMatch.matches?("foo", "foo/", leading_dir: false)
+  end
 end

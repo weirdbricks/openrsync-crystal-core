@@ -341,4 +341,135 @@ class WireTest < Minitest::Test
     assert_equal "cccc".bytes, reader.read_bytes(4).to_a
     assert_equal "aaaa".bytes, view.try(&.to_a)
   end
+
+  def test_vstring_boundaries
+    [0, 1, 127, 128, 255, 32767].each do |size|
+      io = IO::Memory.new
+      OpenRsyncCrystalCore::Wire.new(io).write_vstring("x" * size)
+      wire_bytes = io.to_slice
+      expected = size <= 0x7f ? 1 + size : 2 + size
+      assert_equal expected, wire_bytes.size, "#{size} bytes on the wire"
+      if size > 0x7f
+        assert_equal 0x80 | (size >> 8), wire_bytes[0].to_i32, "#{size} lead byte"
+        assert_equal size & 0xff, wire_bytes[1].to_i32, "#{size} second byte"
+      else
+        assert_equal size, wire_bytes[0].to_i32, "#{size} lead byte"
+      end
+      io.rewind
+      assert_equal size, OpenRsyncCrystalCore::Wire.new(io).read_vstring.size, "#{size} bytes back"
+    end
+  end
+
+  def test_a_vstring_longer_than_the_format_is_refused
+    wire = OpenRsyncCrystalCore::Wire.new(IO::Memory.new)
+    error = assert_raises(OpenRsyncCrystalCore::Error) { wire.write_vstring("x" * 0x8000) }
+    assert_includes error.message.to_s, "longer than the format carries"
+  end
+
+  def test_a_varint_wider_than_the_form_is_refused
+    [0xf8_u8, 0xfc_u8].each do |lead|
+      bytes = Bytes[lead, 1_u8, 2, 3, 4, 5, 6, 7]
+      wire = OpenRsyncCrystalCore::Wire.new(IO::Memory.new(bytes))
+      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { wire.read_varint }
+      assert_includes error.message.to_s, "more bytes than the form allows"
+    end
+  end
+
+  def test_a_varlong_minimum_width_out_of_range_is_refused
+    [0, 9, -1].each do |min_bytes|
+      write_wire = OpenRsyncCrystalCore::Wire.new(IO::Memory.new)
+      assert_raises(ArgumentError) { write_wire.write_varlong(5_i64, min_bytes) }
+      read_wire = OpenRsyncCrystalCore::Wire.new(IO::Memory.new(Bytes[5_u8]))
+      assert_raises(ArgumentError) { read_wire.read_varlong(min_bytes) }
+    end
+  end
+
+  def test_a_negative_varlong_is_refused_at_the_widest_form
+    wire = OpenRsyncCrystalCore::Wire.new(IO::Memory.new)
+    assert_raises(OpenRsyncCrystalCore::Error) { wire.write_varlong(-1_i64, 3) }
+  end
+
+  def test_short_round_trips_and_a_tagged_short_is_refused_raw
+    io = IO::Memory.new
+    OpenRsyncCrystalCore::Wire.new(io).write_short(0xbeef_u16)
+    assert_equal "efbe", io.to_slice.hexstring
+    io.rewind
+    assert_equal 0xbeef_u16, OpenRsyncCrystalCore::Wire.new(io).read_short
+
+    raw = OpenRsyncCrystalCore::Wire.new(IO::Memory.new)
+    assert_raises(OpenRsyncCrystalCore::Error) do
+      raw.write_short(1_u16, OpenRsyncCrystalCore::IOTag::Info)
+    end
+  end
+
+  def test_flist_chunk_markers_and_their_directory
+    refute OpenRsyncCrystalCore::Wire.flist_chunk?(-100)
+    refute OpenRsyncCrystalCore::Wire.flist_chunk?(OpenRsyncCrystalCore::Wire::NDX_DONE)
+    refute OpenRsyncCrystalCore::Wire.flist_chunk?(OpenRsyncCrystalCore::Wire::NDX_FLIST_EOF)
+    refute OpenRsyncCrystalCore::Wire.flist_chunk?(OpenRsyncCrystalCore::Wire::NDX_DEL_STATS)
+    assert OpenRsyncCrystalCore::Wire.flist_chunk?(OpenRsyncCrystalCore::Wire::NDX_FLIST_OFFSET)
+    assert OpenRsyncCrystalCore::Wire.flist_chunk?(OpenRsyncCrystalCore::Wire::NDX_FLIST_OFFSET - 7)
+    assert_equal 0, OpenRsyncCrystalCore::Wire.flist_dir(OpenRsyncCrystalCore::Wire::NDX_FLIST_OFFSET)
+    assert_equal 7, OpenRsyncCrystalCore::Wire.flist_dir(OpenRsyncCrystalCore::Wire::NDX_FLIST_OFFSET - 7)
+  end
+
+  def test_transient_reads_refuse_unframed_and_past_the_ceiling
+    raw = IO::Memory.new
+    raw.write("hello".to_slice)
+    raw.rewind
+    assert_nil OpenRsyncCrystalCore::Wire.new(raw).read_transient(5)
+
+    io = IO::Memory.new
+    io.write("hello".to_slice)
+    io.rewind
+    capped = OpenRsyncCrystalCore::Wire.new(io, true)
+    capped.max_alloc = 4_i64
+    assert_raises(OpenRsyncCrystalCore::ProtocolError) { capped.read_transient(5) }
+    assert_raises(OpenRsyncCrystalCore::ProtocolError) { capped.read_bytes_into(Bytes.new(5)) }
+  end
+
+  def test_raw_reads_restores_framing_after_an_error
+    wire = OpenRsyncCrystalCore::Wire.new(IO::Memory.new, true)
+    assert_raises(Exception) { wire.raw_reads { raise Exception.new("boom") } }
+    assert wire.multiplex_reads?
+  end
+
+  def test_batch_sink_copies_only_data_unframed
+    io = IO::Memory.new
+    sink = IO::Memory.new
+    writer = OpenRsyncCrystalCore::Wire.new(io, true)
+    writer.batch_sink = sink
+    writer.write_bytes("log".to_slice, OpenRsyncCrystalCore::IOTag::Info)
+    writer.write_bytes("data".to_slice)
+    writer.write_int(7)
+    assert_equal "data".to_slice + Bytes[7_u8, 0, 0, 0], sink.to_slice
+  end
+
+  def test_batch_record_copies_what_was_read_unframed
+    io = IO::Memory.new
+    writer = OpenRsyncCrystalCore::Wire.new(io, true)
+    writer.write_bytes("log".to_slice, OpenRsyncCrystalCore::IOTag::Info)
+    writer.write_bytes("data".to_slice)
+    writer.write_int(7)
+    writer.flush
+
+    record = IO::Memory.new
+    reader = OpenRsyncCrystalCore::Wire.new(IO::Memory.new(io.to_slice), true)
+    reader.batch_record = record
+    reader.read_bytes(4)
+    reader.read_bytes(4)
+    assert_equal "data".to_slice + Bytes[7_u8, 0, 0, 0], record.to_slice
+    assert_equal 1, reader.peer_messages.size
+  end
+
+  def test_read_bytes_into_serves_and_counts
+    io = IO::Memory.new
+    io.write("hello".to_slice)
+    io.rewind
+    reader = OpenRsyncCrystalCore::Wire.new(io)
+    dest = Bytes.new(5)
+    assert_equal dest.to_unsafe, reader.read_bytes_into(dest).to_unsafe
+    assert_equal "hello", String.new(dest)
+    assert_equal 5, reader.total_read
+  end
 end

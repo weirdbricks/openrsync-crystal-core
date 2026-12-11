@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "file_utils"
 
 # `--executability` / `-E`, as a rule: the mode a landed entry gets when `-p` is
 # off, which is `Permissions.dest_mode` — rsync's own `dest_mode()`.
@@ -158,6 +159,10 @@ class ExecutabilityTest < Minitest::Test
       assert Permissions.executable?(Permissions.mode_of(info))
       assert_equal FileEntry::FORMAT_DIR,
         Permissions.mode_of(File.info(root, follow_symlinks: false)) & FileEntry::FORMAT_MASK
+      File.symlink("f", File.join(root, "l"))
+      assert_equal FileEntry::FORMAT_LINK,
+        Permissions.mode_of(File.info(File.join(root, "l"), follow_symlinks: false)) &
+        FileEntry::FORMAT_MASK
     ensure
       FileUtils.rm_rf(root)
     end

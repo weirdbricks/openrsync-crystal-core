@@ -103,6 +103,29 @@ class MplexTest < Minitest::Test
     assert_equal first.payload.to_unsafe, second.payload.to_unsafe
   end
 
+  def test_the_pool_keeps_only_bounded_buffers_and_evicts_the_oldest
+    pool = OpenRsyncCrystalCore::Mplex::Pool.new
+    first = Bytes.new(8, &.to_u8)
+    pool.give(first)
+    pool.give(Bytes.empty)
+    pool.give(Bytes.new(OpenRsyncCrystalCore::Mplex::Pool::MAX_KEPT_SIZE + 1))
+
+    assert_equal first.to_unsafe, pool.take(8).to_unsafe
+    refute_equal first.to_unsafe, pool.take(8).to_unsafe
+
+    kept = Array(Bytes).new
+    (OpenRsyncCrystalCore::Mplex::Pool::MAX_KEPT + 2).times do
+      buffer = Bytes.new(4)
+      pool.give(buffer)
+      kept << buffer
+    end
+    taken = pool.take(4)
+    surviving = kept.select { |buffer| buffer.to_unsafe == taken.to_unsafe }
+    assert_equal 1, surviving.size
+    refute_equal kept[0].to_unsafe, taken.to_unsafe
+    refute_equal kept[1].to_unsafe, taken.to_unsafe
+  end
+
   # A message payload can be kept as long as the transfer runs, so it must
   # never be a buffer the pool hands out again.
   def test_a_message_payload_never_comes_out_of_the_pool

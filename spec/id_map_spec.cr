@@ -141,6 +141,44 @@ class IdMapTest < Minitest::Test
     assert_includes error.message, "--usermap=*:USER"
   end
 
+  # A range's ends are inside it and one step outside either is not, and a
+  # range written backwards matches nothing at all.
+  def test_a_range_includes_its_ends_and_nothing_outside
+    range = id_map("10-20:#{OWN_NAME}")
+
+    assert_nil range.map(9_u32, "")
+    assert_equal OWN_UID, range.map(10_u32, "")
+    assert_equal OWN_UID, range.map(20_u32, "")
+    assert_nil range.map(21_u32, "")
+    assert_nil id_map("20-10:#{OWN_NAME}").map(15_u32, "")
+  end
+
+  # A pattern only ever matches the name an id was given, never the number:
+  # a numeric-looking id with a name the pattern wants maps, and the same id
+  # nameless does not, however the digits line up with the pattern.
+  def test_a_wildcard_matches_the_name_and_never_the_number
+    pattern = id_map("*2?:#{OWN_NAME}")
+
+    assert_equal OWN_UID, pattern.map(4242_u32, "a23")
+    assert_nil pattern.map(23_u32, "someone")
+  end
+
+  # The remaining spellings the reference refuses, each for its own reason:
+  # a second colon, an empty pair, a stray dash in a number, and a single
+  # colon with nothing on either side of it.
+  def test_the_other_malformed_spellings_are_refused
+    {
+      "a:b:c"            => "not known on this host",
+      "1,,2:root"        => "no colon",
+      ":"                => "no name after the colon",
+      "5-:root"          => "invalid number",
+      "wayne:root,naked" => "no colon",
+    }.each do |spec, expected|
+      error = assert_raises(Error) { id_map(spec) }
+      assert_includes error.message, expected, "for #{spec}"
+    end
+  end
+
   # The name the process's own group has here, read the way the library reads
   # it.
   private def self.group_name(id : UInt32) : String

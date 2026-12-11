@@ -902,6 +902,63 @@ class SenderChunkedTest < Minitest::Test
     end
   end
 
+  # A list already in hand breaks into one chunk per directory by cursor:
+  # every planned chunk arrives exactly once, in plan order, and the chunk
+  # count the sender reports is the plan's length plus the first chunk.
+  def test_a_chunked_push_of_a_list_in_hand_walks_the_whole_plan
+    with_tree(dirs: 3, files: 1) do |source|
+      names = OpenRsyncCrystalCore::FilesFrom.parse_all(
+        "d0/\nd0/f0.txt\nd1/\nd1/f0.txt\nd2/\nd2/f0.txt\n")
+      with_transfer(source, names: names) do |sender, transfer, peer, done|
+        read = chunk_names(peer, chunks_reader(transfer), done)
+
+        assert_equal [{nil, ["d0", "d1", "d2"]},
+                      {"d0", ["d0/f0.txt", "d0/f0.txt"]},
+                      {"d1", ["d1/f0.txt", "d1/f0.txt"]},
+                      {"d2", ["d2/f0.txt", "d2/f0.txt"]}], read
+        assert_entries_sit_in_their_directory(read)
+        assert_equal 4, sender.chunks_written
+      end
+    end
+  end
+
+  # The plan's cursor, not its remaining length, decides whether the walk is
+  # unfinished: a list whose first chunk is its only chunk has no planned
+  # chunk behind it, so the sender goes straight to requests.
+  def test_a_list_in_hand_with_one_chunk_has_nothing_planned_behind_it
+    with_tree(dirs: 1, files: 2) do |source|
+      File.write(File.join(source, "f0.txt"), "zero\n")
+      File.write(File.join(source, "f1.txt"), "one\n")
+      names = OpenRsyncCrystalCore::FilesFrom.parse_all("f0.txt\nf1.txt\n")
+      with_transfer(source, names: names) do |sender, transfer, peer, done|
+        read = chunk_names(peer, chunks_reader(transfer), done)
+
+        assert_equal [{nil, ["f0.txt", "f1.txt"]}], read
+        assert_equal 1, sender.chunks_written
+      end
+    end
+  end
+
+  # A planned chunk below a planned chunk arrives after its parent's chunk,
+  # so the directory list the markers name is built in the order a walk
+  # would have built it.
+  def test_a_list_in_hand_plans_a_directory_before_its_children
+    with_tree(dirs: 1, files: 1) do |source|
+      Dir.mkdir_p(File.join(source, "d0", "deep"))
+      File.write(File.join(source, "d0", "deep", "g0.txt"), "deep\n")
+      names = OpenRsyncCrystalCore::FilesFrom.parse_all("d0/deep/\nd0/deep/g0.txt\nd0/f0.txt\n")
+      with_transfer(source, names: names) do |sender, transfer, peer, done|
+        read = chunk_names(peer, chunks_reader(transfer), done)
+
+        assert_equal [{nil, ["d0"]},
+                      {"d0", ["d0/deep", "d0/f0.txt"]},
+                      {"d0/deep", ["d0/deep/g0.txt", "d0/deep/g0.txt"]}], read
+        assert_entries_sit_in_their_directory(read)
+        assert_equal 3, sender.chunks_written
+      end
+    end
+  end
+
   # The names a listing printed, in the order they went out: everything after
   # the timestamp column, which is the entry's own name.
   private def listed_names(io : IO) : Array(String)

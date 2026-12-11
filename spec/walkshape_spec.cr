@@ -491,4 +491,60 @@ class WalkShapeTest < Minitest::Test
     assert_match /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}$/,
       Listing.stamp(FileEntry.new("a.txt", mtime: STAMP.to_unix.to_u32))
   end
+
+  # Every kind of name the listing knows, and the special permission bits in
+  # both their execute and non-execute spellings.
+  def test_a_listing_names_every_kind_and_special_bit
+    assert_equal "brw-r--r--", Listing.permissions(FileEntry::FORMAT_BLOCK | 0o644_u32)
+    assert_equal "crw-r--r--", Listing.permissions(FileEntry::FORMAT_CHAR | 0o644_u32)
+    assert_equal "srw-r--r--", Listing.permissions(FileEntry::FORMAT_SOCKET | 0o644_u32)
+    assert_equal "prw-r--r--", Listing.permissions(FileEntry::FORMAT_FIFO | 0o644_u32)
+    assert_equal "-rwsr-Sr-t", Listing.permissions(FileEntry::FORMAT_FILE | 0o7745_u32)
+    assert_equal "-rwsrwsr-t", Listing.permissions(FileEntry::FORMAT_FILE | 0o7775_u32)
+    assert_equal "----------", Listing.permissions(FileEntry::FORMAT_FILE)
+    assert_equal "-", Listing.permissions(0_u32)[0, 1]
+  end
+
+  # Grouping is in threes from the right at every width, a size below a
+  # thousand is itself, and a negative size keeps its sign ahead of the
+  # grouped digits.
+  def test_a_listing_size_groups_at_every_width
+    assert_equal "0", Listing.grouped(0_i64)
+    assert_equal "999", Listing.grouped(999_i64)
+    assert_equal "1,000", Listing.grouped(1_000_i64)
+    assert_equal "12,345,678", Listing.grouped(12_345_678_i64)
+    assert_equal "1,234,567,890", Listing.grouped(1_234_567_890_i64)
+    assert_equal "-1,234", Listing.grouped(-1_234_i64)
+  end
+
+  # A preserved link is the only line that names a target, and only with
+  # `-l`: without it the name stands alone however the entry is described.
+  def test_a_listing_names_a_link_target_only_when_links_are_preserved
+    link = FileEntry.new("alink", size: 5_i64, mtime: stamp,
+      mode: FileEntry::FORMAT_LINK | 0o777_u32, link: "a.txt")
+
+    io = IO::Memory.new
+    Listing.write(io, link, links: true)
+    assert_includes io.to_s, "alink -> a.txt"
+
+    io = IO::Memory.new
+    Listing.write(io, link, links: false)
+    refute_includes io.to_s, "->"
+    assert_includes io.to_s, "alink"
+  end
+
+  # A list listing skips the copy a fold emptied: a repeat is one name in the
+  # index space but not a second line.
+  def test_a_listing_skips_the_copy_a_fold_emptied
+    survivor = FileEntry.new("a.txt", size: 1_i64, mtime: stamp,
+      mode: FileEntry::FORMAT_FILE | 0o644_u32)
+    folded = FileEntry.new("a.txt", size: 9_i64, mtime: stamp,
+      mode: FileEntry::FORMAT_FILE | 0o644_u32, folded: true)
+
+    io = IO::Memory.new
+    Listing.write(io, FileList.new([survivor, folded]))
+
+    assert_equal 1, io.to_s.lines.size
+    assert_includes io.to_s, "a.txt"
+  end
 end

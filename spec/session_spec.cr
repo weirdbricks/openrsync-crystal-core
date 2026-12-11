@@ -368,6 +368,229 @@ class SessionTest < Minitest::Test
     {peer, session, output}
   end
 
+  def test_compression_below_protocol_30_is_refused_at_construction
+    assert_raises(ArgumentError) do
+      OpenRsyncCrystalCore::Session.new(
+        OpenRsyncCrystalCore::Wire.new(IO::Memory.new),
+        local_version: 27, wants_compression: true)
+    end
+    assert_raises(ArgumentError) do
+      OpenRsyncCrystalCore::Session.new(
+        OpenRsyncCrystalCore::Wire.new(IO::Memory.new),
+        local_version: 27, compression_choice: OpenRsyncCrystalCore::Compression::Zlib)
+    end
+    assert_raises(ArgumentError) do
+      OpenRsyncCrystalCore::Session.new(
+        OpenRsyncCrystalCore::Wire.new(IO::Memory.new),
+        local_version: 29, compression_level_request: 5)
+    end
+  end
+
+  def test_compatibility_flags_below_protocol_30_are_refused
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new), local_version: 27)
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      session.negotiate_flags(0_u32)
+    end
+    assert_includes error.message.to_s, "announced compatibility flags"
+  end
+
+  def test_unlisted_compatibility_bits_are_refused_at_protocol_30
+    [1_u32 << 9, 1_u32 << 31].each do |flags|
+      session = OpenRsyncCrystalCore::Session.new(
+        OpenRsyncCrystalCore::Wire.new(IO::Memory.new), local_version: 30)
+      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+        session.negotiate_flags(flags)
+      end
+      assert_includes error.message.to_s, "cannot honour"
+      assert_equal 0_u32, session.compat_flags
+    end
+  end
+
+  def test_the_id0_flag_is_honoured_only_for_a_batch_session
+    plain = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new), local_version: 30)
+    assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      plain.negotiate_flags(OpenRsyncCrystalCore::CompatFlags::ID0_NAMES)
+    end
+
+    batch = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new),
+      local_version: 30, batch: true)
+    batch.negotiate_flags(OpenRsyncCrystalCore::CompatFlags::ID0_NAMES)
+    assert batch.id0_names?
+    assert batch.batch?
+  end
+
+  def test_negotiation_bounds_the_remote_version
+    [19, 0, -1, 65].each do |version|
+      session = OpenRsyncCrystalCore::Session.new(
+        OpenRsyncCrystalCore::Wire.new(IO::Memory.new), local_version: 30)
+      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+        session.negotiate(version)
+      end
+      assert_includes error.message.to_s, "not an rsync protocol"
+    end
+    [20, 26].each do |version|
+      session = OpenRsyncCrystalCore::Session.new(
+        OpenRsyncCrystalCore::Wire.new(IO::Memory.new), local_version: 30)
+      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+        session.negotiate(version)
+      end
+      assert_includes error.message.to_s, "older than the oldest"
+    end
+
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new), local_version: 30)
+    session.negotiate(64)
+    assert_equal 64, session.remote_version
+    assert_equal 30, session.protocol
+  end
+
+  # Below protocol 30 a session that has to report per-file success frames
+  # both ways, which is the one exception to the raw write side.
+  def test_generator_messages_frame_both_ways_below_protocol_30
+    peer = IO::Memory.new
+    peer.write_bytes(27_i32, IO::ByteFormat::LittleEndian)
+    peer.write_bytes(9_i32, IO::ByteFormat::LittleEndian)
+    peer.rewind
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, IO::Memory.new)),
+      local_version: 27, generator_messages: true)
+    OpenRsyncCrystalCore::Handshake.client(session)
+
+    assert session.wire.multiplex_reads?
+    assert session.wire.multiplex_writes?
+    assert_equal 9, session.seed
+  end
+
+  def test_a_server_with_generator_messages_reads_frames_below_protocol_30
+    peer = IO::Memory.new
+    peer.write_bytes(27_i32, IO::ByteFormat::LittleEndian)
+    peer.rewind
+    output = IO::Memory.new
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, output)),
+      local_version: 27, generator_messages: true)
+    OpenRsyncCrystalCore::Handshake.server(session, 5)
+
+    assert session.wire.multiplex_reads?
+    assert session.wire.multiplex_writes?
+    assert_equal "1b00000005000000", output.to_slice.hexstring
+  end
+
+  def test_a_secluded_argument_with_a_control_byte_is_refused
+    ["", "a\x01b", "a\x7fb", "a\tb"].each do |word|
+      peer = IO::Memory.new
+      peer.write_bytes(27_i32, IO::ByteFormat::LittleEndian)
+      peer.write_bytes(0_i32, IO::ByteFormat::LittleEndian)
+      peer.rewind
+      output = IO::Memory.new
+      session = OpenRsyncCrystalCore::Session.new(
+        OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, output)))
+      assert_raises(OpenRsyncCrystalCore::Error) do
+        OpenRsyncCrystalCore::Handshake.client(session, arguments: [word])
+      end
+      assert_equal 0, output.size, "#{word.inspect} wrote bytes before it was refused"
+    end
+  end
+
+  def test_an_empty_name_list_from_the_peer_is_refused
+    peer = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(peer)
+    wire.write_int(31)
+    wire.write_varint(OpenRsyncCrystalCore::CompatFlags::VARINT_FLIST_FLAGS.to_i32)
+    wire.write_vstring("")
+    wire.write_int(1)
+    peer.rewind
+
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, IO::Memory.new)),
+      local_version: 31)
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::Handshake.client(session)
+    end
+    assert_includes error.message.to_s, "empty checksum list"
+  end
+
+  def test_a_recording_settles_on_the_pinned_methods
+    peer = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(peer)
+    wire.write_int(31)
+    wire.write_varint((OpenRsyncCrystalCore::CompatFlags::VARINT_FLIST_FLAGS |
+                       OpenRsyncCrystalCore::CompatFlags::SAFE_FLIST).to_i32)
+    wire.write_vstring("xxh128 md5")
+    wire.write_vstring("zstd zlib")
+    wire.write_int(77)
+    peer.rewind
+
+    output = IO::Memory.new
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, output)),
+      local_version: 31, wants_compression: true, recording: true)
+    OpenRsyncCrystalCore::Handshake.client(session)
+
+    assert session.recording?
+    assert_equal OpenRsyncCrystalCore::Checksum::Algorithm::MD5, session.checksum_algorithm
+    assert_equal OpenRsyncCrystalCore::Compression::Zlib, session.compression
+    assert_equal 77, session.seed
+    assert_equal "md5", session.recorded_checksum_menu
+    assert_equal "zlib", OpenRsyncCrystalCore::Session::RECORDED_COMPRESSION_MENU
+    # The version, then the one-name lists a recording offers.
+    assert_equal "1f000000036d6435047a6c6962", output.to_slice.hexstring
+  end
+
+  def test_the_checksum_seed_matrix
+    implied = seeded_session(27)
+    assert_equal OpenRsyncCrystalCore::Checksum::Algorithm::MD4, implied.checksum_algorithm
+    assert_equal 4242, implied.checksum_seed
+    assert_equal 4242, implied.block_seed
+    refute implied.block_seed_first?
+
+    named = seeded_session(27, OpenRsyncCrystalCore::Checksum::Algorithm::MD4)
+    assert_nil named.checksum_seed
+
+    settled = seeded_session(27)
+    settled.settle_checksum(OpenRsyncCrystalCore::Checksum::Algorithm::MD4)
+    assert_nil settled.checksum_seed
+
+    fix = OpenRsyncCrystalCore::CompatFlags::CHKSUM_SEED_FIX
+    md5 = seeded_session(30, nil, fix)
+    assert md5.proper_seed_order?
+    assert_nil md5.checksum_seed
+    assert md5.block_seed_first?
+    refute seeded_session(30).block_seed_first?
+
+    md4 = seeded_session(30, nil, fix)
+    md4.settle_checksum(OpenRsyncCrystalCore::Checksum::Algorithm::MD4)
+    assert_nil md4.checksum_seed
+    refute md4.block_seed_first?
+
+    xxh = seeded_session(30, nil, fix)
+    xxh.settle_checksum(OpenRsyncCrystalCore::Checksum::Algorithm::XXH64)
+    assert_nil xxh.checksum_seed
+    refute xxh.block_seed_first?
+    assert_equal 4242, xxh.block_seed
+  end
+
+  def test_the_incremental_letter_is_read_off_the_capability_string
+    assert OpenRsyncCrystalCore::CompatFlags.asks_inc_recurse?("e.ifxC")
+    assert OpenRsyncCrystalCore::CompatFlags.asks_inc_recurse?(".iLsfxCIvu")
+    refute OpenRsyncCrystalCore::CompatFlags.asks_inc_recurse?("e.fxC")
+    refute OpenRsyncCrystalCore::CompatFlags.asks_inc_recurse?("")
+  end
+
+  private def seeded_session(protocol : Int32,
+                             choice : OpenRsyncCrystalCore::Checksum::Algorithm? = nil,
+                             flags : UInt32 = 0_u32) : OpenRsyncCrystalCore::Session
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new),
+      local_version: protocol, checksum_choice: choice)
+    session.seed = 4242
+    session.negotiate_flags(flags) if protocol >= 30 && !flags.zero?
+    session
+  end
+
   def test_a_non_rsync_banner_is_refused_at_negotiation
     # An ASCII banner decodes as a huge little-endian int; a negotiation that
     # only checked the floor would let it through and fail later in framing.

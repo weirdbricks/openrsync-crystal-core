@@ -198,6 +198,30 @@ class WireFixTest < Minitest::Test
     assert io.closed?
   end
 
+  def test_the_ceiling_applies_to_a_transient_read_without_a_frame
+    io = IO::Memory.new
+    io.write("hello".to_slice)
+    io.rewind
+    wire = OpenRsyncCrystalCore::Wire.new(io, true)
+    wire.max_alloc = 4_i64
+
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { wire.read_transient(5) }
+    assert_includes error.message.to_s, "allocation ceiling"
+  end
+
+  def test_turning_the_limit_off_again_lets_a_burst_through
+    io = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    wire.bwlimit = 10_000_i64
+    wire.bwlimit = 0_i64
+
+    started = Time.instant
+    wire.write_bytes(Bytes.new(100_000))
+    elapsed = (Time.instant - started).total_seconds
+
+    assert elapsed < 0.5, "a cleared limit still paced #{elapsed}s"
+  end
+
   # Closing reaps the peer, so a wait afterwards must return the status that
   # was seen rather than reaping again and failing with "no such process".
   # Repeat waits, bounded or not, keep returning it.

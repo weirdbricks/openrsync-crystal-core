@@ -351,6 +351,122 @@ class FlistWriterTest < Minitest::Test
     assert_equal 0, writer.ahead
   end
 
+  # Retirement is oldest-first by cursor, not by scanning for the first
+  # unretired chunk: a chunk written after some have retired is still the one
+  # retired next, and retiring past the end answers false without moving.
+  def test_retirement_runs_oldest_first_and_a_late_chunk_joins_the_queue
+    writer, _ = writer_for
+    writer.write([directory("."), directory("a"), directory("b")], nil)
+    a = writer.directories[1]
+    b = writer.directories[2]
+    chunks = [
+      writer.write([node("a/1.txt")], a),
+      writer.write([node("b/1.txt")], b),
+    ]
+
+    assert writer.retire_oldest
+    assert writer.chunks[0].retired?
+    refute chunks[0].retired?
+    assert writer.pending?
+
+    late = writer.write([node("a/2.txt")], a)
+    assert writer.retire_oldest
+    assert chunks[0].retired?
+    refute chunks[1].retired?
+    assert writer.retire_oldest
+    assert chunks[1].retired?
+    assert writer.retire_oldest
+    assert late.retired?
+    refute writer.pending?
+    refute writer.retire_oldest
+    assert_equal 0, writer.ahead
+  end
+
+  # A chunk the receiver asks from ahead of retirement does not disturb the
+  # cursor: serving the newest chunk first still retires the oldest next, and
+  # the watermark never moves back when the retired chunk is reached again.
+  def test_serving_a_later_chunk_does_not_disturb_retirement_order
+    writer, _ = writer_for
+    writer.write([directory("."), directory("a")], nil)
+    a = writer.directories[1]
+    first = writer.write([node("a/1.txt")], a)
+    second = writer.write([node("a/2.txt")], a)
+    assert_equal 2, writer.ahead
+
+    writer.note_served(second.nodes[0].entry.wire_index)
+    assert_equal 0, writer.ahead
+    assert writer.pending?
+    refute first.retired?
+    refute writer.chunks[0].retired?
+
+    assert writer.retire_oldest
+    assert writer.chunks[0].retired?
+    assert_equal 0, writer.ahead
+    assert writer.retire_oldest
+    assert first.retired?
+    assert writer.retire_oldest
+    assert second.retired?
+    refute writer.pending?
+    refute writer.retire_oldest
+  end
+
+  # A writer with nothing written holds nothing pending and retires nothing:
+  # the cursor starts past an empty queue rather than at a chunk that is not
+  # there yet.
+  def test_a_fresh_writer_holds_nothing_to_retire
+    writer, _ = writer_for
+
+    refute writer.pending?
+    refute writer.retire_oldest
+    assert_equal 0, writer.count
+    assert_equal 0, writer.ahead
+    assert_equal 1, writer.next_ndx_start
+  end
+
+  # A chunk naming a directory that was never listed is the walk going into a
+  # directory before listing it, and the writer refuses rather than inventing
+  # a marker index for it.
+  def test_a_chunk_naming_a_directory_never_listed_is_refused
+    writer, _ = writer_for
+    writer.write([directory(".")], nil)
+
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      writer.write([node("ghost/a.txt")], directory("ghost"))
+    end
+    assert_includes error.message.to_s, "a chunk names a directory that was never listed"
+  end
+
+  # The walk's end is said once: a second eof! writes no second marker, so the
+  # peer reads exactly one end-of-walk where an index would have been.
+  def test_the_walk_ends_with_only_one_eof_marker
+    writer, io = writer_for
+    writer.write([node("a.txt")], nil)
+    writer.eof!
+    bytes = io.to_slice.dup
+    writer.eof!
+
+    assert writer.eof?
+    assert_equal bytes, io.to_slice
+  end
+
+  # node_at answers for every chunk written so far by binary search, parent
+  # slots and gaps included, and for nothing past the end or below zero.
+  def test_a_request_names_an_entry_in_any_chunk_written_so_far
+    writer, _ = writer_for
+    dot = directory(".")
+    writer.write([dot, directory("a")], dot)
+    a = writer.directories[1]
+    writer.write([node("a/only.txt")], a)
+
+    assert_equal ".", writer.node_at(0).try(&.entry.name)
+    assert_equal ".", writer.node_at(1).try(&.entry.name)
+    assert_equal "a", writer.node_at(2).try(&.entry.name)
+    assert_equal "a", writer.node_at(3).try(&.entry.name)
+    assert_equal "a/only.txt", writer.node_at(4).try(&.entry.name)
+    assert_nil writer.node_at(5)
+    assert_nil writer.node_at(-1)
+  end
+
   # A directory the sender carries no content for is marked rather than left
   # out, and that mark is what `--relative`'s implied parents travel with: the
   # chunk naming one holds the names below it and none of the directory's own
