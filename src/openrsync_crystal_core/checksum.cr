@@ -146,10 +146,12 @@ module OpenRsyncCrystalCore
       # `StaticArray` so a stream costs no allocation for its seed.
       @trailing : StaticArray(UInt8, 4)?
       @trailing_set : Bool
+      @finalized : Bool
 
       def initialize(seed : Int32?, seed_first : Bool)
         @trailing = nil
         @trailing_set = false
+        @finalized = false
         return unless seed
 
         encoded = Checksum.seed_array(seed)
@@ -162,10 +164,15 @@ module OpenRsyncCrystalCore
       end
 
       def update(data : Bytes) : Nil
+        raise FinalizedError.new("#{digest_name} digest is already finalized") if @finalized
+
         absorb(data)
       end
 
       def final : Bytes
+        raise FinalizedError.new("#{digest_name} digest is already finalized") if @finalized
+
+        @finalized = true
         if @trailing_set
           @trailing_set = false
           if trailing = @trailing
@@ -175,6 +182,8 @@ module OpenRsyncCrystalCore
         finish
       end
 
+      protected abstract def digest_name : String
+
       protected abstract def absorb(data : Bytes) : Nil
 
       protected abstract def finish : Bytes
@@ -183,6 +192,10 @@ module OpenRsyncCrystalCore
     # MD4, the digest below protocol 30.
     class MD4Stream < MessageDigest
       @md4 = MD4.new
+
+      protected def digest_name : String
+        "md4"
+      end
 
       protected def absorb(data : Bytes) : Nil
         @md4.update(data)
@@ -196,6 +209,10 @@ module OpenRsyncCrystalCore
     # MD5, the digest from protocol 30.
     class MD5Stream < MessageDigest
       @md5 = Digest::MD5.new
+
+      protected def digest_name : String
+        "md5"
+      end
 
       protected def absorb(data : Bytes) : Nil
         @md5.update(data)
@@ -212,16 +229,22 @@ module OpenRsyncCrystalCore
     # from `XXHash` where it is not; the digest is the same either way.
     class XXH64Stream < Stream
       @state : XXHash::XXH64 | LibXxhash::NativeXXH64
+      @finalized = false
 
       def initialize(seed : Int32?)
         @state = LibXxhash.xxh64_stream(Checksum.hash_seed(seed))
       end
 
       def update(data : Bytes) : Nil
+        raise FinalizedError.new("xxh64 digest is already finalized") if @finalized
+
         @state.update(data)
       end
 
       def final : Bytes
+        raise FinalizedError.new("xxh64 digest is already finalized") if @finalized
+
+        @finalized = true
         state = @state
         case state
         when LibXxhash::NativeXXH64
@@ -241,16 +264,22 @@ module OpenRsyncCrystalCore
     # `XXHash` where it is not; the digest is the same either way.
     class XXH3Stream < Stream
       @state : XXHash::XXH3 | LibXxhash::NativeXXH3
+      @finalized = false
 
       def initialize(@algorithm : Algorithm, seed : Int32?)
         @state = LibXxhash.xxh3_stream(Checksum.hash_seed(seed), @algorithm.length * 8)
       end
 
       def update(data : Bytes) : Nil
+        raise FinalizedError.new("#{@algorithm.name} digest is already finalized") if @finalized
+
         @state.update(data)
       end
 
       def final : Bytes
+        raise FinalizedError.new("#{@algorithm.name} digest is already finalized") if @finalized
+
+        @finalized = true
         state = @state
         case state
         when LibXxhash::NativeXXH3

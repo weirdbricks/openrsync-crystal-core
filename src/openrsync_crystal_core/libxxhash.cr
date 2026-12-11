@@ -117,6 +117,7 @@ module OpenRsyncCrystalCore
       end
 
       def update(data : Bytes) : Nil
+        raise FinalizedError.new("xxh64 digest is already finalized") if @state.null?
         return if data.empty?
 
         entry = LibXxhash.xxh64_update
@@ -126,12 +127,20 @@ module OpenRsyncCrystalCore
       end
 
       def final : UInt64
+        raise FinalizedError.new("xxh64 digest is already finalized") if @state.null?
+
         entry = LibXxhash.xxh64_digest
         raise Error.new("the xxh64 digest needs libxxhash, which could not be loaded") if entry.nil?
 
         value = entry.call(@state)
         free
         value
+      end
+
+      # Whether `#final` (or an explicit release) has already given the
+      # library state back, so no digest or update may reach it again.
+      def finalized? : Bool
+        @state.null?
       end
 
       # Releases the library's state. A stream that is dropped without a
@@ -156,6 +165,7 @@ module OpenRsyncCrystalCore
       end
 
       def update(data : Bytes) : Nil
+        raise FinalizedError.new("#{@bits == 128 ? "xxh128" : "xxh3"} digest is already finalized") if @state.null?
         return if data.empty?
 
         entry = @bits == 128 ? LibXxhash.xxh3_128_update : LibXxhash.xxh3_64_update
@@ -165,6 +175,8 @@ module OpenRsyncCrystalCore
       end
 
       def digest64 : UInt64
+        raise FinalizedError.new("xxh3 digest is already finalized") if @state.null?
+
         entry = LibXxhash.xxh3_64_digest
         raise Error.new("the xxh3 digest needs libxxhash, which could not be loaded") if entry.nil?
 
@@ -172,11 +184,19 @@ module OpenRsyncCrystalCore
       end
 
       def digest128 : {UInt64, UInt64}
+        raise FinalizedError.new("xxh128 digest is already finalized") if @state.null?
+
         entry = LibXxhash.xxh3_128_digest
         raise Error.new("the xxh128 digest needs libxxhash, which could not be loaded") if entry.nil?
 
         value = entry.call(@state)
         {value.low64, value.high64}
+      end
+
+      # Whether the library state has already been released, so no digest
+      # or update may reach it again.
+      def finalized? : Bool
+        @state.null?
       end
 
       # Releases the library's state. A stream that is dropped without a
