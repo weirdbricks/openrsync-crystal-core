@@ -53,12 +53,20 @@ shell — used by specs to drive a stock `rsync --server`.
 require "openrsync_crystal_core"
 
 options = OpenRsyncCrystalCore::Options.new(recursive: true)
-argv = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
-  sources: ["src/"], host: "host")
+
+argv = OpenRsyncCrystalCore::ServerArgs.build(
+  options, :receiver,
+  sources: ["src/"], host: "host",
+)
+
 child = OpenRsyncCrystalCore::Transport::Child.new(argv)
+
 session = OpenRsyncCrystalCore::Session.new(
-  OpenRsyncCrystalCore::Wire.new(child))
+  OpenRsyncCrystalCore::Wire.new(child),
+)
+
 OpenRsyncCrystalCore::Handshake.client(session)
+
 OpenRsyncCrystalCore::Receiver.new(session, options, "./dst").run
 ```
 
@@ -67,7 +75,9 @@ Push: swap `Handshake.client` + `Receiver` for
 `rsync --rsync-path` spawns):
 
 ```crystal
-exit OpenRsyncCrystalCore::Server.new(ARGV, STDIN, STDOUT, STDERR).run
+exit OpenRsyncCrystalCore::Server.new(
+  ARGV, STDIN, STDOUT, STDERR,
+).run
 ```
 
 Reports are pulled, not pushed: hand an `IO` to `Receiver#itemize_io` /
