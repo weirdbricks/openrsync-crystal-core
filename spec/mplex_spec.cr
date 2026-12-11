@@ -89,6 +89,37 @@ class MplexTest < Minitest::Test
     assert_raises(OpenRsyncCrystalCore::Error) { OpenRsyncCrystalCore::Mplex.header(OpenRsyncCrystalCore::IOTag::Data, -1) }
   end
 
+  def test_a_drained_payload_is_reused_for_a_frame_of_the_same_length
+    pool = OpenRsyncCrystalCore::Mplex::Pool.new
+    io = IO::Memory.new
+    OpenRsyncCrystalCore::Mplex.write(io, OpenRsyncCrystalCore::IOTag::Data, "aaaa".to_slice)
+    OpenRsyncCrystalCore::Mplex.write(io, OpenRsyncCrystalCore::IOTag::Data, "bbbb".to_slice)
+    io.rewind
+
+    first = OpenRsyncCrystalCore::Mplex.read(io, 0_i64, pool)
+    pool.give(first.payload)
+    second = OpenRsyncCrystalCore::Mplex.read(io, 0_i64, pool)
+    assert_equal "bbbb", String.new(second.payload)
+    assert_equal first.payload.to_unsafe, second.payload.to_unsafe
+  end
+
+  # A message payload can be kept as long as the transfer runs, so it must
+  # never be a buffer the pool hands out again.
+  def test_a_message_payload_never_comes_out_of_the_pool
+    pool = OpenRsyncCrystalCore::Mplex::Pool.new
+    io = IO::Memory.new
+    OpenRsyncCrystalCore::Mplex.write(io, OpenRsyncCrystalCore::IOTag::Info, "hello".to_slice)
+    OpenRsyncCrystalCore::Mplex.write(io, OpenRsyncCrystalCore::IOTag::Data, "world".to_slice)
+    io.rewind
+
+    pooled = Bytes.new(5)
+    pool.give(pooled)
+    message = OpenRsyncCrystalCore::Mplex.read(io, 0_i64, pool)
+    data = OpenRsyncCrystalCore::Mplex.read(io, 0_i64, pool)
+    assert pooled.to_unsafe != message.payload.to_unsafe
+    assert_equal pooled.to_unsafe, data.payload.to_unsafe
+  end
+
   private def pattern(size : Int32) : Bytes
     Bytes.new(size) { |i| (i & 0x7f).to_u8 }
   end

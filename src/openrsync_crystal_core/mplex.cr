@@ -71,19 +71,76 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # A free-list of frame payload buffers, so a transfer does not push a
+    # fresh payload per frame through the collector. The list is small and
+    # bounded on purpose: it recycles the few sizes a token stream repeats (a
+    # scalar, a flag byte, a literal run), not whatever a peer names, so a
+    # peer cannot pin memory by sending many different lengths.
+    #
+    # Only a data payload belongs here. A message payload can be kept for as
+    # long as the transfer runs (`Wire#peer_messages`), so it has to be a
+    # buffer nothing recycles.
+    class Pool
+      # The most buffers the list keeps, one reader channel's worth
+      # (`Wire::READER_BUFFER`): that is all a transfer ever has in flight.
+      MAX_KEPT = 16
+
+      # The largest payload the list keeps. The churn is the small bulk
+      # frames; a bigger one is rare enough that keeping it would only pin
+      # memory.
+      MAX_KEPT_SIZE = 64 * 1024
+
+      @free : Array(Bytes)
+
+      def initialize
+        @free = [] of Bytes
+      end
+
+      # A payload of exactly `length` bytes: one the list already holds when
+      # it holds one of that size, a fresh one otherwise. The frame owns what
+      # it takes until #give returns it.
+      def take(length : Int32) : Bytes
+        if index = @free.index { |buffer| buffer.size == length }
+          @free.delete_at(index)
+        else
+          Bytes.new(length)
+        end
+      end
+
+      # Returns a drained payload to the list, for a later frame of the same
+      # length. An empty or oversized buffer is left to the collector, and
+      # the oldest goes when the list is full.
+      def give(buffer : Bytes) : Nil
+        return if buffer.size.zero? || buffer.size > MAX_KEPT_SIZE
+
+        @free.shift if @free.size >= MAX_KEPT
+        @free << buffer
+      end
+    end
+
     # Reads exactly one frame: its header and its payload.
     #
     # `max_alloc` is `--max-alloc`: a frame's payload length is the peer's
-    # number, so a payload past the ceiling is refused before it is allocated.
-    # Zero is rsync's "no limit", and the default keeps a caller that knows
-    # nothing of the option reading frames exactly as it did.
-    def read(io : IO, max_alloc : Int64 = 0_i64) : Frame
+    # number, so a payload past the ceiling is refused before it is
+    # allocated. Zero is rsync's "no limit", and the default keeps a caller
+    # that knows nothing of the option reading frames exactly as it did.
+    #
+    # A `pool` supplies a data frame's payload, so a drained payload can
+    # serve a later frame instead of going through the collector. A message
+    # payload is never taken from one: it can be kept (`Wire#peer_messages`),
+    # and a buffer that can be kept must not be recycled.
+    def read(io : IO, max_alloc : Int64 = 0_i64, pool : Pool? = nil) : Frame
       tag, length = decode_header(io.read_bytes(UInt32, IO::ByteFormat::LittleEndian))
       if max_alloc > 0 && length.to_i64 > max_alloc
         raise ProtocolError.new("a #{length}-byte frame is past the " \
                                 "#{max_alloc}-byte allocation ceiling")
       end
-      payload = Bytes.new(length)
+      payload =
+        if tag.data? && pool
+          pool.take(length)
+        else
+          Bytes.new(length)
+        end
       io.read_fully(payload) unless payload.empty?
       Frame.new(tag, payload)
     end

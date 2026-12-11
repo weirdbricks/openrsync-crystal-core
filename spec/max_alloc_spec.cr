@@ -132,6 +132,25 @@ class MaxAllocTest < Minitest::Test
     assert_includes error.message.to_s, "allocation ceiling"
   end
 
+  # The ceiling is checked before a frame's buffer exists, so a refused frame
+  # never takes one out of the pool either.
+  def test_the_ceiling_is_refused_before_a_pooled_buffer_is_taken
+    stream = IO::Memory.new
+    stream.write_bytes(OpenRsyncCrystalCore::Mplex.header(
+      OpenRsyncCrystalCore::IOTag::Data, 2048), IO::ByteFormat::LittleEndian)
+    stream.write(Bytes.new(2048))
+    stream.rewind
+
+    pool = OpenRsyncCrystalCore::Mplex::Pool.new
+    pooled = Bytes.new(2048)
+    pool.give(pooled)
+
+    assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::Mplex.read(stream, 1024_i64, pool)
+    end
+    assert_equal pooled.to_unsafe, pool.take(2048).to_unsafe
+  end
+
   # Without a ceiling named, a frame is bounded by its header alone, which is
   # what every other transfer relies on.
   def test_a_frame_is_read_when_no_ceiling_was_named

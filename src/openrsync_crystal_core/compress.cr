@@ -802,7 +802,8 @@ module OpenRsyncCrystalCore
   end
 
   # What one read of a token stream produced: literal data, a block reference,
-  # or the end of the file.
+  # or the end of the file. A literal's bytes are a view of the reader's own
+  # buffer, so they are good until the next read.
   struct TokenItem
     enum Kind
       Literal
@@ -1072,7 +1073,12 @@ module OpenRsyncCrystalCore
             "literal run of #{token} bytes, longer than the #{Sender::MAX_LITERAL} a sender writes")
         end
 
-        return TokenItem.literal(@wire.read_transient(token) || @wire.read_bytes(token))
+        # The literal is copied into the reader's own buffer rather than
+        # taken as a view of the frame payload, so the payload can be
+        # recycled as soon as it drains.
+        literal = output_buffer[0, token]
+        @wire.read_bytes_into(literal)
+        return TokenItem.literal(literal)
       end
 
       raise ProtocolError.new("token #{token} names no block") if token == Int32::MIN

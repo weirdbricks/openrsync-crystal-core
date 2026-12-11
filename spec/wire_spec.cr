@@ -321,4 +321,24 @@ class WireTest < Minitest::Test
     reader = OpenRsyncCrystalCore::Wire.new(IO::Memory.new(io.to_slice), true)
     assert_equal "hello".bytes, reader.read_transient(5).try(&.to_a)
   end
+
+  # A payload handed to a caller as a view is retired, not recycled: the
+  # frames that follow are read into other buffers, so a view taken earlier
+  # reads the same bytes forever. Were the payload recycled, the last frame
+  # below would be read into the view's own buffer.
+  def test_a_transient_view_is_never_reused_under_the_caller
+    io = IO::Memory.new
+    writer = OpenRsyncCrystalCore::Wire.new(io, true)
+    writer.write_bytes("aaaa".to_slice)
+    writer.write_bytes("bbbb".to_slice)
+    writer.write_bytes("cccc".to_slice)
+    writer.flush
+    reader = OpenRsyncCrystalCore::Wire.new(IO::Memory.new(io.to_slice), true)
+
+    view = reader.read_transient(4)
+    assert_equal "aaaa".bytes, view.try(&.to_a)
+    assert_equal "bbbb".bytes, reader.read_bytes(4).to_a
+    assert_equal "cccc".bytes, reader.read_bytes(4).to_a
+    assert_equal "aaaa".bytes, view.try(&.to_a)
+  end
 end

@@ -183,6 +183,8 @@ module OpenRsyncCrystalCore
     @io : IO
     @pending : Bytes
     @pending_pos : Int32
+    @pending_held : Bool
+    @pool : Mplex::Pool
     @write_started : Time::Instant?
     @paced_from : Int64
     @reader : Channel(Mplex::Frame?)?
@@ -218,6 +220,8 @@ module OpenRsyncCrystalCore
       @confirmed = [] of Confirmation
       @pending = Bytes.empty
       @pending_pos = 0
+      @pending_held = false
+      @pool = Mplex::Pool.new
       @bwlimit = 0_i64
       @max_alloc = Session::DEFAULT_MAX_ALLOC
       @paced_from = 0_i64
@@ -293,7 +297,7 @@ module OpenRsyncCrystalCore
     # behind the sentinel, so every later receive fails the same way instead
     # of waiting forever on a second frame that will never come either.
     private def read_frames(io : IO, channel : Channel(Mplex::Frame?)) : Nil
-      loop { channel.send(channel_frame(Mplex.read(io, @max_alloc))) }
+      loop { channel.send(channel_frame(Mplex.read(io, @max_alloc, @pool))) }
     rescue IO::EOFError
       # A break in the stream is a sentinel, not a lost frame: a waiting
       # reader fails the way a raw read would instead of hanging.
@@ -544,8 +548,7 @@ module OpenRsyncCrystalCore
         if @multiplex_reads
           frame = next_frame
           if frame.tag.data?
-            @pending = frame.payload
-            @pending_pos = 0
+            adopt_payload(frame.payload)
           else
             record_peer_message(frame)
           end
@@ -582,8 +585,7 @@ module OpenRsyncCrystalCore
         if @multiplex_reads
           frame = next_frame
           if frame.tag.data?
-            @pending = frame.payload
-            @pending_pos = 0
+            adopt_payload(frame.payload)
           else
             record_peer_message(frame)
           end
@@ -598,6 +600,12 @@ module OpenRsyncCrystalCore
       dest
     end
 
+    # Reads `count` bytes that sit in one frame and returns them as a view of
+    # that frame's payload, or nil when they do not sit in one (the caller
+    # falls back to #read_bytes, which reassembles across frames).
+    #
+    # The view is the caller's to keep: a payload handed out this way is
+    # retired rather than recycled, so no later frame is ever read into it.
     def read_transient(count : Int32) : Bytes?
       flush if @write_pending && !writes_owned?
       if @max_alloc > 0 && count.to_i64 > @max_alloc
@@ -616,8 +624,7 @@ module OpenRsyncCrystalCore
         unless frame.tag.data?
           return
         end
-        @pending = frame.payload
-        @pending_pos = 0
+        adopt_payload(frame.payload)
         if @pending.size < count
           return
         end
@@ -626,7 +633,20 @@ module OpenRsyncCrystalCore
       @batch_record.try(&.write(slice))
       @pending_pos += count
       @total_read += count
+      @pending_held = true
       slice
+    end
+
+    # Points the pending bytes at a frame's payload and recycles the payload
+    # it replaces. A payload #read_transient handed a caller is retired
+    # instead of recycled: that caller may still be reading the view it
+    # took, and a buffer may serve a later frame only once no caller can
+    # hold it.
+    private def adopt_payload(payload : Bytes) : Nil
+      @pool.give(@pending) unless @pending_held
+      @pending = payload
+      @pending_pos = 0
+      @pending_held = false
     end
 
     # Fills `slice` from the stream, turning a read deadline into the library's
@@ -713,7 +733,7 @@ module OpenRsyncCrystalCore
     # running and straight off the stream otherwise.
     private def next_frame : Mplex::Frame
       unless reader = @reader
-        return Mplex.read(@io, @max_alloc)
+        return Mplex.read(@io, @max_alloc, @pool)
       end
 
       frame = begin
