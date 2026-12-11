@@ -14,10 +14,10 @@ No CLI and no transport policy here (no ssh/daemon decisions):
 
 | Shard | Role |
 |---|---|
-| `openrsync-crystal-core` (this) | protocol core, `Sender` / `Receiver` / `Server` |
-| `openrsync-crystal-ssh` | ssh transport |
-| `openrsync-crystal-ssm` | SSM transport |
-| `openrsync-crystal` | CLI wiring |
+| [`openrsync-crystal-core` (this)][core] | protocol core, `Sender` / `Receiver` / `Server` |
+| [`openrsync-crystal-ssh`][ssh] | ssh transport |
+| [`openrsync-crystal-ssm`][ssm] | SSM transport |
+| [`openrsync-crystal`][cli] | CLI wiring |
 
 Exception: `Transport::Child` spawns the exact argv given, over pipes, no
 shell — used by specs to drive a stock `rsync --server`.
@@ -103,3 +103,7 @@ ISC, inherited from openrsync; see `LICENSE` and `NOTICE`. Every ported
 file keeps its upstream copyright header.
 
 [openrsync]: https://github.com/kristapsdz/openrsync
+[core]: https://github.com/weirdbricks/openrsync-crystal-core
+[ssh]: https://github.com/weirdbricks/openrsync-crystal-ssh
+[ssm]: https://github.com/weirdbricks/openrsync-crystal-ssm
+[cli]: https://github.com/weirdbricks/openrsync-crystal
