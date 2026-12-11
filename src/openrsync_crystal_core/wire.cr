@@ -43,7 +43,17 @@ module OpenRsyncCrystalCore
     property? multiplex_reads : Bool
 
     # Whether messages written to the peer are framed with `Mplex`.
-    property? multiplex_writes : Bool
+    getter? multiplex_writes : Bool
+
+    # Turns write framing on or off. Anything gathered for a frame goes out
+    # first, under the framing it was gathered for: the raw preamble and the
+    # frames that follow it must not change places (`Handshake.server` writes
+    # one before it turns framing on, and `--files-from` forwarding turns it
+    # off and on around the names it writes).
+    def multiplex_writes=(framed : Bool) : Bool
+      stage_out
+      @multiplex_writes = framed
+    end
 
     # Bytes of payload written so far, excluding frame headers.
     getter total_write : Int64
@@ -117,6 +127,15 @@ module OpenRsyncCrystalCore
     # of #peer_messages can tell a whole message from a truncated one.
     TRUNCATED_MARKER = "\n[truncated]"
 
+    # The most payload bytes one gathered frame carries. Fields written inside
+    # #coalesced_writes leave as one frame per this many bytes: enough that a
+    # file list or a run of requests costs a handful of frames instead of one
+    # per field, and little enough that a peer reads each as one bounded
+    # buffer. It is at or below what the reader's free list keeps
+    # (`Mplex::Pool`), and below the smallest `--max-alloc` a peer may name, so
+    # a frame this side writes is never one a peer has to refuse.
+    COALESCE_MAX = 64 * 1024
+
     # Deadline applied to one read from the underlying stream. This is the
     # caller's policy, not a protocol rule: rsync itself does not time a peer
     # out, but an unresponsive one would otherwise wedge the transfer forever
@@ -185,6 +204,10 @@ module OpenRsyncCrystalCore
     @pending_pos : Int32
     @pending_held : Bool
     @pool : Mplex::Pool
+    @stage : Bytes
+    @stage_size : Int32
+    @stage_owner : Fiber?
+    @coalescing : Int32
     @write_started : Time::Instant?
     @paced_from : Int64
     @reader : Channel(Mplex::Frame?)?
@@ -222,6 +245,10 @@ module OpenRsyncCrystalCore
       @pending_pos = 0
       @pending_held = false
       @pool = Mplex::Pool.new
+      @stage = Bytes.empty
+      @stage_size = 0
+      @stage_owner = nil
+      @coalescing = 0
       @bwlimit = 0_i64
       @max_alloc = Session::DEFAULT_MAX_ALLOC
       @paced_from = 0_i64
@@ -335,16 +362,116 @@ module OpenRsyncCrystalCore
       # A recording copies the raw stream, before any framing: that is what a
       # batch file holds, and what its reader expects.
       @batch_sink.try(&.write(data)) if tag.data?
-      if @multiplex_writes
-        Mplex.write(@io, tag, data)
+      if tag.data?
+        if @coalescing.zero?
+          stage_out
+          emit(data, IOTag::Data)
+        else
+          stage(data)
+        end
       else
-        raise Error.new("cannot tag #{tag} before multiplexing starts") unless tag.data?
+        raise Error.new("cannot tag #{tag} before multiplexing starts") unless @multiplex_writes
 
-        @io.write(data)
+        # A message cannot share a frame with data, so what was gathered goes
+        # out ahead of it and the order the bytes were written in survives.
+        stage_out
+        emit(data, tag)
       end
       @total_write += data.size
       @write_pending = true
       throttle
+    end
+
+    # Writes with the data fields gathered into fewer frames for the length of
+    # the block: one frame per #COALESCE_MAX bytes instead of one per field,
+    # which is what a file list entry, a request or an answer is mostly made
+    # of. The bytes on the wire are unchanged (a peer reassembles one message
+    # across frames, and both `Mplex` and the reference's demux do); only their
+    # framing differs, which is why this is safe against stock rsync.
+    #
+    # The gathering ends with the block: whatever is still held leaves as one
+    # frame, so nothing gathered here can be read as part of a later message. A
+    # block may nest inside another; only the outermost one writes out.
+    #
+    # One fiber at a time writes a stream, and a block makes that explicit: a
+    # second fiber writing while one is open would have its fields folded into
+    # the other's message, so that is refused rather than silently corrupting.
+    def coalesced_writes(&) : Nil
+      @coalescing += 1
+      begin
+        yield
+      ensure
+        @coalescing -= 1
+        if @coalescing.zero?
+          begin
+            stage_out
+          ensure
+            @stage_owner = nil
+          end
+        end
+      end
+    end
+
+    # Gathers `data` for one frame, writing what is held when the frame would
+    # grow past #COALESCE_MAX. A field at or past that size is written through
+    # in frames of its own: copying it would cost a buffer as big as the field
+    # to save a header.
+    private def stage(data : Bytes) : Nil
+      return if data.empty?
+
+      own_stage
+      if data.size >= COALESCE_MAX
+        stage_out
+        begin
+          @stage_owner = Fiber.current
+          emit(data, IOTag::Data)
+        ensure
+          @stage_owner = nil
+        end
+        return
+      end
+
+      stage_out if @stage_size + data.size > COALESCE_MAX
+      @stage_owner = Fiber.current
+      @stage = Bytes.new(COALESCE_MAX) if @stage.size < COALESCE_MAX
+      (@stage.to_unsafe + @stage_size).copy_from(data.to_unsafe, data.size)
+      @stage_size += data.size
+    end
+
+    # Writes what has been gathered as one frame, and leaves the buffer to the
+    # fields that follow. The count is taken before the write starts, so a
+    # write that fails part-way is not written twice by a later flush; the
+    # stream is broken either way.
+    private def stage_out : Nil
+      size = @stage_size
+      return if size.zero?
+
+      own_stage
+      begin
+        emit(@stage[0, size], IOTag::Data)
+      ensure
+        @stage_size = 0
+        @stage_owner = nil
+      end
+    end
+
+    # The gather buffer belongs to one fiber at a time: what it holds is one
+    # message, and a second fiber writing while it is held would have its own
+    # bytes land in the middle of it.
+    private def own_stage : Nil
+      owner = @stage_owner
+      return if owner.nil? || owner == Fiber.current
+
+      raise Error.new("two fibers are writing one stream at once")
+    end
+
+    # One write of gathered bytes, framed or raw as the stream currently is.
+    private def emit(data : Bytes, tag : IOTag) : Nil
+      if @multiplex_writes
+        Mplex.write(@io, tag, data)
+      else
+        @io.write(data)
+      end
     end
 
     # Pushes anything a buffered stream is holding onto the wire. `Wire` calls
@@ -352,6 +479,7 @@ module OpenRsyncCrystalCore
     # does not deadlock on a request the peer never receives; a caller that
     # wants the bytes on the wire sooner can ask for it.
     def flush : Nil
+      stage_out
       @io.flush
       @write_pending = false
     end

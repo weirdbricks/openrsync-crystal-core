@@ -191,17 +191,19 @@ module OpenRsyncCrystalCore
               io_error : Int32 = 0) : Chunk
       ndx_start = next_ndx_start
       first = @chunks.empty?
-      # A chunk after the first is introduced by the directory it belongs to.
-      # The first one is not: the receiving side starts on it, and the
-      # directory its contents came from is that chunk's parent slot (or, when
-      # the walk began somewhere else, nothing at all).
-      if parent && !first
-        @wire.write_ndx(Wire::NDX_FLIST_OFFSET - directory_index(parent), @protocol)
-      end
-
       chunk = Chunk.new(parent, ndx_start, entries, nil, @written)
-      FileList.write_chunk(@wire, @options, entries.map(&.entry), ndx_start,
-        @state, io_error)
+      @wire.coalesced_writes do
+        # A chunk after the first is introduced by the directory it belongs to.
+        # The first one is not: the receiving side starts on it, and the
+        # directory its contents came from is that chunk's parent slot (or, when
+        # the walk began somewhere else, nothing at all).
+        if parent && !first
+          @wire.write_ndx(Wire::NDX_FLIST_OFFSET - directory_index(parent), @protocol)
+        end
+
+        FileList.write_chunk(@wire, @options, entries.map(&.entry), ndx_start,
+          @state, io_error)
+      end
       chunk.sort!(@protocol)
       add_directories(chunk)
       chunk.dir_ndx = parent.try { |node| @dir_indices[node.entry.name]? }

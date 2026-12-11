@@ -1333,9 +1333,11 @@ module OpenRsyncCrystalCore
     private def write_answer_attrs(index : Int32, flags : UInt16,
                                    node : LocalTree::Node,
                                    positions : Array(Int32)) : Nil
-      @session.wire.write_ndx(index, @session.protocol)
-      @session.wire.write_short(flags & ~(ITEM_BASIS_TYPE_FOLLOWS | ITEM_XNAME_FOLLOWS))
-      write_xattr_answer(node, positions) if xattr_request?(flags)
+      @session.wire.coalesced_writes do
+        @session.wire.write_ndx(index, @session.protocol)
+        @session.wire.write_short(flags & ~(ITEM_BASIS_TYPE_FOLLOWS | ITEM_XNAME_FOLLOWS))
+        write_xattr_answer(node, positions) if xattr_request?(flags)
+      end
     end
 
     # Whether the peer's flags ask for the attribute message. It is not a
@@ -1421,21 +1423,23 @@ module OpenRsyncCrystalCore
       end
 
       begin
-        @stats.files_transferred += 1
-        @stats.transferred_size += node.entry.size
+        @session.wire.coalesced_writes do
+          @stats.files_transferred += 1
+          @stats.transferred_size += node.entry.size
 
-        if @session.protocol >= 29
-          write_answer_attrs(index, flags, node, xattr_positions)
-        else
-          @session.wire.write_ndx(index, @session.protocol)
+          if @session.protocol >= 29
+            write_answer_attrs(index, flags, node, xattr_positions)
+          else
+            @session.wire.write_ndx(index, @session.protocol)
+          end
+          @session.wire.write_bytes(blocks.ack_bytes)
+
+          # The file is walked through a window rather than read into an image,
+          # so a source at or above 2 GiB goes out like any other. The reader
+          # was opened above and outlives this block, which is why the digest
+          # pass below opens the file a second time.
+          @session.wire.write_bytes(answered_digest(blocks, reader, node.path, appending))
         end
-        @session.wire.write_bytes(blocks.ack_bytes)
-
-        # The file is walked through a window rather than read into an image,
-        # so a source at or above 2 GiB goes out like any other. The reader
-        # was opened above and outlives this block, which is why the digest
-        # pass below opens the file a second time.
-        @session.wire.write_bytes(answered_digest(blocks, reader, node.path, appending))
       ensure
         reader.close
       end

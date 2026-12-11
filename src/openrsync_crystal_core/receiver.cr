@@ -2752,38 +2752,40 @@ module OpenRsyncCrystalCore
     private def request(index : Int32, entry : FileEntry, csum : Int32 = PHASE_CSUM_SIZE,
                         xattr_positions : Array(Int32) = EMPTY_POSITIONS,
                         transfer : Bool = true) : Nil
-      @session.wire.write_ndx(index, @session.protocol)
-      # A protocol-29 generator says what it wants in a change-flag word after
-      # every index; without it the peer reads the flags as part of the block
-      # prologue below and neither side can make sense of the other.
-      if @session.protocol >= 29
-        flags = transfer ? ITEM_TRANSFER : 0_u16
-        flags |= ITEM_REPORT_XATTR unless xattr_positions.empty?
-        @session.wire.write_short(flags)
-      end
-      # `-X`: the values this side could only name by digest, after the flags
-      # and before the block prologue, which the sender answers in the same
-      # message as its own flags (`send_xattr_request()`).
-      unless xattr_positions.empty?
-        @share_lock.synchronize { @xattr_reported << index }
-        Xattrs.write_request(@session.wire, xattr_positions)
-      end
-      return unless transfer
+      @session.wire.coalesced_writes do
+        @session.wire.write_ndx(index, @session.protocol)
+        # A protocol-29 generator says what it wants in a change-flag word after
+        # every index; without it the peer reads the flags as part of the block
+        # prologue below and neither side can make sense of the other.
+        if @session.protocol >= 29
+          flags = transfer ? ITEM_TRANSFER : 0_u16
+          flags |= ITEM_REPORT_XATTR unless xattr_positions.empty?
+          @session.wire.write_short(flags)
+        end
+        # `-X`: the values this side could only name by digest, after the flags
+        # and before the block prologue, which the sender answers in the same
+        # message as its own flags (`send_xattr_request()`).
+        unless xattr_positions.empty?
+          @share_lock.synchronize { @xattr_reported << index }
+          Xattrs.write_request(@session.wire, xattr_positions)
+        end
+        next unless transfer
 
-      basis = append_request?(index) ? append_head(entry, path_for(entry)) : basis_blocks(entry, csum)
-      @session.wire.write_bytes(basis.ack_bytes)
-      row = 4 + basis.csum
-      buffer = Bytes.new(Math.min(basis.blks.size, 4096) * row)
-      basis.blks.each_with_index do |block, i|
-        pos = (i % 4096) * row
-        value = block.chksum_short
-        buffer[pos] = (value & 0xff).to_u8
-        buffer[pos + 1] = ((value >> 8) & 0xff).to_u8
-        buffer[pos + 2] = ((value >> 16) & 0xff).to_u8
-        buffer[pos + 3] = ((value >> 24) & 0xff).to_u8
-        buffer[pos + 4, basis.csum].copy_from(block.chksum_long) if basis.csum > 0
-        if i % 4096 == 4095 || i == basis.blks.size - 1
-          @session.wire.write_bytes(buffer[0, ((i % 4096) + 1) * row])
+        basis = append_request?(index) ? append_head(entry, path_for(entry)) : basis_blocks(entry, csum)
+        @session.wire.write_bytes(basis.ack_bytes)
+        row = 4 + basis.csum
+        buffer = Bytes.new(Math.min(basis.blks.size, 4096) * row)
+        basis.blks.each_with_index do |block, i|
+          pos = (i % 4096) * row
+          value = block.chksum_short
+          buffer[pos] = (value & 0xff).to_u8
+          buffer[pos + 1] = ((value >> 8) & 0xff).to_u8
+          buffer[pos + 2] = ((value >> 16) & 0xff).to_u8
+          buffer[pos + 3] = ((value >> 24) & 0xff).to_u8
+          buffer[pos + 4, basis.csum].copy_from(block.chksum_long) if basis.csum > 0
+          if i % 4096 == 4095 || i == basis.blks.size - 1
+            @session.wire.write_bytes(buffer[0, ((i % 4096) + 1) * row])
+          end
         end
       end
     end

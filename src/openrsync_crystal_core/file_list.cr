@@ -584,11 +584,13 @@ module OpenRsyncCrystalCore
     # which the caller writes because it belongs to the transfer's framing
     # rather than the list.
     def write(wire : Wire, options : Options = Options.new, io_error : Int32 = 0) : Nil
-      FileList.write_entries(wire, options, @entries, 0, ChunkState.new,
-        names_inline: false)
+      wire.coalesced_writes do
+        FileList.write_entries(wire, options, @entries, 0, ChunkState.new,
+          names_inline: false)
 
-      FileList.write_close(wire, options, io_error)
-      write_idents(wire, options)
+        FileList.write_close(wire, options, io_error)
+        write_idents(wire, options)
+      end
     end
 
     # Writes one chunk of an incremental-recursion list, and the word that
@@ -615,8 +617,10 @@ module OpenRsyncCrystalCore
     def self.write_chunk(wire : Wire, options : Options, entries : Array(FileEntry),
                          first_index : Int32, state : ChunkState,
                          io_error : Int32 = 0) : Nil
-      write_entries(wire, options, entries, first_index, state, names_inline: true)
-      write_close(wire, options, io_error)
+      wire.coalesced_writes do
+        write_entries(wire, options, entries, first_index, state, names_inline: true)
+        write_close(wire, options, io_error)
+      end
     end
 
     # What one chunked list carries across its chunks. A chunk cannot own any

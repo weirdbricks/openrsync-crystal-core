@@ -1715,7 +1715,15 @@ used for everything else.
   instead, so the wire reader (src/openrsync_crystal_core/wire.cr) hands back
   whole messages and parsers consume them in order. Do not port
   `iobuf_fill`'s poll loop or repack thresholds; a parse that needs to pause
-  mid-message gets a message boundary, not a re-entrant parser. Three
+  mid-message gets a message boundary, not a re-entrant parser. Frame
+  boundaries are not part of the compatibility contract either: a peer
+  reassembles a message across frames, so `Wire#coalesced_writes` gathers the
+  fields of one message into a frame per `COALESCE_MAX` (64 KiB), and a file
+  list chunk, a request or an answer costs a handful of frames instead of one
+  per field. A block is one fiber's: a second fiber writing while one is open
+  is refused rather than folded into the message, and anything a frame cannot
+  share (a tagged message, a framing change, a flush) pushes what was gathered
+  first. Three
   consequences worth keeping: a received literal token is capped at the
   sender's chunk size (`Receiver::MAX_LITERAL`, `Sender::MAX_LITERAL`) instead
   of allocating whatever four bytes asked for; `Wire#timeout` is the caller's

@@ -143,13 +143,19 @@ request (`blocks.cr:509-512`).
 
 ## 5. Framing and plumbing (mostly safe)
 
-1. **One multiplex frame per wire field.** Every scalar is its own frame
-   (`Mplex.write` per `write_bytes`): ~10-13 frames per list entry, each a
-   header plus buffer copies. The demux reassembles arbitrary frame boundaries,
-   so coalescing data-tagged bytes is protocol-safe against stock rsync; but it
-   changes the frame layout on the wire, which issue #2 rules out ("without
-   changing wire behavior"). The allocation-free scalar scratch (1.1) is the
-   safe subset of this.
+1. **One multiplex frame per wire field** (issue #11, landed). Fields written
+   inside a `Wire#coalesced_writes` block now leave as one frame per
+   `Wire::COALESCE_MAX` (64 KiB) instead of one per `write_bytes`: a file list
+   chunk, a request or an answer costs a handful of frames rather than ~10-13
+   per entry. The demux reassembles arbitrary frame boundaries, so the payload
+   bytes are unchanged and stock rsync reads the gathered frames as readily as
+   the scattered ones; only the frame layout differs, which is now explicitly
+   outside the compatibility contract. The blocks sit on the message writers
+   (`FileList#write`/`write_chunk`, `FlistWriter#write`, `Rules#write`,
+   `Receiver#request`, `Sender#answer`/`#write_answer_attrs`); markers, stats
+   and the handshake stay one frame each, and `--files-from` forwarding keeps
+   one frame per `CHUNK` piece on purpose. The allocation-free scalar scratch
+   (1.1) is the other half of this.
 2. **A fresh codec writer per file when compressing** (`sender.cr:1648-1661`):
    `TokenWriter` documents a per-file `deflateReset` path that never runs
    because the sender builds a new writer (and `deflateInit2`) per file, plus

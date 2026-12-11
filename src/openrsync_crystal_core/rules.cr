@@ -518,23 +518,25 @@ module OpenRsyncCrystalCore
         end
       end
 
-      @rules.each do |rule|
-        next unless transferable?(rule, side, delta_excluded)
-        # A clear rule has no spelling an older peer can read: it takes the
-        # whole line to say "forget what came before", and the only prefixes
-        # below 29 are the two old ones. Stock rsync never sends one either,
-        # since its parser clears the list it holds instead of storing a rule.
-        next if protocol < 29 && rule.type.clear?
+      wire.coalesced_writes do
+        @rules.each do |rule|
+          next unless transferable?(rule, side, delta_excluded)
+          # A clear rule has no spelling an older peer can read: it takes the
+          # whole line to say "forget what came before", and the only prefixes
+          # below 29 are the two old ones. Stock rsync never sends one either,
+          # since its parser clears the list it holds instead of storing a rule.
+          next if protocol < 29 && rule.type.clear?
 
-        command = rule.wire_command
-        postfix = rule.wire_postfix
-        wire.write_int(command.bytesize + rule.pattern.bytesize + postfix.bytesize)
-        wire.write_bytes(command.to_slice)
-        wire.write_bytes(rule.pattern.to_slice)
-        wire.write_bytes(postfix.to_slice) unless postfix.empty?
+          command = rule.wire_command
+          postfix = rule.wire_postfix
+          wire.write_int(command.bytesize + rule.pattern.bytesize + postfix.bytesize)
+          wire.write_bytes(command.to_slice)
+          wire.write_bytes(rule.pattern.to_slice)
+          wire.write_bytes(postfix.to_slice) unless postfix.empty?
+        end
+
+        wire.write_int(0)
       end
-
-      wire.write_int(0)
     end
 
     # Reads the peer's rule list, ported from `recv_rules`. A rule the parser
