@@ -49,8 +49,16 @@ shell — used by specs to drive a stock `rsync --server`.
 
 ## Use
 
+```yaml
+# shard.yml
+dependencies:
+  openrsync-crystal-core:
+    github: weirdbricks/openrsync-crystal-core
+    version: ~> 0.6.0
+```
+
 ```crystal
-require "openrsync_crystal_core"
+require "openrsync-crystal-core"
 
 options = OpenRsyncCrystalCore::Options.new(recursive: true)
 
