@@ -10,6 +10,9 @@ class RulesTest < Minitest::Test
   # own `rules.c` through the same commands, so the golden pins the matching
   # behaviour rule by rule. Each section starts from an empty rule list.
   #
+  # One line departs from the C on purpose: `- **/deep` also selects a top-level
+  # `deep`, as stock rsync 3.5.0 does (issue #27); the C needs a directory first.
+  #
   # The fixture spells the files it reads under `/tmp`; the test rewrites that
   # prefix to a directory of its own so two runs, or two workers, never share
   # one. The files the script reads, with the contents the C saw.

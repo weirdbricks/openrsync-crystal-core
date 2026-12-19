@@ -37,6 +37,7 @@ module OpenRsyncCrystalCore
     private HASH    = '#'.ord.to_u8
     private SEMI    = ';'.ord.to_u8
     private SLASH   = '/'.ord.to_u8
+    private STAR    = '*'.ord.to_u8
 
     # The rules in the order they were added.
     getter rules : Array(FilterRule)
@@ -386,12 +387,17 @@ module OpenRsyncCrystalCore
     # says whether we are the sender, which decides whose rules apply;
     # `perishing` marks a path inside a directory being deleted, which
     # perishable rules ignore.
+    #
+    # `protections_only` is `--delete-excluded` on the receiving side: it
+    # takes the names an exclude hides out of what a deletion leaves alone,
+    # while a protect rule keeps protecting (measured against stock rsync
+    # 3.5.0, where `-f 'P keep/***'` still saves `keep` under it).
     def match(path : String, is_dir : Bool, side : Side,
-              perishing : Bool = false) : Int32
+              perishing : Bool = false, protections_only : Bool = false) : Int32
       # The transfer root itself is never filtered.
       return 0 if is_dir && (path == "." || path == "./")
 
-      evaluate(path, is_dir, side, perishing, xattr: false)
+      evaluate(path, is_dir, side, perishing, xattr: false, protections_only: protections_only)
     end
 
     # Whether a rule carrying the `x` modifier hides the extended-attribute
@@ -436,7 +442,8 @@ module OpenRsyncCrystalCore
     # stopping the walk, and a directive's merged lists are still walked, since
     # an `x` there decides nothing but the rules its file holds may.
     private def evaluate(subject : String, is_dir : Bool, side : Side,
-                         perishing : Bool, xattr : Bool) : Int32
+                         perishing : Bool, xattr : Bool,
+                         protections_only : Bool = false) : Int32
       context = MatchContext.new(subject, is_dir, side, perishing)
       result = 0
 
@@ -447,6 +454,7 @@ module OpenRsyncCrystalCore
         next Iteration::HaltChain if rule.type.clear?
         next Iteration::Continue unless rule.original_modifiers.xattr? == xattr
         next Iteration::Continue unless actionable?(rule, side, perishing)
+        next Iteration::Continue if protections_only && (rule.type.exclude? || rule.type.include?)
 
         result = match_action(rule, context)
         result == 0 ? Iteration::Continue : Iteration::Halt
@@ -941,8 +949,8 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # Evaluates one rule against the path, ported from
-    # `rule_match_action_xfer`.
+    # Evaluates one rule against the path, from `rule_match_action_xfer`, with
+    # the matching measured against stock rsync rather than ported.
     private def match_action(rule : FilterRule, context : MatchContext) : Int32
       if rule.only_dir? && !context.dir?
         # A directory-only rule says nothing about a file, unless it is
@@ -953,109 +961,100 @@ module OpenRsyncCrystalCore
       path = context.path
       path = context.absolute(base) if rule.modifiers.absolute?
 
-      return literal_action(rule, path, context) if rule.no_wild?
-      return leading_dir_action(rule, path) if rule.leading_dir? && !rule.anchored?
-
-      subject = wild_subject(rule, path, context)
-      return 0 unless subject
-
-      matched = RMatch.matches?(rule.pattern, subject, rule.leading_dir?)
-      matched != rule.modifiers.negate? ? verdict(rule) : 0
+      # A negated rule applies to whatever its pattern does not match, which
+      # includes a path too short for the pattern to fit.
+      pattern_matches?(rule, path, context) != rule.modifiers.negate? ? verdict(rule) : 0
     end
 
-    # The half of `rule_match_action_xfer` for patterns with no wildcard,
-    # where the C compares literally instead of walking the pattern.
-    private def literal_action(rule : FilterRule, path : String,
-                               context : MatchContext) : Int32
+    # Whether the pattern selects the path, ignoring negation.
+    #
+    # A pattern with no separator and no `**` is compared with the last
+    # component alone; any other is compared with the whole path, from its
+    # start when anchored and otherwise from any directory boundary, so that
+    # `a/b` selects `x/a/b`. A rule for a directory's contents (`dir/***`)
+    # selects the directory itself only when it is one, as `fo?/***` leaves a
+    # file called `foo` alone.
+    private def pattern_matches?(rule : FilterRule, path : String,
+                                 context : MatchContext) : Bool
       if rule.file_only?
-        return verdict(rule) if pattern_matched?(rule, context.basename)
-      elsif rule.leading_dir?
-        return verdict(rule) if literal_leading_dir?(rule, path)
-      elsif rule.anchored?
-        return verdict(rule) if pattern_matched?(rule, path)
+        return context.basename == rule.pattern if rule.no_wild? && !rule.leading_dir?
+
+        return RMatch.matches?(rule.pattern, context.basename, literal: rule.no_wild?)
+      end
+
+      pattern = rule.pattern.to_slice
+      return true if path_matches?(rule, pattern, rule.leading_dir?, path, context)
+      return false if rule.anchored?
+
+      # An unanchored pattern's leading `**/` may also match nothing, so
+      # `**/secret*` selects `secret.txt` at the top. It is taken off once and
+      # the rest is read as a pattern of its own: `**/**/x` does not select
+      # `x`, and what is left of `**/***` is `***`, which has no `/***` to
+      # make it a rule for a directory and so selects a file too.
+      prefix = deep_prefix_size(pattern)
+      if prefix > 0 && prefix < pattern.size
+        path_matches?(rule, pattern + prefix, rule.leading_dir?, path, context)
+      elsif rule.leading_dir? && prefix == 0 && deep_run_size(pattern) == pattern.size
+        path_matches?(rule, pattern, false, path, context)
       else
-        return verdict(rule) if literal_tail?(rule, path)
+        false
       end
-
-      0
     end
 
-    # A comparison of the whole subject, with the negate modifier deciding
-    # which way round it goes.
-    private def pattern_matched?(rule : FilterRule, subject : String) : Bool
-      (subject == rule.pattern) != rule.modifiers.negate?
-    end
-
-    # A literal `/***` pattern matches from one directory boundary to the
-    # next, anywhere in the path unless the rule is anchored.
-    private def literal_leading_dir?(rule : FilterRule, path : String) : Bool
-      pattern = rule.pattern
-      at = path.byte_index(pattern)
-      return false unless at
-      return false if rule.anchored? && at != 0
-      return false unless at == 0 || path.byte_at(at - 1) == SLASH
-
-      after = at + pattern.bytesize
-      after == path.bytesize || path.byte_at(after) == SLASH
-    end
-
-    # A literal pattern with a separator matches the tail of the path, from a
-    # directory boundary.
-    private def literal_tail?(rule : FilterRule, path : String) : Bool
-      pattern = rule.pattern
-      length = path.bytesize
-      return false if length < pattern.bytesize
-
-      offset = length - pattern.bytesize
-      return false unless pattern_matched?(rule, path.byte_slice(offset))
-      offset == 0 || path.byte_at(offset - 1) == SLASH
-    end
-
-    # The pattern is matched from the last directory boundary unless it is
-    # anchored, in which case the whole path is the subject.
-    private def wild_subject(rule : FilterRule, path : String,
-                             context : MatchContext) : String?
-      return context.basename if rule.file_only?
-      return path if rule.anchored? || rule.num_segments == -1
-
-      segments = 1
-      path.each_byte { |byte| segments += 1 if byte == SLASH }
-      return if segments < rule.num_segments
-
-      skip_segments(path, segments - rule.num_segments)
-    end
-
-    # The tail of `path` that starts after `count` separators.
-    private def skip_segments(path : String, count : Int32) : String
-      index = 0
-      remaining = count
-      while index < path.bytesize && remaining > 0
-        remaining -= 1 if path.byte_at(index) == SLASH
-        index += 1
-      end
-      path.byte_slice(index)
-    end
-
-    # A literal `/***` rule with a wildcard walks backwards from the end of
-    # the path, trying every directory boundary far enough from the tail.
-    private def leading_dir_action(rule : FilterRule, path : String) : Int32
-      segments = rule.num_segments - 1
-      index = path.bytesize - 1
-
-      while index >= 0
-        if path.byte_at(index) == SLASH || index == 0
-          if segments > 0
-            segments -= 1
-          else
-            start = path.byte_at(index) == SLASH ? index + 1 : index
-            subject = path.byte_slice(start)
-            return verdict(rule) if RMatch.matches?(rule.pattern, subject, leading_dir: true)
-          end
+    # One reading of the pattern against the path. An anchored pattern is
+    # compared with the whole path. An unanchored one with a `**`, or one for
+    # a directory's contents, may begin at any directory boundary. Any other
+    # is compared with as many trailing components of the path as it has
+    # separators plus one, counting every `/` byte it holds, including one
+    # inside a bracket expression (which is why `[!/]` and `a/[!/]` select
+    # nothing, measured against stock rsync 3.5.0).
+    private def path_matches?(rule : FilterRule, pattern : Bytes, leading_dir : Bool,
+                              path : String, context : MatchContext) : Bool
+      subject = path.to_slice
+      floating = false
+      unless rule.anchored?
+        if rule.num_segments > 0 && !leading_dir
+          subject = tail_components(subject, rule.num_segments)
+          return false unless subject
+        else
+          floating = true
         end
-        index -= 1
       end
 
-      0
+      RMatch.matches?(pattern, subject, leading_dir, floating: floating,
+        whole: !leading_dir || context.dir?, literal: rule.no_wild?)
+    end
+
+    # The last `count` components of `path`, or nil when it has fewer.
+    private def tail_components(path : Bytes, count : Int32) : Bytes?
+      slashes = 0
+      index = path.size
+      while index > 0
+        index -= 1
+        next unless path[index] == SLASH
+
+        slashes += 1
+        return path + (index + 1) if slashes == count
+      end
+
+      slashes == count - 1 ? path : nil
+    end
+
+    # How many bytes of `**/` (any run of two or more stars, then a separator)
+    # the pattern opens with, or 0.
+    private def deep_prefix_size(pattern : Bytes) : Int32
+      stars = deep_run_size(pattern)
+      stars > 0 && stars < pattern.size && pattern[stars] == SLASH ? stars + 1 : 0
+    end
+
+    # How many bytes of a run of two or more stars the pattern opens with, or
+    # 0.
+    private def deep_run_size(pattern : Bytes) : Int32
+      stars = 0
+      while stars < pattern.size && pattern[stars] == STAR
+        stars += 1
+      end
+      stars >= 2 ? stars : 0
     end
 
     private def skip_blanks(line : String, pos : Int32) : Int32

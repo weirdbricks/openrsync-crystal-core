@@ -184,17 +184,9 @@ module OpenRsyncCrystalCore
     end
 
     # Whether a pattern matches a name, including the empty name an id the
-    # sender could not name has.
-    #
-    # `RMatch` is the filter rules' matcher, where the subject is a path and a
-    # path is never empty, so it answers false for one; rsync's own `wildmatch`
-    # answers true for `*` against the empty string, which is exactly how the
-    # man page says a nameless id is matched. A pattern can only match nothing
-    # when it is nothing but wildcards, so that is the one case spelled out
-    # here.
+    # sender could not name has: `RMatch` lets `*` match nothing, which is how
+    # the man page says a nameless id is matched.
     private def wildcard_matches?(pattern : String, name : String) : Bool
-      return pattern.each_char.all?('*') if name.empty?
-
       RMatch.matches?(pattern, name)
     end
   end

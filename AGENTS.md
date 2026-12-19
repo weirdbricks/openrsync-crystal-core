@@ -647,6 +647,17 @@ lists, and the block is `src/openrsync_crystal_core/xattrs.cr`.
   extended attribute on a symbolic link to an unprivileged process (`user.*`
   and `trusted.*` alike), so the interop suite covers a directory's long value
   and leaves a link's to the codec specs.
+- **Filter matching follows stock rsync, not openrsync's `rmatch.c`.** The C
+  disagrees with stock on a leading `**/` (stock lets it match nothing, so
+  `**/secret*` hides a top-level `secret.txt`), on a negated rule (it also holds
+  back a path too short for the pattern), on `**` inside a name (`f**r` crosses
+  separators), on `a/***/` (the directory and what is below it) and on an
+  unclosed bracket (it matches nothing, not itself). `RMatch` walks the set of
+  pattern positions, so it costs pattern times name however hostile the pattern;
+  `Rules#match_action` decides which part of the path the pattern meets.
+  `spec/interop_filter_match_spec.cr` compares fixed-seed random rule sets with
+  the stock binary on the sending and the deleting side; a difference there is
+  a bug in the port unless it is shown to be stock's own quirk.
 - **An `x` rule filters attribute names, not paths.** Stock rsync's `x`
   modifier (`--filter='-x system.*'`) turns a rule into one about the names
   `-X` carries, and `xattrs.c` asks that one question at every site it has:
@@ -885,9 +896,9 @@ the group half through a group a non-root process *can* set.
 - **A wildcard only ever matches a name.** An id the sender could not name has
   the empty name, which is why `*` and an empty `FROM` (`:nobody`) match it and
   nothing else does — the manual says so and the measurement agrees.
-  `RMatch` is the filter rules' matcher, where the subject is a path and a path
-  is never empty, so `*` against `""` needs `IdMap#wildcard_matches?`'s one
-  special case: a pattern that is nothing but wildcards matches nothing at all.
+  `RMatch` is the filter rules' matcher and lets `*` match nothing, so the empty
+  name needs no special case there; a pattern with a `?` or a bracket still
+  needs a byte and matches nothing.
 - **Resolution order: the map, then the name, then the number.** rsync's
   `recv_add_id()`: a matching rule wins outright; otherwise a name this host
   knows replaces the sender's number; otherwise the number stays. An id zero and

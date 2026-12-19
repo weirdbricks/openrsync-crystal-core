@@ -279,29 +279,31 @@ module OpenRsyncCrystalCore
       # holds belongs to a tree this transfer does not own.
       return true unless same_device?(device, child_path)
 
-      return false if scan_directory(candidates, child_path, name, wanted, rules,
-                        options, perishing: true, device: device, depth: depth + 1,
-                        max_depth: max_depth, one_level: false, backup: backup)
+      # Something inside survives, so this directory stays too: it could not be
+      # removed, and its parent must not be scheduled either.
+      return true if scan_directory(candidates, child_path, name, wanted, rules,
+                       options, perishing: true, device: device, depth: depth + 1,
+                       max_depth: max_depth, one_level: false, backup: backup)
 
       candidates << Candidate.new(name, child_path, true)
       false
     end
 
     # Whether a name the sender did not offer stays where it is. Two things
-    # keep it: a rule that hides it, unless `--delete-excluded` says the hidden
-    # names go too, and a copy the sink's backup scheme already made under the
-    # suffix. rsync spells the second as a `P *<suffix>` rule at the end of the
-    # filter list; this asks the scheme directly, since the rule would have to
-    # travel over the wire to mean anything to a peer and a receiver-side rule
-    # is not something rsync forwards. A directory either of them hides is not
-    # walked into either.
+    # keep it: a rule that hides it (with `--delete-excluded` only a protect
+    # rule still does, the names an exclude hides go too), and a copy the
+    # sink's backup scheme already made under the suffix. rsync spells the
+    # second as a `P *<suffix>` rule at the end of the filter list; this asks
+    # the scheme directly, since the rule would have to travel over the wire to
+    # mean anything to a peer and a receiver-side rule is not something rsync
+    # forwards. A directory either of them hides is not walked into either.
     private def protected?(name : String, info : File::Info, rules : Rules,
                            options : Options, perishing : Bool,
                            backup : Backup?) : Bool
       return true if backup.try(&.copy_of_backup?(name))
-      return false if options.del_excl
 
-      rules.match(name, info.directory?, Side::Receiver, perishing) == -1
+      rules.match(name, info.directory?, Side::Receiver, perishing,
+        protections_only: options.del_excl) == -1
     end
 
     # Refuses a descent past the ceiling, so a pathological sink fails with

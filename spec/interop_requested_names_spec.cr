@@ -227,6 +227,11 @@ class InteropRequestedNamesTest < Minitest::Test
       "a per-directory file"    => {["dir/"], [": .myrules"]},
       "a rule before it"        => {["dir/"], ["- f", ": .myrules"]},
       "a rule after it"         => {["dir/"], [": .myrules", "- f"]},
+      "a leading **/ file"      => {["."], ["- **/a1.*"]},
+      "a leading **/ directory" => {["."], ["- **/in/", "- **/d2/"]},
+      "a negated rule"          => {["."], ["+ */", "-! d*/*"]},
+      "** inside a name"        => {["."], ["- a**x"]},
+      "*** for a directory"     => {["."], ["- ex/***/"]},
     }.each do |label, (sources, lines)|
       verify("filter: #{label}", sources, rules: lines, recursive: true)
       verify("filter: #{label} -R", sources, rules: lines, recursive: true, relative: true)

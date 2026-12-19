@@ -446,6 +446,42 @@ class RequestedNamesTest < Minitest::Test
     assert names.accepts?("sub/keep")
   end
 
+  # Issue #27: stock lets a leading `**/` match nothing, so the sender never
+  # offers a top-level name such a rule hides and the check must refuse it.
+  def test_a_leading_double_star_rule_refuses_top_level_names_too
+    names = matcher(["dir/"], recursive: true, rules: rules_of("- **/secret*", "- **/*.key"))
+
+    refute names.accepts?("secret.txt")
+    refute names.accepts?("top.key")
+    refute names.accepts?("sub/secret2")
+    assert names.accepts?("keep.txt")
+
+    dirs = matcher(["dir/"], recursive: true, rules: rules_of("- **/cache/"))
+    refute dirs.accepts?("cache", directory: true)
+    refute dirs.accepts?("cache/c")
+    assert dirs.accepts?("cache", directory: false)
+  end
+
+  # What is selected is what stock selects, in both directions: a negated rule
+  # holds back every name its pattern does not match, `f**r` reaches across
+  # separators, and `fo?/***` leaves a file called `foo` alone.
+  def test_the_check_refuses_what_stock_filters_out
+    negated = matcher(["dir/"], recursive: true, rules: rules_of("+ */", "-! a*/*b"))
+    refute negated.accepts?("a")
+    refute negated.accepts?("B")
+    assert negated.accepts?("a_d", directory: true)
+    assert negated.accepts?("a_d/xb")
+
+    across = matcher(["dir/"], recursive: true, rules: rules_of("- f**r"))
+    refute across.accepts?("foo.bak/a/bar")
+    assert across.accepts?("foo.bak/b")
+
+    leading = matcher(["dir/"], recursive: true, rules: rules_of("- fo?/***"))
+    assert leading.accepts?("foo")
+    refute leading.accepts?("foo", directory: true)
+    refute leading.accepts?("foo/x")
+  end
+
   def test_an_explicitly_named_argument_is_filtered_too
     names = matcher(["a1.txt", "a2.txt"], rules: rules_of("- a1.txt"))
 

@@ -139,17 +139,18 @@ class FilterRuleTest < Minitest::Test
     assert_analysis("bar/", pattern: "bar", only_dir: true, file_only: true)
     assert_analysis("bar/***", pattern: "bar", leading_dir: true)
     assert_analysis("a/b", pattern: "a/b", file_only: false, num_segments: 2)
-    assert_analysis("**", pattern: "**", file_only: true, no_wild: false,
-      num_segments: -1)
+    # A `**` reaches across separators, so these are rules about the whole path
+    # even with no separator of their own (the C counts them as names).
+    assert_analysis("**", pattern: "**", no_wild: false, num_segments: -1)
     assert_analysis("a/**/b", pattern: "a/**/b", no_wild: false, num_segments: -1)
     assert_analysis("[a]", pattern: "[a]", file_only: true, no_wild: false)
     assert_analysis("/***", pattern: "***", anchored: true, no_wild: false,
       num_segments: -1)
-    assert_analysis("a/***/", pattern: "a/***", only_dir: true, no_wild: false,
-      num_segments: -1)
+    # Stock treats this as the directory `a` and the directories below it.
+    assert_analysis("a/***/", pattern: "a", only_dir: true, leading_dir: true)
     assert_analysis("//x", pattern: "/x", anchored: true, file_only: false,
       num_segments: 2)
-    assert_analysis("x**y", pattern: "x**y", file_only: true, no_wild: false, num_segments: -1)
+    assert_analysis("x**y", pattern: "x**y", no_wild: false, num_segments: -1)
     assert_analysis("/", pattern: "", anchored: true, file_only: false)
     assert_analysis("", pattern: "", file_only: true)
   end

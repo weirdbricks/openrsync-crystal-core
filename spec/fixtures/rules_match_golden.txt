@@ -47,7 +47,7 @@ MATCH|onlydir|0|1|0|0
 MATCH|onlydir/x|1|1|0|0
 #SECTION starstar
 RULE_OK|- **/deep
-MATCH|deep|1|1|0|0
+MATCH|deep|1|1|0|-1
 MATCH|a/deep|1|1|0|-1
 MATCH|a/b/deep|1|1|0|-1
 MATCH|deep/a|1|1|0|0

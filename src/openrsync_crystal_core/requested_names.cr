@@ -61,7 +61,9 @@ module OpenRsyncCrystalCore
         return true if component.size == text.size &&
                        component.to_unsafe.memcmp(text.to_unsafe, text.size) == 0
 
-        @wild && RMatch.matches?(text, component, false)
+        # A name is never empty, so a pattern that could match nothing at all
+        # (`*`) does not make an empty one acceptable.
+        @wild && !component.empty? && RMatch.matches?(text, component, false)
       end
 
       def wild? : Bool

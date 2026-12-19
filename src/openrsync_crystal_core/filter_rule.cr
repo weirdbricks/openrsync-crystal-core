@@ -276,9 +276,7 @@ module OpenRsyncCrystalCore
     # The suffix a pattern carries on the wire, from `postfix_command`: a
     # directory-only pattern lost its '/', a leading one its `/***`.
     def wire_postfix : String
-      return "/" if only_dir?
-      return "/***" if leading_dir?
-      ""
+      (leading_dir? ? "/***" : "") + (only_dir? ? "/" : "")
     end
 
     private def type_letter : Char
@@ -415,9 +413,11 @@ module OpenRsyncCrystalCore
       num_segments = 1
       bytes.each { |b| num_segments += 1 if b == SLASH }
 
-      # The C decides basename matching before `**` rewrites the segment
-      # count, so a bare `**` still counts as one segment here.
-      file_only = num_segments == 1 && !markers.anchored && !markers.leading_dir
+      # A `**` reaches across separators, so a pattern holding one is a rule
+      # about the whole path even when it has no separator of its own
+      # (`f**r` selects `foo.bak/a/bar`; stock rsync does).
+      file_only = num_segments == 1 && !markers.anchored && !markers.leading_dir &&
+                  !contains_double_star?(bytes)
 
       no_wild = !bytes.any? { |b| b == STAR || b == QUERY || b == LBRK }
       # `**` defeats the segment count: the pattern can span any depth.
@@ -437,8 +437,10 @@ module OpenRsyncCrystalCore
         bytes = bytes[0, bytes.size - 1]
       end
 
+      # Both can hold at once: `a/***/` is the directory `a` and the
+      # directories below it.
       leading_dir = false
-      if !only_dir && bytes.size > 4 &&
+      if bytes.size > 4 &&
          bytes[bytes.size - 4, 4] == "/***".to_slice
         leading_dir = true
         bytes = bytes[0, bytes.size - 4]
