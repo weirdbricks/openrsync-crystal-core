@@ -1,4 +1,5 @@
 require "compress/zlib"
+require "lib_z"
 
 # The stdlib's zlib binding leaves out the two calls this port needs to reuse
 # one decompressor for every file of a transfer: `inflateReset` and the sync
