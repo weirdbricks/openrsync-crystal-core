@@ -375,7 +375,7 @@ module OpenRsyncCrystalCore
           FileEntry.new(
             name,
             size: size,
-            atime: stat.directory? ? 0_u32 : atime_of(stat),
+            atime: stat.directory? ? 0_i64 : atime_of(stat),
             mtime: mtime_of(stat),
             mtime_nsec: stat.mtime_nsec,
             mode: type_bits(stat) | stat.permissions,
@@ -401,19 +401,18 @@ module OpenRsyncCrystalCore
         TYPE_BITS[stat.type]? || 0_u32
       end
 
-      # The wire's mtime: seconds since the epoch in 32 bits. A file stamped
-      # before 1970 or after 2106 does not fit, and `to_u32` would raise on the
-      # first such file and lose the whole transfer, so the value wraps the way
-      # the reference's `time_t` narrowing does.
-      private def mtime_of(stat : FileStat::Info) : UInt32
-        (stat.mtime_sec & 0xffff_ffff_i64).to_u32
+      # The wire's mtime: seconds since the epoch, as the 64-bit count the
+      # kernel keeps. Below protocol 30 the file-list writer keeps the low 32
+      # bits, which is where stock rsync narrows; the entry holds the whole
+      # value so a sender at 30 and above loses nothing.
+      private def mtime_of(stat : FileStat::Info) : Int64
+        stat.mtime_sec
       end
 
-      # The access time `-U` sends, narrowed the same way and in the same 32
-      # bits. A directory keeps the zero it always carries on the wire, since
-      # no field there holds one.
-      private def atime_of(stat : FileStat::Info) : UInt32
-        (stat.atime_sec & 0xffff_ffff_i64).to_u32
+      # The access time `-U` sends, in the same 64 bits. A directory keeps the
+      # zero it always carries on the wire, since no field there holds one.
+      private def atime_of(stat : FileStat::Info) : Int64
+        stat.atime_sec
       end
     end
 

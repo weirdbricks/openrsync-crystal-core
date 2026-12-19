@@ -26,7 +26,19 @@ daemon mode.
   renamed into place, and the argv builder refuses whatever the remote command
   line would read as one of its own options. Add the guard with the feature.
   A pull's name-in-args check is `RequestedNames` ("The names a pull may
-  receive").
+  receive"). A **signed** wire value is checked for its sign where it is read,
+  before it sizes or indexes anything: a file's length (`read_size` in
+  `FileList`, from protocol 30 where the form is signed), a name's and a link
+  target's length (`read_length`; a negative one used to reach `Bytes.new` and
+  raise `ArgumentError`), an extended-attribute count and length, an ACL's
+  permission and entry count, and a block header's four words each refuse a
+  negative one with a `ProtocolError`. What is *not* a length is not refused:
+  a time and an owner id are plain bit patterns (an ACL entry's id of 2^31 or
+  more arrives as a negative varint, exactly as stock writes it, and
+  `Acls.read` takes the same bits back as a `UInt32`). Sums over a peer's
+  claims (`TransferStats#count_list`, `#add_transferred`) stop at
+  `Int64::MAX` rather than raising `OverflowError`, which is outside the
+  library's `Error` classes and so is not turned into an exit status.
 - **No transport policy here.** `ssh`, SSM, and the decision of how a peer is
   reached live in the sibling shards. `Transport::Child` is the one exception
   by design: it spawns exactly the argv it is handed, over pipes, with no shell
@@ -505,6 +517,36 @@ here.
 
 What 31 changes, in the order a transfer meets it:
 
+- **A time is a signed 64-bit count.** From protocol 30 the modification time
+  is `write_varlong(…, 4)` of any `Int64`: `FileEntry#mtime` (and `#atime`) is
+  an `Int64`, a file stamped in 1965 or 2110 is an ordinary entry, and the
+  reader accepts whatever the peer sends, `Int64::MIN` and `MAX` included. A
+  negative time or one past 2^56 uses all eight value bytes, a nine-byte form
+  (measured: stock sends 1965 as `f8 00 ad 98 f6 ff ff ff ff`);
+  `Wire#write_varlong` writes it for any minimum of three bytes or more and
+  refuses a narrower one, whose lead byte could not name it. **Below 30 the
+  field is four bytes**, and stock keeps the low 32 bits and reads them back
+  as *unsigned* on both ends (measured with stock on both sides: a 1965 file
+  lands in 2101, a 2110 file in 1973, `Int64::MAX` as 4294967295 and
+  `Int64::MIN` as 0): the writer masks, the reader zero-extends, and the
+  entry holds the whole value on the sending side so nothing else narrows.
+  **An access time (`-U`) is the same signed 64-bit count at every protocol
+  that carries it (28 and up)**, measured: stock round-trips a 1965 and a 2110
+  access time at 28, 29 and 31. Users of the stamp read it from `lstat`
+  (`FileStat`, `Timestamps.atime`) and never through `File::Info`, whose
+  `modification_time` is a `Time` that raises for a year outside 1 to 9999;
+  they write it with `utimensat` straight from the seconds and nanoseconds, and
+  `Timestamps.same?` widens before it subtracts so no pair of stamps
+  overflows. A listing (`Timestamps.render`) and a `%M` log escape go through
+  `localtime_r` like stock: `(time out of range)` where the C library cannot
+  make a date, and the 19 characters stock's buffer keeps for a year that is
+  not four digits. Stock's own comparisons wrap at the extremes (a window
+  between `MIN` and `MAX` calls the two the same, `-u` skips nothing); this
+  port compares exactly, which is the one deliberate difference. A file system
+  that clamps a stamp (ext4) takes the clamp from `utimensat` and nothing
+  here notices, as in stock. `FileEntry.new(mtime: 1_700_000_000_u32)` and
+  `entry.mtime = a_u32` still work, because the initializer and the setters
+  take any integer.
 - **A time carries its nanoseconds.** `XMIT_MOD_NSEC` (0x2000) is followed by a
   varint of the sub-second count right after the seconds, and only when that
   count is not zero. `FileEntry#mtime_nsec` holds it; below 31 it is always
@@ -531,6 +573,16 @@ tag 10) once the transfer is done. Nothing here acts on either, but the tags
 have to be known or a healthy peer's message reads as a protocol error, and
 `Session#block_stats?` is the gate. Protocol 32 changes nothing on the wire, so
 a 33 client meeting a 32 peer speaks 32 and leaves the message out.
+
+The byte count is a little-endian **64-bit** integer, eight bytes. It was four
+(`total_read.to_i32`), which raised `OverflowError` once a connection had read
+2 GiB. Stock rsync 3.5.0's `MSG_STATS` carries `stats.total_read` as an
+`int64`, measured at protocol 32 as an 8-byte message with tag 10 (it is sent
+between the receiver and generator processes of one host there, never over the
+network). Stock speaks nothing above 32, so the width at 33 is this port's own
+choice, made to match stock's; nothing on the sending side reads the count.
+`spec/interop_number_ranges_spec.cr` seeds the receiver's `Wire#total_read`
+instead of moving 2 GiB and reads the frame off the sender.
 
 The two roles close a transfer by a count, not by hope: below 29 the sender
 answers two markers, 29 adds the delay-updates round, and 31 adds the deletion

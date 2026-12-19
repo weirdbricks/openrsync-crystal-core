@@ -53,7 +53,7 @@ class LogFileTest < Minitest::Test
   # The rest of the escapes this port fills, each against what rsync writes.
   def test_the_escapes_this_port_fills
     line = log_line(name: "a.txt", mode: 0o100754_u32, length: 1234_i64,
-      mtime: 1_700_000_000_u32)
+      mtime: 1_700_000_000_i64)
 
     format = LogFile::Format.parse("%l %M %o %B %%", "--log-file-format")
     rendered = format.render(line)
@@ -297,7 +297,7 @@ class LogFileTest < Minitest::Test
   end
 
   private def log_line(name : String, mode : UInt32, length : Int64,
-                       mtime : UInt32 = 1_700_000_000_u32, link : String? = nil,
+                       mtime : Int64 = 1_700_000_000_i64, link : String? = nil,
                        hard : Bool = false,
                        itemized : Itemized = Itemized.new) : LogFile::Line
     LogFile::Line.new(name: name, mode: mode, length: length, mtime: mtime,

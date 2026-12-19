@@ -610,10 +610,10 @@ class LocalTreeTest < Minitest::Test
     end
   end
 
-  # A file stamped before 1970 does not fit the wire's unsigned seconds. The
-  # walk wraps the value, as the reference's `time_t` narrowing does, instead
-  # of raising and losing the whole transfer on one old file.
-  def test_a_timestamp_before_the_epoch_wraps_on_the_wire
+  # A file stamped before 1970 is a negative count of seconds, which the wire
+  # carries from protocol 30 and the list writer narrows below it, so the walk
+  # holds the whole value and does not raise over one old file.
+  def test_a_timestamp_before_the_epoch_is_kept_whole
     path = File.join(@root, "old.txt")
     File.write(path, "old\n")
     stamp = Time.unix(-100_000)
@@ -621,7 +621,7 @@ class LocalTreeTest < Minitest::Test
 
     node = from_list("old.txt").find! { |entry| entry.entry.name == "old.txt" }
 
-    assert_equal (-100_000_i64 & 0xffff_ffff_i64), node.entry.mtime.to_i64
+    assert_equal -100_000_i64, node.entry.mtime
   end
 
   # The one stat an entry is built from is where `-H`'s identity and `-U`'s

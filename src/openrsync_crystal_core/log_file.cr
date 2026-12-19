@@ -34,7 +34,7 @@ module OpenRsyncCrystalCore
       name : String,
       mode : UInt32,
       length : Int64,
-      mtime : UInt32,
+      mtime : Int64,
       link : String?,
       hard : Bool,
       itemized : Itemized,
@@ -209,7 +209,7 @@ module OpenRsyncCrystalCore
         when 'n' then directory?(line.mode) ? "#{line.name}/" : line.name
         when 'L' then link_of(line)
         when 'l' then line.length.to_s
-        when 'M' then LogFile.timestring(Time.unix(line.mtime.to_i)).gsub(' ', '-')
+        when 'M' then Timestamps.render(line.mtime).gsub(' ', '-')
         when 'o' then line.operation
         when 'p' then Process.pid.to_s
         when 't' then LogFile.timestring(Time.local)

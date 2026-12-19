@@ -61,7 +61,7 @@ module OpenRsyncCrystalCore
     # and the directory it was found in once that is resolved — which is what
     # the last check before a read compares against.
     private record Candidate, name : String, path : String, root : String,
-      size : Int64, mtime : UInt32
+      size : Int64, mtime : Int64
 
     # The directories a repeated `--fuzzy` adds to the search, already resolved
     # by `BasisDirs`, in the order the caller gave them.
@@ -195,28 +195,24 @@ module OpenRsyncCrystalCore
       found = [] of Candidate
       Dir.children(root).sort!.each do |name|
         path = File.join(root, name)
-        info = File.info?(path, follow_symlinks: false)
+        # `FileStat` and not `File.info?`, whose stamp is a `Time` and cannot
+        # hold a year outside 1 to 9999.
+        info = FileStat.of?(path)
         # A regular file only: a directory a scan meets is not a copy of
         # anything, a link's contents belong to wherever it points, and an
         # empty file describes no block at all.
-        next if info.nil? || !info.file? || info.size.zero?
+        next if info.nil? || info.type != File::Type::File || info.size.zero?
         # And a name that resolves outside the directory it appears to be in is
         # not a copy this side may describe to its peer at all, which is the
         # check `BasisDirs` makes for the caller's directories.
         next unless resolves_inside?(path, resolved)
 
         found << Candidate.new(name: name, path: path, root: resolved,
-          size: info.size, mtime: mtime_of(info))
+          size: info.size, mtime: info.mtime_sec)
       end
       found
     rescue File::Error
       [] of Candidate
-    end
-
-    # A file's stamp in the seconds the file list carries, so a candidate is
-    # compared with an entry the way the quick check compares them.
-    private def mtime_of(info : File::Info) : UInt32
-      (info.modification_time.to_unix & 0xffff_ffff_i64).to_u32
     end
 
     # Whether `path` really lies in `dir` once both are resolved. `dir` is

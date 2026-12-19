@@ -75,7 +75,7 @@ module OpenRsyncCrystalCore
       # name is linked to its leader at the end, which is what `h` says.
       follower = links.try(&.follows?(entry.name)) || false
       moved = entry.regular? && !follower &&
-              verdict(entry, stat, digest_readable?(entry)).transfer?
+              verdict(entry, stat, path, digest_readable?(entry)).transfer?
       flags = item_flags(entry, stat, moved, path, follower)
       return unless flags.changed?(entry.mode)
 
@@ -158,7 +158,7 @@ module OpenRsyncCrystalCore
         transfer: moved,
         checksum: moved && @options.checksum,
         size: entry.regular? && stat.size != entry.size,
-        time: !same_stamp?(entry, stat),
+        time: !same_stamp?(entry, path),
         perms: perms_moved?(entry, stat, path),
         owner: @options.preserve_uids? && held_owner(path, stat) != entry.uid,
         group: @options.preserve_gids? && held_group(path, stat) != entry.gid,

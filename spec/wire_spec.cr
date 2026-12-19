@@ -504,9 +504,17 @@ class WireTest < Minitest::Test
     end
   end
 
-  def test_a_negative_varlong_is_refused_at_the_widest_form
+  # A negative value has all eight bytes in use, so it travels in the nine-byte
+  # form, which a lead byte reaches from a minimum of three bytes. A narrower
+  # minimum cannot name it and is refused.
+  def test_a_negative_varlong_needs_the_nine_byte_form
     wire = OpenRsyncCrystalCore::Wire.new(IO::Memory.new)
-    assert_raises(OpenRsyncCrystalCore::Error) { wire.write_varlong(-1_i64, 3) }
+    assert_raises(OpenRsyncCrystalCore::Error) { wire.write_varlong(-1_i64, 2) }
+
+    io = IO::Memory.new
+    OpenRsyncCrystalCore::Wire.new(io).write_varlong(-1_i64, 3)
+    assert_equal "fcffffffffffffffff", io.to_slice.hexstring
+    assert_equal -1_i64, OpenRsyncCrystalCore::Wire.new(IO::Memory.new(io.to_slice)).read_varlong(3)
   end
 
   def test_short_round_trips_and_a_tagged_short_is_refused_raw

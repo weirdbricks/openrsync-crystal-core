@@ -65,10 +65,15 @@ class Protocol30WireTest < Minitest::Test
     end
   end
 
-  def test_varlong_refuses_a_value_the_widest_form_would_corrupt
-    io = IO::Memory.new
-    wire = OpenRsyncCrystalCore::Wire.new(io)
-    assert_raises(OpenRsyncCrystalCore::Error) { wire.write_varlong(1_i64 << 62, 3) }
+  # A value with all eight bytes in use takes the nine-byte form, which a lead
+  # byte names from a minimum of three bytes; a narrower minimum could not read
+  # it back, so it is refused rather than written corrupt.
+  def test_varlong_carries_the_widest_form_only_where_its_lead_byte_can_name_it
+    value = 1_i64 << 62
+    assert_equal value, wire_for(encoded(&.write_varlong(value, 3))).read_varlong(3)
+    assert_raises(OpenRsyncCrystalCore::Error) do
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new).write_varlong(value, 2)
+    end
   end
 
   def test_a_varlong_longer_than_the_form_is_a_protocol_error

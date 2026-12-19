@@ -1215,11 +1215,17 @@ module OpenRsyncCrystalCore
     # sender once the bytes are in place (`main.c`). Nothing on the sending
     # side acts on either, but the peer's own bookkeeping reads them, and a
     # protocol-33 sender knows to expect the pair.
+    #
+    # The byte count is a 64-bit integer, as stock's `MSG_STATS` payload is
+    # (measured at protocol 32: an 8-byte message, tag 10, carrying the count
+    # as a little-endian `int64`). A 32-bit field raised `OverflowError` once
+    # the connection had read 2 GiB. Stock never speaks 33, so the width at 33
+    # is this port's own choice, made to match the width stock uses at 32.
     private def report_stats_messages : Nil
       return unless @session.block_stats?
 
-      read = Bytes.new(4)
-      IO::ByteFormat::LittleEndian.encode(@session.wire.total_read.to_i32, read)
+      read = Bytes.new(8)
+      IO::ByteFormat::LittleEndian.encode(@session.wire.total_read, read)
       @session.wire.write_bytes(read, IOTag::Stats)
 
       blocks = Bytes.new(8)
@@ -2694,7 +2700,7 @@ module OpenRsyncCrystalCore
       stat = File.info?(candidate, follow_symlinks: false)
       return false unless stat && stat.symlink?
 
-      same_attributes?(entry, stat, perms: false)
+      same_attributes?(entry, stat, candidate, perms: false)
     end
 
     # Makes the fifos, sockets and device nodes the list carries. They have no
@@ -3014,7 +3020,7 @@ module OpenRsyncCrystalCore
       # own bits for a name that was there, the sender's masked by the default
       # permissions for one that was not.
       entry.sink_mode = stat.try { |info| Permissions.mode_of(info) }
-      case verdict(entry, stat)
+      case verdict(entry, stat, path)
       when Verdict::Skip
         nil
       when Verdict::Same
@@ -3334,7 +3340,7 @@ module OpenRsyncCrystalCore
       # `-c --compare-dest` run copies such a file into the destination), and
       # transfers the other way round - same stamp, different content - rather
       # than calling it up to date.
-      return false unless same_stamp?(entry, stat)
+      return false unless same_stamp?(entry, candidate)
       return true unless @options.checksum
 
       digest_at?(entry, candidate)
@@ -3353,7 +3359,7 @@ module OpenRsyncCrystalCore
       stat = File.info?(candidate, follow_symlinks: false)
       return false unless stat && stat.file?
 
-      same_attributes?(entry, stat)
+      same_attributes?(entry, stat, candidate)
     end
 
     # Whether a copy agrees about permissions, which is the whole mode under
@@ -3385,7 +3391,7 @@ module OpenRsyncCrystalCore
     # count to compare against, and nothing writes one to a linked file, so
     # there is nothing to disagree about.
     private def same_attributes?(entry : FileEntry, stat : File::Info,
-                                 perms : Bool = true) : Bool
+                                 path : String, perms : Bool = true) : Bool
       return false if perms && !same_manner?(entry, stat)
       if @options.preserve_uids? && stat.owner_id.to_u32? != entry.uid
         return false
@@ -3401,7 +3407,7 @@ module OpenRsyncCrystalCore
       # the window is the file the sender described, which is what stock rsync
       # 3.5.0 measures too (a basis two seconds off is linked under
       # `--modify-window=5` and left to the delta without it).
-      same_stamp?(entry, stat)
+      same_stamp?(entry, path)
     end
 
     # What a copy that agrees is worth, by the family the caller named.
@@ -3499,7 +3505,7 @@ module OpenRsyncCrystalCore
       end
 
       @stats.files_transferred += 1
-      @stats.transferred_size += entry.size
+      @stats.add_transferred(entry.size)
       apply_metadata(entry, path, acls: false, accurate_time: true)
     end
 
@@ -3681,16 +3687,16 @@ module OpenRsyncCrystalCore
     # missing case first, then the options that rule a file out, then the
     # quick check. `readable` says whether the destination copy may be read at
     # all; only `-i` ever says no, and only its digest comparison notices.
-    private def verdict(entry : FileEntry, stat : File::Info?,
+    private def verdict(entry : FileEntry, stat : File::Info?, path : String,
                         readable : Bool = true) : Verdict
       if stat.nil?
         return @options.ignore_non_existing ? Verdict::Skip : Verdict::Transfer
       end
-      return Verdict::Skip if @options.update && newer?(stat, entry)
+      return Verdict::Skip if @options.update && newer?(path, entry)
       return Verdict::Skip if @options.ignore_existing
       return Verdict::Transfer unless stat.file?
 
-      quick_check(entry, stat, readable) ? Verdict::Same : Verdict::Transfer
+      quick_check(entry, stat, path, readable) ? Verdict::Same : Verdict::Transfer
     end
 
     # Whether the destination file matches what the sender described: the
@@ -3703,7 +3709,8 @@ module OpenRsyncCrystalCore
     # copy at all: there is nothing to compare it against, and the entry is a
     # transfer. The timestamp is not consulted instead, which would let a file
     # that merely shares a size and a time count as present.
-    private def quick_check(entry : FileEntry, stat : File::Info, readable : Bool) : Bool
+    private def quick_check(entry : FileEntry, stat : File::Info, path : String,
+                            readable : Bool) : Bool
       return false if stat.size != entry.size
       return true if @options.size_only
       if @options.checksum
@@ -3711,37 +3718,31 @@ module OpenRsyncCrystalCore
       end
       return false if @options.ignore_times
 
-      same_stamp?(entry, stat)
+      same_stamp?(entry, path)
     end
 
     # Whether the sink's stamp is the sender's, as far as `--modify-window`
     # allows: a window of zero asks for equal seconds and nothing else, which is
     # the default, and a window is the number of seconds two stamps may differ
     # by and still count as the same file.
-    private def same_stamp?(entry : FileEntry, stat : File::Info) : Bool
-      Timestamps.same?(mtime_of(stat).to_i64, nsec_of(stat), entry.mtime.to_i64,
+    #
+    # The sink's own stamp is read with `lstat`, not through `File::Info`: that
+    # type builds a `Time`, which cannot hold a year outside 1 to 9999, and a
+    # file system may hold any 64-bit count. The sums in `Timestamps.same?` are
+    # wide enough that no pair of stamps overflows.
+    private def same_stamp?(entry : FileEntry, path : String) : Bool
+      held = FileStat.of?(path)
+      return false unless held
+
+      Timestamps.same?(held.mtime_sec, held.mtime_nsec, entry.mtime,
         entry.mtime_nsec, @options.stamp_window)
-    end
-
-    # The sub-second half of the sink's stamp, which only a negative window
-    # looks at and which no protocol below 31 has on the wire.
-    private def nsec_of(stat : File::Info) : UInt32
-      stat.modification_time.nanosecond.to_u32
-    end
-
-    # The sink's modification time in the 32 bits the file list carries.
-    # Crystal's own conversion raises for a file stamped before 1970 or after
-    # 2106, which would end a transfer over a file whose timestamp merely sits
-    # outside that window; the reference truncates to the same 32 bits and
-    # carries on, so the mask is what keeps a valid file from killing the run.
-    private def mtime_of(stat : File::Info) : UInt32
-      (stat.modification_time.to_unix & 0xffff_ffff_i64).to_u32
     end
 
     # Whether the destination copy is newer than the sender's: `--update`
     # keeps it.
-    private def newer?(stat : File::Info, entry : FileEntry) : Bool
-      stat.modification_time.to_unix > entry.mtime.to_i64
+    private def newer?(path : String, entry : FileEntry) : Bool
+      held = FileStat.of?(path)
+      !held.nil? && held.mtime_sec > entry.mtime
     end
 
     # Whether the copy at the destination holds the digest the sender listed.
@@ -3830,7 +3831,7 @@ module OpenRsyncCrystalCore
       return false unless intact
 
       @stats.files_transferred += 1
-      @stats.transferred_size += entry.size
+      @stats.add_transferred(entry.size)
       # The ACL and the attribute set already went on through the file's own
       # descriptor (the temporary one, or the destination's under `--inplace`),
       # so this pass is the owner, the mode and the stamp alone — and the stamp
@@ -4508,10 +4509,9 @@ module OpenRsyncCrystalCore
     private def mtime_moves?(entry : FileEntry, path : String, accurate : Bool) : Bool
       return true if accurate
 
-      stat = File.info?(path, follow_symlinks: false)
-      return true unless stat
+      return true unless File.info?(path, follow_symlinks: false)
 
-      !same_stamp?(entry, stat)
+      !same_stamp?(entry, path)
     end
 
     # The pair of timestamps `stamp_entry` writes, or nil when the caller keeps
@@ -4526,13 +4526,12 @@ module OpenRsyncCrystalCore
 
       times = uninitialized LibC::Timespec[2]
       times[0] = if atime
-                   LibC::Timespec.new(tv_sec: entry.atime.to_i64, tv_nsec: 0)
+                   LibC::Timespec.new(tv_sec: entry.atime, tv_nsec: 0)
                  else
                    LibC::Timespec.new(tv_sec: 0, tv_nsec: UTIME_OMIT)
                  end
       times[1] = if mtime
-                   stamp = stamp_of(entry)
-                   LibC::Timespec.new(tv_sec: stamp.to_unix, tv_nsec: stamp.nanosecond)
+                   LibC::Timespec.new(tv_sec: entry.mtime, tv_nsec: entry.mtime_nsec.to_i64)
                  else
                    LibC::Timespec.new(tv_sec: 0, tv_nsec: UTIME_OMIT)
                  end
@@ -4782,13 +4781,6 @@ module OpenRsyncCrystalCore
                Acls.apply_default(path, acl, entry.mode)
              end
       @errors += 1 unless kept
-    end
-
-    # The modification time an entry describes. From protocol 31 the field
-    # carries nanoseconds as well, which `Time.unix` takes directly; below it
-    # the count is zero and the stamp is the whole second the wire had.
-    private def stamp_of(entry : FileEntry) : Time
-      Time.unix_ns(entry.mtime.to_i64 * 1_000_000_000 + entry.mtime_nsec)
     end
 
     # Hands the file to the owner the sender named, ported from the

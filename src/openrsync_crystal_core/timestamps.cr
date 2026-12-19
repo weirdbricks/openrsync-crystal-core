@@ -10,13 +10,34 @@ module OpenRsyncCrystalCore
   module Timestamps
     extend self
 
-    # Access time of `path`, in seconds since the epoch, in the 32 bits the file
-    # list carries. A stamp from before 1970 or after 2106 does not fit, and
-    # `to_u32` would raise on the first such file and lose the whole transfer,
-    # so the value wraps: that is what the reference's `time_t` narrowing does,
-    # and it is the same rule `LocalTree`'s modification time follows.
-    def atime(path : String, follow : Bool = false) : UInt32
-      (seconds(path, follow) & 0xffff_ffff_i64).to_u32
+    # What a time prints as when the C library cannot break it into a date,
+    # which is the text stock rsync puts in its place.
+    OUT_OF_RANGE = "(time out of range)"
+
+    # Access time of `path`, in seconds since the epoch, as the signed 64-bit
+    # count the kernel keeps and the wire carries (`-U` writes it at every
+    # protocol that has it). Nothing is narrowed: a stamp before 1970 or after
+    # 2106 is an ordinary value.
+    def atime(path : String, follow : Bool = false) : Int64
+      seconds(path, follow)
+    end
+
+    # Seconds since the epoch as the local date and time a listing and a log
+    # line print, `YYYY/MM/DD HH:MM:SS`. The C library does the conversion, as
+    # it does for stock rsync, because `Time` stops at the year 9999 and a
+    # peer may send any 64-bit value: one the library cannot convert prints
+    # `(time out of range)`, and a year that is not four digits is cut at the
+    # 19 characters stock's buffer holds. Measured, stock rsync 3.5.0 lists
+    # `Int64::MAX` as `(time out of range)` and a time in the year 2^31 as
+    # `-2147481749/12/31 1`.
+    def render(seconds : Int64) : String
+      moment = seconds
+      parts = LibC::Tm.new
+      return OUT_OF_RANGE if LibC.localtime_r(pointerof(moment), pointerof(parts)).null?
+
+      text = sprintf("%4d/%02d/%02d %02d:%02d:%02d", parts.tm_year &+ 1900,
+        parts.tm_mon &+ 1, parts.tm_mday, parts.tm_hour, parts.tm_min, parts.tm_sec)
+      text.size > 19 ? text[0, 19] : text
     end
 
     # Whether two stamps are the same as far as a transfer is concerned, which
@@ -35,7 +56,9 @@ module OpenRsyncCrystalCore
       return one_sec == other_sec if window.zero?
       return one_sec == other_sec && one_nsec == other_nsec if window.negative?
 
-      (other_sec - one_sec).abs <= window
+      # Widened first: two times a peer chose can be a full 64 bits apart, and
+      # the difference of those does not fit the type they come in.
+      (other_sec.to_i128 - one_sec.to_i128).abs <= window
     end
 
     private def seconds(path : String, follow : Bool) : Int64

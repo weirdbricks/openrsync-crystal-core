@@ -146,8 +146,7 @@ module OpenRsyncCrystalCore
 
     # The stamp, in the one form rsync's listing prints.
     def stamp(entry : FileEntry) : String
-      Time.unix_ns(entry.mtime.to_i64 * 1_000_000_000 + entry.mtime_nsec)
-        .to_local.to_s("%Y/%m/%d %H:%M:%S")
+      Timestamps.render(entry.mtime)
     end
   end
 end

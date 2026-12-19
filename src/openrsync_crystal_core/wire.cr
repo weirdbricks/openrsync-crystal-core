@@ -611,10 +611,13 @@ module OpenRsyncCrystalCore
     # the reference keeps a file's size and time from collapsing to one byte
     # and confusing a reader that expects a minimum.
     #
-    # A value that needs the nine-byte form is refused rather than written: the
-    # reference emits that form with the lead byte's low bits outside the value
-    # its reader assembles, so a magnitude above 2^56 or so would travel
-    # corrupt. No size, time or count a transfer carries comes near it.
+    # A value with all eight bytes in use (a negative time, a time past the
+    # year 2^56) goes out in a nine-byte form: the lead byte, then the eight
+    # bytes. The reader's lead byte names at most six more bytes, so the form
+    # fits only when the minimum is three or more, which a size, a time and
+    # every other caller here satisfies (measured: stock rsync sends a 1965
+    # time as `f8 00 ad 98 f6 ff ff ff ff`). A narrower minimum cannot carry
+    # it and is refused rather than written corrupt.
     def write_varlong(value : Int64, min_bytes : Int32, tag : IOTag = IOTag::Data) : Nil
       buffer = StaticArray(UInt8, 10).new(0_u8)
       write_bytes(varlong_bytes(value, min_bytes, buffer.to_slice), tag)
@@ -1194,8 +1197,8 @@ module OpenRsyncCrystalCore
       bit = (1_u8 << (7 - count + min_bytes)).to_u8
       if buffer[count] >= bit
         count += 1
-        if count > 8
-          raise Error.new("varlong cannot carry #{value}: the widest form drops its top bits")
+        if count > 8 && min_bytes < 3
+          raise Error.new("varlong cannot carry #{value} in #{min_bytes} minimum bytes")
         end
 
         buffer[0] = (~(bit.to_i32 - 1) & 0xff).to_u8

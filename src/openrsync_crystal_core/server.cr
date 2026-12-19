@@ -53,9 +53,10 @@ module OpenRsyncCrystalCore
 
     # The seed a server picks when the client did not name one, from
     # `setup_protocol()`: the clock and the process, which keeps a replayed
-    # transfer's checksums from matching anything else.
+    # transfer's checksums from matching anything else. The clock is narrowed
+    # with wrapping: a checked `to_i32` raises `OverflowError` from 2038 on.
     def self.pick_seed : Int32
-      (Time.utc.to_unix.to_i32 ^ (Process.pid.to_i32 << 6))
+      (Time.utc.to_unix.to_i32! ^ (Process.pid.to_i32 << 6))
     end
 
     # Reads and answers one connection, and returns the status this side

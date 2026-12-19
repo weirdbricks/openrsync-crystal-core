@@ -153,8 +153,23 @@ module OpenRsyncCrystalCore
     def count_list(entries : Enumerable(FileEntry)) : Nil
       entries.each do |entry|
         @total_files += 1
-        @total_size += entry.size
+        @total_size = TransferStats.saturate(@total_size, entry.size)
       end
+    end
+
+    # Adds a transferred file's length to the running total. A hostile list can
+    # claim sizes that add past `Int64::MAX`, and a checked sum would raise
+    # `OverflowError` outside the library's own errors, so the total stops at
+    # the largest value instead.
+    def add_transferred(size : Int64) : Nil
+      @transferred_size = TransferStats.saturate(@transferred_size, size)
+    end
+
+    # `total + size`, held at `Int64::MAX`. Both are non-negative here: a file
+    # list refuses a negative length.
+    def self.saturate(total : Int64, size : Int64) : Int64
+      sum = total &+ size
+      sum < total ? Int64::MAX : sum
     end
 
     # Takes the bytes this side wrote and read off the wire.
@@ -193,6 +208,9 @@ module OpenRsyncCrystalCore
   # taken and how many files are left. A line is written at most once per
   # interval, so a fast transfer does not drown the terminal.
   class Progress
+    # The longest time left the progress line works with, in seconds.
+    MAX_SPAN_SECONDS = 9.0e18
+
     # Least time between two lines.
     DEFAULT_INTERVAL = 0.5.seconds
 
@@ -249,7 +267,10 @@ module OpenRsyncCrystalCore
     private def remaining_time(rate : Int64, left : Int64) : Time::Span
       return Time::Span.zero unless rate > 0 && left > 0
 
-      (left / rate).seconds
+      # A peer's length of 2^63-1 at one byte a second is a span `Time::Span`
+      # cannot hold and would raise `OverflowError`; the clock text shows hours
+      # at most, so a ceiling well below the limit costs nothing.
+      Math.min(left / rate, MAX_SPAN_SECONDS).seconds
     end
 
     # A rate as bytes per second. openrsync switches to KB/s and MB/s past a
@@ -259,7 +280,10 @@ module OpenRsyncCrystalCore
       seconds = elapsed.total_seconds
       return 0_i64 unless seconds > 0
 
-      (bytes / seconds).to_i64
+      # A file of a few terabytes inside a few microseconds is a rate past 64
+      # bits, and `to_i64` would raise on it.
+      rate = bytes / seconds
+      rate >= Int64::MAX.to_f ? Int64::MAX : rate.to_i64
     end
 
     # A duration as `mm:ss`, or `hh:mm:ss` once it runs past an hour.

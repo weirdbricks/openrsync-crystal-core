@@ -1077,7 +1077,7 @@ module OpenRsyncCrystalCore
                                     flags : UInt16) : Nil
       require_regular!(node)
       @stats.files_transferred += 1
-      @stats.transferred_size += node.entry.size
+      @stats.add_transferred(node.entry.size)
       if @session.protocol >= 29
         write_answer_attrs(index, flags, node, EMPTY_POSITIONS)
       else
@@ -1213,7 +1213,9 @@ module OpenRsyncCrystalCore
       # A followed link (`-L`) is described by its target, so that is what the
       # entry's stamp and length are compared against — the reference makes the
       # same choice (`copy_links ? do_stat : do_lstat`).
-      stat = File.info?(path, follow_symlinks: @options.copy_links)
+      # `FileStat` and not `File.info?`: its stamp is a `Time`, which cannot
+      # hold a year outside 1 to 9999.
+      stat = FileStat.of?(path, follow: @options.copy_links)
       # Already gone is not an error: the reference reports it as information
       # ("sender file already removed") and carries on.
       return unless stat
@@ -1226,7 +1228,7 @@ module OpenRsyncCrystalCore
         end
       end
 
-      unless stat.size == node.entry.size && stat.modification_time.to_unix == node.entry.mtime.to_i64
+      unless stat.size == node.entry.size && stat.mtime_sec == node.entry.mtime
         warn_removal("the source changed during the transfer", path)
         return
       end
@@ -1426,7 +1428,7 @@ module OpenRsyncCrystalCore
       begin
         @session.wire.coalesced_writes do
           @stats.files_transferred += 1
-          @stats.transferred_size += node.entry.size
+          @stats.add_transferred(node.entry.size)
 
           if @session.protocol >= 29
             write_answer_attrs(index, flags, node, xattr_positions)

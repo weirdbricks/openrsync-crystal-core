@@ -58,8 +58,19 @@ module OpenRsyncCrystalCore
     # File length in bytes.
     property size : Int64
 
-    # Modification time, seconds since the epoch.
-    property mtime : UInt32
+    # Modification time, seconds since the epoch, as a signed 64-bit count: from
+    # protocol 30 the wire carries any such value, and a file stamped before
+    # 1970 or after 2106 is an ordinary entry. Below protocol 30 the wire holds
+    # 32 bits and the reader fills this with them taken as unsigned, which is
+    # what stock rsync does.
+    getter mtime : Int64
+
+    # Takes any integer, so a caller that still passes a `UInt32` keeps working.
+    # An unsigned value past `Int64::MAX` wraps instead of raising, because no
+    # time a file system holds is that large.
+    def mtime=(value : Int) : Int64
+      @mtime = value.to_i64!
+    end
 
     # Nanoseconds of the modification time. Protocol 31 carries them as a
     # varint when they are not zero (`XMIT_MOD_NSEC`); below that the field is
@@ -72,8 +83,13 @@ module OpenRsyncCrystalCore
     # field on a directory's access time, so this stays zero for one and
     # nothing may stamp it. There is no nanosecond half either, because the
     # reference sets the sub-second count to zero whenever it writes an access
-    # time; the seconds are the whole value.
-    property atime : UInt32 = 0_u32
+    # time; the seconds are the whole value. It is signed 64-bit at every
+    # protocol that carries it, as the modification time is from 30.
+    getter atime : Int64 = 0_i64
+
+    def atime=(value : Int) : Int64
+      @atime = value.to_i64!
+    end
 
     # Permission and file type bits.
     property mode : UInt32
@@ -194,9 +210,9 @@ module OpenRsyncCrystalCore
     def initialize(
       @name : String,
       @size : Int64 = 0_i64,
-      @mtime : UInt32 = 0_u32,
+      mtime : Int = 0_i64,
       @mtime_nsec : UInt32 = 0_u32,
-      @atime : UInt32 = 0_u32,
+      atime : Int = 0_i64,
       @mode : UInt32 = 0_u32,
       @uid : UInt32 = 0_u32,
       @gid : UInt32 = 0_u32,
@@ -215,6 +231,8 @@ module OpenRsyncCrystalCore
       @pruned : Bool = false,
       @folded : Bool = false,
     )
+      @mtime = mtime.to_i64!
+      @atime = atime.to_i64!
     end
 
     def regular? : Bool
@@ -482,10 +500,10 @@ module OpenRsyncCrystalCore
       # entry that carried an access time and not about the previous entry:
       # a directory carries none, so it leaves this value where it was, exactly
       # as the reference's static does.
-      property last_atime : UInt32
+      property last_atime : Int64
 
       def initialize(@last_name = "", @previous = nil, @last_major = 0,
-                     @last_dev = 0_i64, @last_atime = 0_u32)
+                     @last_dev = 0_i64, @last_atime = 0_i64)
       end
     end
 
@@ -711,9 +729,11 @@ module OpenRsyncCrystalCore
                                     names_inline : Bool) : Nil
       wire.write_varlong30(entry.size, 3, options.protocol)
       if options.protocol >= 30
-        wire.write_varlong(entry.mtime.to_i64, 4)
+        wire.write_varlong(entry.mtime, 4)
       else
-        wire.write_uint(entry.mtime)
+        # Four bytes cannot hold a wider time, and stock rsync keeps the low 32
+        # bits (measured: a 1965 file arrives as 2101, a 2110 file as 1973).
+        wire.write_uint((entry.mtime & 0xffff_ffff_i64).to_u32)
       end
       wire.write_varint(entry.mtime_nsec.to_i32) if (flag & MOD_NSEC) != 0
       wire.write_uint(entry.mode)
@@ -739,7 +759,7 @@ module OpenRsyncCrystalCore
       return unless FileList.carries_atime?(entry, options)
       return if (flag & ATIME_SAME) != 0
 
-      wire.write_varlong(entry.atime.to_i64, 4)
+      wire.write_varlong(entry.atime, 4)
     end
 
     # Whether this entry carries an access time: `-U` is on, and the entry is
@@ -1124,7 +1144,7 @@ module OpenRsyncCrystalCore
     private def self.read_fields(wire : Wire, flag : UInt32, state : ListState,
                                  options : Options, entry : FileEntry) : Nil
       previous = state.previous
-      entry.size = wire.read_varlong30(3, options.protocol)
+      entry.size = read_size(wire, options)
       entry.mtime = read_mtime(wire, flag, previous, options)
       entry.mtime_nsec = read_nsec(wire) if options.protocol >= 31 && flag?(flag, MOD_NSEC)
       entry.mode = flag?(flag, MODE_SAME) ? previous.try(&.mode) || 0_u32 : wire.read_uint
@@ -1137,14 +1157,24 @@ module OpenRsyncCrystalCore
       read_linkage(wire, flag, state, options, entry)
     end
 
+    # A file's length. The byte-reduced form from protocol 30 is signed, and a
+    # negative length is no file: refused here so that nothing later does
+    # arithmetic on it (below 30, `read_long` refuses it already).
+    private def self.read_size(wire : Wire, options : Options) : Int64
+      size = wire.read_varlong30(3, options.protocol)
+      raise ProtocolError.new("negative file size #{size}") if size < 0
+
+      size
+    end
+
     # The access time `-U` puts right after the mode, or the last one read when
     # the `ATIME_SAME` bit says this entry repeats it. A directory carries
     # neither, so the value stays zero for one and no bit is consulted: a flag
     # belonging to a directory's entry means something else entirely.
     #
-    # A peer's value that does not fit the 32-bit field is refused rather than
-    # truncated into a time in the wrong century, which is the same rule the
-    # modification time follows.
+    # The value is a signed 64-bit count at every protocol that carries it
+    # (measured: stock rsync round-trips a 1965 and a 2110 access time at 28, 29
+    # and 31), so any value the peer sends is a time.
     private def self.read_atime(wire : Wire, flag : UInt32, state : ListState,
                                 options : Options, entry : FileEntry) : Nil
       return unless carries_atime?(entry, options)
@@ -1154,12 +1184,7 @@ module OpenRsyncCrystalCore
         return
       end
 
-      value = wire.read_varlong(4)
-      if value < 0 || value > UInt32::MAX.to_i64
-        raise ProtocolError.new("access time #{value} is out of range")
-      end
-
-      entry.atime = value.to_u32
+      entry.atime = wire.read_varlong(4)
       state.last_atime = entry.atime
     end
 
@@ -1282,22 +1307,18 @@ module OpenRsyncCrystalCore
     end
 
     # The modification time: a 32-bit integer below protocol 30, and the
-    # byte-reduced form from it. A peer's value that does not fit the 32-bit
-    # field the entry keeps is refused rather than truncated to a time in the
-    # wrong century.
+    # byte-reduced signed 64-bit form from it. The 32 bits are taken as
+    # unsigned, which is how stock rsync reads them, so a time the sender
+    # narrowed lands where stock would put it.
     private def self.read_mtime(wire : Wire, flag : UInt32, previous : FileEntry?,
-                                options : Options) : UInt32
-      return previous.try(&.mtime) || 0_u32 if flag?(flag, TIME_SAME)
+                                options : Options) : Int64
+      return previous.try(&.mtime) || 0_i64 if flag?(flag, TIME_SAME)
 
       unless options.protocol >= 30
-        return wire.read_uint
+        return wire.read_uint.to_i64
       end
 
-      value = wire.read_varlong(4)
-      if value < 0 || value > UInt32::MAX.to_i64
-        raise ProtocolError.new("modification time #{value} is out of range")
-      end
-      value.to_u32
+      wire.read_varlong(4)
     end
 
     # The nanoseconds of a modification time, which protocol 31 sends as a
@@ -1561,7 +1582,7 @@ module OpenRsyncCrystalCore
     end
 
     private def self.read_link(wire : Wire, options : Options = Options.new) : String
-      length = options.protocol >= 30 ? wire.read_varint : wire.read_size
+      length = read_length(wire, options)
       raise ProtocolError.new("empty link name") if length.zero?
       raise ProtocolError.new("link name too long (#{length} bytes)") if length >= MAX_PATH
 
@@ -1621,7 +1642,19 @@ module OpenRsyncCrystalCore
     private def self.read_name_length(wire : Wire, flag : UInt32, options : Options) : Int32
       return wire.read_byte.to_i32 unless flag?(flag, NAME_LONG)
 
-      options.protocol >= 30 ? wire.read_varint : wire.read_size
+      read_length(wire, options)
+    end
+
+    # A length the peer chose: a plain integer below protocol 30, and the
+    # byte-reduced form from it, which is signed and so has to be checked.
+    # Below 30 `read_size` already refuses a negative one.
+    private def self.read_length(wire : Wire, options : Options) : Int32
+      return wire.read_size unless options.protocol >= 30
+
+      length = wire.read_varint
+      raise ProtocolError.new("negative length #{length}") if length < 0
+
+      length
     end
 
     # A uid or gid: a plain integer below protocol 30, and the byte-reduced

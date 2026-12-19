@@ -272,8 +272,13 @@ module OpenRsyncCrystalCore
       # umask would narrow: a rename keeps the bits exactly, so a copy has to
       # as well or the two forms of one option would differ.
       File.chmod(to, (info.permissions.value & 0o7777).to_i)
-      stamp = info.modification_time
-      File.utime(stamp, stamp, to)
+      # The stamp goes on through `utimensat` from the raw stat: a `Time` holds
+      # only the years 1 to 9999, and the source may carry any 64-bit count.
+      held = FileStat.of(from)
+      times = uninitialized LibC::Timespec[2]
+      times[0] = LibC::Timespec.new(tv_sec: held.mtime_sec, tv_nsec: held.mtime_nsec.to_i64)
+      times[1] = times[0]
+      LibC.utimensat(LibC::AT_FDCWD, to, times, 0)
     end
   end
 end

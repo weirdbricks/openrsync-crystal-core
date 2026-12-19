@@ -91,11 +91,10 @@ class AtimesTest < Minitest::Test
     assert_equal 0_u32, decode(plain, options(28, atimes: false)).entries[0].atime
   end
 
-  # A value that does not fit the 32-bit field is refused rather than truncated
-  # into a time in the wrong century, the same rule the modification time
-  # follows. A peer can only reach this with a hand-built list: the writer here
-  # cannot produce one.
-  def test_an_out_of_range_access_time_is_refused
+  # The field is a signed 64-bit count at every protocol that carries it, so a
+  # value past a 32-bit clock, and one before 1970, is an ordinary access time.
+  # Stock rsync round-trips both (measured at 28, 29 and 31).
+  def test_a_wide_access_time_is_read_whole
     io = IO::Memory.new
     wire = Wire.new(io)
     wire.write_byte(FileList::NAME_LONG.to_u8) # one byte of flags, nothing else
@@ -107,17 +106,15 @@ class AtimesTest < Minitest::Test
     wire.write_varlong(1_i64 << 32, 4)         # the access time, past a 32-bit clock
     wire.write_byte(0_u8)                      # the end of the list
 
-    error = assert_raises(ProtocolError) do
-      FileList.read(Wire.new(IO::Memory.new(io.to_slice)), options(28))
-    end
-    assert_match(/access time 4294967296 is out of range/, error.message)
+    list = FileList.read(Wire.new(IO::Memory.new(io.to_slice)), options(28))
+    assert_equal 4_294_967_296_i64, list.entries[0].atime
   end
 
   # `Timestamps.atime` is the `lstat` read the receiver's `-i` `u` slot
   # asks: the link's own stamp without following, the target's with it,
-  # and a stamp outside the 32-bit clock wrapping the way the reference's
-  # `time_t` narrowing does rather than raising over one file.
-  def test_the_access_time_read_wraps_out_of_range_stamps
+  # and a stamp outside the 32-bit clock read whole, as the signed 64-bit
+  # count the wire carries.
+  def test_the_access_time_read_keeps_out_of_range_stamps
     root = File.join(Dir.tempdir, "openrsync-atimes-#{Random::Secure.hex(6)}")
     Dir.mkdir_p(root)
     begin
@@ -137,8 +134,8 @@ class AtimesTest < Minitest::Test
       assert_equal 1_500_000_000_u32, Timestamps.atime(link, follow: true)
 
       File.utime(Time.unix(-1), Time.unix(-1), target)
-      assert_equal 0xffff_ffff_u32, Timestamps.atime(target),
-        "a pre-epoch stamp should wrap, not raise"
+      assert_equal -1_i64, Timestamps.atime(target),
+        "a pre-epoch stamp is a negative count, not a wrapped one"
     ensure
       FileUtils.rm_rf(root)
     end

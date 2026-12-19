@@ -835,7 +835,10 @@ module OpenRsyncCrystalCore
       count = read_bounded(wire, "access control list name count", MAX_NAMES)
       names = Array(Acl::Named).new(count)
       count.times do
-        id = read_varint(wire, "access control list entry id").unsafe_as(UInt32)
+        # An id is a 32-bit unsigned number that travels in a signed varint, so
+        # one of 2^31 or more arrives as a negative count: the same bits, which
+        # `Acls.write` sends and stock rsync sends, and not a malformed value.
+        id = wire.read_varint.unsafe_as(UInt32)
         value = read_varint(wire, "access control list entry permissions")
         if value < 0 || (value >> 2) > Acl::MAX_PERM
           raise ProtocolError.new(
