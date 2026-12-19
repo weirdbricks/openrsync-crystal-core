@@ -622,7 +622,7 @@ class MkpathFuzzyTest < Minitest::Test
       sources: ["#{source}/"], protocol: protocol)
     stats = nil
     run_client(argv, protocol) do |session|
-      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, sink)
+      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, sink, sources: ["#{source}/"])
       receiver.run
       stats = receiver.stats
     end

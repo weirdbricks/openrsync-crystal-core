@@ -362,7 +362,7 @@ class LogFileTest < Minitest::Test
       session = OpenRsyncCrystalCore::Session.new(
         OpenRsyncCrystalCore::Wire.new(child), local_version: protocol)
       OpenRsyncCrystalCore::Handshake.client(session)
-      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest)
+      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"])
       yield receiver
 
       finished = Channel(Exception?).new(1)

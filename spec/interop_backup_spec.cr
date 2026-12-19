@@ -354,7 +354,7 @@ class InteropBackupTest < Minitest::Test
     child = Transport::Child.new(argv)
     session = Session.new(Wire.new(child), local_version: protocol)
     Handshake.client(session)
-    Receiver.new(session, options, dest).run
+    Receiver.new(session, options, dest, sources: ["#{source}/"]).run
     child.close_write
     stderr = child.stderr.gets_to_end
     status = child.wait(30.seconds)

@@ -686,7 +686,7 @@ class InteropRelativeChunkedTest < Minitest::Test
       session = Session.new(Wire.new(child), local_version: protocol,
         inc_recurse_requested: asks)
       Handshake.client(session)
-      receiver = Receiver.new(session, transfer, dest)
+      receiver = Receiver.new(session, transfer, dest, sources: sources)
       begin
         receiver.run
       ensure

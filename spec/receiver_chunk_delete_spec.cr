@@ -83,7 +83,7 @@ class ReceiverChunkDeleteTest < Minitest::Test
     session.seed = SEED
 
     receiver = OpenRsyncCrystalCore::Receiver.new(session, transfer, dest,
-      OpenRsyncCrystalCore::Rules.new, server: true, dest: dest)
+      OpenRsyncCrystalCore::Rules.new, server: true, dest: dest, sources: nil)
     done = Channel(Exception?).new(1)
     spawn do
       receiver.run

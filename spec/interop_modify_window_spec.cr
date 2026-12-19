@@ -151,7 +151,7 @@ class InteropModifyWindowTest < Minitest::Test
     begin
       session = Session.new(Wire.new(child), local_version: protocol)
       Handshake.client(session)
-      receiver = Receiver.new(session, options, dest)
+      receiver = Receiver.new(session, options, dest, sources: ["#{source}/"])
       receiver.itemize_io = report
       perform(receiver, child)
       child.close_write

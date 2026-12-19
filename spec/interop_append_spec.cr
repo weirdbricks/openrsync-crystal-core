@@ -610,7 +610,7 @@ class InteropAppendTest < Minitest::Test
         inc_recurse_requested: chunked)
       Handshake.client(session)
       @last_session = session
-      receiver = Receiver.new(session, options, dest)
+      receiver = Receiver.new(session, options, dest, sources: ["#{source}/"])
       perform(receiver, child)
       child.close_write
       stderr = child.stderr.gets_to_end

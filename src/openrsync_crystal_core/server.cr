@@ -285,8 +285,10 @@ module OpenRsyncCrystalCore
         names = list_names(session, options)
         session.wire.start_reader
         dest = invocation.paths.first
+        # No arguments are held against the client's list: a push is limited
+        # by the destination the client named, not by what it sends.
         receiver = Receiver.new(session, options, dest, rules, names,
-          server: true, dest: dest)
+          sources: nil, server: true, dest: dest)
         @receiver = receiver
         receiver.run
         @status = receiver.errors.zero? ? (receiver.vanished? ? EXIT_VANISHED : EXIT_OK) : EXIT_PARTIAL

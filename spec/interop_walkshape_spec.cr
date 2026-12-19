@@ -745,7 +745,7 @@ class WalkShapeInteropTest < Minitest::Test
       sources: sources || ["#{source}/"], protocol: protocol,
       inc_recurse: chunked)
     run_client(argv, protocol, chunked) do |session|
-      receiver = Receiver.new(session, options, dest)
+      receiver = Receiver.new(session, options, dest, sources: sources || ["#{source}/"])
       receiver.listing_io = io if io
       receiver.run
     end
@@ -767,7 +767,7 @@ class WalkShapeInteropTest < Minitest::Test
       session.wire.timeout = PEER_DEADLINE
       begin
         Handshake.client(session)
-        receiver = Receiver.new(session, options, dest)
+        receiver = Receiver.new(session, options, dest, sources: sources)
         receiver.run
       ensure
         child.close_write rescue nil
@@ -815,7 +815,7 @@ class WalkShapeInteropTest < Minitest::Test
     argv = ServerArgs.build(options, :receiver, sources: ["#{source}/"],
       protocol: protocol)
     run_client(argv, protocol) do |session|
-      receiver = Receiver.new(session, options, dest)
+      receiver = Receiver.new(session, options, dest, sources: ["#{source}/"])
       receiver.itemize_io = io
       receiver.run
     end

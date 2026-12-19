@@ -211,7 +211,7 @@ class ReceiverFixTest < Minitest::Test
     session = OpenRsyncCrystalCore::Session.new(
       OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(ours_in, ours_out)))
     session.negotiate(OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL, seed)
-    receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest)
+    receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: nil)
     peer = ZeroLengthBasisSender.new(
       OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer_in, peer_out)),
       entry, options.flist_options, seed)
@@ -468,7 +468,7 @@ class ReceiverFixTest < Minitest::Test
       OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(ours_in, ours_out)))
     session.negotiate(OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL, seed)
 
-    {OpenRsyncCrystalCore::Receiver.new(session, options, sink),
+    {OpenRsyncCrystalCore::Receiver.new(session, options, sink, sources: nil),
      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer_in, peer_out))}
   end
 

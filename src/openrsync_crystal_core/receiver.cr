@@ -61,6 +61,10 @@ module OpenRsyncCrystalCore
     # remote sender before the file list arrives.
     getter names : Array(FilesFrom::Name)?
 
+    # The source arguments the pull asked for, or nil when the peer's names are
+    # trusted (see #initialize).
+    getter sources : Array(String)?
+
     # What this role moved, for a caller that wants to report on it.
     getter stats : TransferStats
 
@@ -233,9 +237,28 @@ module OpenRsyncCrystalCore
 
     @guard_buffer : Bytes?
 
+    # What the peer may put in its list (see #initialize), built once the
+    # rules are final.
+    @requested : RequestedNames?
+
+    # *sources* is what a pull asked the peer for: the source arguments exactly
+    # as the caller handed them to `ServerArgs.build` (the path part only, with
+    # no `host:`). Every name the peer's list holds is held against them and
+    # against this side's own filter rules (`RequestedNames`), because a
+    # hostile server could otherwise add files to a pull — `wanted.txt` also
+    # bringing `.bashrc` — the way CVE-2022-29154 did to rsync. A name that
+    # nothing asked for, or that the rules would have kept from the list, stops
+    # the transfer with a `ProtocolError` before anything is created.
+    #
+    # There is no default, so a caller that forgets the argument does not
+    # compile instead of being left open. Nil means "trust the sender's names"
+    # and turns both checks off: it is for the server role (the client's push is
+    # limited by the client's own destination), for a batch replay (no live
+    # peer, and no arguments), and for a caller that opts out knowingly.
     def initialize(@session : Session, @options : Options, @sink : String,
                    @rules : Rules = Rules.new, @names : Array(FilesFrom::Name)? = nil,
-                   *, @server : Bool = false, @dest : String? = nil)
+                   *, @sources : Array(String)?, @server : Bool = false,
+                   @dest : String? = nil)
       # A recording that is not allowed to touch the destination reads the
       # bytes and throws them away, which is this port's transfer-only dry run:
       # the peer was not told `-n`, so its data has to be consumed for the
@@ -260,6 +283,7 @@ module OpenRsyncCrystalCore
       @redone = Set(Int32).new
       @held_reports = nil
       @guard_buffer = nil
+      @requested = nil
       @delayed = [] of Tuple(FileEntry, String, String)
       @staged_path = nil
       @batch = nil
@@ -336,6 +360,16 @@ module OpenRsyncCrystalCore
       raise Error.new("--temp-dir: #{dir} is not a directory this side can build a file in")
     end
 
+    # Holds every name of a list that arrived in one piece against what was
+    # asked for, before anything is made of it. A chunked list is held to the
+    # same as each chunk is read (`FileChunks#requested`).
+    private def check_requested!(list : FileList) : Nil
+      requested = @requested
+      return unless requested && requested.enabled?
+
+      list.entries.each { |entry| requested.check!(entry) }
+    end
+
     # Reads the file list and writes everything the sender offers.
     def run : Nil
       @session.wire.bwlimit = @options.bwlimit
@@ -347,6 +381,9 @@ module OpenRsyncCrystalCore
       # its own list, so the rules travel and the peer ends up with the same
       # ones — which the `C` letter on its command line asks it for anyway.
       @rules.add_cvs_exclude(@session.protocol) if @options.cvs_exclude
+      # The rules are final from here, which is what the question about the
+      # names they would have excluded is built from.
+      @requested = RequestedNames.new(@sources, @options, @rules, @names)
 
       if @server
         # A server receiver never writes its own list: the client sender sent
@@ -414,6 +451,7 @@ module OpenRsyncCrystalCore
 
       before = @session.wire.total_read
       list = FileList.read(@session.wire, flist_options)
+      check_requested!(list)
       @list = list
       @chunks_received = 1
       @stats.file_list_size = @session.wire.total_read - before
@@ -464,6 +502,7 @@ module OpenRsyncCrystalCore
     private def run_listed_chunks(forwarding : Channel(Exception?)?) : Nil
       before = @session.wire.total_read
       chunks = FileChunks.new(flist_options(inline_ids: true))
+      chunks.requested = @requested
       @chunks = chunks
       @list = chunks.list
       chunks.read_chunk(@session.wire)
@@ -637,6 +676,7 @@ module OpenRsyncCrystalCore
     private def run_single(forwarding : Channel(Exception?)?) : Nil
       before = @session.wire.total_read
       list = FileList.read(@session.wire, flist_options)
+      check_requested!(list)
       @list = list
       @chunks_received = 1
       @stats.file_list_size = @session.wire.total_read - before
@@ -795,6 +835,7 @@ module OpenRsyncCrystalCore
     private def run_chunked(forwarding : Channel(Exception?)?) : Nil
       before = @session.wire.total_read
       chunks = FileChunks.new(flist_options(inline_ids: true))
+      chunks.requested = @requested
       @chunks = chunks
       @list = chunks.list
       chunks.read_chunk(@session.wire)

@@ -227,7 +227,7 @@ class XattrRoundPeerTest < Minitest::Test
     peer = ScriptedPeer.new(OpenRsyncCrystalCore::Wire.new(
       SpecDuplex.new(peer_in, peer_out)), entry, options.flist_options(31), session,
       behaviour)
-    {OpenRsyncCrystalCore::Receiver.new(session, options, dest), peer}
+    {OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: nil), peer}
   end
 
   private def run_pair(receiver : OpenRsyncCrystalCore::Receiver,

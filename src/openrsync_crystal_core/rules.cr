@@ -689,6 +689,51 @@ module OpenRsyncCrystalCore
       !(rule.modifiers.merge_exclude? || rule.modifiers.merge_include?)
     end
 
+    # Whether the sending side would have left `path` out of the list, judged
+    # from this list alone: what a client receiver asks of every name a peer's
+    # sender offers (stock rsync's "rejecting excluded file-list name").
+    #
+    # It reads the rules this side holds and nothing else, in order, and it
+    # keeps to the rules a sender acts on (`actionable?` for the sending side:
+    # receiver-only protect and risk rules say nothing about what is sent, and
+    # an `x` rule is about attribute names). A dir-merge directive ends the
+    # judgment with "not excluded": the sender reads that file in the source
+    # tree, which this side cannot, and a rule of it may have included the name
+    # before any rule after the directive was reached. Nothing here touches the
+    # per-directory lists a walk pushes and pops (#dir_push), so a delete scan
+    # that is running at the same time is undisturbed, and the lists it has
+    # pushed are not consulted either.
+    def sender_excludes?(path : String, is_dir : Bool) : Bool
+      return false if is_dir && (path == "." || path == "./")
+
+      context = MatchContext.new(path, is_dir, Side::Sender, false)
+      @rules.each_with_index do |rule, index|
+        next if cleared?(index)
+        return false if rule.type.dir_merge?
+        next if rule.type.clear? || rule.original_modifiers.xattr?
+        next unless actionable?(rule, Side::Sender, false)
+
+        result = match_action(rule, context)
+        return result < 0 unless result == 0
+      end
+
+      false
+    end
+
+    # Whether #sender_excludes? can ever answer yes: some rule a sender acts on
+    # comes before the first dir-merge directive. A list without one lets the
+    # caller skip the per-name question altogether.
+    def sender_excludes_any? : Bool
+      @rules.each_with_index do |rule, index|
+        next if cleared?(index)
+        return false if rule.type.dir_merge?
+        next if rule.type.clear? || rule.original_modifiers.xattr?
+        return true if actionable?(rule, Side::Sender, false)
+      end
+
+      false
+    end
+
     # Whether the rule at `index` was retired by a later clear rule. Protected
     # because the walk calls it through another instance's merged lists.
     protected def cleared?(index : Int32) : Bool

@@ -566,7 +566,7 @@ class InteropBasisDestTest < Minitest::Test
       sources: ["#{source}/"], protocol: protocol)
     report = IO::Memory.new
     run_client(argv, protocol) do |session|
-      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest)
+      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"])
       receiver.itemize_io = report
       receiver.run
     end
@@ -581,7 +581,7 @@ class InteropBasisDestTest < Minitest::Test
       sources: ["#{source}/"], protocol: protocol)
     stats = nil
     run_client(argv, protocol) do |session|
-      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest)
+      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"])
       receiver.run
       stats = receiver.stats
     end

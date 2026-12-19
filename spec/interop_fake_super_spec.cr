@@ -98,7 +98,7 @@ class InteropFakeSuperTest < Minitest::Test
           sources: ["#{source}/"], protocol: protocol)
 
         run_client(argv, protocol) do |session|
-          OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
+          OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"]).run
         end
 
         # The setuid bit and the ids the sink could not apply are in the
@@ -142,7 +142,7 @@ class InteropFakeSuperTest < Minitest::Test
         options = options(fake_super: true, xattrs: true)
         run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
           sources: ["#{source}/"], protocol: protocol), protocol) do |session|
-          OpenRsyncCrystalCore::Receiver.new(session, options, first).run
+          OpenRsyncCrystalCore::Receiver.new(session, options, first, sources: ["#{source}/"]).run
         end
 
         argv = OpenRsyncCrystalCore::ServerArgs.build(options, :sender,
@@ -177,7 +177,7 @@ class InteropFakeSuperTest < Minitest::Test
       # would be descriptions of two different trees.
       argv.insert(-2, "--fake-super")
       run_client(argv, 31) do |session|
-        OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
+        OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"]).run
       end
 
       # The reference run is a local copy, which is how stock rsync applies
@@ -205,7 +205,7 @@ class InteropFakeSuperTest < Minitest::Test
         sources: ["#{source}/"], protocol: 31)
 
       run_client(argv, 31) do |session|
-        OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
+        OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"]).run
       end
 
       assert_equal "content\n", File.read(File.join(dest, "plain.txt"))
@@ -235,7 +235,7 @@ class InteropFakeSuperTest < Minitest::Test
         argv = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
           sources: ["#{source}/"], protocol: protocol)
         run_client(argv, protocol) do |session|
-          OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
+          OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"]).run
         end
 
         # The reference: stock's client receiving with the same two options,
@@ -370,7 +370,7 @@ class InteropFakeSuperTest < Minitest::Test
                                sink : String, protocol : Int32) : IO::Memory
     report = IO::Memory.new
     run_client(argv, protocol) do |session|
-      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, sink)
+      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, sink, sources: nil)
       receiver.itemize_io = report
       receiver.run
     end

@@ -243,7 +243,7 @@ class InteropXattrFilterTest < Minitest::Test
     OpenRsyncCrystalCore::Handshake.client(session)
     io = IO::Memory.new
     receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest,
-      rules || OpenRsyncCrystalCore::Rules.new)
+      rules || OpenRsyncCrystalCore::Rules.new, sources: ["#{source}/"])
     receiver.itemize_io = io
     receiver.run
     child.close_write
@@ -307,7 +307,7 @@ class InteropXattrFilterTest < Minitest::Test
       sources: ["#{source}/"], protocol: protocol)
     run_client(argv, protocol) do |session|
       OpenRsyncCrystalCore::Receiver.new(session, options, dest,
-        rules || OpenRsyncCrystalCore::Rules.new).run
+        rules || OpenRsyncCrystalCore::Rules.new, sources: ["#{source}/"]).run
     end
   end
 

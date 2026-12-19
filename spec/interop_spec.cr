@@ -23,7 +23,7 @@ class InteropTest < Minitest::Test
   def test_pull_from_stock_rsync_sender
     with_trees do |source, dest|
       run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :receiver, sources: ["#{source}/"])) do |session|
-        OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
+        OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"]).run
       end
 
       assert_same_tree source, dest
@@ -42,7 +42,7 @@ class InteropTest < Minitest::Test
       File.utime(old, old, target)
 
       run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :receiver, sources: ["#{source}/"])) do |session|
-        OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
+        OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"]).run
       end
 
       assert_same_tree source, dest
@@ -108,7 +108,7 @@ class InteropTest < Minitest::Test
 
       argv = OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver, sources: ["#{source}/"])
       run_client(argv) do |session|
-        OpenRsyncCrystalCore::Receiver.new(session, pull, dest, names: names).run
+        OpenRsyncCrystalCore::Receiver.new(session, pull, dest, names: names, sources: ["#{source}/"]).run
       end
 
       expected = tree(source).select do |name, _|
@@ -129,7 +129,7 @@ class InteropTest < Minitest::Test
       argv = OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
         sources: ["#{source}/"], protocol: 30)
       run_client(argv, 30) do |session|
-        OpenRsyncCrystalCore::Receiver.new(session, pull, dest, names: names).run
+        OpenRsyncCrystalCore::Receiver.new(session, pull, dest, names: names, sources: ["#{source}/"]).run
       end
 
       expected = tree(source).select do |name, _|
@@ -543,7 +543,7 @@ class InteropTest < Minitest::Test
 
       pull = options(del: OpenRsyncCrystalCore::DeleteMode::Before)
       run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver, sources: ["#{source}/"])) do |session|
-        OpenRsyncCrystalCore::Receiver.new(session, pull, dest).run
+        OpenRsyncCrystalCore::Receiver.new(session, pull, dest, sources: ["#{source}/"]).run
       end
 
       assert_same_tree source, dest
@@ -560,7 +560,7 @@ class InteropTest < Minitest::Test
 
       pull = options(del: OpenRsyncCrystalCore::DeleteMode::Before)
       run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver, sources: ["#{source}/"])) do |session|
-        OpenRsyncCrystalCore::Receiver.new(session, pull, dest, rules).run
+        OpenRsyncCrystalCore::Receiver.new(session, pull, dest, rules, sources: ["#{source}/"]).run
       end
 
       assert_equal "kept\n", File.read(File.join(dest, "protected.txt"))
@@ -575,7 +575,7 @@ class InteropTest < Minitest::Test
 
       pull = options(del: OpenRsyncCrystalCore::DeleteMode::Before, max_delete: 1_i64)
       run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver, sources: ["#{source}/"])) do |session|
-        OpenRsyncCrystalCore::Receiver.new(session, pull, dest).run
+        OpenRsyncCrystalCore::Receiver.new(session, pull, dest, sources: ["#{source}/"]).run
       end
 
       assert_equal 1, stale.count { |name| File.exists?(File.join(dest, name)) }
@@ -589,7 +589,7 @@ class InteropTest < Minitest::Test
       pull = options(del: OpenRsyncCrystalCore::DeleteMode::Before,
         dry_run: OpenRsyncCrystalCore::DryRun::TransferOnly)
       run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver, sources: ["#{source}/"])) do |session|
-        OpenRsyncCrystalCore::Receiver.new(session, pull, dest).run
+        OpenRsyncCrystalCore::Receiver.new(session, pull, dest, sources: ["#{source}/"]).run
       end
 
       assert File.exists?(File.join(dest, "stale.txt"))
@@ -603,7 +603,7 @@ class InteropTest < Minitest::Test
       rules.add("- sub/deep")
 
       run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :receiver, sources: ["#{source}/"])) do |session|
-        OpenRsyncCrystalCore::Receiver.new(session, options, dest, rules).run
+        OpenRsyncCrystalCore::Receiver.new(session, options, dest, rules, sources: ["#{source}/"]).run
       end
 
       expected = tree(source).reject do |name, _|
@@ -628,7 +628,7 @@ class InteropTest < Minitest::Test
       rules.add("merge,- #{merge}")
 
       run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :receiver, sources: ["#{source}/"])) do |session|
-        OpenRsyncCrystalCore::Receiver.new(session, options, dest, rules).run
+        OpenRsyncCrystalCore::Receiver.new(session, options, dest, rules, sources: ["#{source}/"]).run
       end
 
       refute File.exists?(File.join(dest, "hello.txt"))
@@ -709,7 +709,7 @@ class InteropTest < Minitest::Test
       Dir.cd(root) do
         run_client(OpenRsyncCrystalCore::ServerArgs.build(options(relative: true), :receiver,
           sources: ["source/"])) do |session|
-          OpenRsyncCrystalCore::Receiver.new(session, options(relative: true), dest).run
+          OpenRsyncCrystalCore::Receiver.new(session, options(relative: true), dest, sources: ["source/"]).run
         end
       end
 
@@ -733,7 +733,7 @@ class InteropTest < Minitest::Test
         name = File.join(source, "sub", "nested.txt")
         run_client(OpenRsyncCrystalCore::ServerArgs.build(options(relative: true), :receiver,
           sources: [name], protocol: protocol), protocol) do |session|
-          OpenRsyncCrystalCore::Receiver.new(session, options(relative: true), dest).run
+          OpenRsyncCrystalCore::Receiver.new(session, options(relative: true), dest, sources: [name]).run
         end
         landed = File.join(dest, name)
         assert File.file?(landed), "protocol #{protocol}: #{landed} missing; tree=#{tree(dest).inspect}"
@@ -752,7 +752,7 @@ class InteropTest < Minitest::Test
       session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
         local_version: 31, inc_recurse_requested: true)
       OpenRsyncCrystalCore::Handshake.client(session)
-      OpenRsyncCrystalCore::Receiver.new(session, options(relative: true), dest).run
+      OpenRsyncCrystalCore::Receiver.new(session, options(relative: true), dest, sources: [name]).run
       child.close_write
       stderr = child.stderr.gets_to_end
       assert_equal 0, child.wait(30.seconds), stderr
@@ -793,7 +793,7 @@ class InteropTest < Minitest::Test
         Dir.cd(root) do
           run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
             sources: ["source/sub/nested.txt"], protocol: protocol), protocol) do |session|
-            OpenRsyncCrystalCore::Receiver.new(session, pull, dest).run
+            OpenRsyncCrystalCore::Receiver.new(session, pull, dest, sources: ["source/sub/nested.txt"]).run
           end
         end
 
@@ -846,7 +846,7 @@ class InteropTest < Minitest::Test
 
       run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
         sources: ["#{source}/"])) do |session|
-        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest)
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest, sources: ["#{source}/"])
         receiver.run
         captured << receiver.stats
       end
@@ -891,7 +891,7 @@ class InteropTest < Minitest::Test
 
       run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
         sources: ["#{source}/"])) do |session|
-        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest)
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest, sources: ["#{source}/"])
         receiver.itemize_io = first
         receiver.run
       end
@@ -905,7 +905,7 @@ class InteropTest < Minitest::Test
       second = IO::Memory.new
       run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
         sources: ["#{source}/"])) do |session|
-        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest)
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest, sources: ["#{source}/"])
         receiver.itemize_io = second
         receiver.run
       end
@@ -919,7 +919,7 @@ class InteropTest < Minitest::Test
 
       run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
         sources: ["#{source}/"])) do |session|
-        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest)
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest, sources: ["#{source}/"])
         receiver.itemize_io = third
         receiver.run
       end
@@ -942,7 +942,7 @@ class InteropTest < Minitest::Test
       # The first run moves everything, so nothing but attributes can differ
       # afterwards.
       run_client(argv, 31) do |session|
-        OpenRsyncCrystalCore::Receiver.new(session, pull, dest).run
+        OpenRsyncCrystalCore::Receiver.new(session, pull, dest, sources: ["#{source}/"]).run
       end
 
       # An ACL whose mask is the mode's own group bits, so only the ACL
@@ -958,7 +958,7 @@ class InteropTest < Minitest::Test
 
       io = IO::Memory.new
       run_client(argv, 31) do |session|
-        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest)
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest, sources: ["#{source}/"])
         receiver.itemize_io = io
         receiver.run
       end
@@ -983,7 +983,7 @@ class InteropTest < Minitest::Test
       io = IO::Memory.new
       run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
         sources: ["#{source}/"])) do |session|
-        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest)
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest, sources: ["#{source}/"])
         receiver.itemize_io = io
         receiver.run
       end
@@ -1005,7 +1005,7 @@ class InteropTest < Minitest::Test
 
       run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
         sources: ["#{source}/"])) do |session|
-        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest)
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest, sources: ["#{source}/"])
         receiver.itemize_io = io
         receiver.run
       end
@@ -1042,7 +1042,7 @@ class InteropTest < Minitest::Test
 
       run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
         sources: ["#{source}/"])) do |session|
-        OpenRsyncCrystalCore::Receiver.new(session, pull, dest).run
+        OpenRsyncCrystalCore::Receiver.new(session, pull, dest, sources: ["#{source}/"]).run
       end
 
       assert_empty Dir.children(dest)
@@ -1093,7 +1093,7 @@ class InteropTest < Minitest::Test
       io = IO::Memory.new
       run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
         sources: ["#{source}/"])) do |session|
-        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest)
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, pull, dest, sources: ["#{source}/"])
         receiver.itemize_io = io
         receiver.run
       end
@@ -1142,7 +1142,7 @@ class InteropTest < Minitest::Test
 
         run_client(OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
           sources: ["#{source}/"])) do |session|
-          receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest)
+          receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"])
           receiver.itemize_io = reported if run == 1
           receiver.run
         end
@@ -1173,7 +1173,7 @@ class InteropTest < Minitest::Test
 
       run_client(OpenRsyncCrystalCore::ServerArgs.build(keeps_nothing, :receiver,
         sources: ["#{source}/"])) do |session|
-        receiver = OpenRsyncCrystalCore::Receiver.new(session, keeps_nothing, dest)
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, keeps_nothing, dest, sources: ["#{source}/"])
         receiver.itemize_io = reported
         receiver.run
       end
@@ -1196,7 +1196,7 @@ class InteropTest < Minitest::Test
       excl = options(del_excl: true)
       run_client(OpenRsyncCrystalCore::ServerArgs.build(excl, :receiver,
         sources: ["#{source}/"])) do |session|
-        OpenRsyncCrystalCore::Receiver.new(session, excl, dest, rules).run
+        OpenRsyncCrystalCore::Receiver.new(session, excl, dest, rules, sources: ["#{source}/"]).run
       end
 
       refute File.exists?(File.join(dest, "skip.tmp"))
@@ -1791,7 +1791,7 @@ class InteropTest < Minitest::Test
       pulled = OpenRsyncCrystalCore::TransferStats.new
       run_client(OpenRsyncCrystalCore::ServerArgs.build(deleting, :receiver,
         sources: ["#{source}/"], protocol: 31), 31) do |session|
-        receiver = OpenRsyncCrystalCore::Receiver.new(session, deleting, dest)
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, deleting, dest, sources: ["#{source}/"])
         receiver.run
         pulled = receiver.stats
       end
@@ -2373,7 +2373,7 @@ class InteropTest < Minitest::Test
     session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
       local_version: protocol)
     OpenRsyncCrystalCore::Handshake.client(session)
-    receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest)
+    receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"])
     receiver.run
     child.close_write
     stderr = child.stderr.gets_to_end
@@ -2497,7 +2497,7 @@ class InteropTest < Minitest::Test
     run_client(argv, protocol, compress: options.compress,
       compress_choice: options.compress_choice,
       compress_level: options.compress_level) do |session|
-      OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
+      OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"]).run
     end
   end
 

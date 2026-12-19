@@ -287,7 +287,7 @@ class InteropFilesFromRemoteTest < Minitest::Test
           host: FAKE_HOST, protocol: protocol)
         child = Transport::Child.new(argv)
         begin
-          receiver = Receiver.new(handshake(child, protocol, false), transfer, dest, names: names)
+          receiver = Receiver.new(handshake(child, protocol, false), transfer, dest, names: names, sources: ["#{source}/"])
           receiver.run
         ensure
           finish(child, "at protocol #{protocol}:")
@@ -377,7 +377,7 @@ class InteropFilesFromRemoteTest < Minitest::Test
     child = Transport::Child.new(argv)
     begin
       session = handshake(child, protocol, asks)
-      receiver = Receiver.new(session, transfer, dest)
+      receiver = Receiver.new(session, transfer, dest, sources: ["#{source}/"])
       receiver.run
       receiver
     ensure
@@ -550,7 +550,7 @@ class InteropFilesFromRemoteTest < Minitest::Test
     child = Transport::Child.new(argv)
     listing = IO::Memory.new
     begin
-      receiver = Receiver.new(handshake(child, protocol, asks), transfer, dest)
+      receiver = Receiver.new(handshake(child, protocol, asks), transfer, dest, sources: ["#{source}/"])
       receiver.listing_io = listing
       receiver.run
       assert receiver.chunks_received > 1, "the listing was not chunked"

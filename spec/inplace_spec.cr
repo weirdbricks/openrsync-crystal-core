@@ -396,7 +396,7 @@ class InplaceTest < Minitest::Test
     session = Session.new(Wire.new(SpecDuplex.new(ours_in, ours_out)))
     session.negotiate(Session::DEFAULT_PROTOCOL, SEED)
 
-    {Receiver.new(session, options, dest), Wire.new(SpecDuplex.new(peer_in, peer_out)),
+    {Receiver.new(session, options, dest, sources: nil), Wire.new(SpecDuplex.new(peer_in, peer_out)),
      peer_out}
   end
 

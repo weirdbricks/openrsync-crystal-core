@@ -112,7 +112,7 @@ class ApplyModeSkipTest < Minitest::Test
       OpenRsyncCrystalCore::Wire.new(IO::Memory.new))
     options = OpenRsyncCrystalCore::Options.new(recursive: true,
       fake_super: true, devices: true, specials: true)
-    ModeProbe.new(session, options, dir)
+    ModeProbe.new(session, options, dir, sources: nil)
   end
 
   # A landed placeholder: a regular file holding *perms*, stamped so

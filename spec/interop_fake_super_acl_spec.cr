@@ -86,7 +86,7 @@ class InteropFakeSuperAclTest < Minitest::Test
         argv = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
           sources: ["#{source}/"], protocol: protocol)
         run_client(argv, protocol) do |session|
-          OpenRsyncCrystalCore::Receiver.new(session, options, ours).run
+          OpenRsyncCrystalCore::Receiver.new(session, options, ours, sources: ["#{source}/"]).run
         end
 
         compare_sinks(ours, reference)
@@ -120,7 +120,7 @@ class InteropFakeSuperAclTest < Minitest::Test
         # command line that carries the word.
         argv.insert(-2, "--fake-super")
         run_client(argv, protocol) do |session|
-          OpenRsyncCrystalCore::Receiver.new(session, options, restored).run
+          OpenRsyncCrystalCore::Receiver.new(session, options, restored, sources: ["#{backup}/"]).run
         end
 
         NAMES.each do |name|
@@ -148,7 +148,7 @@ class InteropFakeSuperAclTest < Minitest::Test
           sources: ["#{backup}/"], protocol: protocol)
         argv.insert(-2, "--fake-super")
         run_client(argv, protocol) do |session|
-          OpenRsyncCrystalCore::Receiver.new(session, options, second).run
+          OpenRsyncCrystalCore::Receiver.new(session, options, second, sources: ["#{backup}/"]).run
         end
 
         compare_sinks(second, backup)
@@ -231,7 +231,7 @@ class InteropFakeSuperAclTest < Minitest::Test
           sources: ["#{backup}/"], protocol: protocol)
         pull.insert(-2, "--fake-super")
         run_client(pull, protocol) do |session|
-          OpenRsyncCrystalCore::Receiver.new(session, options, sink).run
+          OpenRsyncCrystalCore::Receiver.new(session, options, sink, sources: ["#{backup}/"]).run
         end
 
         # The sink now holds what the backup holds; plant the two attributes a
@@ -244,7 +244,7 @@ class InteropFakeSuperAclTest < Minitest::Test
           hex("800000000400000006000000800000008813000006000080"))
 
         run_client(pull, protocol) do |session|
-          OpenRsyncCrystalCore::Receiver.new(session, options, sink).run
+          OpenRsyncCrystalCore::Receiver.new(session, options, sink, sources: ["#{backup}/"]).run
         end
 
         assert_nil spec_xattr(stale, DACL),
@@ -263,7 +263,7 @@ class InteropFakeSuperAclTest < Minitest::Test
                                sink : String, protocol : Int32) : IO::Memory
     report = IO::Memory.new
     run_client(argv, protocol) do |session|
-      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, sink)
+      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, sink, sources: nil)
       receiver.itemize_io = report
       receiver.run
     end

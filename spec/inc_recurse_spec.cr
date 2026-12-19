@@ -738,7 +738,7 @@ class IncRecurseTest < Minitest::Test
         # The receiver hung up, which is the point.
       end
 
-      receiver = OpenRsyncCrystalCore::Receiver.new(session, receiver_options, dest)
+      receiver = OpenRsyncCrystalCore::Receiver.new(session, receiver_options, dest, sources: nil)
       error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { receiver.run }
       assert_match(/peer sent file-list chunk 0, which only a chunked transfer carries/, error.message)
       peer_out.close
@@ -962,7 +962,7 @@ class IncRecurseTest < Minitest::Test
       session.seed = LISTING_SEED
 
       receiver = OpenRsyncCrystalCore::Receiver.new(session, transfer, dest,
-        OpenRsyncCrystalCore::Rules.new, server: true, dest: dest)
+        OpenRsyncCrystalCore::Rules.new, server: true, dest: dest, sources: nil)
       listing = IO::Memory.new
       receiver.listing_io = listing
       done = spawn_listing(receiver)

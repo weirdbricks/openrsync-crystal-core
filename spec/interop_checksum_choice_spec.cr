@@ -385,7 +385,7 @@ class InteropChecksumChoiceTest < Minitest::Test
     argv = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
       sources: ["#{source}/"], protocol: protocol)
     run_client(argv, protocol, options.checksum_choice) do |session|
-      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest)
+      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"])
       receiver.run
       yield session, receiver
     end

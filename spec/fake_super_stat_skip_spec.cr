@@ -140,7 +140,7 @@ class FakeSuperStatSkipTest < Minitest::Test
     session = OpenRsyncCrystalCore::Session.new(
       Wire.new(SpecDuplex.new(ours_in, ours_out)))
     session.negotiate(OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL, seed)
-    receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest)
+    receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: nil)
     peer = Sender.new(Wire.new(SpecDuplex.new(peer_in, peer_out)), entry,
       options.flist_options, seed, "hey".to_slice)
 

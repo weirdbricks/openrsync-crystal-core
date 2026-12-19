@@ -52,7 +52,7 @@ class InteropTempDirTest < Minitest::Test
 
         seen = watch(dest, temp) do
           run_client(argv, protocol) do |session|
-            OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
+            OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"]).run
           end
         end
 
@@ -95,7 +95,7 @@ class InteropTempDirTest < Minitest::Test
 
       error = assert_raises(OpenRsyncCrystalCore::Error) do
         run_client(argv, 31) do |session|
-          OpenRsyncCrystalCore::Receiver.new(session, options, dest).run
+          OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"]).run
         end
       end
       assert_includes error.message.to_s, "across filesystems"
@@ -225,7 +225,7 @@ class InteropTempDirTest < Minitest::Test
       sources: ["#{source}/"], protocol: protocol)
     matched = 0_i64
     run_client(argv, protocol) do |session|
-      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest)
+      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"])
       receiver.run
       matched = receiver.stats.matched
     end
@@ -263,7 +263,7 @@ class InteropTempDirTest < Minitest::Test
       done.send(exception)
     end
 
-    receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest)
+    receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: nil)
     raised = nil
     begin
       receiver.run

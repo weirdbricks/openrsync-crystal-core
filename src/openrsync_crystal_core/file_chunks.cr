@@ -146,6 +146,12 @@ module OpenRsyncCrystalCore
     # Whether the sender has said it has no more chunks.
     getter? eof : Bool
 
+    # What the peer may name (`RequestedNames`), asked of each entry as it is
+    # read, so that no chunk — the first or one that arrives in the middle of an
+    # exchange — is ever acted on before it has been held to it. Nil asks
+    # nothing.
+    property requested : RequestedNames?
+
     # The list the chunks accumulate into: the one a caller walks, and the one
     # `FileEntry#wire_index` names positions in.
     getter list : FileList
@@ -192,6 +198,7 @@ module OpenRsyncCrystalCore
       @last_index = -1
       @current = nil
       @eof = false
+      @requested = nil
     end
 
     # Reads the entries of one chunk up to its own end-of-list marker and
@@ -337,6 +344,7 @@ module OpenRsyncCrystalCore
     # transfer shares and folding it away when the chunk already names it.
     private def read_one(wire : Wire, flag : UInt32, chunk : Chunk) : Nil
       entry = FileList.read_entry(wire, flag, @state, @options, self, @xattrs, @acls)
+      @requested.try(&.check!(entry))
       entry.wire_index = chunk.ndx_start + chunk.count
 
       @name_bytes += entry.name.bytesize

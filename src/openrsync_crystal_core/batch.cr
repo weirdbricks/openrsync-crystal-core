@@ -416,7 +416,9 @@ module OpenRsyncCrystalCore
       reader = Reader.open(path)
       options = reader.options(caller)
       session = session(reader, options)
-      receiver = Receiver.new(session, options, sink, rules)
+      # A replay has no live peer and no arguments: the recording is what the
+      # caller chose to replay, so its names are trusted.
+      receiver = Receiver.new(session, options, sink, rules, sources: nil)
       receiver.run
       receiver
     end

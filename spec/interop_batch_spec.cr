@@ -465,7 +465,7 @@ class InteropBatchTest < Minitest::Test
       session = Session.new(Wire.new(child), local_version: protocol,
         recording: options.recording?)
       Handshake.client(session)
-      receiver = Receiver.new(session, options, dest)
+      receiver = Receiver.new(session, options, dest, sources: ["#{source}/"])
       perform { receiver.run }
       child.close_write
       stderr = child.stderr.gets_to_end

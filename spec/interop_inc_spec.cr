@@ -595,7 +595,7 @@ class InteropIncRecurseTest < Minitest::Test
         session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
           local_version: 31, inc_recurse_requested: true)
         OpenRsyncCrystalCore::Handshake.client(session)
-        receiver = OpenRsyncCrystalCore::Receiver.new(session, transfer, dest)
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, transfer, dest, sources: ["link", "link/sub/f"])
         begin
           assert_raises(OpenRsyncCrystalCore::ProtocolError) { receiver.run }
         ensure
@@ -1027,7 +1027,7 @@ class InteropIncRecurseTest < Minitest::Test
     session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
       local_version: protocol, inc_recurse_requested: asks)
     OpenRsyncCrystalCore::Handshake.client(session)
-    receiver = OpenRsyncCrystalCore::Receiver.new(session, transfer, dest)
+    receiver = OpenRsyncCrystalCore::Receiver.new(session, transfer, dest, sources: [slash ? "#{source}/" : source])
     receiver.listing_io = listing if listing
     begin
       receiver.run
@@ -1161,7 +1161,7 @@ class InteropIncRecurseTest < Minitest::Test
       session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
         local_version: protocol, inc_recurse_requested: asks)
       OpenRsyncCrystalCore::Handshake.client(session)
-      receiver = OpenRsyncCrystalCore::Receiver.new(session, transfer, dest)
+      receiver = OpenRsyncCrystalCore::Receiver.new(session, transfer, dest, sources: sources)
       begin
         receiver.run
       ensure

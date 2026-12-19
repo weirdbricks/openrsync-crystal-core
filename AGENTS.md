@@ -25,6 +25,8 @@ daemon mode.
   component below the sink before it is created, used as a delta basis or
   renamed into place, and the argv builder refuses whatever the remote command
   line would read as one of its own options. Add the guard with the feature.
+  A pull's name-in-args check is `RequestedNames` ("The names a pull may
+  receive").
 - **No transport policy here.** `ssh`, SSM, and the decision of how a peer is
   reached live in the sibling shards. `Transport::Child` is the one exception
   by design: it spawns exactly the argv it is handed, over pipes, with no shell
@@ -1487,6 +1489,92 @@ tree its runs leave behind — and each has a spec of its own in
 - **A directory with neither `-r` nor `-d` is skipped**, entry included, which
   is rsync's "skipping directory": `LocalTree.scan` lists nothing of it. Every
   internal caller that wants a directory entry passes `dirs:` now.
+
+### The names a pull may receive (`RequestedNames`)
+
+A client receiver holds every name the peer's list offers against what it asked
+for and against its own filter rules, before anything is created, deleted,
+listed or requested for it, and a name that fails either stops the transfer with
+a `ProtocolError` naming it. It is stock rsync's "rejecting unrequested
+file-list name" and "rejecting excluded file-list name" (the answer to
+CVE-2022-29154, where a hostile server added files to a pull), measured against
+stock 3.5.0's sender by reading its list back with this port's own reader.
+`Receiver.new` takes **`sources:` as a required keyword**, so a caller that
+forgets it does not compile; nil is "trust the sender's names" and turns both
+checks off (the server role, whose push is limited by the client's own
+destination; a batch replay, which has no peer and no arguments; a caller that
+opts out knowingly). It is the source arguments exactly as given to
+`ServerArgs.build`, path part only. `RequestedNames` is the matcher: built once
+in `Receiver#run` (after `-C` has added its rules), asked per entry in
+`Receiver#check_requested!` for a single list and in `FileChunks#read_one` for a
+chunk, so a chunk that arrives in the middle of an exchange is held to the same.
+
+What an argument accounts for, as measured (`spec/interop_requested_names_spec.cr`
+pulls each shape at 27, 30 and 31, whole and chunked, and compares the tree with
+a run that trusts the peer):
+
+| Argument | Names the sender writes |
+| --- | --- |
+| `a/b/c` | `c` (a directory also `c/...` under `-r`; under `-d` only `c`) |
+| `dir/`, `dir/.`, `.`, `""`, `dir/..`, `dir//` | `.` and the directory's children as top-level names; one level under `-d`; **nothing at all** with neither `-r` nor `-d` ("skipping directory") |
+| `dir//sub`, `./dir`, `dir/./sub`, `dir/../d2` | `sub`, `dir`, `sub`, `d2`: only the last component counts |
+| `-R a/b` | `a` (a directory, implied) and `a/b`, with `a/b/...` under `-r` |
+| `-R a/./b/c` | `b` (implied) and `b/c`: the path counts from the last `/./` |
+| `-R a/b/./` | `.` and the contents, like `a/b/` without `-R` |
+| `-R ./a/b` | `.`, `a` and `a/b`: a leading `./` brings the root along |
+| `-R a/b/c/.` | `a`, `a/b`, `a/b/c`, and `c`'s contents |
+| `-R /x/a` | leading slashes are dropped |
+| `-R -d a/b/` | `a/b` and its children, one level; `-R -d a/b` is `a/b` alone |
+| wildcards under `--secluded-args` | the remote rsync expands `* ? [..]` (a `*` matches hidden names too, `\*` is a literal star), each match is then an argument of its own; an expansion that matches nothing is the literal text |
+| the same without `--secluded-args` | **no** expansion: the builder single-quotes every word with a wildcard, `~` or `$`, so the remote shell expands nothing and the server takes the text literally |
+| `~`, `~user`, `~/x` | stock 3.5.0's server does not expand a tilde at all (measured: not found); the matcher still takes `~` as one top-level name of unknown spelling, and `~/x` as `x`, for a remote that does |
+| `--files-from` names | the names are the arguments below the source directory, and the list implies `-d`; without `-R` a name is its last component and `dir/` brings its contents to the root |
+| `--list-only` | implies `-d` |
+| `--delete-missing-args` | a typeless entry under the argument's own name (the full path under `-R`), and never below it |
+
+Three things a *sender* does with the rules, which the filter half copies:
+an argument named explicitly **is** filtered (`--exclude=a1.txt` drops
+`a1.txt` from `host:a1.txt host:a2.txt`); the implied parents of an argument are
+**not** (`--exclude=a` still sends `a` for `-R a/b`), but they go with an
+argument that is excluded; and a typeless entry is not filtered either. The
+matcher therefore asks `Rules#sender_excludes?` about the name, and about the
+directories it sits in from the argument's own depth down, and about nothing
+above that. That method reads the rules this side holds in order, acts only on
+what a sender acts on (not protect/risk, not `x` rules), never touches the
+per-directory lists a delete scan pushes and pops, and stops with "not
+excluded" at the first dir-merge directive: the sender reads that file in the
+source tree, and a rule of it may have included the name first. That covers
+`-C`, whose `.cvsignore` is such a directive, so `-C`'s built-in names are not
+held either unless a rule of the caller's own comes before it.
+
+Where this knowingly differs from stock (the check is looser, never stricter,
+than what a legitimate sender writes):
+
+- **A list on the far host** (`--files-from=:FILE`) switches the argument check
+  off, as stock does, but keeps the filter check, with directories exempt
+  under `-R` because any of them may be an implied parent. Stock switches both
+  off for a per-directory merge file and for `--old-args`; this port narrows the
+  filter check to the rules it can read and has no `--old-args`.
+- **`dir/` accounts for every top-level name**, not just the children of the
+  one directory (this side cannot tell which names are in it), and a wildcard
+  argument accounts for the names its pattern matches whether or not the
+  transfer used `--secluded-args`, so a hostile sender can add a name a
+  *quoted* wildcard argument matches.
+  Under `-r` anything below an argument's name is accounted for, since this
+  side cannot tell a file argument from a directory one.
+- **`--relative` with `~`** cannot know the expanded path, so that argument
+  accounts for every name. A bare `~` accounts for one top-level name per
+  argument, whichever name arrives first.
+- **A name with a `.` component** (`./x`) is refused outright; stock's sender
+  never writes one, and the sink would resolve it to the root.
+- **A shell's `$VAR`, brace expansion and word splitting are not modelled**:
+  the builder quotes every such word, so the remote shell cannot expand them.
+  A transport that hands the words to a shell unquoted, or an `--old-args`
+  style caller, must pass `sources: nil` or the expanded names it expects.
+- **`--delete-excluded` changes nothing here**: measured, a sender still
+  leaves an excluded name out of a pull's list, so the rules count as they do
+  without it.
+
 ### Batch files (`--write-batch`, `--only-write-batch`, `--read-batch`)
 
 openrsync has no batch mode, so this is rsync's format read off files stock 3.5.0

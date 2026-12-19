@@ -196,7 +196,7 @@ class TempPartialTest < Minitest::Test
     missing = File.join(Dir.tempdir, "openrsync-no-such-dir-#{Random::Secure.hex(6)}")
 
     error = assert_raises(OpenRsyncCrystalCore::Error) do
-      Receiver.new(session, Options.new(temp_dir: missing), Dir.tempdir)
+      Receiver.new(session, Options.new(temp_dir: missing), Dir.tempdir, sources: nil)
     end
     assert_includes error.message.to_s, "--temp-dir"
     assert_includes error.message.to_s, "is not a directory"
@@ -206,12 +206,12 @@ class TempPartialTest < Minitest::Test
   # put on a server command line.
   def test_a_partial_directory_that_climbs_out_is_refused_by_the_receiver
     error = assert_raises(OpenRsyncCrystalCore::Error) do
-      Receiver.new(session, Options.new(partial_dir: "../elsewhere"), Dir.tempdir)
+      Receiver.new(session, Options.new(partial_dir: "../elsewhere"), Dir.tempdir, sources: nil)
     end
     assert_includes error.message.to_s, "--partial-dir"
 
     error = assert_raises(OpenRsyncCrystalCore::Error) do
-      Receiver.new(session, Options.new(partial_dir: ""), Dir.tempdir)
+      Receiver.new(session, Options.new(partial_dir: ""), Dir.tempdir, sources: nil)
     end
     assert_includes error.message.to_s, "--partial-dir"
   end

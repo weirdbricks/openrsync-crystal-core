@@ -1006,7 +1006,7 @@ class ReceiverTest < Minitest::Test
       OpenRsyncCrystalCore::FileList.new(three_files).write(peer, options.flist_options(29))
       peer.write_int(0)
 
-      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest)
+      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: nil)
       done = spawn_watching { receiver.run }
 
       begin
@@ -1307,7 +1307,7 @@ class ReceiverTest < Minitest::Test
       OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(ours_in, ours_out)))
     session.negotiate(OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL, seed)
 
-    {OpenRsyncCrystalCore::Receiver.new(session, options, dest),
+    {OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: nil),
      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer_in, peer_out)), peer_out}
   end
 

@@ -1044,7 +1044,7 @@ class AclOptionTest < Minitest::Test
     sender = OpenRsyncCrystalCore::Sender.new(session, options(acls: true), ["/"])
     assert_equal 0, sender.errors
 
-    receiver = OpenRsyncCrystalCore::Receiver.new(session, options(acls: true), tmpdir)
+    receiver = OpenRsyncCrystalCore::Receiver.new(session, options(acls: true), tmpdir, sources: nil)
     assert_equal 0, receiver.errors
   end
 

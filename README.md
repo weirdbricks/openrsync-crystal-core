@@ -62,9 +62,11 @@ require "openrsync-crystal-core"
 
 options = OpenRsyncCrystalCore::Options.new(recursive: true)
 
+sources = ["src/"]
+
 argv = OpenRsyncCrystalCore::ServerArgs.build(
   options, :receiver,
-  sources: ["src/"], host: "host",
+  sources: sources, host: "host",
 )
 
 child = OpenRsyncCrystalCore::Transport::Child.new(argv)
@@ -75,8 +77,15 @@ session = OpenRsyncCrystalCore::Session.new(
 
 OpenRsyncCrystalCore::Handshake.client(session)
 
-OpenRsyncCrystalCore::Receiver.new(session, options, "./dst").run
+OpenRsyncCrystalCore::Receiver.new(session, options, "./dst", sources: sources).run
 ```
+
+A pull must say which sources it asked for (the same strings it gave
+`ServerArgs.build`, path part only): `Receiver` refuses any name in the peer's
+list that no source accounts for, or that its own filter rules would have
+excluded, the way stock rsync does. `sources: nil` trusts the peer's names and
+turns both checks off; use it only where no peer is live (a batch replay) or the
+peer is trusted.
 
 Push: swap `Handshake.client` + `Receiver` for
 `Sender.new(session, options, sources).run`. Server half (what
