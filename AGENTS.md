@@ -10,9 +10,6 @@ receiver roles, filter rules, the remote server argv builder, and the server
 half a stock client talks to. It works on any `IO`. No transport, no CLI, no
 daemon mode.
 
-The workspace plan lives at `../OPENRSYNC_PLAN.md` and is the source of truth
-for phases, gates, and scope. Read it before starting work.
-
 ## Hard rules
 
 - **Protocol reference only from rsync.** rsync is GPLv3. Use it (and

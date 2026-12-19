@@ -45,7 +45,7 @@ shell — used by specs to drive a stock `rsync --server`.
   allocation, received names validated component-by-component below the
   sink, argv builder rejects option-shaped names. Details, protocol
   deltas, and deliberate divergences from openrsync/rsync: **`AGENTS.md`**
-  (source of truth for agents/contributors) and `PERF_OPPORTUNITIES.md`.
+  (source of truth for agents/contributors).
 
 ## Use
 
