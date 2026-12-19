@@ -1807,7 +1807,12 @@ used for everything else.
   a regular entry. Crystal reads a negative index from the end of an array, so
   a bare `entries[index]?` would let a peer answer a skipped index and rewrite
   a file `--ignore-existing` or `--update` promised to leave alone. The sender
-  side checks its own bounds for the same reason.
+  side checks its own bounds for the same reason. A chunked pull holds to it
+  after the requests too: the answers read up to a round's closing marker
+  (`Receiver#read_until_done`) come when nothing is waiting any more, so a data
+  answer there is refused and only a report without data is consumed. A replayed
+  batch is the exception, because its recording ran ahead of its own markers:
+  there a data answer for a regular file is taken once, ahead of the request.
 
 - **A push counts what it could not send.** `Sender#errors` mirrors
   `Receiver#errors`: a source the walk could not read, one whose size moved

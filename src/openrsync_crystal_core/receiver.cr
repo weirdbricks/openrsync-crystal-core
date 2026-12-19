@@ -110,6 +110,10 @@ module OpenRsyncCrystalCore
     # and the step that expects it afterwards must not wait for a second one.
     @marker_seen : Bool
 
+    # The indexes a replay already took data answers for ahead of its own
+    # requests (#consume_answer); each is good for one.
+    @replayed : Set(Int32)
+
     # Whether this side is the server half of the connection, which is what
     # rsync's `am_server` decides for a receiver: only a client sends its
     # filter list, so a server writes none and reads the peer's instead, and
@@ -249,6 +253,7 @@ module OpenRsyncCrystalCore
       @errors = 0_i64
       @vanished = false
       @marker_seen = false
+      @replayed = Set(Int32).new
       @xattr_values_received = 0
       @in_place_backups = Set(String).new
       @forwarded_framed = true
@@ -913,8 +918,9 @@ module OpenRsyncCrystalCore
       return if exchange_redo(failed)
 
       # The peer answered every redo before the marker, so the round's end is
-      # still to come; anything else it sends here is a skipped request it gave
-      # up on.
+      # still to come; anything a live peer sends first can only be a report
+      # without data, because no request of this round is still waiting for its
+      # bytes.
       read_until_done(chunks, failed)
     end
 
@@ -960,10 +966,13 @@ module OpenRsyncCrystalCore
       end)
     end
 
-    # Reads the answers to one round until the marker that ends it, doing with
-    # each the same thing the request asker would have. Only a peer that left a
-    # request unanswered in its own round — it could not read the source, say —
-    # gets anything in here.
+    # Reads what the peer still has to say in one round until the marker that
+    # ends it. Every request of the round has been answered by now (an exchange
+    # only ends once each one has, or an early marker gave up on the rest), so
+    # nothing is waiting for a file's bytes: a peer that left a request
+    # unanswered in its own round — it could not read the source, say — sends
+    # nothing in here, and the only thing a live peer may say is a report
+    # without data. A replayed recording is the exception (#consume_answer).
     private def read_until_done(chunks : FileChunks, failed : Array(Int32)) : Nil
       reports = 0
       loop do
@@ -978,8 +987,21 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # One answer nothing is waiting for any more: its flags, the attribute
-    # values it may carry, and the file's bytes when it says they follow.
+    # One answer nothing is waiting for any more: its flags and the attribute
+    # values it may carry, taken off the wire so the next index is read in step.
+    #
+    # A live peer's answer that says file bytes follow is refused, whatever it
+    # names — a file this side left alone, a directory, one it already received,
+    # an entry of a chunk it has not walked yet or has retired — because a data
+    # answer is only good for a request still waiting (see #collect_answers),
+    # and none is.
+    #
+    # A *replayed recording* is the one peer that legitimately answers ahead of
+    # the requests: stock rsync's generator ran ahead of its own markers when it
+    # was recorded, so a later chunk's answers sit in the file before the round
+    # that retires the chunk before them, and the replay has not yet asked for
+    # those files (a request it makes later finds the name already landed and
+    # asks for nothing). Such an answer is taken for a regular file, once.
     private def consume_answer(index : Int32, failed : Array(Int32)) : Nil
       flags = read_answer_flags
       entry = entry_at(index)
@@ -989,7 +1011,16 @@ module OpenRsyncCrystalCore
       unless entry
         raise ProtocolError.new("peer answered unknown file index #{index}")
       end
-      return unless entry.regular?
+
+      unless @session.batch?
+        raise ProtocolError.new("peer answered #{entry.name}, which was not asked for")
+      end
+      unless entry.regular?
+        raise ProtocolError.new("peer answered #{entry.name}, which is not a regular file")
+      end
+      unless @replayed.add?(index)
+        raise ProtocolError.new("peer answered #{entry.name} twice")
+      end
 
       failed << index unless receive_file(entry, index)
     end
