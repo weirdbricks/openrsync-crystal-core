@@ -2297,6 +2297,8 @@ module OpenRsyncCrystalCore
             component = name.byte_slice(offset, length)
             raise ProtocolError.new("#{name}: #{component} is not a directory inside the sink")
           end
+          # The NUL above was for lstat; the next component needs the separator.
+          buffer[used + length] = SLASH_BYTE
           used += length + 1
         end
         offset = at + 1
