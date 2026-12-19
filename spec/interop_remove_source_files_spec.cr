@@ -54,6 +54,28 @@ class InteropRemoveSourceFilesTest < Minitest::Test
     end
   end
 
+  # With `--delay-updates` the report waits for the rename out of the holding
+  # directory, which for the last files is after the first round has ended.
+  def test_a_delayed_update_still_removes_what_landed
+    PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, reference|
+        pull(options(delay_updates: true), source, dest, protocol)
+        stock(source, reference)
+
+        assert_equal %w[. sub sub/deep], source_shape(source), "pull at protocol #{protocol}"
+        assert_equal tree(reference), tree(dest), "pull at protocol #{protocol}"
+      end
+
+      with_pair do |source, dest, reference|
+        push_into_server(source, dest, protocol, ["--delay-updates"])
+        stock(source, reference)
+
+        assert_equal %w[. sub sub/deep], source_shape(source), "push at protocol #{protocol}"
+        assert_equal tree(reference), tree(dest), "push at protocol #{protocol}"
+      end
+    end
+  end
+
   # And for a pull *from* this side's sending server, which is the case where
   # this side has to read a client's framed writes below protocol 30: a stock
   # client frames them because it is the one reporting, and a raw read here
@@ -127,10 +149,11 @@ class InteropRemoveSourceFilesTest < Minitest::Test
   end
 
   private def options(remove_source_files : Int32 = 1,
-                      dry_run : Bool = false) : Options
+                      dry_run : Bool = false, delay_updates : Bool = false) : Options
     Options.new(recursive: true, preserve_times: true, preserve_perms: true,
       preserve_links: true, preserve_uids: false, preserve_gids: false,
       specials: true, remove_source_files: remove_source_files,
+      delay_updates: delay_updates,
       dry_run: dry_run ? DryRun::Full : DryRun::Disabled)
   end
 
@@ -158,10 +181,11 @@ class InteropRemoveSourceFilesTest < Minitest::Test
   end
 
   # A stock client pushing into this side's server role.
-  def push_into_server(source : String, dest : String, protocol : Int32) : Nil
+  def push_into_server(source : String, dest : String, protocol : Int32,
+                       extra : Array(String) = [] of String) : Nil
     run_rsync(["-rltpD", "--remove-source-files", "--protocol=#{protocol}",
-               "-e", stand_in, "--rsync-path=#{server_binary}",
-               "#{source}/", "host:#{dest}/"])
+               "-e", stand_in, "--rsync-path=#{server_binary}"] + extra +
+              ["#{source}/", "host:#{dest}/"])
   end
 
   # A stock client pulling from this side's server role.

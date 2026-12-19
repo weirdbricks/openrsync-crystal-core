@@ -24,9 +24,11 @@ class ReceiverNoSendTest < Minitest::Test
   ITEM_TRANSFER = OpenRsyncCrystalCore::Receiver::ITEM_TRANSFER
 
   private def transfer_options(hard_links : Bool = false,
-                               ignore_existing : Bool = false) : OpenRsyncCrystalCore::Options
+                               ignore_existing : Bool = false,
+                               delay_updates : Bool = false) : OpenRsyncCrystalCore::Options
     OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
-      preserve_perms: true, hard_links: hard_links, ignore_existing: ignore_existing)
+      preserve_perms: true, hard_links: hard_links, ignore_existing: ignore_existing,
+      delay_updates: delay_updates)
   end
 
   private def node(name : String, mode : UInt32, size : Int64,
@@ -162,7 +164,10 @@ class ReceiverNoSendTest < Minitest::Test
     index = peer.read_ndx(PROTOCOL)
     flags = peer.read_short
     raise "expected a transfer request, got flags #{flags}" unless flags & ITEM_TRANSFER != 0
-    peer.read_bytes(OpenRsyncCrystalCore::BlkSet::ACK_SIZE)
+    # A destination that already holds the file offers its block sums too.
+    ack = OpenRsyncCrystalCore::BlkSet.from_ack(
+      peer.read_bytes(OpenRsyncCrystalCore::BlkSet::ACK_SIZE))
+    peer.read_bytes(ack.blksz * (4 + ack.csum)) if ack.blksz.positive?
     index
   end
 
@@ -299,6 +304,58 @@ class ReceiverNoSendTest < Minitest::Test
       refute File.exists?(File.join(dest, "a"))
       assert_equal "fine", File.read(File.join(dest, "b"))
       assert_equal "deep", File.read(File.join(dest, "d", "x"))
+    ensure
+      cleanup(dest)
+    end
+  end
+
+  # Under `--delay-updates` a chunked transfer stages its files and renames them
+  # once every chunk is in. A file redone inside its chunk's round is staged by
+  # its second answer, so it lands with the rest; a redo the peer will not send
+  # leaves the old copy where it was.
+  def test_a_redone_file_is_renamed_into_place_under_delay_updates
+    setup = ->(dest : String) { File.write(File.join(dest, "a"), "stale a") }
+    error, errors, dest = with_pull(transfer_options(delay_updates: true), setup) do |peer, chunks, ending, slots|
+      assert_equal slots["a"], read_request(peer)
+      assert_equal slots["b"], read_request(peer)
+      write_data(peer, slots["a"], "good", valid: false)
+      write_data(peer, slots["b"], "fine")
+      peer.flush
+      assert_equal slots["a"], read_request(peer)
+      write_data(peer, slots["a"], "good")
+      peer.flush
+      expect_marker(peer)
+      finish_walk(peer, chunks, ending, slots)
+    end
+    begin
+      assert_nil error
+      assert_equal 0, errors
+      assert_equal "good", File.read(File.join(dest, "a"))
+      assert_equal "fine", File.read(File.join(dest, "b"))
+      assert_empty Dir.glob(File.join(dest, "**", ".~tmp~"), match: :dot_files)
+    ensure
+      cleanup(dest)
+    end
+  end
+
+  def test_a_redo_the_peer_will_not_send_keeps_the_old_file_under_delay_updates
+    setup = ->(dest : String) { File.write(File.join(dest, "a"), "stale a") }
+    error, errors, dest = with_pull(transfer_options(delay_updates: true), setup) do |peer, chunks, ending, slots|
+      assert_equal slots["a"], read_request(peer)
+      assert_equal slots["b"], read_request(peer)
+      write_data(peer, slots["a"], "good", valid: false)
+      write_data(peer, slots["b"], "fine")
+      peer.flush
+      assert_equal slots["a"], read_request(peer)
+      expect_marker(peer)
+      write_no_send(peer, slots["a"])
+      finish_walk(peer, chunks, ending, slots)
+    end
+    begin
+      assert_nil error
+      assert_equal 1, errors
+      assert_equal "stale a", File.read(File.join(dest, "a"))
+      assert_equal "fine", File.read(File.join(dest, "b"))
     ensure
       cleanup(dest)
     end

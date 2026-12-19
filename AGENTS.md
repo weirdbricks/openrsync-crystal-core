@@ -650,7 +650,12 @@ lists, and the block is `src/openrsync_crystal_core/xattrs.cr`.
   with the rest of its metadata, and a special file takes none (unchanged from
   X1). `collect_files` waits for both queues, the file answers and the
   report-only ones, or a report that arrives last is read as the round's
-  closing marker.
+  closing marker. The set of files owed a value (`@xattr_deferred`) holds wire
+  indexes, so `apply_reported_xattrs` looks an entry up by `entry.wire_index`
+  when the list is chunked and by its position when it is one list: a chunked
+  list starts at 1 and has a gap between chunks, and comparing a position with
+  it applied values to the wrong files or none (#30; the other receiver code
+  that numbers entries was checked and takes its index from the request).
 - **Bounds and refusals of the round, all with a spec** (`spec/xattrs_spec.cr`
   and `spec/xattr_round_spec.cr`): a position the set does not hold, a value
   nothing abbreviated stands at (asked for or answered), a message that names
@@ -2797,6 +2802,16 @@ it did when every answer took the second pass.
   in hand before a rename is owed). Its round cost is none: the end-of-phase
   round protocol 29 added is exchanged by every transfer at 29 and above, and
   this option only decides what the receiving side does with it.
+
+  A file redone after a failed checksum is staged like any other, and a single
+  list renames it in a second pass right after the redo, before the hard links,
+  the directory times and the end of the run (a chunked transfer redoes inside
+  its chunk's round and has one pass, at the end). Without that pass the good
+  copy stayed in `.~tmp~` while the run reported success (#28). A
+  `--remove-source-files` report for a staged file is held until its rename
+  succeeds, so a rename that fails leaves the sender's copy in place. A redo that
+  is skipped, or that fails again, never reaches the holding directory: the old
+  file stays and the error is counted.
 
 - **A part file outlives the run that made it.** An aborted transfer keeps its
   temp file at the destination's own name under `--partial` or inside

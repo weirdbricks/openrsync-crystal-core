@@ -204,9 +204,17 @@ module OpenRsyncCrystalCore
     DELAY_DIR = ".~tmp~"
 
     # The files that landed in the holding directory and still owe a rename into
-    # place: the entry, the name it belongs at, and the copy waiting for it.
-    # Emptied by #apply_delayed_updates.
-    @delayed : Array(Tuple(FileEntry, String, String))
+    # place: the entry, the name it belongs at, the copy waiting for it, and the
+    # wire index the file was asked for under. Emptied by #apply_delayed_updates.
+    @delayed : Array(Tuple(FileEntry, String, String, Int32))
+
+    # The indexes of those files, whose `--remove-source-files` report waits for
+    # the rename: the sender deletes its copy when it reads the report, and a
+    # file still in the holding directory is not yet the sink's copy.
+    @delayed_indexes : Set(Int32)
+
+    # The index #receive_file is working on, for the staging below it to record.
+    @receiving_index : Int32
 
     # Where the file being received landed, when that is not the destination
     # itself: the holding directory's copy under `--delay-updates`. Nil is the
@@ -284,7 +292,9 @@ module OpenRsyncCrystalCore
       @held_reports = nil
       @guard_buffer = nil
       @requested = nil
-      @delayed = [] of Tuple(FileEntry, String, String)
+      @delayed = [] of Tuple(FileEntry, String, String, Int32)
+      @delayed_indexes = Set(Int32).new
+      @receiving_index = -1
       @staged_path = nil
       @batch = nil
       @token_reader = nil
@@ -803,6 +813,11 @@ module OpenRsyncCrystalCore
       # "Broken pipe" on the goodbye, because that peer has already exited.
       expect_marker("the first phase")
       @marker_seen = true if exchange_redo(failed)
+      # A file the redo brought is staged like the rest and is renamed here,
+      # before anything that depends on its place: the hard links below, the
+      # directories' stamps and the success reports. Without this it stayed in
+      # the holding directory while the run reported success.
+      apply_delayed_updates
       # The hard links are made once nothing else is going to rewrite a leader.
       link_followers(links) if links
       apply_directory_metadata(list)
@@ -2946,6 +2961,8 @@ module OpenRsyncCrystalCore
       return unless @options.dry_run.disabled?
       return if entry.directory?
       return if confirmed && !@options.modern_removal?
+      # A staged file is reported when it has been renamed into place.
+      return if !confirmed && @delayed_indexes.includes?(index)
 
       # While a round's requests are written from a fiber, the wire is that
       # fiber's: the report waits its turn. The sender drains these wherever it
@@ -3797,6 +3814,7 @@ module OpenRsyncCrystalCore
       end
 
       @staged_path = nil
+      @receiving_index = index
       intact =
         if append_request?(index)
           receive_appending(entry, path, blocks, digest)
@@ -3887,7 +3905,8 @@ module OpenRsyncCrystalCore
               staged = staged_name(entry, path)
               stage_file(staged, temp, entry)
               @staged_path = staged
-              @delayed << {entry, path, staged}
+              @delayed << {entry, path, staged, @receiving_index}
+              @delayed_indexes << @receiving_index
             else
               # A copy of what is being replaced is taken last, once the new
               # bytes are known to be good: the destination was this file's
@@ -4350,13 +4369,15 @@ module OpenRsyncCrystalCore
       return if @delayed.empty?
 
       staged = @delayed
-      @delayed = [] of Tuple(FileEntry, String, String)
-      staged.each do |entry, path, copy|
+      @delayed = [] of Tuple(FileEntry, String, String, Int32)
+      staged.each do |entry, path, copy, index|
         guard_parents!(entry.name)
         @backup.try(&.keep(entry.name, path))
         File.delete(path) if File.symlink?(path)
         File.rename(copy, path)
         remove_holding_dir(copy)
+        @delayed_indexes.delete(index)
+        report_success(index, entry)
       rescue error : File::Error | Error
         @errors += 1
         warn_delayed(entry.name, error)
@@ -4657,7 +4678,11 @@ module OpenRsyncCrystalCore
       return unless @options.carries_attributes?
       return unless @options.dry_run.disabled?
 
-      list.entries.each_with_index do |entry, index|
+      list.entries.each_with_index do |entry, position|
+        # The set holds wire indexes. A single list is numbered by position,
+        # but a chunked one starts at 1 and leaves a gap between chunks, so its
+        # entries carry the index they were asked for under.
+        index = @chunks ? entry.wire_index : position
         path = path_for(entry)
         if entry.symlink?
           # A link this run dropped (`--safe-links`) or never made is not one
