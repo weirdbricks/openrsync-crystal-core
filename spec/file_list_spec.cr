@@ -146,6 +146,46 @@ class FileListTest < Minitest::Test
     assert list.entries[0].directory?
   end
 
+  # A name that ends in a "." component is the directory it hangs off, and a
+  # lone "." is the transfer root, so a peer that gives one to anything but a
+  # directory could replace what the sink holds there. Every spelling the
+  # name checks let through is refused, whatever kind of file it claims to be.
+  def test_a_non_directory_that_names_a_directory_itself_is_refused
+    modes = [0o100644_u32, 0o120777_u32, 0o020644_u32, 0o060644_u32,
+             0o010644_u32, 0o140755_u32, 0_u32]
+    [".", "./.", "././.", "a/.", "a/./.", "./a/."].each do |name|
+      modes.each do |mode|
+        error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+          decode(entry_stream(name, mode), options_numeric)
+        end
+        assert error.message.to_s.includes?("not a directory"), "#{name} #{mode}: #{error.message}"
+      end
+    end
+
+    # "./" is caught by the trailing slash, and with --relative the leading
+    # slash is stripped before the check.
+    assert_raises(OpenRsyncCrystalCore::ProtocolError) { decode(entry_stream("./"), options_numeric) }
+    ["/.", "//."].each do |name|
+      assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+        decode(entry_stream(name), options_numeric(relative: true))
+      end
+    end
+  end
+
+  def test_a_directory_may_name_a_directory_itself
+    [".", "./", "./.", "a/."].each do |name|
+      list = decode(entry_stream(name, 0o040755_u32), options_numeric)
+      assert list.entries[0].directory?, name
+    end
+  end
+
+  def test_names_that_merely_contain_a_dot_are_accepted
+    [".x", "./x", "a/.x", "...", "a/...", "x.", "a/b.", ".a/b"].each do |name|
+      list = decode(entry_stream(name), options_numeric)
+      assert_equal name, list.entries[0].name
+    end
+  end
+
   # A doubled slash names no component a sink can create, whatever the entry's
   # type, so it is refused while the name is being read.
   def test_a_doubled_slash_is_refused

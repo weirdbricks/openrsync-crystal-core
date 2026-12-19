@@ -1538,11 +1538,26 @@ module OpenRsyncCrystalCore
     # path no sink can open. The mode travels after the name, and may be
     # inherited from the entry before, so this cannot live in
     # `.validate_path!` with the rest of the name checks.
+    #
+    # A name whose last component is `.` (`.`, `./.`, `a/.`, and `/.` under
+    # `--relative`) denotes the directory it hangs off, and a lone one is the
+    # transfer root, which is the destination itself. A non-directory there
+    # would replace or redirect what the sink holds at that path, and a
+    # typeless one would ask for it to be deleted; stock rsync never sends
+    # either, so both are refused. The test is two bytes at the end of the
+    # name, since this runs for every entry.
     private def self.check_name_shape!(entry : FileEntry) : Nil
-      return unless entry.name.ends_with?('/')
       return if entry.directory?
 
-      raise ProtocolError.new("pathname #{entry.name} ends with a slash but is not a directory")
+      name = entry.name
+      if name.ends_with?('/')
+        raise ProtocolError.new("pathname #{name} ends with a slash but is not a directory")
+      end
+
+      last = name.bytesize - 1
+      if name.to_unsafe[last] == '.'.ord && (last.zero? || name.to_unsafe[last - 1] == '/'.ord)
+        raise ProtocolError.new("pathname #{name} names a directory itself but is not a directory")
+      end
     end
 
     private def self.read_link(wire : Wire, options : Options = Options.new) : String

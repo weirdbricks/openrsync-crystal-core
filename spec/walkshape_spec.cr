@@ -389,6 +389,19 @@ class WalkShapeTest < Minitest::Test
     refute node.entry.regular?
   end
 
+  # An absent directory named as `gone/.` has the basename ".", which would
+  # make the typeless entry a request to delete the transfer root. Stock rsync
+  # sends nothing of it (its change_dir fails), so this side reports the name
+  # as an error and sends nothing either.
+  def test_a_missing_argument_that_folds_to_the_transfer_root_is_not_sent
+    errors = [] of String
+    nodes = LocalTree.missing_nodes(
+      [File.join(@root, "gone", "."), File.join(@root, "nope.txt")], errors: errors)
+
+    assert_equal ["nope.txt"], nodes.map(&.entry.name)
+    assert_equal 1, errors.size
+  end
+
   # The names are split with `lstat`, so a dangling symlink is a name the
   # transfer carries rather than a missing argument: rsync sends the link.
   def test_a_dangling_link_is_not_a_missing_argument

@@ -1086,6 +1086,91 @@ class ReceiverTest < Minitest::Test
     end
   end
 
+  # An entry named "." is the transfer root, which is the destination itself,
+  # so a peer that sends it as anything but a directory could replace or
+  # redirect the destination. It is refused while the list is read, before
+  # anything is touched.
+  def test_a_symlink_named_dot_does_not_repoint_a_destination_link
+    with_dest do |real|
+      with_outside do |outside|
+        link = "#{real}-link"
+        File.symlink(real, link)
+        begin
+          entries = [
+            OpenRsyncCrystalCore::FileEntry.new(".", mtime: 1_700_000_000_u32,
+              mode: 0o120777_u32, link: outside),
+            file_entry("f"),
+          ]
+          owner, peer = scripted_pair(receiver_options(preserve_links: true), link, entries)
+          spawn_scripted(peer)
+
+          assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+          assert_equal real, File.readlink(link)
+          assert_empty Dir.children(outside)
+          assert_empty Dir.children(real)
+        ensure
+          File.delete(link) if File.symlink?(link)
+        end
+      end
+    end
+  end
+
+  def test_a_file_named_dot_does_not_replace_an_empty_destination
+    with_dest do |dest|
+      owner, peer = scripted_pair(receiver_options, dest, [file_entry(".")])
+      spawn_scripted(peer)
+
+      assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+      assert File.directory?(dest)
+      assert_empty Dir.children(dest)
+    end
+  end
+
+  def test_a_file_named_dot_does_not_remove_a_destination_under_force
+    with_dest do |dest|
+      File.write(File.join(dest, "keep"), "mine")
+      options = OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
+        preserve_perms: true, preserve_uids: false, force_delete: true)
+      owner, peer = scripted_pair(options, dest, [file_entry(".")])
+      spawn_scripted(peer)
+
+      assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+      assert_equal "mine", File.read(File.join(dest, "keep"))
+    end
+  end
+
+  def test_a_symlink_named_dot_is_a_protocol_error_on_a_plain_destination
+    with_dest do |dest|
+      with_outside do |outside|
+        entry = OpenRsyncCrystalCore::FileEntry.new(".", mtime: 1_700_000_000_u32,
+          mode: 0o120777_u32, link: outside)
+        owner, peer = scripted_pair(receiver_options(preserve_links: true), dest, [entry])
+        spawn_scripted(peer)
+
+        assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+        assert File.directory?(dest) && !File.symlink?(dest)
+        assert_empty Dir.children(outside)
+      end
+    end
+  end
+
+  # A typeless entry asks for a deletion of its name, and for "." that is the
+  # destination itself.
+  def test_a_deletion_request_named_dot_does_not_remove_the_destination
+    with_dest do |dest|
+      File.write(File.join(dest, "keep"), "mine")
+      options = OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
+        preserve_perms: true, preserve_uids: false, delete_missing_args: true,
+        force_delete: true)
+      missing = OpenRsyncCrystalCore::FileEntry.new(".", missing: true)
+      owner, peer = scripted_pair(options, dest, [missing])
+      spawn_scripted(peer)
+
+      assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+      assert_equal "mine", File.read(File.join(dest, "keep"))
+    end
+  end
+
   private def with_dest(&)
     dest = File.join(Dir.tempdir, "openrsync-receiver-#{Random::Secure.hex(6)}")
     Dir.mkdir_p(dest)

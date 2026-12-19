@@ -887,6 +887,16 @@ module OpenRsyncCrystalCore
       nodes = [] of Node
       sources.each do |source|
         name = wire_name(source, relative)
+        # A name that folds to the transfer root (`gone/.`, or `gone/./` under
+        # --relative) is not a missing argument: stock rsync fails its
+        # change_dir into the absent directory and sends nothing of it. The
+        # typeless entry would ask for the destination itself to be deleted,
+        # and a receiver refuses it.
+        if name == "."
+          errors.try(&.<<("#{source}: change_dir failed: No such file or directory"))
+          next
+        end
+
         if relative && (!no_implied_dirs || protocol >= 30)
           implied = begin
             implied_dirs(source, name)

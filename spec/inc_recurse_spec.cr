@@ -617,6 +617,81 @@ class IncRecurseTest < Minitest::Test
     assert_equal "a.txt", follower.hard_link_leader
   end
 
+  # An entry that names the transfer root or a directory itself must be a
+  # directory, in a chunk as in a whole list, and whichever of the three ways
+  # an entry is read it arrived by.
+  def test_a_non_directory_named_dot_is_refused_in_a_chunk
+    ["a/.", "."].each do |name|
+      io = IO::Memory.new
+      peer = Wire.new(io)
+      write_file_entry(peer, name)
+      write_end(peer)
+
+      wire = rewind(io)
+      chunks = reader_for(wire)
+      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { chunks.read_chunk(wire) }
+      assert_match(/not a directory/, error.message)
+    end
+  end
+
+  def test_an_abbreviated_follower_named_dot_is_refused
+    io = IO::Memory.new
+    peer = Wire.new(io)
+    write_file_entry(peer, "a.txt", size: 9_i64)
+    peer.write_short((OpenRsyncCrystalCore::FileList::NAME_LONG |
+                      OpenRsyncCrystalCore::FileList::HARDLINKED |
+                      OpenRsyncCrystalCore::FileList::EXTENDED_FLAGS).to_u16!)
+    peer.write_varint(".".bytesize)
+    peer.write_bytes(".".to_slice)
+    peer.write_varint(1) # the leader's index
+    write_end(peer)
+
+    wire = rewind(io)
+    chunks = OpenRsyncCrystalCore::FileChunks.new(options(hard_links: true))
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { chunks.read_chunk(wire) }
+    assert_match(/not a directory/, error.message)
+  end
+
+  def test_a_follower_of_an_earlier_chunk_named_dot_is_refused
+    io = IO::Memory.new
+    peer = Wire.new(io)
+    write_directory_entry(peer, ".")
+    write_file_entry(peer, "a.txt", size: 9_i64)
+    write_end(peer)
+    peer.write_ndx(Wire::NDX_FLIST_OFFSET, 31)
+    peer.write_short((OpenRsyncCrystalCore::FileList::NAME_LONG |
+                      OpenRsyncCrystalCore::FileList::HARDLINKED |
+                      OpenRsyncCrystalCore::FileList::EXTENDED_FLAGS).to_u16!)
+    peer.write_varint("sub/.".bytesize)
+    peer.write_bytes("sub/.".to_slice)
+    peer.write_varint(2)
+    peer.write_varlong(9_i64, 3)
+    peer.write_varlong(1_600_000_001_i64, 4)
+    peer.write_uint(0o100600_u32)
+    write_end(peer)
+
+    wire = rewind(io)
+    chunks = OpenRsyncCrystalCore::FileChunks.new(options(hard_links: true))
+    chunks.read_chunk(wire)
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      chunks.read_marked_chunk(wire, wire.read_ndx(31))
+    end
+    assert_match(/not a directory/, error.message)
+  end
+
+  def test_a_directory_named_dot_is_accepted_in_a_chunk
+    io = IO::Memory.new
+    peer = Wire.new(io)
+    write_directory_entry(peer, ".")
+    write_file_entry(peer, ".x")
+    write_end(peer)
+
+    wire = rewind(io)
+    chunks = reader_for(wire)
+    chunks.read_chunk(wire)
+    assert_equal [".", ".x"], chunks.entries.map(&.name)
+  end
+
   # A chunked list carries no id lists at all, so nothing follows the word that
   # ends a chunk.
   def test_no_identifier_lists_follow_a_chunk
