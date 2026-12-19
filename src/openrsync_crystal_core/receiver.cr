@@ -1795,12 +1795,15 @@ module OpenRsyncCrystalCore
           next
         end
 
-        index = read_answer_index
+        index = read_answer_index_or_no_send { |skipped| settle_no_send(skipped, requests) }
+        # A no-send settled a request instead of answering one, so what is
+        # still waiting is looked at again before the next read.
+        next unless index
         if index == Wire::NDX_DONE
-          # A sender that cannot read a file leaves it unanswered and counts
-          # an error instead of ending the transfer, so the end of the phase
-          # turns up where an answer would have been. Whatever is still
-          # pending at that point is what it gave up on.
+          # A sender below protocol 30 that cannot read a file leaves it
+          # unanswered and counts an error instead of ending the transfer, so
+          # the end of the phase turns up where an answer would have been.
+          # Whatever is still pending at that point is what it gave up on.
           @errors += requests.waiting
           @marker_seen = true
           break
@@ -1916,9 +1919,35 @@ module OpenRsyncCrystalCore
     # counts this side sent it (`read_ndx_and_attrs()`), so the report has to
     # be consumed wherever an index is expected or the next one is read out of
     # its middle.
+    #
+    # A caller with nothing waiting for a file's bytes has no use for a
+    # no-send message either, so one arriving here is refused: it can only
+    # name a file nobody is waiting for.
     private def read_answer_index : Int32
+      read_answer_index_or_no_send do |index|
+        raise ProtocolError.new(
+          "peer reported file index #{index} as not sent, which nothing is waiting for")
+      end || raise ProtocolError.new("peer stopped answering before every requested file was sent")
+    end
+
+    # The same read for a caller that is waiting for files: a no-send message
+    # (`MSG_NO_SEND`) ahead of the next index is handed to the block, and the
+    # read then ends with nil, so the caller looks again at what it is still
+    # waiting for before it blocks on an index that may never come. The wire
+    # holds the message until this side asks (`Wire#data_or_no_send?`), which
+    # is why it is only collected from protocol 30, the first to send it.
+    private def read_answer_index_or_no_send(& : Int32 -> Nil) : Int32?
+      wire = @session.wire
+      wire.collect_no_sends = @session.protocol >= 30
       loop do
-        index = @session.wire.read_ndx(@session.protocol)
+        unless wire.data_or_no_send?
+          while index = wire.no_sends.shift?
+            yield index
+          end
+          return
+        end
+
+        index = wire.read_ndx(@session.protocol)
         return index if index >= 0
         return index if index == Wire::NDX_DONE
 
@@ -1926,6 +1955,39 @@ module OpenRsyncCrystalCore
       end
     rescue IO::EOFError
       raise ProtocolError.new("peer stopped answering before every requested file was sent")
+    end
+
+    # Takes a file out of the answers a round is waiting for because the peer
+    # said it would not send it, and counts it as an error, which is what the
+    # sender counts on its side too. The index has to be one this side asked
+    # about and has not had an answer to: anything else is a peer reporting on
+    # a file it was never asked for, one it already answered, or one of a chunk
+    # that has retired, and each of those is refused like an answer to it
+    # would be.
+    private def settle_no_send(index : Int32, requests : Requests) : Nil
+      entry = no_send_entry(index)
+      unless requests.answered?(index)
+        raise ProtocolError.new("peer reported #{entry.name} as not sent, which was not asked for")
+      end
+
+      count_no_send(index)
+    end
+
+    private def no_send_entry(index : Int32) : FileEntry
+      entry = entry_at(index) || raise ProtocolError.new(
+        "peer reported unknown file index #{index} as not sent")
+      unless entry.regular?
+        raise ProtocolError.new("peer reported #{entry.name}, which is not a regular file, as not sent")
+      end
+
+      entry
+    end
+
+    # A file the peer will not send is an error here too, and its attribute
+    # values, if it was owed any, are not coming either.
+    private def count_no_send(index : Int32) : Nil
+      @xattr_answered << index
+      @errors += 1
     end
 
     # A negative index that is not the end of a round: a deletion report to
@@ -2045,6 +2107,10 @@ module OpenRsyncCrystalCore
       reports = 0
       cursor = 0
       taken = Hash(Int32, Int32).new
+      # The files the peer announced it would not send again, and how many of
+      # those the cursor has already passed.
+      skipped = Hash(Int32, Int32).new(0)
+      passed = Hash(Int32, Int32).new(0)
       # The loop runs until the writer is done *and* every redo is answered or
       # the round's marker has been met: a marker read before the writer has
       # written all its requests is the peer giving up on the rest, which the
@@ -2056,9 +2122,17 @@ module OpenRsyncCrystalCore
       until requests.finished? && (cursor >= asked.size || marker.first)
         next unless redo_answer_due?(requests, asked, cursor)
 
-        answer = read_answer_index
+        answer = read_answer_index_or_no_send do |index|
+          settle_redo_no_send(index, requests, asked, taken, skipped)
+        end
+        # A file the peer will not send is settled where it stands in the
+        # queue, so the cursor steps over it and it is not counted a second
+        # time as one that was silently skipped.
+        cursor = advance_past_skipped(asked, cursor, skipped, passed)
+        next unless answer
+
         if answer == Wire::NDX_DONE
-          @errors += asked.size - cursor
+          @errors += asked.size - cursor - count_skipped_in(asked, cursor, asked.size, skipped, passed)
           marker[0] = true
           break
         end
@@ -2072,7 +2146,7 @@ module OpenRsyncCrystalCore
         # and counted, since it never shortens the queue.
         if (flags & ITEM_TRANSFER).zero?
           reports += 1
-          raise ProtocolError.new("peer sent #{reports} reports without the redo they answer") if reports > asked.size + 1
+          refuse_redo_reports(reports, asked)
           @xattr_answered << answer
           next
         end
@@ -2089,7 +2163,7 @@ module OpenRsyncCrystalCore
           raise ProtocolError.new(
             "peer answered #{answer} where the redo of #{expected} was asked for")
         end
-        @errors += position - cursor
+        @errors += position - cursor - count_skipped_in(asked, cursor, position, skipped, passed)
         cursor = position + 1
         taken[answer] = (taken[answer]? || 0) + 1
 
@@ -2099,6 +2173,74 @@ module OpenRsyncCrystalCore
         collect_redo_file(entry, answer, requests, occurrence.zero?, failed)
       end
       failed
+    end
+
+    # Each report-only answer in a redo is a frame a hostile peer could stream
+    # for ever without answering, so the peer may have one per request and one more.
+    private def refuse_redo_reports(reports : Int32, asked : Array(Int32)) : Nil
+      return unless reports > asked.size + 1
+
+      raise ProtocolError.new("peer sent #{reports} reports without the redo they answer")
+    end
+
+    # A no-send message in a redo round: the peer will not send a file it was
+    # asked for a second time. It has to name an index this round asked for, once
+    # per time it asked (an index can be in the queue twice, and each asking is
+    # answered or refused on its own). Like an answer, the first one for an index
+    # waits for the writer to have asked, and takes the index out of the shared
+    # queue; the later ones have nothing left to take.
+    private def settle_redo_no_send(index : Int32, requests : Requests, asked : Array(Int32),
+                                    taken : Hash(Int32, Int32),
+                                    skipped : Hash(Int32, Int32)) : Nil
+      entry = no_send_entry(index)
+      settled = (taken[index]? || 0) + skipped[index]
+      if settled >= asked.count(index)
+        raise ProtocolError.new(
+          "peer reported #{entry.name} as not sent, which the redo did not ask for again")
+      end
+
+      if settled.zero?
+        until requests.waiting?(index) || requests.finished?
+          requests.wait
+        end
+        unless requests.answered?(index)
+          raise ProtocolError.new(
+            "peer reported #{entry.name} as not sent, which was not asked for")
+        end
+      end
+
+      skipped[index] += 1
+      count_no_send(index)
+    end
+
+    # Moves the cursor over the places of the redo queue the peer said it would
+    # not send: each one it passes uses up one no-send of its index, and was
+    # already counted when the message arrived.
+    private def advance_past_skipped(asked : Array(Int32), cursor : Int32,
+                                     skipped : Hash(Int32, Int32),
+                                     passed : Hash(Int32, Int32)) : Int32
+      while cursor < asked.size && passed[asked[cursor]] < skipped[asked[cursor]]
+        passed[asked[cursor]] += 1
+        cursor += 1
+      end
+      cursor
+    end
+
+    # How many of the places in `from...to` are ones the peer said it would not
+    # send, using up their no-sends. What is left of a gap the cursor jumps was
+    # skipped without a word and is still to be counted.
+    private def count_skipped_in(asked : Array(Int32), from : Int32, to : Int32,
+                                 skipped : Hash(Int32, Int32),
+                                 passed : Hash(Int32, Int32)) : Int32
+      counted = 0
+      (from...to).each do |place|
+        index = asked[place]
+        next unless passed[index] < skipped[index]
+
+        passed[index] += 1
+        counted += 1
+      end
+      counted
     end
 
     # The place in the redo queue an answer belongs to: the earliest

@@ -348,12 +348,40 @@ connection changes, so it is the one to be careful with.
   same way (see issue #20).
   The list keeps growing while requests are in flight, so a chunk's requests go
   out a `WINDOW` at a time, which is what bounds how much one batch holds that
-  nobody has answered yet. Known divergence: a *sender* that silently skips a
-  requested file (an unreadable source) leaves this side waiting for an answer
-  in that window. rsync does not have the problem, because its receiver is a
-  separate process that reads until the round's marker. A one-piece list is not
-  affected by that divergence: its round's marker is the last thing the sender
-  writes, so a skipped file is counted when the marker arrives.
+  nobody has answered yet.
+- **A skipped file is announced, and the announcement ends the wait.** A sender
+  that cannot send a file it was asked for (it cannot be opened, it is gone, it
+  is no longer a regular file, or its size moved since the list) counts an
+  error and writes `MSG_NO_SEND` (`IOTag::NoSend`, 102): a frame of its own
+  holding the requested index as four bytes, written at the moment of the skip
+  and ahead of the next answer. Stock rsync does this from protocol 30 and not
+  below it (measured by capturing a sender's writes at 27, 29, 30 and 31), and
+  the message needs a framed stream, so `Sender#announce_no_send` writes it only
+  when the protocol is 30 or more *and* `Wire#multiplex_writes?` (see "Framing
+  is one-way per side"). The receiving side reads it at the one place it waits
+  for an index: `Wire#data_or_no_send?` returns as soon as a no-send frame has
+  been queued, `Receiver#read_answer_index_or_no_send` hands each queued index
+  to the collector, and the collector counts it as an error and takes it out of
+  what is waiting, so the window ends and its chunk retires like any other.
+  The wire only collects them for a receiving side at protocol 30 or more
+  (`Wire#collect_no_sends=`), because nothing else drains the queue; the queue
+  is bounded (`Wire::MAX_NO_SENDS`), and a payload that is not four bytes is a
+  `ProtocolError`. Hostile cases are refused the way an answer to the same index
+  would be: an index the list does not hold, one that is not a regular file,
+  one that is not waiting (never requested, already answered or reported, or in
+  a chunk that retired, since only the current window is waiting), and any
+  no-send at a place that waits for nothing (the leftovers read before a
+  round's marker). A redo round settles it by position instead
+  (`#collect_redo_answers`): it needs an index the redo asked for, once per
+  time it asked, and the cursor steps over it so a no-send is never counted a
+  second time as a silent skip. A follower of a skipped hard-link leader waits
+  for nothing (followers are linked at the end and only when the leader
+  exists), so a skipped leader, in the first round or the redo, cannot hang. A
+  sender below 30 still says nothing, and its single list's marker is where the
+  missing answer is counted, which is why the single-list paths exit 23 at every
+  protocol. Not done: a source swapped for a FIFO still blocks in `open` (stock
+  was not measured), and a growing file is skipped here where stock sends it as
+  found (exit 23 against 0).
 - **The sending side walks with a pause.** `LocalTree::Walk` is the same walk
   `LocalTree.scan` performs, handing its entries over a directory at a time:
   `#start` is the first chunk (each argument, the directories `--relative`
@@ -1786,16 +1814,13 @@ used for everything else.
   (`Receiver#exchange_requests` writes a round's requests while their answers
   are read), and a chunk's requests go out a window at a time
   (`Receiver::WINDOW`) so that only so much of one chunk is ever in flight
-  unanswered. Two consequences of the one process remain: a sender that
-  silently skips a requested file leaves the window's reader waiting for an
-  answer that never comes (rsync's child just sees one fewer answer and stops at
-  the round's marker), and a chunked pull's deletions are applied after the last
-  chunk instead of per directory. The entries reached and the result are the
-  same; the moment differs. The receiving side of a *push* is not affected by
-  either: its peer is a stock client's sender and it deletes per chunk, as the
-  reference does. The single-list paths are unaffected by the skip too: their
-  marker is always the last thing the sender writes, so a skipped file is
-  counted where it should be.
+  unanswered. One consequence of the one process remains: a chunked pull's
+  deletions are applied after the last chunk instead of per directory. The
+  entries reached and the result are the same; the moment differs. The
+  receiving side of a *push* is not affected: its peer is a stock client's
+  sender and it deletes per chunk, as the reference does. (The other
+  consequence, a skipped file leaving the window's reader waiting, is closed by
+  `MSG_NO_SEND`; see "Incremental recursion".)
 
 - **A chunked sender's lookahead is counted, not estimated.** rsync's
   `file_old_total` is adjusted in two places that do not quite agree (a chunk

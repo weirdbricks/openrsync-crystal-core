@@ -1419,6 +1419,7 @@ module OpenRsyncCrystalCore
       reader = open_source(node)
       unless reader
         @errors += 1
+        announce_no_send(index)
         return
       end
 
@@ -1451,8 +1452,22 @@ module OpenRsyncCrystalCore
       @progress.try(&.update(node.entry.size, node.entry.size, true, left))
     end
 
+    # Tells the peer this file will not be answered, so it stops waiting for it
+    # (`MSG_NO_SEND`). Stock rsync sends it from protocol 30 and not below
+    # (measured at 27, 29, 30 and 31), and the message needs a framed stream to
+    # travel in: a side that writes raw has no tag to put it in, which is a
+    # protocol 27 client's own case. The peer's single-list round ends at its
+    # marker and counts the skipped file there, so a side that cannot say it
+    # loses nothing.
+    private def announce_no_send(index : Int32) : Nil
+      return unless @session.protocol >= 30 && @session.wire.multiplex_writes?
+
+      @session.wire.write_int(index, IOTag::NoSend)
+    end
+
     # The source opened for the answer, or nil when it is no longer the file
-    # the list described and so cannot be sent as it was described.
+    # the list described and so cannot be sent as it was described: it cannot
+    # be opened, it is not a regular file now, or its size moved.
     #
     # A source that changed size since the walk is refused rather than sent:
     # the peer asked on the strength of the listed size, its receiver's length
@@ -1462,7 +1477,7 @@ module OpenRsyncCrystalCore
     # entry is counted instead.
     private def open_source(node : LocalTree::Node) : Chunks::Reader?
       reader = Chunks::Reader.new(node.path, @options.open_noatime)
-      return reader if reader.size == node.entry.size
+      return reader if reader.regular? && reader.size == node.entry.size
 
       reader.close
       nil

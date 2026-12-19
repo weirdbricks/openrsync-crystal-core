@@ -78,6 +78,17 @@ module OpenRsyncCrystalCore
     # (`--remove-source-files`).
     getter confirmed : Array(Confirmation)
 
+    # The file indexes the peer has said it will not send (`MSG_NO_SEND`), in
+    # the order it said so, and only while a receiving side asks for them
+    # (#collect_no_sends=): a side that never reads them keeps them with the
+    # other messages, so nothing here can grow with nobody to drain it.
+    getter no_sends : Array(Int32)
+
+    # Whether a `MSG_NO_SEND` is decoded and queued in #no_sends instead of
+    # being stashed as an ordinary message. Set by a receiving side that speaks
+    # protocol 30 or later, which is the only place the message exists.
+    property? collect_no_sends : Bool = false
+
     # Bytes per second this side keeps its writes below, or 0 for no limit.
     # openrsync sleeps in the sender's data loop once the average rate passes
     # the cap; stock rsync's `sleep_for_bwlimit()` sits in the buffered write
@@ -241,6 +252,7 @@ module OpenRsyncCrystalCore
       @total_read = 0_i64
       @peer_messages = [] of Mplex::Frame
       @confirmed = [] of Confirmation
+      @no_sends = [] of Int32
       @pending = Bytes.empty
       @pending_pos = 0
       @pending_held = false
@@ -807,6 +819,15 @@ module OpenRsyncCrystalCore
     # is what says which form arrived.
     record Confirmation, index : Int32, device : Int64? = nil, inode : Int64? = nil
 
+    # The most no-sends kept undrained. A receiving side drains the queue every
+    # time it waits for an index, and a sender writes one per skipped file in
+    # between answers, so a queue this long is a peer that talks without
+    # being asked rather than one with files to skip.
+    MAX_NO_SENDS = 1024
+
+    # A `MSG_NO_SEND` carries the index alone.
+    NO_SEND_SIZE = 4
+
     # The two lengths a `MSG_SUCCESS` may have: the index, or the index and the
     # pair.
     CONFIRMATION_SIZE       = 4
@@ -828,6 +849,11 @@ module OpenRsyncCrystalCore
         return
       end
 
+      if frame.tag.no_send? && @collect_no_sends
+        queue_no_send(frame.payload)
+        return
+      end
+
       frame = truncated(frame)
       @peer_messages << frame
       @peer_bytes += frame.payload.size
@@ -835,6 +861,45 @@ module OpenRsyncCrystalCore
             (@peer_messages.size > PEER_MESSAGES || @peer_bytes > PEER_MESSAGE_BUDGET)
         @peer_bytes -= @peer_messages.shift.payload.size
       end
+    end
+
+    # One `MSG_NO_SEND`: a single 32-bit index, nothing else. Any other length
+    # is refused for the reason a success report's is, and the queue is bounded
+    # because a hostile peer can send these for as long as it likes.
+    private def queue_no_send(payload : Bytes) : Nil
+      unless payload.size == NO_SEND_SIZE
+        raise ProtocolError.new(
+          "a no-send message of #{payload.size} bytes is not one this protocol sends")
+      end
+      if @no_sends.size >= MAX_NO_SENDS
+        raise ProtocolError.new("peer sent more than #{MAX_NO_SENDS} no-send messages in a row")
+      end
+
+      @no_sends << IO::ByteFormat::LittleEndian.decode(Int32, payload)
+    end
+
+    # Waits until the next read has a data byte to take or a no-send has been
+    # queued, whichever comes first, and says which: false means the queue
+    # holds something the caller has to deal with before it reads on.
+    #
+    # A receiving side waits for an index that may never come, because the
+    # sender announced it would skip the file instead of answering. The frame
+    # that says so is read here as a frame and not as bytes, which is what
+    # lets the caller stop waiting without a byte of an index half read.
+    def data_or_no_send? : Bool
+      return false unless @no_sends.empty?
+      return true unless @multiplex_reads && @collect_no_sends
+
+      while @pending_pos >= @pending.size
+        frame = next_frame
+        if frame.tag.data?
+          adopt_payload(frame.payload)
+        else
+          record_peer_message(frame)
+          return false unless @no_sends.empty?
+        end
+      end
+      true
     end
 
     private def decode_confirmation(payload : Bytes) : Confirmation

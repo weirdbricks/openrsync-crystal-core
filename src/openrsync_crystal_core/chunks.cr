@@ -165,6 +165,7 @@ module OpenRsyncCrystalCore
       getter size : Int64
 
       @file : IO::FileDescriptor
+      @regular : Bool
 
       # `noatime` is `--open-noatime`: the read is a read of the *source* of a
       # delta or of a digest, and leaving the access time where it was is the
@@ -172,7 +173,16 @@ module OpenRsyncCrystalCore
       # happens to a caller that may not set the flag.
       def initialize(@path : String, noatime : Bool = false)
         @file = Chunks.open_file(@path, LibC::O_RDONLY, 0, noatime)
-        @size = @file.info.size
+        info = @file.info
+        @size = info.size
+        @regular = info.file?
+      end
+
+      # Whether what was opened is a regular file: a name that was a file when
+      # the list was built can be a directory or a device by the time it is
+      # asked for, and neither can be read as the bytes the list described.
+      def regular? : Bool
+        @regular
       end
 
       # Opens the file, yields the reader and closes it however the block
