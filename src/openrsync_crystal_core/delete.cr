@@ -501,13 +501,17 @@ module OpenRsyncCrystalCore
     # counts are the same either way, because rsync reports a backed-up name as
     # a deletion too.
     #
+    # `announce` is told of every name that goes (or would, in a dry run), after
+    # the report: a receiving server hands it to its client as a message.
+    #
     # A removal the filesystem refuses is told to `warn` and counted in
     # `Counts#failed`. It does not count against the cap (measured: with
     # `--max-delete=1` and three names that cannot go, stock tries all three,
     # exits 23 and skips none). A name that is already gone is neither.
     def apply(candidates : Array(Candidate), options : Options,
               report : IO? = nil, backup : Backup? = nil,
-              warn : Proc(Candidate, File::Error, Nil)? = nil) : Counts
+              warn : Proc(Candidate, File::Error, Nil)? = nil,
+              announce : Proc(Candidate, Nil)? = nil) : Counts
       limit = options.max_delete
       format = LogFile::Format.parse(options.out_format || LogFile::DEFAULT_FORMAT, "--out-format") if report
       counts = Counts.new
@@ -529,6 +533,7 @@ module OpenRsyncCrystalCore
           count += 1
           counts = tally(counts, kind)
           report_deletion(report, candidate, format)
+          announce.try(&.call(candidate))
           next
         end
 
@@ -539,6 +544,7 @@ module OpenRsyncCrystalCore
         count += 1
         counts = tally(counts, kind)
         report_deletion(report, candidate, format)
+        announce.try(&.call(candidate))
       end
       Counts.new(counts.regular, counts.dirs, counts.symlinks, counts.devices,
         counts.specials, skipped, failed)

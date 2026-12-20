@@ -89,6 +89,27 @@ class HardLinksTest < Minitest::Test
     assert_equal({"b.txt" => "a.txt", "y.txt" => "x.txt"}, links.followers)
   end
 
+  # The receiver elects the leader (issue 58): the block's answer leads, the
+  # group's other names follow it, and the choice is remembered by group so a
+  # later chunk's members follow it too.
+  def test_an_elected_leader_takes_the_other_names
+    links = build(entry("a.txt", 7, 11), entry("b.txt", 7, 11), entry("c.txt", 7, 11))
+    chosen = {} of String => String
+    elected = links.elect(chosen, &.last.name)
+
+    assert_equal({"a.txt" => "c.txt", "b.txt" => "c.txt"}, elected.followers)
+    assert_equal({"a.txt" => "c.txt"}, chosen)
+    # Asked again, the group keeps its leader without asking.
+    again = links.elect(chosen) { |_members| "a.txt" }
+    assert_equal({"a.txt" => "c.txt", "b.txt" => "c.txt"}, again.followers)
+  end
+
+  def test_a_group_nobody_leads_has_no_followers
+    links = build(entry("a.txt", 7, 11), entry("b.txt", 7, 11))
+
+    assert_empty links.elect({} of String => String) { |_members| nil }.followers
+  end
+
   private def build(*entries : FileEntry) : HardLinks
     HardLinks.build(FileList.new(entries.to_a))
   end

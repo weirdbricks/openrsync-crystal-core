@@ -351,6 +351,7 @@ module OpenRsyncCrystalCore
       # told when this side forwards the option.
       @max_alloc : Int64?
       @max_alloc_arg : String?
+      @itemize_all : Bool
 
       # The alternate basis directories, in the order they were given, and the
       # family they belong to. They are the one thing on this command line that
@@ -388,6 +389,7 @@ module OpenRsyncCrystalCore
         @files_from_path = nil
         @max_alloc = nil
         @max_alloc_arg = nil
+        @itemize_all = false
         @append_words = 0
         @append_verify = false
       end
@@ -688,6 +690,10 @@ module OpenRsyncCrystalCore
           @values[name] = value
           return
         when "out-format", "log-format"
+          # A stock client's `-ii` asks its receiving server for `%i%I`: the `%I`
+          # is no escape of a line, only the request to name the unchanged
+          # names as well.
+          value = take_itemize_all(name, value)
           LogFile::Format.parse(value, "--#{name}")
           @values["out-format"] = value
           return
@@ -712,6 +718,15 @@ module OpenRsyncCrystalCore
         end
 
         @values[name] = value
+      end
+
+      # A stock client's `-ii` asks its receiving server for `%i%I`: the `%I`
+      # is no escape of a line, only the request to name the unchanged names.
+      private def take_itemize_all(name : String, value : String) : String
+        return value unless name == "log-format" && value.includes?("%I")
+
+        @itemize_all = true
+        value.gsub("%I", "")
       end
 
       # `--files-from` on a server's command line, which is one of two things.
@@ -1204,6 +1219,7 @@ module OpenRsyncCrystalCore
           log_file: @values["log-file"]?,
           log_format: @values["log-file-format"]?,
           out_format: @values["out-format"]?,
+          itemize_all: @itemize_all,
           preallocate: switch?("preallocate"),
           open_noatime: switch?("open-noatime"),
           append: append_mode,

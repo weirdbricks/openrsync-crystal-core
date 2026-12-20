@@ -218,9 +218,15 @@ class ReceiverChunkDeleteTest < Minitest::Test
   end
 
   private def expect_marker(peer : OpenRsyncCrystalCore::Wire) : Nil
-    marker = peer.read_ndx(PROTOCOL)
-    return if marker == Wire::NDX_DONE
+    # A receiving server also asks for the names that need no data, with the
+    # change flags its client prints (an index and a flags word), ahead of the
+    # marker that ends the round.
+    loop do
+      marker = peer.read_ndx(PROTOCOL)
+      return if marker == Wire::NDX_DONE
+      raise "expected a round to end, got #{marker}" if marker < 0
 
-    raise "expected a round to end, got #{marker}"
+      peer.read_short
+    end
   end
 end

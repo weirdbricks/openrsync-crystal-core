@@ -53,7 +53,8 @@ class ReceiverNoSendTest < Minitest::Test
   end
 
   # The root's chunk (".", a, b, d), the chunk of d ("d/x"), and the numbering
-  # both sides share. With `linked`, a and b are one file, a leading.
+  # both sides share. With `linked`, a and b are one file, and b leads: a group the
+  # sink holds nowhere is led by its last name, as stock does.
   private def walk(transfer : OpenRsyncCrystalCore::Options,
                    linked : Bool = false) : {Array(Bytes), Bytes, Hash(String, Int32)}
     io = IO::Memory.new
@@ -171,7 +172,13 @@ class ReceiverNoSendTest < Minitest::Test
   private def read_request(peer : Wire) : Int32
     index = peer.read_ndx(PROTOCOL)
     flags = peer.read_short
-    raise "expected a transfer request, got flags #{flags}" unless flags & ITEM_TRANSFER != 0
+    # A receiving server also names what needs no data, with the flags its
+    # client prints; those requests carry nothing after the flags.
+    while flags & ITEM_TRANSFER == 0
+      skip_item(peer, flags)
+      index = peer.read_ndx(PROTOCOL)
+      flags = peer.read_short
+    end
     # A destination that already holds the file offers its block sums too.
     ack = OpenRsyncCrystalCore::BlkSet.from_ack(
       peer.read_bytes(OpenRsyncCrystalCore::BlkSet::ACK_SIZE))
@@ -179,11 +186,18 @@ class ReceiverNoSendTest < Minitest::Test
     index
   end
 
-  private def expect_marker(peer : Wire) : Nil
-    marker = peer.read_ndx(PROTOCOL)
-    return if marker == Wire::NDX_DONE
+  private def skip_item(peer : Wire, flags : UInt16) : Nil
+    peer.read_vstring if flags & 0x1000_u16 != 0
+  end
 
-    raise "expected a round to end, got #{marker}"
+  private def expect_marker(peer : Wire) : Nil
+    loop do
+      marker = peer.read_ndx(PROTOCOL)
+      return if marker == Wire::NDX_DONE
+      raise "expected a round to end, got #{marker}" if marker < 0
+
+      skip_item(peer, peer.read_short)
+    end
   end
 
   # The message itself: the index and nothing else, in a frame of its own.
@@ -429,18 +443,18 @@ class ReceiverNoSendTest < Minitest::Test
     end
   end
 
-  # The same with a name that follows the skipped file: b is a hard link of a
-  # and is made from it once the transfer is over, so nothing is waiting for b
+  # The same with a name that follows the skipped file: a is a hard link of b
+  # (the last name leads) and is made from it once the transfer is over, so nothing is waiting for b
   # itself. A leader that never arrives leaves the follower out, and neither
   # the redo nor the end of the transfer wait for it.
   def test_a_redo_skipped_leader_with_a_waiting_follower_does_not_hang
     error, errors, dest = with_pull(transfer_options(hard_links: true), linked: true) do |peer, chunks, ending, slots|
-      assert_equal slots["a"], read_request(peer)
-      write_data(peer, slots["a"], "good", valid: false)
+      assert_equal slots["b"], read_request(peer)
+      write_data(peer, slots["b"], "good", valid: false)
       peer.flush
-      assert_equal slots["a"], read_request(peer)
+      assert_equal slots["b"], read_request(peer)
       expect_marker(peer)
-      write_no_send(peer, slots["a"])
+      write_no_send(peer, slots["b"])
       finish_walk(peer, chunks, ending, slots)
     end
     begin
@@ -455,8 +469,8 @@ class ReceiverNoSendTest < Minitest::Test
 
   def test_a_skipped_leader_with_a_follower_in_the_first_round_does_not_hang
     error, errors, dest = with_pull(transfer_options(hard_links: true), linked: true) do |peer, chunks, ending, slots|
-      assert_equal slots["a"], read_request(peer)
-      write_no_send(peer, slots["a"])
+      assert_equal slots["b"], read_request(peer)
+      write_no_send(peer, slots["b"])
       expect_marker(peer)
       finish_walk(peer, chunks, ending, slots)
     end

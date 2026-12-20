@@ -94,6 +94,23 @@ module OpenRsyncCrystalCore
                    @preserving_times : Bool = true)
     end
 
+    # The change flags a generator puts after an index so its sender can print
+    # the same line (the `ITEM_*` bits, measured against stock rsync 3.5.0): the
+    # attribute that moved sets its own bit, a new name `IS_NEW`, a name made
+    # locally `LOCAL_CHANGE`, one whose data travels `TRANSFER`. A hard link
+    # is a local change that names its leader after the flags, which the caller
+    # adds (`XNAME_FOLLOWS`).
+    def wire_flags : UInt16
+      bits = {
+        {@atime, 0x0001_u16}, {@checksum, 0x0002_u16}, {@size, 0x0004_u16},
+        {@time, 0x0008_u16}, {@perms, 0x0010_u16}, {@owner, 0x0020_u16},
+        {@group, 0x0040_u16}, {@acl, 0x0080_u16}, {@xattr, 0x0100_u16},
+        {@new_file, 0x2000_u16}, {@local_change || @hard_link, 0x4000_u16},
+        {@transfer, 0x8000_u16},
+      }
+      bits.sum(0_u16) { |(on, bit)| on ? bit : 0_u16 }
+    end
+
     # The eleven characters, for an item of `mode`.
     def render(mode : UInt32) : String
       chars = Array(Char).new(2 + SLOTS, '.')

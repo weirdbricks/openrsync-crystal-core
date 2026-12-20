@@ -310,6 +310,14 @@ module OpenRsyncCrystalCore
     # for on its own.
     @unlinked_followers : Set(String)
 
+    # What a receiving server sends its sender about each name for `-i`: the
+    # change flags and, for a hard link, the leader's name (#collect_wire_items).
+    @wire_items : Hash(String, {UInt16, String?})
+
+    # The leader elected for each hard-link group, by the name the list gave its
+    # leader (see #elect_leaders).
+    @group_leaders : Hash(String, String)
+
     # The regular files whose transfer failed here, by name, which is what a
     # hard-link follower looks at before it links itself to a leader that was
     # never put in place.
@@ -380,6 +388,8 @@ module OpenRsyncCrystalCore
       @failed_dirs = Set(String).new
       @wanted = {} of String => Bool
       @unlinked_followers = Set(String).new
+      @group_leaders = {} of String => String
+      @wire_items = {} of String => {UInt16, String?}
       @failed_files = Set(String).new
       @problem_lines = 0
       @backup_failure = nil
@@ -850,7 +860,7 @@ module OpenRsyncCrystalCore
       # With -H the list says which names are one file: neither copy of the
       # bytes crosses the wire, and the rest of the group is linked to the
       # first name afterwards.
-      links = @options.hard_links ? HardLinks.build(list) : nil
+      links = @options.hard_links ? elect_leaders(HardLinks.build(list)) : nil
 
       # The scan runs up front whatever the timing: it needs the file list and
       # nothing else, so only the deletions themselves move. openrsync walks
@@ -1104,7 +1114,7 @@ module OpenRsyncCrystalCore
       apply_reported_xattrs(chunks.list)
       # With -H the whole list says which names are one file, including the
       # followers whose leader arrived in an earlier chunk.
-      links = @options.hard_links ? HardLinks.build(chunks.list) : nil
+      links = @options.hard_links ? elect_leaders(HardLinks.build(chunks.list)) : nil
       # Nothing is left to redo: a file that failed its digest was asked for
       # again inside the round of the chunk it belongs to (#close_chunk_round),
       # which is the only moment the peer still holds that chunk. The chunk
@@ -1180,7 +1190,7 @@ module OpenRsyncCrystalCore
       # The chunk says which of its names are one file, so the group is built
       # once for the chunk: a follower needs no request of its own, and the
       # leader it names may be in a chunk this one never carried.
-      links = @options.hard_links ? HardLinks.build(view) : nil
+      links = @options.hard_links ? elect_leaders(HardLinks.build(view)) : nil
       create_implied_dirs(view)
       report_items(view, links)
       prepare_directories(view)
@@ -1246,11 +1256,18 @@ module OpenRsyncCrystalCore
     # that retires the chunk before them, and the replay has not yet asked for
     # those files (a request it makes later finds the name already landed and
     # asks for nothing). Such an answer is taken for a regular file, once.
+    # A server's dry run asks for no data, so what its sender answers with the
+    # transfer flag set is the echo of an item (the client prints its line from
+    # it) and carries nothing more.
+    private def reported_only?(flags : UInt16) : Bool
+      (flags & ITEM_TRANSFER).zero? || (@server && @options.dry_run.full?)
+    end
+
     private def consume_answer(index : Int32, failed : Array(Int32)) : Nil
       flags = read_answer_flags
       entry = entry_at(index)
       read_xattr_answer(entry, index, flags)
-      return if (flags & ITEM_TRANSFER).zero?
+      return if reported_only?(flags)
 
       unless entry
         raise ProtocolError.new("peer answered unknown file index #{index}")
@@ -1321,7 +1338,6 @@ module OpenRsyncCrystalCore
     private def delete_chunk_directory(chunks : FileChunks, chunk : FileChunks::Chunk,
                                        entries : Array(FileEntry)) : Nil
       return unless deletes_per_chunk?
-      return if @options.dry_run.full?
 
       # The chunk's parent is the directory its contents came from; the first
       # chunk's is the transfer root itself, which the list names "." and
@@ -1404,10 +1420,55 @@ module OpenRsyncCrystalCore
       refused = ->(candidate : Delete::Candidate, error : File::Error) do
         entry_failed("could not delete", candidate.name, error)
       end
-      counts = Delete.apply(deletions, options, @itemize_io, backup: @backup, warn: refused)
+      report = @itemize_io
+      if @server && @session.protocol < 29
+        # Below 29 a server tells its client in a line of text, in the
+        # `--log-format` it was given (`*deleting  ` for `%i`, which names
+        # nothing) or as `deleting NAME`.
+        report = InfoLines.new(@session.wire)
+        options = options.copy_with(out_format: options.out_format || "%n")
+      end
+      counts = Delete.apply(deletions, options, report, backup: @backup, warn: refused,
+        announce: deletion_announcer)
       @deleted_total += counts.total
       @stats.count_deletions(counts)
       @deletions_skipped += counts.skipped
+    end
+
+    # A stream whose lines go to the peer as `MSG_INFO` messages, one per line.
+    private class InfoLines < IO
+      def initialize(@wire : Wire)
+        @line = IO::Memory.new
+      end
+
+      def write(slice : Bytes) : Nil
+        slice.each do |byte|
+          @line.write_byte(byte)
+          next unless byte == '\n'.ord
+
+          @wire.write_bytes(@line.to_slice, IOTag::Info)
+          @wire.flush
+          @line.clear
+        end
+      end
+
+      def read(slice : Bytes) : Int32
+        raise IO::Error.new("write only")
+      end
+    end
+
+    # What a receiving server tells its client about each name it removes: the
+    # name as a message (a directory's ends in a NUL byte where the client would
+    # print a slash), from protocol 29, which is what a stock client's `-i` and
+    # `-v` print `*deleting` and `deleting` from (measured; nothing below 29).
+    private def deletion_announcer : Proc(Delete::Candidate, Nil)?
+      return unless @server && @session.protocol >= 29 && @session.wire.multiplex_writes?
+
+      ->(candidate : Delete::Candidate) do
+        text = candidate.directory? ? "#{candidate.name}\0" : candidate.name
+        @session.wire.write_bytes(text.to_slice, IOTag::Deleted)
+        @session.wire.flush
+      end
     end
 
     # Whether the peer's reported I/O errors forbid deleting now.
@@ -2146,7 +2207,7 @@ module OpenRsyncCrystalCore
         # order. Each one is a frame a hostile peer could stream forever
         # without ever answering, so they are counted: the peer can have one
         # report per entry it holds.
-        if (flags & ITEM_TRANSFER).zero?
+        if reported_only?(flags)
           @xattr_answered << index
           reports += 1
           if reports > entry_limit + 1
@@ -2712,10 +2773,20 @@ module OpenRsyncCrystalCore
         return
       end
 
-      marker = read_answer_index
-      return if marker == Wire::NDX_DONE
+      # The peer's report of a name it was told needs no data (a server's
+      # request for it carries the change flags alone) is the one thing that may
+      # come before the marker; each answers a request this side made.
+      reports = 0
+      loop do
+        marker = read_answer_index
+        return if marker == Wire::NDX_DONE
 
-      raise ProtocolError.new("expected #{what} to end, got #{marker}")
+        reports += 1
+        if reports > entry_limit + 1 || @wire_items.empty? || marker < 0
+          raise ProtocolError.new("expected #{what} to end, got #{marker}")
+        end
+        consume_answer(marker, [] of Int32)
+      end
     end
 
     # Makes every directory the sender offered, in list order so a parent
@@ -3355,6 +3426,17 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # A name that needs no data but has something to say, as a request of its
+    # own: its change flags (and its leader's name), which a receiving server's
+    # client prints. Nothing is sent when there is nothing to say or this side
+    # is not a server.
+    private def request_item(index : Int32, entry : FileEntry, requests : Requests) : Nil
+      return unless @wire_items.has_key?(entry.name)
+
+      request(index, entry, transfer: false)
+      request_sent(requests)
+    end
+
     # One entry's share of a batch: its transfer request, or its attribute
     # values alone when it is not a regular file, or nothing at all when the
     # list does not describe it as a name to write — which is a copy of a name
@@ -3367,7 +3449,10 @@ module OpenRsyncCrystalCore
       # Asked before this file can land, which is when its answer is true.
       wanted?(entry)
       if links && links.follows?(entry.name)
-        return if link_leader(entry, links)
+        if link_leader(entry, links)
+          request_item(index, entry, requests)
+          return
+        end
 
         # Not linked: left alone, or asked for as a file of its own.
         @unlinked_followers << entry.name
@@ -3429,6 +3514,7 @@ module OpenRsyncCrystalCore
     private def link_leader(entry : FileEntry, links : HardLinks?) : String?
       leader = links.try(&.followers[entry.name]?)
       return unless leader && leader != entry.name
+      return if left_alone?(entry)
       # `--max-size` and `--min-size` leave the whole group alone: its members
       # are one file of one size.
       return if outside_size_limits?(entry)
@@ -3437,6 +3523,58 @@ module OpenRsyncCrystalCore
       # The leader is asked about by name: a follower can come before it in the
       # list, and a leader is always a regular file.
       leader if wanted?(entry) && wanted_name?(leader)
+    end
+
+    # Which name of each hard-link group is transferred and the rest linked to
+    # (issue 58, measured against stock 3.5.0 at 27, 29, 30 and 31): the first
+    # member, in list order, that the sink already holds as a regular file, or
+    # that a `--copy-dest` or `--link-dest` directory settles; a group that
+    # holds none transfers its last member. A member an option leaves alone
+    # (`--update` keeps it, `--existing`, `--ignore-existing`, a size limit) is
+    # nobody's leader and is not linked. A chunked list only knows the members
+    # that have arrived, so a name held in a later chunk cannot be the leader.
+    private def elect_leaders(links : HardLinks) : HardLinks
+      elected = links.elect(@group_leaders) do |members|
+        candidates = members.reject { |entry| left_alone?(entry) }
+        (candidates.find { |entry| holds_for_link?(entry) } || candidates.last?).try(&.name)
+      end
+      share_digests(elected)
+      elected
+    end
+
+    # The list carries a group's one digest on its wire leader alone, and
+    # `--checksum` compares a name the sink holds against it, so a leader the
+    # receiver chose in its place takes it over.
+    private def share_digests(links : HardLinks) : Nil
+      links.members.each do |key, entries|
+        chosen = @group_leaders[key]?
+        next if chosen.nil? || chosen == key
+
+        source = entries.find { |entry| entry.name == key }
+        entries.find { |entry| entry.name == chosen }.try { |entry| source.try { |from| entry.digest = from.digest } }
+      end
+    end
+
+    # Whether an option leaves this regular file as it is: `--existing` or
+    # `--ignore-existing` do not want it, a size limit rules it out, or
+    # `--update` keeps a newer copy.
+    private def left_alone?(entry : FileEntry) : Bool
+      return true unless wanted?(entry)
+      return true if outside_size_limits?(entry)
+
+      @options.update && !File.info?(path_for(entry), follow_symlinks: false).nil? &&
+        newer?(path_for(entry), entry)
+    end
+
+    # Whether the sink holds this name as a regular file, or a basis directory
+    # that copies or links settles it, either of which is a copy of the group
+    # the other names can be linked to without a byte crossing.
+    private def holds_for_link?(entry : FileEntry) : Bool
+      info = File.info?(path_for(entry), follow_symlinks: false)
+      return true if info && info.file?
+
+      dirs = @basis
+      !dirs.nil? && dirs.mode.in?(BaseMode::Copy, BaseMode::Link) && basis_settles?(entry)
     end
 
     # Makes way for a name the list describes as something other than a
@@ -3572,6 +3710,7 @@ module OpenRsyncCrystalCore
         if positions.empty?
           apply_metadata(entry, path)
           apply_xattrs(entry, path)
+          request_item(index, entry, requests)
         else
           @share_lock.synchronize { @xattr_deferred << index }
           request(index, entry, xattr_positions: positions, transfer: false)
@@ -3601,7 +3740,16 @@ module OpenRsyncCrystalCore
 
         # A dry run still works out what it would do, but asks for nothing:
         # there is no file to write, and the sender is told -n too.
-        return if @options.dry_run.full?
+        if @options.dry_run.full?
+          # A receiving server's client still prints the name: the request is
+          # its flags alone, and no data follows it or answers it.
+          if @server && (item = @wire_items[entry.name]?)
+            @wire_items[entry.name] = {item[0] | ITEM_TRANSFER, item[1]}
+            request(index, entry, transfer: false)
+            request_sent(requests)
+          end
+          return
+        end
 
         requests.asked(index)
         request(index, entry, xattr_positions: xattr_requests(entry, path))
@@ -3617,15 +3765,21 @@ module OpenRsyncCrystalCore
     # marked directory's attributes to the sink (measured: `rsync -dptAX` at 30
     # puts the source's default ACL *and* its `user.*` attributes on the listed
     # directory).
+    # The attribute values asked for a directory or link, none for what this run
+    # does not make: an implied directory under `--no-implied-dirs`, or a link
+    # without `-l`.
+    private def dressed_positions(entry : FileEntry) : Array(Int32)
+      return EMPTY_POSITIONS unless entry.directory? || entry.symlink?
+      return EMPTY_POSITIONS if entry.implied_dir? && @options.noimpdirs
+      return EMPTY_POSITIONS if entry.symlink? && !@options.preserve_links
+
+      xattr_requests(entry, path_for(entry))
+    end
+
     private def request_entry_xattrs(index : Int32, entry : FileEntry,
                                      requests : Requests) : Nil
-      return if entry.implied_dir? && @options.noimpdirs
-      return unless entry.directory? || entry.symlink?
-      # A link this run does not make is one there is nothing to dress.
-      return if entry.symlink? && !@options.preserve_links
-
-      positions = xattr_requests(entry, path_for(entry))
-      return if positions.empty?
+      positions = dressed_positions(entry)
+      return request_item(index, entry, requests) if positions.empty?
 
       @share_lock.synchronize { @xattr_deferred << index }
       request(index, entry, xattr_positions: positions, transfer: false)
@@ -3672,9 +3826,9 @@ module OpenRsyncCrystalCore
         # every index; without it the peer reads the flags as part of the block
         # prologue below and neither side can make sense of the other.
         if @session.protocol >= 29
-          flags = transfer ? ITEM_TRANSFER : 0_u16
-          flags |= ITEM_REPORT_XATTR unless xattr_positions.empty?
+          flags, xname = request_flags(entry, transfer, xattr_positions)
           @session.wire.write_short(flags)
+          @session.wire.write_vstring(xname) if xname
         end
         # `-X`: the values this side could only name by digest, after the flags
         # and before the block prologue, which the sender answers in the same
@@ -3702,6 +3856,23 @@ module OpenRsyncCrystalCore
           end
         end
       end
+    end
+
+    # The change flags of a request, and the leader's name that follows them
+    # when the entry is a hard link. A receiving server also says what changed,
+    # so its client can print it (#collect_wire_items).
+    private def request_flags(entry : FileEntry, transfer : Bool,
+                              xattr_positions : Array(Int32)) : {UInt16, String?}
+      flags = transfer ? ITEM_TRANSFER : 0_u16
+      flags |= ITEM_REPORT_XATTR unless xattr_positions.empty?
+      return {flags, nil} unless item = @wire_items[entry.name]?
+
+      # The attribute flag means a request for values follows, which only a
+      # request that asks for them may say.
+      flags |= item[0] & ~(ITEM_TRANSFER | ITEM_REPORT_XATTR)
+      flags |= item[0] & ITEM_TRANSFER if @options.dry_run.full?
+      flags |= ITEM_XNAME_FOLLOWS if item[1]
+      {flags, item[1]}
     end
 
     # The block sums a request offers. A destination this side cannot read is
@@ -5743,6 +5914,14 @@ module OpenRsyncCrystalCore
       false
     end
 
+    # Whether a link between the two names is no longer wanted: a leader that
+    # failed, a follower already left alone, or either under a directory that
+    # could not be made.
+    private def unlinkable?(follower : String, leader : String) : Bool
+      @failed_files.includes?(leader) || @unlinked_followers.includes?(follower) ||
+        under_failed_dir?(follower) || under_failed_dir?(leader)
+    end
+
     # Turns every follower of a hard-link group into a link to its leader.
     # openrsync does this once the transfer is done, so a leader that only
     # arrives during this run is already in place.
@@ -5762,9 +5941,7 @@ module OpenRsyncCrystalCore
         # A leader that could not be written is not a file to link to, even when
         # the name still holds what an earlier run left there: rsync leaves the
         # follower as it was and counts the leader's failure alone.
-        next if @failed_files.includes?(leader)
-        next if @unlinked_followers.includes?(follower)
-        next if under_failed_dir?(follower) || under_failed_dir?(leader)
+        next if unlinkable?(follower, leader)
 
         guard_parents!(follower)
         guard_parents!(leader)
@@ -5780,6 +5957,9 @@ module OpenRsyncCrystalCore
         follower_info = File.info?(follower_path, follow_symlinks: false)
         next if follower_info && follower_info.same_file?(leader_info)
 
+        # What the link replaces is kept when a backup scheme is on, as stock
+        # does for a name it links over.
+        keep_backup(follower, follower_path) if follower_info.try(&.file?)
         begin
           clear_for_link(follower_path)
           File.link(leader_path, follower_path)

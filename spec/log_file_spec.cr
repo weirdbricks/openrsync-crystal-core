@@ -366,8 +366,12 @@ class LogFileTest < Minitest::Test
       OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(to_client_r, to_server_w)),
       local_version: 31)
     OpenRsyncCrystalCore::Handshake.client(session)
+    # A client that asks its server for `-n` is itself a dry run, which is what
+    # tells its sender that a name the server asks for carries no data.
+    dry = words.any? { |word| word.starts_with?("-") && !word.starts_with?("--") && word.includes?('n') }
     options = OpenRsyncCrystalCore::Options.new(recursive: true,
-      preserve_times: true, preserve_perms: true)
+      preserve_times: true, preserve_perms: true,
+      dry_run: dry ? OpenRsyncCrystalCore::DryRun::Full : OpenRsyncCrystalCore::DryRun::Disabled)
     OpenRsyncCrystalCore::Sender.new(session, options, ["#{source}/"]).run
 
     status = select

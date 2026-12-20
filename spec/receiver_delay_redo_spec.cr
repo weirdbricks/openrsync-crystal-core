@@ -73,9 +73,22 @@ class ReceiverDelayRedoTest < Minitest::Test
       raise "expected the goodbye" unless @wire.read_ndx(@protocol) == -1
     end
 
+    # Reads a request's change flags: a receiving server also names what needs
+    # no data, with the flags its client prints, and such a request is no file
+    # to answer.
+    private def item_only? : Bool
+      return false if @protocol < 29
+
+      flags = @wire.read_short
+      return false unless flags & Receiver::ITEM_TRANSFER == 0
+
+      @wire.read_vstring if flags & 0x1000_u16 != 0
+      true
+    end
+
     private def answer(index : Int32) : Nil
+      return if item_only?
       @requests << index
-      @wire.read_short if @protocol >= 29
       ack = BlkSet.from_ack(@wire.read_bytes(BlkSet::ACK_SIZE))
       @wire.read_bytes(ack.blksz * (4 + ack.csum)) if ack.blksz.positive?
 

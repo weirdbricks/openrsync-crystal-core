@@ -797,8 +797,14 @@ class InteropTest < Minitest::Test
           end
         end
 
-        assert_equal "755", perms(File.join(dest, "source")), "protocol #{protocol}"
-        assert_equal "755", perms(File.join(dest, "source", "sub")), "protocol #{protocol}"
+        # The parents are made with the process's umask, as stock does (0755
+        # under the usual 022, whatever the run's own umask is here).
+        made = File.join(root, "umask-probe")
+        Dir.mkdir_p(made)
+        expected = perms(made)
+        Dir.delete(made)
+        assert_equal expected, perms(File.join(dest, "source")), "protocol #{protocol}"
+        assert_equal expected, perms(File.join(dest, "source", "sub")), "protocol #{protocol}"
         assert_equal NESTED_TEXT, File.read(File.join(dest, "source", "sub", "nested.txt")),
           "protocol #{protocol}"
       end
@@ -1100,11 +1106,12 @@ class InteropTest < Minitest::Test
         receiver.run
       end
 
-      # The sorted order makes "hello.again.txt" the leader of the group, so
-      # its data is the one that travels and "hello.txt" is the follower.
+      # A group the sink holds nowhere is led by its last name, as stock does,
+      # so "hello.txt"'s data is the one that travels and "hello.again.txt" is
+      # the follower.
       lines = io.to_s.lines
-      assert_includes lines, ">f+++++++++ hello.again.txt"
-      assert_includes lines, "hf+++++++++ hello.txt => hello.again.txt"
+      assert_includes lines, ">f+++++++++ hello.txt"
+      assert_includes lines, "hf+++++++++ hello.again.txt => hello.txt"
       assert File.info(File.join(dest, "hello.txt"))
         .same_file?(File.info(File.join(dest, "hello.again.txt")))
     end

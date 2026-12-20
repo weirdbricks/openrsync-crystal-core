@@ -247,6 +247,10 @@ module OpenRsyncCrystalCore
     # `--out-format`, the sender's log format.
     out_format : String? = nil,
 
+    # `-ii`: the peer itemizes the names that did not change as well, which a
+    # receiving server says by asking for `--log-format=%i%I`.
+    itemize_all : Bool = false,
+
     # `--compare/copy/link-dest` directories, in the order given.
     basedir : Array(String) = [] of String,
 

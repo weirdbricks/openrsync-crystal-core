@@ -32,13 +32,14 @@ module OpenRsyncCrystalCore
     # eleven change characters, the name, and a link's ` -> target` or a hard
     # link's ` => leader`.
     private def report_items(list : FileList, links : HardLinks?) : Nil
+      collect_wire_items(list, links)
       io = @itemize_io
       log = @log
       return unless io || log
       io_format = LogFile::Format.parse(@options.out_format || LogFile::DEFAULT_FORMAT, "--out-format")
 
       list.entries.each do |entry|
-        next if unearned?(entry)
+        next if unearned?(entry, links)
         next unless line = earned_line(entry, links)
 
         io.try { |sink| sink.puts(LogFile.escaped(io_format.render(line))) }
@@ -47,34 +48,86 @@ module OpenRsyncCrystalCore
     end
 
     # Whether an entry earns no line at all, whatever happened to it.
-    private def unearned?(entry : FileEntry) : Bool
+    private def unearned?(entry : FileEntry, links : HardLinks?) : Bool
       # A name the list carries but does not describe — a pruned directory, a
       # missing argument — is not something this run did, so it earns no line.
       return true if undescribed?(entry)
-      return true if entry.regular? && !wanted?(entry)
+      return true if entry.regular? && left_alone?(entry)
       # A special entry this side cannot make is not reported as made.
       return true if skipped_special?(entry)
       # A file an alternate basis directory already holds is not one this run
       # touches, so it earns no line: stock rsync 3.5.0 prints none for one
       # under `--compare-dest`, `--copy-dest` or `--link-dest` alike, even
-      # though two of the three do leave a copy or a link behind.
-      entry.regular? && basis_settles?(entry)
+      # though two of the three do leave a copy or a link behind. A hard-link
+      # follower is the exception: its link is a line of its own.
+      entry.regular? && link_leader(entry, links).nil? && basis_settles?(entry)
     end
 
     # The line an entry earns, or nil when the sink already agrees with it.
     private def earned_line(entry : FileEntry, links : HardLinks?) : LogFile::Line?
+      item = earned_item(entry, links)
+      return unless item
+
+      flags, leader = item
+      log_line(entry, flags, !leader.nil?, leader)
+    end
+
+    # What an entry changes, with the name of the leader it is linked to when it
+    # is a hard-link follower, or nil when the sink already agrees with it
+    # (*unchanged* keeps an item that changes nothing, which `-ii` names too).
+    private def earned_item(entry : FileEntry, links : HardLinks?,
+                            unchanged : Bool = false) : {Itemized, String?}?
       path = path_for(entry)
       stat = File.info?(path, follow_symlinks: false)
       # A follower of a hard-link group has no data of its own to move: the
       # name is linked to its leader at the end, which is what `h` says.
       follower = !link_leader(entry, links).nil?
+      # A name the sink already holds as one file with its leader says nothing.
+      return if follower && linked_already?(entry, links)
       moved = entry.regular? && !follower &&
               verdict(entry, stat, path, digest_readable?(entry)).transfer?
       flags = item_flags(entry, stat, moved, path, follower)
-      return unless flags.changed?(entry.mode)
+      return unless unchanged || flags.changed?(entry.mode)
 
-      leader = follower && links ? links.followers[entry.name]? : nil
-      log_line(entry, flags, follower, leader)
+      {flags, follower && links ? links.followers[entry.name]? : nil}
+    end
+
+    # What a receiving server tells its sender about each name, so a stock
+    # client's `-i` prints what it prints against stock (measured: the change
+    # flags ride after every request from protocol 29, a name that needs no data
+    # is named with its flags alone, and a hard link names its leader). Worked
+    # out before anything is written, as the lines are.
+    private def collect_wire_items(list : FileList, links : HardLinks?) : Nil
+      old = @session.protocol < 29
+      return if !@server || (old && !@options.dry_run.full?)
+
+      list.entries.each do |entry|
+        next if unearned?(entry, links)
+        next unless item = earned_item(entry, links, @options.itemize_all && !old)
+        # Below 29 no flags travel: a dry run names the files it would send by
+        # their index alone, and nothing else is named.
+        next if old && !(item[0].transfer? && entry.regular?)
+
+        @wire_items[entry.name] = {wire_bits(entry, item[0], item[1]), item[1]}
+      end
+    end
+
+    # A link or a special file made new says it changed as well (`c`).
+    private def wire_bits(entry : FileEntry, flags : Itemized, leader : String?) : UInt16
+      bits = flags.wire_flags
+      bits |= 0x0002_u16 if flags.new_file? && !entry.regular? && !entry.directory? && leader.nil?
+      bits
+    end
+
+    # Whether the sink holds this follower and its leader as one file, which
+    # is a group that needs no link and earns no line.
+    private def linked_already?(entry : FileEntry, links : HardLinks?) : Bool
+      leader = links.try(&.followers[entry.name]?)
+      return false unless leader
+
+      held = File.info?(path_for(entry), follow_symlinks: false)
+      other = File.info?(path_for_name(leader), follow_symlinks: false)
+      !held.nil? && !other.nil? && held.file? && held.same_file?(other)
     end
 
     # One entry as a log line: everything an escape can name, taken from the

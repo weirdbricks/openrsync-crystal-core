@@ -12,6 +12,12 @@ module OpenRsyncCrystalCore
     # The name each follower links to, by follower name.
     getter followers : Hash(String, String)
 
+    # The regular members of each group in list order, by the name the list
+    # gave the group's leader, and the groups the receiver does not elect a
+    # leader for (one that holds something other than regular files).
+    getter members : Hash(String, Array(FileEntry))
+    getter irregular : Set(String)
+
     # Builds the groups of a list that has already been sorted, since the
     # leader is the first name of its group.
     def self.build(list : FileList) : HardLinks
@@ -43,10 +49,49 @@ module OpenRsyncCrystalCore
         names[1..].each { |name| followers[name] = leader unless name == leader }
       end
 
-      new(followers)
+      members = {} of String => Array(FileEntry)
+      irregular = Set(String).new
+      leaders = followers.values.to_set
+      list.entries.each do |entry|
+        key = followers[entry.name]? || (leaders.includes?(entry.name) ? entry.name : nil)
+        next unless key
+
+        if entry.regular?
+          (members[key] ||= [] of FileEntry) << entry
+        else
+          irregular << key
+        end
+      end
+
+      new(followers, members, irregular)
     end
 
-    def initialize(@followers : Hash(String, String))
+    def initialize(@followers : Hash(String, String),
+                   @members : Hash(String, Array(FileEntry)) = {} of String => Array(FileEntry),
+                   @irregular : Set(String) = Set(String).new)
+    end
+
+    # The same groups with the leader the receiver elects for each: stock links
+    # a group to the first name the sink already holds and transfers the last
+    # name only when it holds none, whichever name the sender called the leader.
+    # *chosen* remembers the election by the group's key, so a later chunk's
+    # members of the same group follow it; the block is asked once per group
+    # that has none yet and may answer nil when no member is to be linked.
+    def elect(chosen : Hash(String, String), & : Array(FileEntry) -> String?) : HardLinks
+      followers = {} of String => String
+      @followers.each { |name, leader| followers[name] = leader if @irregular.includes?(leader) }
+
+      @members.each do |key, entries|
+        next if @irregular.includes?(key)
+
+        leader = chosen[key]? || yield(entries)
+        next unless leader
+
+        chosen[key] = leader
+        entries.each { |entry| followers[entry.name] = leader unless entry.name == leader }
+      end
+
+      HardLinks.new(followers, @members, @irregular)
     end
 
     # Whether this name only needs a link to its leader.

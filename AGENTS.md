@@ -2162,17 +2162,29 @@ chunked, all four roles; `spec/interop_changing_source_spec.cr`).
   `*deleting  `, `%o` is `del.`, and a format with neither prints
   `deleting name`); every line a caller's `itemize_io` gets is escaped (`\#ooo`
   for a control byte, a stray byte and a C1 control; a whole UTF-8 character is
-  kept, which is stock's output under a UTF-8 locale). Known divergences left:
-  which member of a `-H` group is called the leader when the group spans
-  directories, and that stock links the group to whichever name the sink already
-  holds where this port transfers its leader again (issue 58; `-H` lines are not
-  compared with stock's, the trees are the same), `-ii`, protocol 27 (stock prints
-  `>f?????????` and no other line), what a pushing sender prints (nothing; a
-  stock server's lines reach it only as `Wire#peer_messages`, bounded and
-  unescaped), and the lines of a receiving server (it sends none, and the flags
-  in its requests carry no `+`/change letters, so a stock client pushing with
-  `-i` prints `<f.........` for a file and nothing for a directory, link or the
-  root; issue 56).
+  kept, which is stock's output under a UTF-8 locale). A hard-link group is led, as in stock, by the first name the sink already holds
+  as a regular file (or that a `--copy-dest`/`--link-dest` settles), else by the
+  last name of the group; names an option leaves alone (`-u`, `--existing`,
+  `--ignore-existing`, size limits) never lead (`HardLinks#elect`, issue 58).
+  A receiving server tells its client what it would print (issue 56): from
+  protocol 29 the change flags ride after each request (`TRANSFER|IS_NEW` for a
+  new file, `LOCAL_CHANGE|IS_NEW` for a directory, `...|0x2` for a link or
+  special, the changed attributes for the rest, `XNAME_FOLLOWS` plus the
+  leader's name for a follower), a name needing no data is a request of its own,
+  `-ii` (`--log-format=%i%I`, whose `%I` is only the request) names unchanged
+  names too, a `-n` run sends its flags with no data after them (the sender's
+  echo is `echo_only?`), and every removal is a `MSG_DELETED` frame (a directory
+  ends in a NUL byte). Below 29 a removal is an `Info` line and a dry run names
+  only the files by index. Known divergences left: the chunked list knows only
+  the members that arrived, so a fresh group is led by the last name known
+  (stock: the last of all) and a name held only in a later chunk cannot lead
+  (trees agree, `-i` lines differ); a `--copy-dest` basis-only follower prints
+  `+++` where stock prints `hf          h2 => h0`; a leader that fails is not
+  replaced by another member; protocol 27 (stock prints `>f?????????` and no
+  other line for `-H`); what a pushing sender prints (nothing; a stock server's
+  lines reach it only as `Wire#peer_messages`, bounded and unescaped); a
+  receiving server does not send `--max-delete` notices or `-v` name lists at
+  27.
 
 ## Commands
 

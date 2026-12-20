@@ -48,7 +48,8 @@ module ShapeRunner
     itemized : Bool = false, times : Bool = false, umask : Int32 = -1,
     groups : Bool = false, root : Bool = false, bare : Bool = false,
     tail : String = "", ordered : Bool = false,
-    filters : Array(String) = [] of String
+    filters : Array(String) = [] of String, links : Bool = false,
+    chunked : Bool = true, lines_chunked : Bool = true, push_lines : Bool = false
 
   # A fixture file with an old stamp, so a rewrite shows in the tree.
   private def put(path : String, text : String = "x\n", old : Bool = false) : Nil
@@ -372,7 +373,7 @@ module ShapeRunner
     shapes.each do |shape|
       shape.protocols.each do |protocol|
         [false, true].each do |chunked|
-          next if chunked && protocol < 30
+          next if chunked && (protocol < 30 || !shape.chunked)
           next if !chunked && !shape.single
 
           check(shape, protocol, chunked, problems)
@@ -390,6 +391,7 @@ module ShapeRunner
     @tree_times = shape.times
     @tree_groups = shape.groups
     @tree_root = shape.root
+    @tree_links = shape.links
     previous = shape.umask >= 0 ? LibC.umask(shape.umask) : nil
     {"control", "pull", "push"}.each do |mode|
       with_roots(shape) do |source, dest, aux, program|
@@ -423,10 +425,24 @@ module ShapeRunner
       end
       # A receiving server's lines travel back through the peer, which this
       # spec does not read; only the pulling client's own are compared.
-      if mode == "pull" && control[3] != verdicts[mode][3]
+      # Stock prints the lines of a hard link only from protocol 29.
+      # A receiving server's lines are the stock client's own output.
+      if lines_compared?(shape, mode, protocol, chunked) && control[3] != verdicts[mode][3]
         problems << "#{mode} itemized output differs: #{where}\n  stock #{control[3]}\n  ours  #{verdicts[mode][3]}"
       end
     end
+  end
+
+  # Whether this run's printed lines are compared: the pulling client's own, or
+  # a pushing client's for a shape about a receiving server's; the lines of a
+  # hard link only from protocol 29, and in a chunked list only when the shape
+  # says the lines agree there.
+  private def lines_compared?(shape : Shape, mode : String, protocol : Int32,
+                              chunked : Bool) : Bool
+    return false unless shape.push_lines ? mode == "push" : mode == "pull"
+    return true unless shape.links
+
+    protocol >= 29 && !(chunked && !shape.lines_chunked)
   end
 
   # The itemized lines a run printed, sorted (the order a stock sender and
@@ -442,7 +458,8 @@ module ShapeRunner
     return [] of String unless shape.itemized
 
     @report.to_s.lines.map(&.chomp)
-      .reject { |line| line.empty? || line.starts_with?("rsync") }.sort!
+      .reject { |line| line.empty? || line.starts_with?("rsync") || line.matches?(/\A(sent |total size|sending |created directory)/) }
+      .sort!
   end
 
   private def same_status?(wanted : Int32, got : Int32, stock : Int32? = nil) : Bool
@@ -467,8 +484,11 @@ module ShapeRunner
     target = shape.bare ? dest : "#{dest}/#{shape.tail}"
     case mode
     when "control"
+      # What a stock client prints over the wire is what a server is compared
+      # by, so a shape about those lines runs its control through a stock server.
       stock(["--protocol=#{protocol}", *words, *(chunked ? [] of String : ["--no-inc-recursive"]),
-             *sources, target])
+             *(shape.push_lines ? ["-e", program] : [] of String),
+             *sources, shape.push_lines ? "host:#{target}" : target])
     when "push"
       stock(["--protocol=#{protocol}", *words, *(chunked ? [] of String : ["--no-inc-recursive"]),
              "-e", program, "--rsync-path=#{server_binary}", *sources, "host:#{target}"])
@@ -518,6 +538,7 @@ module ShapeRunner
   # mode is what the tree records.
   private def tree(root : String, prefix : String = "",
                    entries : Hash(String, String) = {} of String => String) : Hash(String, String)
+    @inode_ranks = nil if prefix.empty?
     names = begin
       Dir.children(root)
     rescue File::Error
@@ -549,11 +570,21 @@ module ShapeRunner
         end
       elsif info.file?
         entries[relative] = "file #{mode} #{File.read(path)}"
+        entries[relative] += " ino=#{inode_rank(path)}" if @tree_links
       else
         entries[relative] = "other #{mode}"
       end
     end
     entries
+  end
+
+  # The names that share a file share a rank, numbered in the order the walk
+  # meets them, so two runs agree on which names are linked and not on the
+  # inode numbers themselves.
+  private def inode_rank(path : String) : Int32
+    inode = FileIdentity.of(path).last
+    ranks = (@inode_ranks ||= {} of UInt64 => Int32)
+    ranks[inode.to_u64] ||= ranks.size
   end
 
   # The tree under the destination, and the destination's own mode, stamp and
@@ -621,6 +652,8 @@ module ShapeRunner
   @tree_times = false
   @tree_groups = false
   @tree_root = false
+  @tree_links = false
+  @inode_ranks : Hash(UInt64, Int32)?
 
   private def stand_in : String
     @stand_in ||= begin

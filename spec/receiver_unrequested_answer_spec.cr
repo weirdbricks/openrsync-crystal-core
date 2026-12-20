@@ -144,16 +144,29 @@ class ReceiverUnrequestedAnswerTest < Minitest::Test
   private def read_request(peer : Wire) : Int32
     index = peer.read_ndx(PROTOCOL)
     flags = peer.read_short
-    raise "expected a transfer request, got flags #{flags}" unless flags & ITEM_TRANSFER != 0
+    # A receiving server also names what needs no data, with the flags its
+    # client prints; those requests carry nothing after the flags.
+    while flags & ITEM_TRANSFER == 0
+      skip_item(peer, flags)
+      index = peer.read_ndx(PROTOCOL)
+      flags = peer.read_short
+    end
     peer.read_bytes(OpenRsyncCrystalCore::BlkSet::ACK_SIZE)
     index
   end
 
-  private def expect_marker(peer : Wire) : Nil
-    marker = peer.read_ndx(PROTOCOL)
-    return if marker == Wire::NDX_DONE
+  private def skip_item(peer : Wire, flags : UInt16) : Nil
+    peer.read_vstring if flags & 0x1000_u16 != 0
+  end
 
-    raise "expected a round to end, got #{marker}"
+  private def expect_marker(peer : Wire) : Nil
+    loop do
+      marker = peer.read_ndx(PROTOCOL)
+      return if marker == Wire::NDX_DONE
+      raise "expected a round to end, got #{marker}" if marker < 0
+
+      skip_item(peer, peer.read_short)
+    end
   end
 
   # A data answer with the whole file as its literal data.

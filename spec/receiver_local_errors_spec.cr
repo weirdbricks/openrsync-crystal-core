@@ -68,8 +68,16 @@ class ReceiverLocalErrorsTest < Minitest::Test
     end
 
     private def answer(index : Int32, entry : FileEntry) : Nil
+      if @protocol >= 29
+        flags = @wire.read_short
+        # A receiving server also names what needs no data, with the flags its
+        # client prints; such a request is no file to answer.
+        if flags & Receiver::ITEM_TRANSFER == 0
+          @wire.read_vstring if flags & 0x1000_u16 != 0
+          return
+        end
+      end
       @requests << entry.name
-      @wire.read_short if @protocol >= 29
       ack = BlkSet.from_ack(@wire.read_bytes(BlkSet::ACK_SIZE))
       @wire.read_bytes(ack.blksz * (4 + ack.csum)) if ack.blksz.positive?
 

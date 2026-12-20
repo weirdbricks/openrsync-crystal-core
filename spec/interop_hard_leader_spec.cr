@@ -1,0 +1,147 @@
+require "./spec_helper"
+require "./interop_local_errors_spec"
+
+# Which name of a hard-link group is transferred (issue 58), against a stock
+# rsync 3.5.0. Stock links a group to the first name the destination already
+# holds, in list order, and transfers the group's last name when it holds none,
+# whatever the sender called the leader. The tree (which names share a file),
+# the status and, for a pulling client, the `-i` lines have to be stock's.
+class InteropHardLeaderTest < Minitest::Test
+  include ShapeRunner
+
+  NONE = [] of String
+
+  def test_a_group_is_linked_to_the_name_the_sink_holds
+    run_shapes(held_shapes)
+  end
+
+  def test_the_options_that_change_what_is_held
+    run_shapes(option_shapes)
+  end
+
+  private def parsed(words : Array(String), aux : String) : Options
+    expanded = words.map do |word|
+      word.starts_with?("--") ? word.gsub("@AUX@", aux) : word.sub(/\A-a/, "-rlptgoD").delete('i')
+    end
+    ServerArgv.parse(["--server", *expanded, ".", "dest"]).options
+  end
+
+  # The source: one file under h0, h1, h2 and z/h3.
+  private def source(s : String) : Nil
+    put(File.join(s, "h0"), "hello\n", old: true)
+    File.link(File.join(s, "h0"), File.join(s, "h1"))
+    File.link(File.join(s, "h0"), File.join(s, "h2"))
+    Dir.mkdir_p(File.join(s, "z"))
+    File.link(File.join(s, "h0"), File.join(s, "z", "h3"))
+  end
+
+  private def shape(label : String, words : Array(String), held : Array(String) = NONE,
+                    more : Proc(String, String, String, Nil)? = nil, **extra) : Shape
+    setup = ->(s : String, d : String, x : String) {
+      source(s)
+      held.each { |name| put(File.join(d, name), "hello\n", old: true) }
+      more.try(&.call(s, d, x))
+    }
+    all = ["-aHi", *words]
+    # A chunked list only knows the names that have arrived: a group the sink
+    # holds nothing of in the first chunk (or only its last name) is led by the
+    # last name known there, where stock, which has the next chunk already, takes
+    # the last name of all. The trees agree and the lines do not.
+    lines = held.empty? ? !more.nil? : held.any? { |name| name != "z/h3" }
+    Shape.new(label, setup, all, ["@SRC@/"], ->(x : String) { parsed(all, x) },
+      **{status: 0, links: true, itemized: true, lines_chunked: lines}.merge(extra))
+  end
+
+  private def held_shapes : Array(Shape)
+    list = [] of Shape
+    list << shape("nothing held", NONE)
+    ["h0", "h1", "h2", "z/h3"].each do |name|
+      list << shape("only #{name} held", NONE, [name])
+    end
+    list << shape("h0 and h2 held, not linked", NONE, ["h0", "h2"])
+    list << shape("h1, h2 and z/h3 held", NONE, ["h1", "h2", "z/h3"])
+    list << shape("h0 and h1 held and linked", NONE, NONE,
+      ->(_s : String, d : String, _x : String) {
+        put(File.join(d, "h0"), "hello\n", old: true)
+        File.link(File.join(d, "h0"), File.join(d, "h1"))
+      })
+    list << shape("all held and linked", NONE, NONE,
+      ->(_s : String, d : String, _x : String) {
+        put(File.join(d, "h0"), "hello\n", old: true)
+        {"h1", "h2"}.each { |name| File.link(File.join(d, "h0"), File.join(d, name)) }
+        Dir.mkdir_p(File.join(d, "z"))
+        File.link(File.join(d, "h0"), File.join(d, "z", "h3"))
+      })
+    list << shape("a held name that differs", NONE, NONE,
+      ->(_s : String, d : String, _x : String) {
+        put(File.join(d, "h1"), "stale\n", old: true)
+        File.utime(Time.unix(1_500_000_000), Time.unix(1_500_000_000), File.join(d, "h1"))
+      })
+    list << shape("a held name that differs, another that is right", NONE, ["h2"],
+      ->(_s : String, d : String, _x : String) {
+        put(File.join(d, "h0"), "other content\n", old: true)
+      })
+    list << shape("a symlink and a directory in the way", NONE, ["h2"],
+      ->(_s : String, d : String, _x : String) {
+        File.symlink("nowhere", File.join(d, "h0"))
+        Dir.mkdir_p(File.join(d, "h1"))
+      })
+    spanning = ->(s : String, _d : String, _x : String) {
+      FileUtils.rm_rf(s)
+      Dir.mkdir_p(File.join(s, "a"))
+      Dir.mkdir_p(File.join(s, "b"))
+      put(File.join(s, "b", "y"), "hello\n", old: true)
+      File.link(File.join(s, "b", "y"), File.join(s, "a", "x"))
+      File.link(File.join(s, "b", "y"), File.join(s, "top"))
+      File.link(File.join(s, "b", "y"), File.join(s, "b", "w"))
+    }
+    {NONE, ["a/x"], ["a/x", "top"], ["b/y"], ["top"]}.each do |held|
+      list << shape("a group over directories, held #{held.inspect}", NONE, held, spanning,
+        lines_chunked: false)
+    end
+    list
+  end
+
+  private def option_shapes : Array(Shape)
+    list = [] of Shape
+    {
+      "--existing"        => {["--existing"], ["h1"]},
+      "--ignore-existing" => {["--ignore-existing"], ["h1"]},
+      "--inplace"         => {["--inplace"], ["h1"]},
+      "--delay-updates"   => {["--delay-updates"], ["h1"]},
+      "--backup"          => {["--backup"], ["h1"]},
+      "-c"                => {["-c"], ["h1"]},
+      "-n"                => {["-n"], ["h1"]},
+      "-u"                => {["-u"], ["h1"]},
+    }.each do |label, (words, held)|
+      list << shape("#{label} with #{held.first} held", words, held,
+        lines_chunked: !label.in?("--ignore-existing", "-u"))
+      list << shape("#{label} with nothing held", words)
+    end
+    list << shape("-c with a held name of another time", ["-c"], NONE, ->(_s : String, d : String, _x : String) {
+      put(File.join(d, "h1"), "hello\n")
+    })
+    list << shape("--update with a newer held name", ["-u"], NONE, ->(_s : String, d : String, _x : String) {
+      put(File.join(d, "h1"), "newer\n")
+    }, lines_chunked: false)
+    list << shape("--backup with a stale first name", ["--backup"], ["h1"], ->(_s : String, d : String, _x : String) {
+      put(File.join(d, "h0"), "xx\n")
+    })
+    # Stock itself hangs on a chunked `--compare-dest -H`.
+    {"--link-dest", "--copy-dest", "--compare-dest"}.each do |option|
+      chunked = option != "--compare-dest"
+      list << shape("#{option} holding h1", ["#{option}=@AUX@"], NONE,
+        ->(_s : String, _d : String, x : String) { put(File.join(x, "h1"), "hello\n", old: true) },
+        chunked: chunked)
+      list << shape("#{option} holding h0 and h2", ["#{option}=@AUX@"], NONE,
+        ->(_s : String, _d : String, x : String) {
+          put(File.join(x, "h0"), "hello\n", old: true)
+          put(File.join(x, "h2"), "hello\n", old: true)
+        }, chunked: chunked,
+        # Stock calls a name only a `--copy-dest` holds an existing one in the line
+        # of a link over it (`hf          h2 => h0`), which this port does not.
+        itemized: option != "--copy-dest")
+    end
+    list
+  end
+end
