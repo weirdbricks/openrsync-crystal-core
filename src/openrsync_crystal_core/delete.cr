@@ -208,6 +208,26 @@ module OpenRsyncCrystalCore
       candidates
     end
 
+    # Looks at the rule files of one directory (and the parents' above it) so the
+    # rules' snapshot holds them as they are now. A chunked transfer calls it as
+    # a chunk arrives, before anything is written into that directory, because
+    # its scan only runs later; the files it finds then are the ones stock
+    # judges by, whatever the transfer does to them in between.
+    def capture(root : String, directory : String, rules : Rules,
+                known : FileList? = nil) : Nil
+      return unless rules.per_directory?
+
+      name = normalise(directory)
+      pushed = [] of {String, Int32}
+      begin
+        (rule_ancestors(rules, name, known) + [name]).each do |frame|
+          break unless push_rules(rules, root, frame, pushed, nil)
+        end
+      ensure
+        pushed.reverse_each { |frame| rules.dir_pop(frame[0], frame[1]) }
+      end
+    end
+
     # The directories above `name` whose rule files apply to it, outermost
     # first: from the transfer's own top directory down, as the walk that built
     # the list entered them. Nothing but a list with a per-directory rule has

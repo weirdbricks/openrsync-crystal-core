@@ -874,6 +874,7 @@ module OpenRsyncCrystalCore
       # late enough to see what the transfer just made, and its own auto-added
       # protect rule covers the ordinary `--delete` case there.
       timing = delete_timing
+      @rules.snapshot! if deleting? && @rules.per_directory?
       deletions = deleting? ? Delete.scan(@sink, list, @rules, @options, backup: backup_protect, unusable: rule_file_unusable) : nil
       # Whether the list already carries the error bit. Only `--delete-after`
       # looks again later (a `MSG_IO_ERROR` for a file that failed to send
@@ -982,7 +983,7 @@ module OpenRsyncCrystalCore
                                       list : FileList) : Array(Delete::Candidate)
       return deletions unless @rules.per_directory?
 
-      again = Delete.scan(@sink, list, @rules, @options, backup: backup_protect)
+      again = @rules.fresh { Delete.scan(@sink, list, @rules, @options, backup: backup_protect) }
         .map(&.path).to_set
       deletions.select { |candidate| again.includes?(candidate.path) }
     end
@@ -1160,6 +1161,7 @@ module OpenRsyncCrystalCore
     private def process_chunk(chunks : FileChunks, chunk : FileChunks::Chunk,
                               failed : Array(Int32)) : Nil
       entries = chunk_entries(chunks, chunk)
+      capture_rule_files(chunks, chunk, entries)
       open_directories(entries)
       delete_chunk_directory(chunks, chunk, entries)
       return if entries.empty?
@@ -1280,6 +1282,23 @@ module OpenRsyncCrystalCore
     # entries reached and the tree left behind are the same either way.
     private def deletes_per_chunk? : Bool
       @server && deleting? && delete_timing.during?
+    end
+
+    # Remembers the rule files of the directory a chunk is about as the sink holds
+    # them now, before anything in that chunk is written: the scan that judges by
+    # them runs later (the whole-list scan of a chunked pull, a delayed run) or
+    # after the writes (the per-chunk cleanup), and stock judges by the files the
+    # sink had.
+    private def capture_rule_files(chunks : FileChunks, chunk : FileChunks::Chunk,
+                                   entries : Array(FileEntry)) : Nil
+      return unless deleting? && @rules.per_directory?
+
+      @rules.snapshot!
+      parent = chunk.parent
+      directory = parent ? chunks.directories[parent] : entries.find { |entry| entry.name == "." }
+      return unless directory
+
+      Delete.capture(@sink, directory.name, @rules, chunks.list)
     end
 
     # Removes what one directory of the sink holds and the chunk that just

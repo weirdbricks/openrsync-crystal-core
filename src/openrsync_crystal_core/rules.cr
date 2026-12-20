@@ -62,6 +62,7 @@ module OpenRsyncCrystalCore
     # the command line has the sender expand for itself).
     @cvs_start : Int32?
     @cvs_marker : Int32?
+    @cvs_directive : Int32?
 
     # Whether the built-in names are added as perishable rules, which stock does
     # from protocol 30: they then do not protect a name inside a directory that
@@ -145,9 +146,12 @@ module OpenRsyncCrystalCore
     # dir-merge directive point at a name most directories do not have.
     def add_file(file : String, default_type : RuleType = RuleType::None,
                  inherited : RuleModifier = RuleModifier::None,
-                 must_exist : Bool = true, delimiter : Char = '\n') : Nil
+                 must_exist : Bool = true, delimiter : Char = '\n',
+                 text : String? = nil) : Nil
       contents =
-        if file == "-"
+        if text
+          text
+        elsif file == "-"
           STDIN.gets_to_end
         elsif bounded?
           return unless must_exist || File.exists?(file)
@@ -176,6 +180,18 @@ module OpenRsyncCrystalCore
     # bytes of it, and whatever else goes wrong is a FilterError that does not
     # carry the file's contents.
     private def read_rule_file(file : String) : String
+      snapshot = @state.bypass? ? nil : @state.snapshot
+      if snapshot
+        raise FilterError.new("rule file #{file} cannot be used") if @state.failed.includes?(file)
+        if snapshot.has_key?(file)
+          return snapshot[file] || raise FilterError.new("rule file #{file} is gone")
+        end
+      end
+
+      remember(file, snapshot) { read_rule_text(file) }
+    end
+
+    private def read_rule_text(file : String) : String
       # Looked at before it is opened, because opening a FIFO waits for a
       # writer. The window between the two is the one `confined_rule_file`
       # already documents.
@@ -187,6 +203,53 @@ module OpenRsyncCrystalCore
       File.open(file, &.gets_to_end)
     rescue error : File::Error
       raise FilterError.new("cannot read rules from #{file}: #{error.message}")
+    end
+
+    # Largest total of rule-file text a snapshot keeps; a file that would pass it
+    # cannot be used, which keeps its directory.
+    MAX_SNAPSHOT = 64_i64 << 20
+
+    # Runs a read and, while a snapshot is on, keeps what it found (or that it
+    # could not be used) under `key`, so every later look at the same file sees
+    # the same thing whatever the transfer did to it in between.
+    private def remember(key : String, snapshot : Hash(String, String?)?, & : -> String) : String
+      text = yield
+      if snapshot
+        if @state.snapshot_bytes + text.bytesize > MAX_SNAPSHOT
+          @state.failed << key
+          raise FilterError.new("rule files are too big to keep")
+        end
+        @state.snapshot_bytes += text.bytesize
+        snapshot[key] = text
+      end
+      text
+    rescue error : FilterError
+      @state.failed << key if snapshot
+      raise error
+    end
+
+    # Starts remembering the rule files as they are the first time a scan looks
+    # at them (#49). Stock judges `--delete-before`, `--delete` and
+    # `--delete-delay` by the files the sink held before the transfer touched
+    # them, so a file the run replaces, removes or hard-links over still counts
+    # as it was; with this on, so does it here, for every timing and for the
+    # chunked runs that scan after the transfer has written. A file that was not
+    # there stays absent. Costs nothing unless a list has a per-directory rule.
+    def snapshot! : Nil
+      @state.snapshot ||= {} of String => String?
+    end
+
+    # Runs the block reading rule files from the disk as they are now, whatever
+    # the snapshot holds and without adding to it (`--delete-after` judges by the
+    # files the transfer left).
+    def fresh(& : -> T) : T forall T
+      before = @state.bypass?
+      @state.bypass = true
+      begin
+        yield
+      ensure
+        @state.bypass = before
+      end
     end
 
     # The ignore list CVS users expect, which the `C` modifier turns on.
@@ -229,7 +292,7 @@ module OpenRsyncCrystalCore
     # Reads a rules file whose exclude or include modifier says what a line
     # without a command means.
     def load_file(file : String, modifiers : RuleModifier,
-                  delimiter : Char) : Nil
+                  delimiter : Char, text : String? = nil) : Nil
       default_type = if modifiers.merge_exclude?
                        RuleType::Exclude
                      elsif modifiers.merge_include?
@@ -238,7 +301,7 @@ module OpenRsyncCrystalCore
                        RuleType::None
                      end
 
-      add_file(file, default_type, modifiers, delimiter: delimiter)
+      add_file(file, default_type, modifiers, delimiter: delimiter, text: text)
     end
 
     # Appends the two rules `-C`/`--cvs-exclude` stands for, in rsync's own
@@ -261,6 +324,7 @@ module OpenRsyncCrystalCore
       # of its list at 30 and 31 and on none at 29).
       @cvs_perishable = protocol >= 30
       if per_directory
+        @cvs_directive = @rules.size
         add(":C")
         @cvs_marker = @rules.size
         add("-C")
@@ -585,14 +649,17 @@ module OpenRsyncCrystalCore
     # over the whole list before anything is written.
     def write(wire : Wire, side : Side, protocol : Int32,
               delta_excluded : Bool = false) : Nil
-      if protocol < 29 && @rules.any?(&.type.dir_merge?)
-        raise FilterError.new("dir-merge rules need protocol 29, peer speaks #{protocol}")
-      end
       lines = wire_lines(side, protocol, delta_excluded)
       if protocol < 29
-        lines.each do |command, rule|
-          next if command.matches?(/\A[-+] \/?\z/) && !(side.sender? && delta_excluded && both_sides?(rule))
-          next unless too_modern?(rule, delta_excluded && side.sender?)
+        # What would be sent is what is judged: a per-directory rule that does
+        # not travel (the `:C` of `-C`, or `:-` under --delete-excluded) is
+        # nobody's refusal.
+        if lines.any? { |_, rule| rule.type.dir_merge? }
+          raise FilterError.new("dir-merge rules need protocol 29, peer speaks #{protocol}")
+        end
+
+        lines.each do |_, rule|
+          next unless too_modern?(rule, side, delta_excluded)
 
           raise FilterError.new(
             "filter rules are too modern for protocol #{protocol}")
@@ -642,6 +709,9 @@ module OpenRsyncCrystalCore
       # since its parser clears the list it holds instead of storing a rule.
       return if protocol < 29 && rule.type.clear?
       return if index == @cvs_marker
+      # Below 29 the per-directory half stays on this side (stock's sender
+      # applies the `.cvsignore` files it finds and sends the names only).
+      return if protocol < 29 && index == @cvs_directive
 
       return if side.receiver? && receiver_skips?(rule, index)
 
@@ -662,11 +732,22 @@ module OpenRsyncCrystalCore
     # include, hide or show a receiving side sends, whose letters only say who
     # acts on it.
     private def plain_spelling(rule : FilterRule, side : Side) : String?
-      return unless rule.type.exclude? || rule.type.include? || rule.type.hide? || rule.type.show?
-      return unless (rule.original_modifiers & ~(FilterRule::SEND_RECV_MASK | RuleModifier::Perishable)) == RuleModifier::None
-      return unless side.receiver? || both_sides?(rule)
+      return unless plain_able?(rule, side)
 
-      (rule.type.exclude? || rule.type.hide? ? "- " : "+ ") + (rule.anchored? ? "/" : "")
+      exclusion = rule.type.exclude? || rule.type.hide? || rule.type.protect?
+      (exclusion ? "- " : "+ ") + (rule.anchored? ? "/" : "")
+    end
+
+    # Whether only letters make the rule more than a plain one for this side.
+    private def plain_able?(rule : FilterRule, side : Side) : Bool
+      return false if rule.type.clear? || rule.type.merge? || rule.type.dir_merge?
+
+      letters = FilterRule::SEND_RECV_MASK
+      # A pulling client sends `-p` as the plain rule; a pushing one is refused.
+      letters |= RuleModifier::Perishable if side.receiver?
+      return false unless (rule.original_modifiers & ~letters) == RuleModifier::None
+
+      side.receiver? || both_sides?(rule) || rule.type.protect? || rule.type.risk?
     end
 
     # An exclude or include that names the sending and the receiving side.
@@ -817,13 +898,13 @@ module OpenRsyncCrystalCore
     # one-character prefix an older peer accepts has no room for one. Stock
     # rsync fails the transfer here too rather than sending a spelling the
     # peer would read as a pattern.
-    private def too_modern?(rule : FilterRule, delta_excluded : Bool = false) : Bool
+    private def too_modern?(rule : FilterRule, side : Side, delta_excluded : Bool) : Bool
       return true if rule.type.merge?
-      # `-rs` alone is the plain rule without --delete-excluded and can go as
-      # one (measured: stock sends `*.o` at 27 and refuses it with the option).
-      if both_sides?(rule) && (rule.original_modifiers & ~FilterRule::SEND_RECV_MASK) == RuleModifier::None
-        return delta_excluded
-      end
+      # A rule that only letters make sided goes as the plain rule (see
+      # #plain_spelling), and a sender is refused it only under
+      # --delete-excluded, where the two differ (measured: stock sends `*.o` for
+      # `-rs`, `-r` and `P` at 27 and exits 2 with the option).
+      return side.sender? && delta_excluded if plain_spelling(rule, side)
       return true if rule.original_modifiers != RuleModifier::None
 
       case rule.type
@@ -936,16 +1017,29 @@ module OpenRsyncCrystalCore
     # link. See #confined_rule_file.
     protected def dir_push_rule(rule : FilterRule, index : Int32, path : String,
                                 strip_dir : Int32, delimiter : Char) : Nil
-      file = confined_rule_file(path, rule.pattern)
-      # A directory without the rule file is normal; anything else stat
-      # reports is the caller's problem, as `rule_dir_push` has it in the C.
-      begin
-        File.info(file)
-      rescue error : File::NotFoundError
-        return if error.os_error == Errno::ENOENT
-        raise FilterError.new("cannot read rules from #{file}: #{error.message}")
-      rescue error : File::Error
-        raise FilterError.new("cannot read rules from #{file}: #{error.message}")
+      key = File.expand_path(File.join(path, rule.pattern))
+      snapshot = @state.bypass? ? nil : @state.snapshot
+      file = key
+      text = nil
+      if snapshot
+        raise FilterError.new("rule file #{key} cannot be used") if @state.failed.includes?(key)
+        if snapshot.has_key?(key)
+          # Seen before: the file as it was, which is nothing when it was not there.
+          text = snapshot[key]
+          return unless text
+        end
+      end
+
+      if text.nil?
+        begin
+          file = confined_rule_file(path, rule.pattern)
+          return unless rule_file_present?(file, key, snapshot)
+
+          text = remember(key, snapshot) { read_rule_text(file) } if snapshot
+        rescue error : FilterError
+          @state.failed << key if snapshot
+          raise error
+        end
       end
 
       merged = Rules.new(@state)
@@ -958,7 +1052,25 @@ module OpenRsyncCrystalCore
       # The side letters are not among the modifiers a directive keeps in
       # `modifiers`, but the rules its file holds inherit them (`:rs`).
       merged.load_file(file, rule.modifiers | (rule.original_modifiers & FilterRule::SEND_RECV_MASK),
-        delimiter)
+        delimiter, text)
+    end
+
+    # A directory without the rule file is normal; anything else stat reports is
+    # the caller's problem, as `rule_dir_push` has it in the C. A file that is
+    # not there is remembered as such while a snapshot is on.
+    private def rule_file_present?(file : String, key : String,
+                                   snapshot : Hash(String, String?)?) : Bool
+      File.info(file)
+      true
+    rescue error : File::NotFoundError
+      unless error.os_error == Errno::ENOENT
+        raise FilterError.new("cannot read rules from #{file}: #{error.message}")
+      end
+
+      snapshot[key] = nil if snapshot
+      false
+    rescue error : File::Error
+      raise FilterError.new("cannot read rules from #{file}: #{error.message}")
     end
 
     # Resolves a dir-merge pattern against the directory being walked and
@@ -1305,6 +1417,14 @@ module OpenRsyncCrystalCore
   private class RulesState
     property depth : Int32 = 0
     property? saw_xattr_filter : Bool = false
+
+    # The rule files as the first look found them, by the path they were looked
+    # for at (nil is a file that was not there), once #Rules#snapshot! turned it
+    # on; `failed` are the ones that could not be used. See #Rules#snapshot!.
+    property snapshot : Hash(String, String?)? = nil
+    getter failed : Set(String) = Set(String).new
+    property snapshot_bytes : Int64 = 0_i64
+    property? bypass : Bool = false
   end
 
   # The path under test with the pieces every rule needs, from `struct

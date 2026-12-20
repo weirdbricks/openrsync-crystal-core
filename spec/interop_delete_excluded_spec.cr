@@ -21,7 +21,9 @@ class InteropDeleteExcludedTest < Minitest::Test
   # of which the source has; the source holds `keep.txt`, `a/m.txt` and `s.o`.
   record Case, label : String, filters : Array(String), file : String? = nil,
     protocols : Array(Int32) = [29, 31], skip : Array(Symbol) = [] of Symbol,
-    delete : String = "--delete", cvs : Bool = false, remote : Bool = false
+    delete : String = "--delete", cvs : Bool = false, remote : Bool = false,
+    push : Bool = false, source_file : String? = nil, chunked : Bool = false,
+    lenient : Bool = false
 
   ROWS = [
     "-rs *.o", "-sr *.o", "+rs *.o", "-r *.o", "-s *.o", "- *.o", "+ *.o", "P *.o", "H *.o",
@@ -121,6 +123,47 @@ class InteropDeleteExcludedTest < Minitest::Test
       Case.new("-C with #{filters}", filters, protocols: [27], delete: "", cvs: true, remote: true)
     end
     compare(cases, [false], roles: [:stock_pull_ours])
+  end
+
+  # A push at protocol 27 (#54 and review): a stock sender sends the plain rule
+  # for what only letters make sided, expands `-C` itself, and sends nothing for
+  # a per-directory rule that does not travel. The reference is stock pushing to
+  # a stock server, since protocol 27 cannot run locally with `-C`.
+  def test_a_push_at_protocol_27_sends_what_a_stock_sender_sends
+    cases = [] of Case
+    [[] of String, ["-r *.o"], ["P *.o"], ["+r *.o", "- *.o"], ["R *.o", "- *.o"], ["-s *.o"],
+     ["H *.o"]].each do |filters|
+      cases << Case.new("push 27 #{filters}", filters, protocols: [27], remote: true, push: true,
+        cvs: filters.empty?)
+    end
+    cases << Case.new("push 27 -C --delete-excluded", [] of String, protocols: [27], remote: true,
+      push: true, cvs: true)
+    cases << Case.new(":- .f with --delete-excluded", [":- .f"], "*.o\n", protocols: [27],
+      remote: true, push: true)
+    compare(cases.reject(&.label.includes?("--delete-excluded")), [false], roles: [:ours_push])
+    compare(cases.select(&.label.includes?("--delete-excluded")), [true], roles: [:ours_push])
+  end
+
+  # The rule file the run replaces still counts as the sink had it (#49): stock
+  # judges `--delete` and `--delete-before` by the file the sink held, and a
+  # chunked run (a receiving server, a pulling client at 30 and above) scans
+  # after the files have been written. Where stock deletes what the new file no
+  # longer protects (`--delete-after`, and `--delete-delay` for an unlisted
+  # directory) this port keeps more; it never keeps less.
+  def test_a_rule_file_the_run_replaces_still_protects_what_it_did
+    cases = [] of Case
+    {"--delete" => false, "--delete-before" => false, "--delete-after" => true,
+     "--delete-delay" => true}.each do |flag, lenient|
+      [false, true].each do |chunked|
+        {": .f" => ["- *.txx\n", "replaced"], ":n .f" => ["- *.txx\n", "replaced, no inherit"],
+         ": .f " => ["", "removed"]}.each do |directive, (source, label)|
+          cases << Case.new("#{directive.strip} #{label} #{flag}#{chunked ? " chunked" : ""}", [directive.strip],
+            "- *.o\n", protocols: [29, 30, 31], delete: flag, source_file: source,
+            chunked: chunked, lenient: lenient)
+        end
+      end
+    end
+    compare(cases, [false], roles: [:stock_push_ours, :ours_pull])
   end
 
   # What a merge directive's own letters do to the rules its file holds, and a
@@ -226,6 +269,10 @@ class InteropDeleteExcludedTest < Minitest::Test
 
             got = run(role, item, words, del_excl, protocol)
             next if got == control
+            # Where this port keeps more than stock does (a rule file the run
+            # replaced under --delete-after or --delete-delay), nothing stock
+            # keeps may be gone.
+            next if item.lenient && (control.keys - got.keys).empty?
 
             problems << "#{role} #{item.label} #{words.join(' ')} protocol #{protocol}\n" \
                         "  stock #{control.keys.sort!}\n  ours  #{got.keys.sort!}"
@@ -238,13 +285,15 @@ class InteropDeleteExcludedTest < Minitest::Test
 
   private def run(role : Symbol, item : Case, words : Array(String), del_excl : Bool,
                   protocol : Int32) : Hash(String, String)
-    with_trees(item.file, item.cvs) do |source, dest|
+    with_trees(item.file, item.cvs, item.source_file) do |source, dest|
       filters = item.filters.map { |line| "--filter=#{line}" }
       base = ["-a", "--protocol=#{protocol}", *words, *filters]
       base << "-C" if item.cvs
       case role
       when :control
-        if item.remote
+        if item.remote && item.push
+          stock([*base, "-e", stand_in, "--rsync-path=/usr/bin/rsync", "#{source}/", "host:#{dest}/"])
+        elsif item.remote
           stock([*base, "-e", stand_in, "--rsync-path=/usr/bin/rsync", "host:#{source}/", "#{dest}/"])
         else
           stock([*base, "#{source}/", "#{dest}/"])
@@ -277,14 +326,15 @@ class InteropDeleteExcludedTest < Minitest::Test
     rules.base = source
     item.filters.each { |line| rules.add(line) }
     push = role == :ours_push
+    inc = item.chunked && options.inc_recurse?(protocol, TransferRole::Receiver)
     argv = if push
              ServerArgs.build(options, :sender, sources: ["#{source}/"], sink: dest, protocol: protocol)
            else
-             ServerArgs.build(options, :receiver, sources: ["#{source}/"], protocol: protocol)
+             ServerArgs.build(options, :receiver, sources: ["#{source}/"], protocol: protocol, inc_recurse: inc)
            end
     child = Transport::Child.new(argv)
     begin
-      session = Session.new(Wire.new(child), local_version: protocol)
+      session = Session.new(Wire.new(child), local_version: protocol, inc_recurse_requested: inc)
       session.wire.timeout = DEADLINE
       Handshake.client(session)
       if push
@@ -317,7 +367,7 @@ class InteropDeleteExcludedTest < Minitest::Test
     entries
   end
 
-  private def with_trees(file : String?, cvs : Bool = false, &)
+  private def with_trees(file : String?, cvs : Bool = false, source_file : String? = nil, &)
     root = File.join(Dir.tempdir, "openrsync-delete-excluded-#{Random::Secure.hex(6)}")
     source = File.join(root, "source")
     dest = File.join(root, "dest")
@@ -333,7 +383,8 @@ class InteropDeleteExcludedTest < Minitest::Test
         put(dest, "core", "old\n")
       end
       if file
-        put(source, ".f", file)
+        replacement = source_file || file
+        put(source, ".f", replacement) unless replacement.empty?
         put(dest, ".f", file)
       end
       stamp(source)

@@ -207,7 +207,7 @@ class RulesTest < Minitest::Test
   # ("filter rules are too modern for remote rsync").
   def test_a_rule_a_protocol_27_peer_cannot_spell_is_refused
     {"-! negated" => Side::Receiver, "-! negated " => Side::Sender,
-     "protect secret" => Side::Sender, "+r risky" => Side::Sender}.each do |line, side|
+     "-p perishable" => Side::Sender}.each do |line, side|
       rules = Rules.new
       rules.add(line.strip)
 
@@ -443,6 +443,50 @@ class RulesTest < Minitest::Test
     rules.dir_pop(dir)
   ensure
     FileUtils.rm_rf(File.join(Dir.tempdir, "openrsync-rules-patterns"))
+  end
+
+  # A sender at 27 sends the plain rule for `-r`, `P`, `+r`, `R` and `-rs` and is
+  # refused them only under --delete-excluded; `-p` is refused; a per-directory
+  # rule is refused unless it is not to travel (measured against stock 3.5.0).
+  def test_a_sender_at_protocol_27_sends_the_plain_rule_for_a_receiver_only_one
+    {"-r *.o" => "- *.o", "P *.o" => "- *.o", "+r *.o" => "+ *.o", "R *.o" => "+ *.o",
+     "-rs *.o" => "- *.o"}.each do |line, expected|
+      rules = Rules.new
+      rules.add(line)
+      bytes = IO::Memory.new
+      rules.write(Wire.new(bytes), Side::Sender, 27, false)
+      assert_equal expected, bytes.to_s.gsub(/[^ -~]+/, "|").strip('|'), line
+      assert_raises(FilterError) { rules.write(Wire.new(IO::Memory.new), Side::Sender, 27, true) }
+    end
+    rules = Rules.new
+    rules.add("-s *.o")
+    bytes = IO::Memory.new
+    rules.write(Wire.new(bytes), Side::Sender, 27, true)
+    assert_equal "", bytes.to_s.gsub(/[^ -~]+/, "|").strip('|')
+
+    ["-p *.o", ": .f", ":- .f"].each do |line|
+      rules = Rules.new
+      rules.add(line)
+      assert_raises(FilterError) { rules.write(Wire.new(IO::Memory.new), Side::Sender, 27, false) }
+    end
+    # `:- .f` does not travel under --delete-excluded and `: .f` still does.
+    rules = Rules.new
+    rules.add(":- .f")
+    rules.write(Wire.new(IO::Memory.new), Side::Sender, 27, true)
+    rules = Rules.new
+    rules.add(": .f")
+    assert_raises(FilterError) { rules.write(Wire.new(IO::Memory.new), Side::Sender, 27, true) }
+  end
+
+  def test_the_cvs_rules_of_a_sender_at_protocol_27_are_the_names_alone
+    [true, false].each do |del_excl|
+      rules = Rules.new
+      rules.add_cvs_exclude(27, true)
+      bytes = IO::Memory.new
+      rules.write(Wire.new(bytes), Side::Sender, 27, del_excl)
+      sent = bytes.to_s.gsub(/[^ -~]+/, "|").strip('|')
+      assert_equal del_excl ? "" : true, del_excl ? sent : sent.starts_with?("- RCS|- SCCS")
+    end
   end
 
   # The built-in `-C` list is stock 3.5.0's: `.nse_depinfo` with an underscore

@@ -761,15 +761,23 @@ lists, and the block is `src/openrsync_crystal_core/xattrs.cr`.
   scan like the sending walk does (`n` stops inheritance, the pop is in an
   `ensure`), the per-chunk cleanup first pushes the parents' files from the
   list's top directory down, and a `--delete-after` run scans again at the end
-  and removes only what both scans agree on (stock reads the copy the transfer
-  left; before, during and delay read the copy the sink had). A file that
-  cannot be used (unreadable, malformed, over 8 MiB, not a regular file,
-  escaping the directory) keeps its directory whole and counts one error
-  naming the directory, never the contents; `Rules#dir_push` undoes itself when
-  it raises. Known: the per-chunk cleanup reads a rule file as it is when the
-  chunk retires, so one the run itself replaced counts in its new form; stock's
-  `--delete-delay` removes a directory the list does not name without the
-  files of the directories above it, where this port keeps what they protect.
+  (`Rules#fresh`) and removes only what both scans agree on (stock reads the
+  copy the transfer left; before, during and delay read the copy the sink had).
+  The other timings judge by the files the sink held *before the run touched
+  them*: `Rules#snapshot!` keeps each rule file as the first look found it
+  (text, absence, or "unusable"; 64 MiB in all, past which a file is unusable),
+  keyed by the path it was named at, and a chunked run looks at a directory's
+  files as its chunk arrives (`Delete.capture`, before anything in it is
+  written). So a file the run replaces (rename, `--inplace`, a link or special
+  in its place), removes or backs up still counts as it was, and one delivered
+  where there was none protects nothing, as in stock. A file that cannot be
+  used (unreadable, malformed, over 8 MiB, not a regular file, escaping the
+  directory) keeps its directory whole and counts one error naming the
+  directory, never the contents; `Rules#dir_push` undoes itself when it raises.
+  Known: stock's `--delete-delay` removes a directory the list does not name
+  without the files of the directories above it, and `--delete-after` takes
+  the replaced file's new rules, where this port keeps what the old and new
+  files protect.
 - **A directive keeps its letters over the wire, and `-`/`+` mean patterns
   only** (#50): `Rules#read` parses a received dir-merge frame as a rule of its
   own, and the file a `-` or `+` directive reads is read without prefixes
@@ -779,8 +787,10 @@ lists, and the block is `src/openrsync_crystal_core/xattrs.cr`.
   cleared, and the rules `-C` stands for are not sent; `-s`/`H` go as `-s`,
   `S` as `+s`, an unsided rule too under `--delete-excluded`; `p` needs 30.
   At 27 a receiving side sends the plain rule for what only letters made
-  sided, and `-rs` is the plain rule in either direction unless a sender has
-  `--delete-excluded` (refused, even when no list is asked for) (#54).
+  sided (`-s`, `H`, `-rs`, `-p`), and a sender sends it for `-rs`, `-r`, `P`,
+  `+r`, `R`, refused under `--delete-excluded` even when no list is asked for;
+  `-p` and a per-directory rule that travels (`: .f`, and `:- .f` without
+  `--delete-excluded`) are refused (#54; measured pushing at 27).
 - **`-C` in a sending server and the perishable list** (#51, #53): a stock
   pulling client writes no `-C` rules, so `Sender` expands them for itself
   (after the list it read, at every protocol, the `:C` directive included).
@@ -1569,10 +1579,11 @@ tree its runs leave behind — and each has a spec of its own in
   modifier implies `-nw`) and then `-C` (the built-in list with `~/.cvsignore`
   and `$CVSIGNORE`) — and the `C` letter on both command lines is what makes
   each end do the same. Below protocol 29 neither rule can travel in that
-  spelling, so `add_cvs_exclude(protocol)` expands the built-in list in place
-  and drops the dir-merge; each end's own expansion is what carries the same
-  names there (measured: stock rsync excludes identically at 27 in either
-  direction). A client receiver and a sending server add the list for
+  spelling, so the built-in list goes as plain excludes and the `:C` directive
+  stays on this side (`wire_spelling` leaves it off; stock's sender applies the
+  `.cvsignore` files it finds and exits 0, also with `--delete-excluded`);
+  each end's own expansion is what carries the same names there (measured:
+  stock rsync excludes identically at 27 in either direction). A client receiver and a sending server add the list for
   their own tree but do not write it (stock's pulling client sends none); a
   client sender adds the whole thing, because its rules only travel when the
   peer asked for a list at all.

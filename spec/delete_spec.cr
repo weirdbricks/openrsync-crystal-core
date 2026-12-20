@@ -579,6 +579,27 @@ class DeleteTest < Minitest::Test
     assert_equal ["a/b/y.txt"], candidates.map(&.name)
   end
 
+  def test_a_snapshot_keeps_the_rule_file_as_it_was_when_the_directory_arrived
+    put(".f", "- *.o\n")
+    put("a/x.o", "x\n")
+    put("b/gone.o", "x\n")
+    rules = dir_rules(": .f")
+    rules.snapshot!
+    list = list("a", "b")
+    Delete.capture(@sink, ".", rules, list)
+
+    # The run replaces the file, removes one directory's and puts a file where
+    # there was none.
+    File.write(File.join(@sink, ".f"), "- *.txx\n")
+    put("b/.f", "- *.o\n")
+    kept = Delete.scan_one(@sink, "a", FileList.new([FileEntry.new("a/m")]), rules, scan_options, known: list)
+    assert_empty kept
+
+    # A directory first seen after the replacement is read as it is then, and a
+    # `--delete-after` rescan reads the files as they are now.
+    assert_equal ["a/x.o"], rules.fresh { Delete.scan_one(@sink, "a", FileList.new([FileEntry.new("a/m")]), rules, scan_options, known: list) }.map(&.name)
+  end
+
   private def put(name : String, text : String) : Nil
     path = File.join(@sink, name)
     Dir.mkdir_p(File.dirname(path))
