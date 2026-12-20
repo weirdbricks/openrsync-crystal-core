@@ -308,18 +308,32 @@ module OpenRsyncCrystalCore
       end
 
       # The stat an entry should describe: the link's own, or its target's when
-      # the walk follows this one. A link whose target is gone stays a link
-      # rather than failing the walk, which keeps `-L` over a dangling link from
-      # being fatal here. One read describes a name that is not a followed
-      # link, and a followed one costs the single `stat()` of its target — which
-      # is also the stat #follows? judges the link by, so a `-k` link is read
-      # once rather than three times.
-      private def resolved(path : String, name : String, follow : Follow) : FileStat::Info
+      # the walk follows this one. One read describes a name that is not a
+      # followed link, and a followed one costs the single `stat()` of its
+      # target — which is also the stat #follows? judges the link by, so a `-k`
+      # link is read once rather than three times.
+      #
+      # A link the switches *must* follow whose target cannot be read (gone, a
+      # loop, behind a directory this user may not search) is not sent as a
+      # link: stock lists nothing, says "symlink has no referent" or fails the
+      # `stat`, and counts it as an I/O error, so deletions stop. It is raised
+      # here for the caller to count, unless the sender's rules hide the name
+      # (given as *rules*), which is left alone as stock leaves it. `-k` and a
+      # safe link under `--copy-unsafe-links` only follow when the target is
+      # there, so a dangling one stays a link.
+      private def resolved(path : String, name : String, follow : Follow,
+                           rules : Rules? = nil) : FileStat::Info
         stat = FileStat.of(path)
         return stat unless stat.symlink?
 
         target = FileStat.of?(path, follow: true)
-        return stat unless target && follows?(target, path, name, follow)
+        unless target
+          return stat unless follow.links || (follow.unsafe_links && unsafe?(path, name))
+          return stat if hidden?(rules, name, stat)
+
+          return FileStat.of(path, follow: true)
+        end
+        return stat unless follows?(target, path, name, follow)
 
         target
       end
@@ -572,7 +586,7 @@ module OpenRsyncCrystalCore
                            source : String, settings : Settings) : Nil
       follow = settings.follow
       name = wire_name(source, settings.relative)
-      stat = resolved(source, name, follow)
+      stat = resolved(source, name, follow, settings.rules)
       root = transfer_root?(source, name, stat)
       name = "." if root && !settings.relative
       return if skipped_directory?(stat, settings)
@@ -762,7 +776,7 @@ module OpenRsyncCrystalCore
                                 max_depth : Int32, problems : Problems) : Nil
       wire = name.path.empty? ? "." : name.path
       path = name.path.empty? ? root : File.join(root, name.path)
-      stat = resolved(path, wire, follow)
+      stat = resolved(path, wire, follow, rules)
 
       contents << wire if name.contents?
       return if hidden?(rules, wire, stat)
@@ -806,7 +820,7 @@ module OpenRsyncCrystalCore
 
         parent = parent.empty? ? part : "#{parent}/#{part}"
         local = File.join(root, parent)
-        stat = resolved(local, parent, follow)
+        stat = resolved(local, parent, follow, rules)
         return false if hidden?(rules, parent, stat)
 
         if seen.add?(parent) && (entry = node(parent, local, stat))
@@ -871,7 +885,7 @@ module OpenRsyncCrystalCore
         child_path = File.join(path, child)
         name = prefix.empty? ? child : "#{prefix}/#{child}"
         stat = begin
-          resolved(child_path, name, follow)
+          resolved(child_path, name, follow, rules)
         rescue error : File::Error
           problems.try(&.unexaminable(child_path, error))
           next
@@ -1242,7 +1256,7 @@ module OpenRsyncCrystalCore
                              source : String) : Nil
         fold(entries)
         name = wire_name(source, @relative)
-        stat = resolved(source, name, @follow)
+        stat = resolved(source, name, @follow, @rules)
         return if stat.directory? && !@recursive && !@dirs
 
         root = stat.directory? && dot_directory?(source, name)
@@ -1575,7 +1589,7 @@ module OpenRsyncCrystalCore
           child_path = File.join(path, child)
           name = prefix.empty? ? child : "#{prefix}/#{child}"
           stat = begin
-            resolved(child_path, name, @follow)
+            resolved(child_path, name, @follow, @rules)
           rescue error : File::Error
             @problems.unexaminable(child_path, error)
             next

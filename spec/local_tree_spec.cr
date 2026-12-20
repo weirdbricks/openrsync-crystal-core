@@ -138,13 +138,54 @@ class LocalTreeTest < Minitest::Test
     end
   end
 
-  def test_a_link_whose_target_is_gone_stays_a_link
+  # Under -L a link with no referent is not listed: stock sends nothing, counts
+  # an I/O error (the failure that stops deletions) and goes on.
+  def test_a_followed_link_whose_target_is_gone_is_not_listed_and_is_a_failure
     File.symlink("nowhere", File.join(@root, "dangling"))
+    File.symlink("loop", File.join(@root, "loop"))
+    errors = [] of String
+    failures = [] of String
 
     nodes = LocalTree.scan(["#{@root}/"], recursive: true,
-      follow: LocalTree::Follow.new(links: true))
+      follow: LocalTree::Follow.new(links: true), errors: errors, failures: failures)
 
-    assert nodes.find! { |node| node.entry.name == "dangling" }.entry.symlink?
+    refute_includes names(nodes), "dangling"
+    refute_includes names(nodes), "loop"
+    assert_includes names(nodes), "a.txt"
+    assert_equal 2, errors.size
+    assert_equal 2, failures.size
+  end
+
+  def test_a_hidden_link_with_no_referent_is_no_error
+    File.symlink("nowhere", File.join(@root, "dangling"))
+    errors = [] of String
+    rules = Rules.new
+    rules.add("- dangling")
+
+    LocalTree.scan(["#{@root}/"], recursive: true, rules: rules,
+      follow: LocalTree::Follow.new(links: true), errors: errors)
+
+    assert_empty errors
+  end
+
+  # -k follows a link only when its target is a directory, so a dangling one is
+  # a link like any other; --copy-unsafe-links fails only an unsafe one.
+  def test_dangling_links_under_dir_links_and_unsafe_links
+    File.symlink("nowhere", File.join(@root, "safe"))
+    File.symlink("/nonexistent/abs", File.join(@root, "unsafe"))
+    errors = [] of String
+
+    kept = LocalTree.scan(["#{@root}/"], recursive: true,
+      follow: LocalTree::Follow.new(dir_links: true), errors: errors)
+    assert_empty errors
+    assert kept.find! { |node| node.entry.name == "safe" }.entry.symlink?
+    assert kept.find! { |node| node.entry.name == "unsafe" }.entry.symlink?
+
+    nodes = LocalTree.scan(["#{@root}/"], recursive: true,
+      follow: LocalTree::Follow.new(unsafe_links: true), errors: errors)
+    assert_equal 1, errors.size
+    assert nodes.find! { |node| node.entry.name == "safe" }.entry.symlink?
+    refute_includes names(nodes), "unsafe"
   end
 
   # A link back at a directory already on the way here ends the walk instead
