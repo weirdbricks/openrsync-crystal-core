@@ -743,6 +743,21 @@ lists, and the block is `src/openrsync_crystal_core/xattrs.cr`.
   `spec/interop_filter_match_spec.cr` compares fixed-seed random rule sets with
   the stock binary on the sending and the deleting side; a difference there is
   a bug in the port unless it is shown to be stock's own quirk.
+- **A rule that names both sides (`-rs`, `+sr`) is not an unsided one.**
+  `FilterRule.promote` respells a rule that names one side (`-s` is a hide, `-r`
+  a protect) and drops the letters; a rule that names both keeps `s` and `r`,
+  because stock sends it as `-sr` and `--delete-excluded` treats it differently:
+  an unsided exclude or include stops protecting on the receiving side
+  (`Rules#match`'s `protections_only`) and is not sent by a sender, while a
+  both-sided one still protects there and is still sent (measured against 3.5.0:
+  `-a --delete --delete-excluded --filter='-rs *.o'` keeps every `*.o` in the
+  sink, `- *.o` takes them). The letters of a `:rs` directive reach the rules its
+  file holds (`dir_push_rule`), and a sender hands the receiver a per-directory
+  directive (`: .f`, `:r .f`, `:sr .f`) but not a sender-only one (`:s`) or, under
+  `--delete-excluded`, one of `:-`/`:+`/`:C`. Not fixed: a receiving side does not
+  read a destination's per-directory rule file when it scans for deletions, and
+  a pulling client writes a receiver-only rule to the sender as `P`, which a
+  stock sender then applies (stock's receiver writes none).
 - **An `x` rule filters attribute names, not paths.** Stock rsync's `x`
   modifier (`--filter='-x system.*'`) turns a rule into one about the names
   `-X` carries, and `xattrs.c` asks that one question at every site it has:

@@ -100,6 +100,50 @@ class FilterMatchTest < Minitest::Test
     assert_equal [] of String, survivors(["- *.o"], true)
   end
 
+  # Issue 42: a rule that names both sides survives `--delete-excluded`, which
+  # takes away what an exclude that names neither side hides.
+  def test_delete_excluded_keeps_what_a_rule_naming_both_sides_hides
+    kept = %w[keep.o keep.o/in x x.o x/y.o]
+    assert_equal kept, survivors(["-rs *.o"], true)
+    assert_equal kept, survivors(["-sr *.o"], true)
+    assert_equal kept, survivors(["-rs *.o"], false)
+    assert_equal [] of String, survivors(["-s *.o"], true)
+    assert_equal [] of String, survivors(["+rs *.o"], true)
+    assert_equal %w[keep.o keep.o/in x x.o x/y.o], survivors(["-r *.o"], true)
+    assert_equal [] of String, survivors(["- *.o"], true)
+    assert_equal %w[keep.o keep.o/in], survivors(["-rs *.o", "+rs keep.o"], true).select(&.starts_with?("keep"))
+  end
+
+  # What a sender writes to a receiver of `--delete-excluded`: the rules that
+  # name a side and the per-directory directives a receiver may use, and none
+  # of the plain excludes and includes it deletes by (measured against stock).
+  def test_a_sender_under_delete_excluded_writes_what_stock_writes
+    {"-rs *.o" => "-sr *.o", "+rs *.o" => "+sr *.o", "-r *.o" => "P *.o", "R *.o" => "R *.o",
+     "- *.o" => "", "+ *.o" => "", "-s *.o" => "", ": .f" => ": .f", ":rs .f" => ":sr .f",
+     ":r .f" => ":r .f", ":s .f" => "", ":- .f" => "", ":+ .f" => ""}.each do |line, sent|
+      assert_equal sent, sent_by_sender(line, true), "#{line} under --delete-excluded"
+    end
+    assert_equal "- *.o", sent_by_sender("- *.o", false)
+    assert_equal ":- .f", sent_by_sender(":- .f", false)
+    assert_equal "", sent_by_sender(":s .f", false)
+  end
+
+  # The letters on a directive reach the rules its file holds, so `:r` makes
+  # them protect rules, which hide nothing from a sender.
+  def test_a_dir_merge_hands_its_side_letters_to_the_rules_in_its_file
+    dir = File.join(@root, "merged")
+    Dir.mkdir_p(dir)
+    File.write(File.join(dir, ".f"), "- *.o\n")
+    {":r .f" => {false, true}, ":s .f" => {true, false}, ":rs .f" => {true, true},
+     ": .f" => {true, true}}.each do |line, (sender, receiver)|
+      rules = Rules.new
+      rules.add(line)
+      rules.dir_push(dir)
+      assert_equal sender, rules.match("x.o", false, Side::Sender) == -1, "#{line} for a sender"
+      assert_equal receiver, rules.match("x.o", false, Side::Receiver) == -1, "#{line} for a receiver"
+    end
+  end
+
   def test_a_leading_double_star_hides_a_top_level_name_from_a_deletion
     assert_equal %w[x.o], survivors(["- **/x.o"], false, ignore: %w[a keep.o x plain])
   end
@@ -158,6 +202,15 @@ class FilterMatchTest < Minitest::Test
                               among : Array(String)) : Nil
     actual = excluded(lines).select { |name| among.includes?(name) }
     assert_equal expected.sort, actual, "rules #{lines.inspect}"
+  end
+
+  # The rules a client sender puts on the wire for one filter line.
+  private def sent_by_sender(line : String, delete_excluded : Bool) : String
+    rules = Rules.new
+    rules.add(line)
+    bytes = IO::Memory.new
+    rules.write(Wire.new(bytes), Side::Sender, 31, delete_excluded)
+    bytes.to_s.gsub(/[^ -~]+/, "|").strip('|')
   end
 
   # What is left in a sink after a deletion with an empty source, as `d/` holds

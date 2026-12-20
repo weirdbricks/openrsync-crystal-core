@@ -454,13 +454,22 @@ module OpenRsyncCrystalCore
         next Iteration::HaltChain if rule.type.clear?
         next Iteration::Continue unless rule.original_modifiers.xattr? == xattr
         next Iteration::Continue unless actionable?(rule, side, perishing)
-        next Iteration::Continue if protections_only && (rule.type.exclude? || rule.type.include?)
+        next Iteration::Continue if protections_only && unsided_rule?(rule)
 
         result = match_action(rule, context)
         result == 0 ? Iteration::Continue : Iteration::Halt
       end
 
       result
+    end
+
+    # An include or exclude that did not name both sides, the kind
+    # `--delete-excluded` stops honouring on the receiving side. One that
+    # wrote `-rs` stays, as stock keeps it (measured against rsync 3.5.0).
+    private def unsided_rule?(rule : FilterRule) : Bool
+      return false unless rule.type.exclude? || rule.type.include?
+
+      (rule.modifiers & FilterRule::SEND_RECV_MASK) != FilterRule::SEND_RECV_MASK
     end
 
     # Loads the rule file each dir-merge directive names inside `path`, ported
@@ -677,16 +686,19 @@ module OpenRsyncCrystalCore
 
     # Whether the peer can use this rule, from `rule_should_xfer`. A sender
     # only forwards rules the receiver acts on, and with --delete-excluded it
-    # sends none of them at all except the per-directory directives, which the
-    # peer still needs to tell the names it must delete from the ones it must
-    # keep.
+    # drops the include and exclude rules that name no side, since the peer
+    # deletes what they hide, but keeps the rules that name a side (`-rs`, `P`,
+    # `R`) and the directives, which the peer still needs to tell the names it
+    # must delete from the ones it must keep.
     private def transferable?(rule : FilterRule, side : Side,
                               delta_excluded : Bool) : Bool
-      if side.sender? && delta_excluded && !rule.type.merge? && !rule.type.dir_merge?
+      if side.sender? && delta_excluded && unsided_rule?(rule)
         return false
       end
 
       if side.sender?
+        return per_directory_for_receiver?(rule, delta_excluded) if rule.type.dir_merge?
+
         return {RuleType::Include, RuleType::Exclude, RuleType::Protect,
                 RuleType::Risk}.includes?(rule.type)
       end
@@ -695,6 +707,20 @@ module OpenRsyncCrystalCore
       # for compatibility.
       return true unless rule.type.merge?
       !(rule.modifiers.merge_exclude? || rule.modifiers.merge_include?)
+    end
+
+    # Whether a sender hands a receiver this per-directory directive: the
+    # receiver reads the same file in its own tree, to know what it must keep.
+    # A directive that names only the sending side is of no use to it, and
+    # under `--delete-excluded` neither is one whose file holds plain excludes
+    # or includes (`:-`, `:+`, `:C`), which that receiver would only delete by.
+    # Measured against stock rsync 3.5.0, whose sender writes `: .f`, `:r .f`
+    # and `:sr .f` and not `:s .f` or, with `--delete-excluded`, `:- .f`.
+    private def per_directory_for_receiver?(rule : FilterRule, delta_excluded : Bool) : Bool
+      original = rule.original_modifiers
+      return false if original.sending? && !original.receiving?
+
+      !(delta_excluded && (rule.modifiers.merge_exclude? || rule.modifiers.merge_include?))
     end
 
     # Whether the sending side would have left `path` out of the list, judged
@@ -778,7 +804,10 @@ module OpenRsyncCrystalCore
       chains = @chains[index] ||= [] of MergeRule
       chains.unshift(chain)
 
-      merged.load_file(file, rule.modifiers, delimiter)
+      # The side letters are not among the modifiers a directive keeps in
+      # `modifiers`, but the rules its file holds inherit them (`:rs`).
+      merged.load_file(file, rule.modifiers | (rule.original_modifiers & FilterRule::SEND_RECV_MASK),
+        delimiter)
     end
 
     # Resolves a dir-merge pattern against the directory being walked and

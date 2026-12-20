@@ -103,16 +103,25 @@ class FilterRuleTest < Minitest::Test
       FilterRule.promote(RuleType::Exclude, RuleModifier::Sending))
     assert_equal({RuleType::Protect, RuleModifier::None},
       FilterRule.promote(RuleType::Exclude, RuleModifier::Receiving))
-    assert_equal({RuleType::Exclude, RuleModifier::None},
+    assert_equal({RuleType::Exclude, RuleModifier::Sending | RuleModifier::Receiving},
       FilterRule.promote(RuleType::Exclude,
         RuleModifier::Sending | RuleModifier::Receiving))
     assert_equal({RuleType::Show, RuleModifier::None},
       FilterRule.promote(RuleType::Include, RuleModifier::Sending))
     assert_equal({RuleType::Risk, RuleModifier::None},
       FilterRule.promote(RuleType::Include, RuleModifier::Receiving))
-    assert_equal({RuleType::Include, RuleModifier::None},
+    assert_equal({RuleType::Include, RuleModifier::Sending | RuleModifier::Receiving},
       FilterRule.promote(RuleType::Include,
         RuleModifier::Sending | RuleModifier::Receiving))
+  end
+
+  # A rule that names both sides is not the rule that names neither (issue 42):
+  # stock sends it as `-sr` and `--delete-excluded` leaves it alone.
+  def test_a_rule_naming_both_sides_keeps_both_letters_and_spells_them_on_the_wire
+    type, modifiers = FilterRule.promote(RuleType::Exclude,
+      RuleModifier::Sending | RuleModifier::Receiving)
+    rule = FilterRule.build(type, "*.o", modifiers)
+    assert_equal "-sr ", rule.wire_command
   end
 
   def test_promotion_strips_direction_modifiers_and_keeps_real_ones

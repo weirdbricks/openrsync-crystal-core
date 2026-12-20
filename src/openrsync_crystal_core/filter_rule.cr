@@ -346,12 +346,12 @@ module OpenRsyncCrystalCore
       case type
       when RuleType::Exclude
         {promote_direction(type, modifiers, RuleType::Hide, RuleType::Protect),
-         modifiers & ~SEND_RECV_MASK}
+         unsided(modifiers)}
       when RuleType::Hide, RuleType::Protect
         {type, modifiers & ~SEND_RECV_MASK}
       when RuleType::Include
         {promote_direction(type, modifiers, RuleType::Show, RuleType::Risk),
-         modifiers & ~SEND_RECV_MASK}
+         unsided(modifiers)}
       when RuleType::Show, RuleType::Risk
         {type, modifiers & ~SEND_RECV_MASK}
       when RuleType::Merge, RuleType::DirMerge
@@ -361,6 +361,16 @@ module OpenRsyncCrystalCore
       else
         {type, RuleModifier::None}
       end
+    end
+
+    # The modifiers once a rule has been respelled. A rule that named both
+    # sides keeps `s` and `r`, which is not the rule that named neither: stock
+    # rsync sends it to the peer as `-sr`, and `--delete-excluded` leaves it
+    # alone on the receiving side, where it takes an unsided exclude away.
+    private def self.unsided(modifiers : RuleModifier) : RuleModifier
+      return modifiers if (modifiers & SEND_RECV_MASK) == SEND_RECV_MASK
+
+      modifiers & ~SEND_RECV_MASK
     end
 
     # Both directions set means no respelling; otherwise the sending

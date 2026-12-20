@@ -1,0 +1,239 @@
+require "./spec_helper"
+require "file_utils"
+
+# `--delete-excluded` and the sided filter rules against a *stock rsync 3.5.0*
+# (issue 42). A rule that names both sides (`-rs *.o`) is not the rule that
+# names neither: with `--delete-excluded` stock keeps what it matches in the
+# sink, where a plain exclude takes it away. This port used to drop the two
+# letters while parsing, so it deleted `y.o`, `a/x.o` and `gone/z.o`, a
+# non-empty `gone/` among them.
+#
+# Every case is run stock-to-stock first, and then in each role this port can
+# take: a receiving server (a stock client pushes), a sending server (a stock
+# client pulls), a pulling client (stock sends) and a pushing client (stock
+# receives). The trees left in the sink have to be the one stock leaves.
+class InteropDeleteExcludedTest < Minitest::Test
+  include OpenRsyncCrystalCore
+
+  DEADLINE = 60.seconds
+
+  # The sink holds `y.o`, `a/x.o`, `gone/z.o`, `gone/w.txt` and `old.txt`, none
+  # of which the source has; the source holds `keep.txt`, `a/m.txt` and `s.o`.
+  record Case, label : String, filters : Array(String), file : String? = nil,
+    protocols : Array(Int32) = [29, 31], skip : Array(Symbol) = [] of Symbol
+
+  ROWS = [
+    "-rs *.o", "-sr *.o", "+rs *.o", "-r *.o", "-s *.o", "- *.o", "+ *.o", "P *.o", "H *.o",
+    "R *.o", "S *.o", "-rs gone/", "-rs gone/***", "-rs /y.o", "-rs! keep.txt",
+  ]
+
+  def test_a_rule_naming_both_sides_is_kept_by_a_delete_excluded_run_as_stock_keeps_it
+    # A pulling client writes a receiver-only rule to the sender as `P`, which a
+    # stock sender then applies, so such a rule stops a name from being sent;
+    # stock's receiver writes no such rule at all. That is a divergence of its
+    # own (see AGENTS.md) and not what is held here.
+    cases = ROWS.map do |rule|
+      Case.new("--filter=#{rule}", [rule], skip: rule.in?("-r *.o", "P *.o") ? [:ours_pull] : [] of Symbol)
+    end
+    cases << Case.new("-rs *.o after +rs y.o", ["+rs y.o", "-rs *.o"])
+    cases << Case.new("+rs y.o after -rs *.o", ["-rs *.o", "+rs y.o"])
+    cases << Case.new("-rs *.o then - y.o", ["-rs *.o", "- y.o"])
+    cases << Case.new("-r *.o then -s *.o", ["-r *.o", "-s *.o"])
+    cases << Case.new("plain exclude at protocol 27", ["- *.o"], protocols: [27, 29, 31])
+    cases << Case.new("plain include and exclude at protocol 27", ["+ y.o", "- *.o"],
+      protocols: [27, 29, 31])
+    compare(cases, [true, false])
+  end
+
+  # What a merge directive's own letters do to the rules its file holds, and a
+  # rule that names both sides inside the file.
+  def test_a_merge_file_hands_its_side_letters_to_the_rules_it_holds
+    cases = [] of Case
+    {"- *.o\n"        => [":rs", ":sr", ":r", ":s", ":"],
+     "-rs *.o\n"      => [":"],
+     "+ s.o\n- *.o\n" => [":rs", ":r"]}.each do |text, directives|
+      directives.each do |directive|
+        cases << Case.new("#{directive} .f holding #{text.inspect}", ["#{directive} .f"], text)
+      end
+    end
+    compare(cases, [true], roles: [:ours_push, :stock_pull_ours])
+  end
+
+  def test_the_rules_this_port_sends_to_a_stock_receiver_are_the_ones_stock_sends
+    [29, 31].each do |protocol|
+      [true, false].each do |del_excl|
+        sent = {} of String => String
+        ["-rs *.o", "-r *.o", "P *.o", "- *.o", "+rs *.o", "-s *.o"].each do |line|
+          rules = Rules.new
+          rules.add(line)
+          bytes = IO::Memory.new
+          rules.write(Wire.new(bytes), Side::Sender, protocol, del_excl)
+          sent[line] = bytes.to_s.gsub(/[^ -~]+/, "|").strip('|')
+        end
+        assert_equal expected_wire(del_excl), sent, "protocol #{protocol} del_excl=#{del_excl}"
+      end
+    end
+  end
+
+  # --- the runs -----------------------------------------------------------------
+
+  private def expected_wire(del_excl : Bool) : Hash(String, String)
+    # Read off a stock 3.5.0 client sending the same rules to a receiving
+    # server: `-sr` travels as written, and an unsided rule is not sent at all
+    # under `--delete-excluded`. (Stock spells a protect rule `-r` where this
+    # port writes `P`; a receiver reads either.)
+    {"-rs *.o" => "-sr *.o", "-r *.o" => "P *.o", "P *.o" => "P *.o",
+     "+rs *.o" => "+sr *.o", "-s *.o" => "", "- *.o" => del_excl ? "" : "- *.o"}
+  end
+
+  private def compare(cases : Array(Case), del_excl_modes : Array(Bool),
+                      roles : Array(Symbol) = [:stock_push_ours, :stock_pull_ours, :ours_pull, :ours_push]) : Nil
+    skip "rsync is not installed" unless Process.find_executable("rsync")
+    problems = [] of String
+    cases.each do |item|
+      item.protocols.each do |protocol|
+        del_excl_modes.each do |del_excl|
+          words = del_excl ? %w[--delete --delete-excluded] : %w[--delete]
+          control = run(:control, item, words, del_excl, protocol)
+          roles.each do |role|
+            next if item.skip.includes?(role)
+
+            got = run(role, item, words, del_excl, protocol)
+            next if got == control
+
+            problems << "#{role} #{item.label} #{words.join(' ')} protocol #{protocol}\n" \
+                        "  stock #{control.keys.sort!}\n  ours  #{got.keys.sort!}"
+          end
+        end
+      end
+    end
+    assert_empty problems, problems.join("\n")
+  end
+
+  private def run(role : Symbol, item : Case, words : Array(String), del_excl : Bool,
+                  protocol : Int32) : Hash(String, String)
+    with_trees(item.file) do |source, dest|
+      filters = item.filters.map { |line| "--filter=#{line}" }
+      base = ["-a", "--protocol=#{protocol}", *words, *filters]
+      case role
+      when :control
+        stock([*base, "#{source}/", "#{dest}/"])
+      when :stock_push_ours
+        stock([*base, "-e", stand_in, "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+      when :stock_pull_ours
+        stock([*base, "-e", stand_in, "--rsync-path=#{server_binary}", "host:#{source}/", "#{dest}/"])
+      else
+        client(role, item, del_excl, source, dest, protocol)
+      end
+      tree(dest)
+    end
+  end
+
+  private def stock(argv : Array(String)) : Nil
+    output = IO::Memory.new
+    status = Process.run("timeout", [DEADLINE.total_seconds.to_i.to_s, "rsync", *argv],
+      output: output, error: output)
+    assert_equal 0, status.exit_code, "rsync #{argv.join(' ')}: #{output}"
+  end
+
+  # This port's client against a stock peer.
+  private def client(role : Symbol, item : Case, del_excl : Bool, source : String,
+                     dest : String, protocol : Int32) : Nil
+    options = Options.new(recursive: true, preserve_times: true, preserve_perms: true,
+      del: DeleteMode::Unspecified, del_excl: del_excl)
+    rules = Rules.new
+    rules.base = source
+    item.filters.each { |line| rules.add(line) }
+    push = role == :ours_push
+    argv = if push
+             ServerArgs.build(options, :sender, sources: ["#{source}/"], sink: dest, protocol: protocol)
+           else
+             ServerArgs.build(options, :receiver, sources: ["#{source}/"], protocol: protocol)
+           end
+    child = Transport::Child.new(argv)
+    begin
+      session = Session.new(Wire.new(child), local_version: protocol)
+      session.wire.timeout = DEADLINE
+      Handshake.client(session)
+      if push
+        Sender.new(session, options, ["#{source}/"], rules).run
+      else
+        Receiver.new(session, options, dest, rules, sources: ["#{source}/"]).run
+      end
+    ensure
+      child.close_write rescue nil
+      child.wait(DEADLINE) rescue nil
+    end
+  end
+
+  private def tree(root : String) : Hash(String, String)
+    entries = {} of String => String
+    prefix = "#{root}/"
+    Dir.glob("#{prefix}**/*", match: File::MatchOptions::DotFiles).sort!.each do |path|
+      info = File.info(path, follow_symlinks: false)
+      entries[path[prefix.size..]] = info.directory? ? "dir" : "file:#{File.read(path)}"
+    end
+    entries
+  end
+
+  private def with_trees(file : String?, &)
+    root = File.join(Dir.tempdir, "openrsync-delete-excluded-#{Random::Secure.hex(6)}")
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    begin
+      {"keep.txt" => "keep\n", "a/m.txt" => "m\n", "s.o" => "s\n"}.each { |name, text| put(source, name, text) }
+      {"y.o" => "x\n", "a/x.o" => "x\n", "gone/z.o" => "x\n", "gone/w.txt" => "x\n",
+       "old.txt" => "x\n"}.each { |name, text| put(dest, name, text) }
+      if file
+        put(source, ".f", file)
+        put(dest, ".f", file)
+      end
+      stamp(source)
+      stamp(dest)
+      yield source, dest
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  private def put(root : String, name : String, text : String) : Nil
+    path = File.join(root, name)
+    Dir.mkdir_p(File.dirname(path))
+    File.write(path, text)
+  end
+
+  private def stamp(root : String) : Nil
+    old = Time.unix(1_500_000_000)
+    Dir.glob("#{root}/**/*", match: File::MatchOptions::DotFiles).each { |path| File.utime(old, old, path) }
+    File.utime(old, old, root)
+  end
+
+  @@stand_in : String?
+  @@server : String?
+
+  private def stand_in : String
+    @@stand_in ||= begin
+      path = File.join(Dir.tempdir, "openrsync-delete-excluded-stand-in-#{Random::Secure.hex(6)}")
+      File.write(path, "#!/bin/sh\nhost=\"$1\"; shift\nexec /bin/sh -c \"$*\"\n")
+      File.chmod(path, 0o755)
+      at_exit { File.delete(path) rescue nil }
+      path
+    end
+  end
+
+  private def server_binary : String
+    @@server ||= begin
+      root = File.join(Dir.tempdir, "openrsync-delete-excluded-bin-#{Random::Secure.hex(6)}")
+      Dir.mkdir_p(root)
+      binary = File.join(root, "rsync-server")
+      output = IO::Memory.new
+      status = Process.run("crystal", ["build", "--no-debug",
+                                       File.expand_path("support/rsync_server.cr", __DIR__), "-o", binary],
+        output: output, error: output, chdir: File.expand_path("..", __DIR__))
+      raise "could not build the server:\n#{output}" unless status.success?
+
+      at_exit { FileUtils.rm_rf(root) }
+      binary
+    end
+  end
+end
