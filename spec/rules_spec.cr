@@ -143,7 +143,7 @@ class RulesTest < Minitest::Test
 
   def test_rules_round_trip_over_the_wire
     lines = ["- *.c", "+ keep.c", "- /anchored", "- dir/", "- dir/***",
-             "-s hide-me", "+r risk-me", "-! negated", "- foo/bar", "- [abc]x"]
+             "-s hide-me", "-! negated", "- foo/bar", "- [abc]x"]
     sent = Rules.new
     lines.each { |line| sent.add(line) }
 
@@ -206,12 +206,27 @@ class RulesTest < Minitest::Test
   # and filter something else. Stock rsync refuses the transfer here too
   # ("filter rules are too modern for remote rsync").
   def test_a_rule_a_protocol_27_peer_cannot_spell_is_refused
-    ["-s hidden", "+r risky", "protect secret", "hide private"].each do |line|
+    {"-! negated" => Side::Receiver, "-! negated " => Side::Sender,
+     "protect secret" => Side::Sender, "+r risky" => Side::Sender}.each do |line, side|
+      rules = Rules.new
+      rules.add(line.strip)
+
+      error = assert_raises(FilterError) { round_trip(rules, side, 27) }
+      assert_match "too modern", error.message.to_s, "line #{line.inspect}"
+    end
+  end
+
+  # What stock sends below 29 for a rule only its letters make sided: the plain
+  # rule, from a receiving side (measured, a pull at 27: `-s`, `H`, `-rs` and
+  # `-p` go as `*.o`) and nothing at all for one only the receiver acts on.
+  def test_a_receiving_side_sends_a_protocol_27_sender_the_plain_rule
+    {"-s *.o" => "- *.o", "H *.o" => "- *.o", "-rs *.o" => "- *.o", "+s *.o" => "+ *.o",
+     "-p *.o" => "- *.o", "P *.o" => "", "-r *.o" => "", "+r *.o" => ""}.each do |line, expected|
       rules = Rules.new
       rules.add(line)
-
-      error = assert_raises(FilterError) { round_trip(rules, Side::Receiver, 27) }
-      assert_match "too modern", error.message.to_s, "line #{line.inspect}"
+      bytes = IO::Memory.new
+      rules.write(Wire.new(bytes), Side::Receiver, 27)
+      assert_equal expected, bytes.to_s.gsub(/[^ -~]+/, "|").strip('|'), line
     end
   end
 

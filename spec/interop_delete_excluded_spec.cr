@@ -39,10 +39,33 @@ class InteropDeleteExcludedTest < Minitest::Test
     cases << Case.new("+rs y.o after -rs *.o", ["-rs *.o", "+rs y.o"])
     cases << Case.new("-rs *.o then - y.o", ["-rs *.o", "- y.o"])
     cases << Case.new("-r *.o then -s *.o", ["-r *.o", "-s *.o"])
+    # A rule naming both sides is the plain rule at 27 without
+    # --delete-excluded and goes as one (#54).
+    cases << Case.new("-rs at protocol 27", ["-rs *.o"], protocols: [27])
+    cases << Case.new("+rs at protocol 27", ["+rs y.o", "- *.o"], protocols: [27])
     cases << Case.new("plain exclude at protocol 27", ["- *.o"], protocols: [27, 29, 31])
     cases << Case.new("plain include and exclude at protocol 27", ["+ y.o", "- *.o"],
       protocols: [27, 29, 31])
-    compare(cases, [true, false])
+    at_27, rest = cases.partition { |item| item.protocols == [27] && item.label.includes?("rs at") }
+    compare(rest, [true, false])
+    compare(at_27, [false])
+  end
+
+  # With --delete-excluded a rule naming both sides is not the plain rule, and
+  # protocol 27 cannot spell it: stock refuses it as a sender (#54).
+  def test_a_rule_naming_both_sides_is_refused_at_protocol_27_only_with_delete_excluded
+    ["-rs *.o", "+rs *.o"].each do |line|
+      rules = Rules.new
+      rules.add(line)
+      bytes = IO::Memory.new
+      rules.write(Wire.new(bytes), Side::Sender, 27, false)
+      assert_equal line[0] == '-' ? "- *.o" : "+ *.o", bytes.to_s.gsub(/[^ -~]+/, "|").strip('|')
+      assert_raises(FilterError) { rules.write(Wire.new(IO::Memory.new), Side::Sender, 27, true) }
+      # A receiving side sends the sender the plain rule either way.
+      bytes = IO::Memory.new
+      rules.write(Wire.new(bytes), Side::Receiver, 27, true)
+      assert_equal line[0] == '-' ? "- *.o" : "+ *.o", bytes.to_s.gsub(/[^ -~]+/, "|").strip('|')
+    end
   end
 
   # A rule file the sink holds protects what it names from `--delete` (#49): the

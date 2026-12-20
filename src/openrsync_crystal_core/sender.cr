@@ -793,7 +793,14 @@ module OpenRsyncCrystalCore
     # the list to itself, since it is only needed where the entries are
     # filtered.
     private def send_rules : Nil
-      return unless receiver_wants_list?
+      unless receiver_wants_list?
+        # Nothing is written, but stock still refuses a rule an old peer could
+        # not read when `--delete-excluded` makes the two spellings differ.
+        if @session.protocol < 29 && @options.del_excl
+          @rules.write(Wire.new(IO::Memory.new), Side::Sender, @session.protocol, true)
+        end
+        return
+      end
 
       @rules.write(@session.wire, Side::Sender, @session.protocol, @options.del_excl)
     end

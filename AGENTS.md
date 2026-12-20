@@ -755,10 +755,38 @@ lists, and the block is `src/openrsync_crystal_core/xattrs.cr`.
   sink, `- *.o` takes them). The letters of a `:rs` directive reach the rules its
   file holds (`dir_push_rule`), and a sender hands the receiver a per-directory
   directive (`: .f`, `:r .f`, `:sr .f`) but not a sender-only one (`:s`) or, under
-  `--delete-excluded`, one of `:-`/`:+`/`:C`. Not fixed: a receiving side does not
-  read a destination's per-directory rule file when it scans for deletions, and
-  a pulling client writes a receiver-only rule to the sender as `P`, which a
-  stock sender then applies (stock's receiver writes none).
+  `--delete-excluded`, one of `:-`/`:+`/`:C`.
+- **The delete scan reads the sink's per-directory rule files** (`Delete.scan`,
+  `scan_one`; #49). Each directory's files are pushed and popped around its
+  scan like the sending walk does (`n` stops inheritance, the pop is in an
+  `ensure`), the per-chunk cleanup first pushes the parents' files from the
+  list's top directory down, and a `--delete-after` run scans again at the end
+  and removes only what both scans agree on (stock reads the copy the transfer
+  left; before, during and delay read the copy the sink had). A file that
+  cannot be used (unreadable, malformed, over 8 MiB, not a regular file,
+  escaping the directory) keeps its directory whole and counts one error
+  naming the directory, never the contents; `Rules#dir_push` undoes itself when
+  it raises. Known: the per-chunk cleanup reads a rule file as it is when the
+  chunk retires, so one the run itself replaced counts in its new form; stock's
+  `--delete-delay` removes a directory the list does not name without the
+  files of the directories above it, where this port keeps what they protect.
+- **A directive keeps its letters over the wire, and `-`/`+` mean patterns
+  only** (#50): `Rules#read` parses a received dir-merge frame as a rule of its
+  own, and the file a `-` or `+` directive reads is read without prefixes
+  (`- *.o` there is the pattern "- *.o"; `--exclude-from` still reads it).
+- **What a receiving side writes is stock's list** (#52, measured at 29, 30,
+  31): receiver-only rules (`P`, `R`, `-r`, `+r`, `:r`), clears and what they
+  cleared, and the rules `-C` stands for are not sent; `-s`/`H` go as `-s`,
+  `S` as `+s`, an unsided rule too under `--delete-excluded`; `p` needs 30.
+  At 27 a receiving side sends the plain rule for what only letters made
+  sided, and `-rs` is the plain rule in either direction unless a sender has
+  `--delete-excluded` (refused, even when no list is asked for) (#54).
+- **`-C` in a sending server and the perishable list** (#51, #53): a stock
+  pulling client writes no `-C` rules, so `Sender` expands them for itself
+  (after the list it read, at every protocol, the `:C` directive included).
+  The built-in list is stock's (`.nse_depinfo`, `.git/ .hg/ .bzr/`) and is
+  perishable from protocol 30 only, so it does not protect a name inside a
+  directory being deleted.
 - **An `x` rule filters attribute names, not paths.** Stock rsync's `x`
   modifier (`--filter='-x system.*'`) turns a rule into one about the names
   `-X` carries, and `xattrs.c` asks that one question at every site it has:
@@ -1544,9 +1572,10 @@ tree its runs leave behind — and each has a spec of its own in
   spelling, so `add_cvs_exclude(protocol)` expands the built-in list in place
   and drops the dir-merge; each end's own expansion is what carries the same
   names there (measured: stock rsync excludes identically at 27 in either
-  direction). A *client* receiver adds the list this way because it always
-  writes its rules; a client sender adds the whole thing, because its rules only
-  travel when the peer asked for a list at all.
+  direction). A client receiver and a sending server add the list for
+  their own tree but do not write it (stock's pulling client sends none); a
+  client sender adds the whole thing, because its rules only travel when the
+  peer asked for a list at all.
 - **The CVS dir-merge travels as `:C` alone.** Its modifier is the whole
   modifier string: rsync's parser refuses a dir-merge that spells the implied
   `-nw` beside it ("invalid modifier 'C' at position 2 in filter rule:

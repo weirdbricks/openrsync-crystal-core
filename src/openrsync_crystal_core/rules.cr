@@ -590,8 +590,9 @@ module OpenRsyncCrystalCore
       end
       lines = wire_lines(side, protocol, delta_excluded)
       if protocol < 29
-        lines.each do |_, rule|
-          next unless too_modern?(rule)
+        lines.each do |command, rule|
+          next if command.matches?(/\A[-+] \/?\z/) && !(side.sender? && delta_excluded && both_sides?(rule))
+          next unless too_modern?(rule, delta_excluded && side.sender?)
 
           raise FilterError.new(
             "filter rules are too modern for protocol #{protocol}")
@@ -625,26 +626,63 @@ module OpenRsyncCrystalCore
       lines = [] of {String, FilterRule}
       @rules.each_with_index do |rule, index|
         next unless transferable?(rule, side, delta_excluded)
-        # A clear rule has no spelling an older peer can read: it takes the
-        # whole line to say "forget what came before", and the only prefixes
-        # below 29 are the two old ones. Stock rsync never sends one either,
-        # since its parser clears the list it holds instead of storing a rule.
-        next if protocol < 29 && rule.type.clear?
 
-        next if index == @cvs_marker
-
-        # The perishable letter needs a protocol-30 peer (measured: a stock
-        # client leaves it off at 29).
-        command = rule.wire_command(protocol >= 30)
-        if side.receiver?
-          next if cleared?(index) || rule.type.clear? || receiver_only?(rule)
-          next if (start = @cvs_start) && index >= start
-
-          command = rule.wire_command_for_sender(protocol >= 29, delta_excluded, protocol >= 30)
-        end
-        lines << {command, rule}
+        command = wire_spelling(rule, index, side, protocol, delta_excluded)
+        lines << {command, rule} if command
       end
       lines
+    end
+
+    # How one rule is written, or nil when it is not.
+    private def wire_spelling(rule : FilterRule, index : Int32, side : Side,
+                              protocol : Int32, delta_excluded : Bool) : String?
+      # A clear rule has no spelling an older peer can read: it takes the
+      # whole line to say "forget what came before", and the only prefixes
+      # below 29 are the two old ones. Stock rsync never sends one either,
+      # since its parser clears the list it holds instead of storing a rule.
+      return if protocol < 29 && rule.type.clear?
+      return if index == @cvs_marker
+
+      return if side.receiver? && receiver_skips?(rule, index)
+
+      if protocol < 29 && (plain = plain_spelling(rule, side))
+        return plain
+      end
+
+      # The perishable letter needs a protocol-30 peer (measured: a stock
+      # client leaves it off at 29).
+      return rule.wire_command(protocol >= 30) unless side.receiver?
+
+      rule.wire_command_for_sender(protocol >= 29, delta_excluded, protocol >= 30)
+    end
+
+    # What an old peer is sent for a rule it cannot spell, when stock sends the
+    # plain rule instead (measured at 27): a rule naming both sides in either
+    # direction (see #too_modern? for when it is refused), and any exclude,
+    # include, hide or show a receiving side sends, whose letters only say who
+    # acts on it.
+    private def plain_spelling(rule : FilterRule, side : Side) : String?
+      return unless rule.type.exclude? || rule.type.include? || rule.type.hide? || rule.type.show?
+      return unless (rule.original_modifiers & ~(FilterRule::SEND_RECV_MASK | RuleModifier::Perishable)) == RuleModifier::None
+      return unless side.receiver? || both_sides?(rule)
+
+      (rule.type.exclude? || rule.type.hide? ? "- " : "+ ") + (rule.anchored? ? "/" : "")
+    end
+
+    # An exclude or include that names the sending and the receiving side.
+    private def both_sides?(rule : FilterRule) : Bool
+      (rule.type.exclude? || rule.type.include?) &&
+        (rule.original_modifiers & FilterRule::SEND_RECV_MASK) == FilterRule::SEND_RECV_MASK
+    end
+
+    # What a receiving side leaves off its list: a rule a clear rule retired, a
+    # clear rule itself, one only the receiving side acts on, and the rules `-C`
+    # stands for (the sender expands those itself).
+    private def receiver_skips?(rule : FilterRule, index : Int32) : Bool
+      return true if cleared?(index) || rule.type.clear? || receiver_only?(rule)
+
+      start = @cvs_start
+      !start.nil? && index >= start
     end
 
     # Whether only the receiving side can act on the rule: a protect or risk
@@ -779,8 +817,13 @@ module OpenRsyncCrystalCore
     # one-character prefix an older peer accepts has no room for one. Stock
     # rsync fails the transfer here too rather than sending a spelling the
     # peer would read as a pattern.
-    private def too_modern?(rule : FilterRule) : Bool
+    private def too_modern?(rule : FilterRule, delta_excluded : Bool = false) : Bool
       return true if rule.type.merge?
+      # `-rs` alone is the plain rule without --delete-excluded and can go as
+      # one (measured: stock sends `*.o` at 27 and refuses it with the option).
+      if both_sides?(rule) && (rule.original_modifiers & ~FilterRule::SEND_RECV_MASK) == RuleModifier::None
+        return delta_excluded
+      end
       return true if rule.original_modifiers != RuleModifier::None
 
       case rule.type
