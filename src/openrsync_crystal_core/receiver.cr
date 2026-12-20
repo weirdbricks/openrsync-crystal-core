@@ -3799,6 +3799,7 @@ module OpenRsyncCrystalCore
     # all; only `-i` ever says no, and only its digest comparison notices.
     private def verdict(entry : FileEntry, stat : File::Info?, path : String,
                         readable : Bool = true) : Verdict
+      return Verdict::Skip if outside_size_limits?(entry)
       if stat.nil?
         return @options.ignore_non_existing ? Verdict::Skip : Verdict::Transfer
       end
@@ -3807,6 +3808,14 @@ module OpenRsyncCrystalCore
       return Verdict::Transfer unless stat.file?
 
       quick_check(entry, stat, path, readable) ? Verdict::Same : Verdict::Transfer
+    end
+
+    # Whether `--max-size` or `--min-size` rules the file out. The receiving
+    # side decides it: a stock sender lists every file and sends none of the
+    # limits to a peer that sends, so a push of a large file reaches this side.
+    private def outside_size_limits?(entry : FileEntry) : Bool
+      (@options.max_size >= 0 && entry.size > @options.max_size) ||
+        (@options.min_size >= 0 && entry.size < @options.min_size)
     end
 
     # Whether the destination file matches what the sender described: the
@@ -5047,6 +5056,8 @@ module OpenRsyncCrystalCore
     # everywhere else.
     private def apply_symlink_times(list : FileList) : Nil
       return unless @options.preserve_times || @options.preserve_atimes?
+      # `--omit-link-times` leaves each link with the stamp it was made with.
+      return if @options.omit_link_times
       return unless @options.dry_run.disabled?
 
       list.entries.each do |entry|

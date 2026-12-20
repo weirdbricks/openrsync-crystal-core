@@ -777,6 +777,8 @@ module OpenRsyncCrystalCore
     @source_size : Int64
     @block_len : Int32
     @digests : Hash({UInt32, Int32, UInt128}, Blk)
+    @inplace : Bool
+    @repeats : Hash({UInt32, Int32, UInt128}, Array(Blk))
     @hint : Int32
     @done : Bool
 
@@ -814,7 +816,7 @@ module OpenRsyncCrystalCore
     def initialize(@blocks : BlkSet, source : BlkSource, @seed : Int32?,
                    @path = "",
                    @algorithm : Checksum::Algorithm = Checksum::Algorithm::MD4,
-                   @seed_first : Bool = false)
+                   @seed_first : Bool = false, @inplace : Bool = false)
       if @blocks.blksz > 0 && @blocks.blks.size != @blocks.blksz
         raise ArgumentError.new("#{@path}: block set has #{@blocks.blks.size} " \
                                 "of #{@blocks.blksz} blocks")
@@ -831,12 +833,19 @@ module OpenRsyncCrystalCore
       @source_size = source.size
       @block_len = @blocks.len
       @digests = Hash({UInt32, Int32, UInt128}, Blk).new
+      @repeats = Hash({UInt32, Int32, UInt128}, Array(Blk)).new
       @blocks.blks.each do |blk|
         key = pack_len_key(blk.chksum_short, blk.len)
         @lengths.add(key)
         mark_gate(key)
         key = {blk.chksum_short, blk.len, digest_key(blk.chksum_long, @blocks.csum)}
-        @digests[key] = blk unless @digests.has_key?(key)
+        if first = @digests[key]?
+          # Only an in-place walk can need a later copy of the same block, to
+          # use when the first one has been overwritten.
+          (@repeats[key] ||= [first]) << blk if @inplace
+        else
+          @digests[key] = blk
+        end
       end
       @hint = 0
       @done = false
@@ -847,8 +856,8 @@ module OpenRsyncCrystalCore
     # or any small-file caller has.
     def self.new(blocks : BlkSet, data : Bytes, seed : Int32?, path = "",
                  algorithm : Checksum::Algorithm = Checksum::Algorithm::MD4,
-                 seed_first : Bool = false)
-      new(blocks, BlkSource::Memory.new(data), seed, path, algorithm, seed_first)
+                 seed_first : Bool = false, inplace : Bool = false)
+      new(blocks, BlkSource::Memory.new(data), seed, path, algorithm, seed_first, inplace)
     end
 
     # Whether the walk has reached end of file.
@@ -984,9 +993,30 @@ module OpenRsyncCrystalCore
       return unless hint_possible || @lengths.includes?(pack_len_key(sum, size))
 
       digest = window_digest(window)
-      return hint if hint && hint_possible && strong_match?(digest, hint)
+      return hint if hint && hint_possible && usable?(hint) && strong_match?(digest, hint)
 
-      @digests[{sum, size, digest_key(digest, @blocks.csum)}]?
+      table_block({sum, size, digest_key(digest, @blocks.csum)})
+    end
+
+    # The block the table holds for a key. An in-place walk skips a copy the
+    # receiver has written over: the earliest copy may be behind the write
+    # point while a later copy of the same bytes is still ahead of it. The
+    # copies are in offset order, so a list a hostile peer made long costs a
+    # bisection and not a walk.
+    private def table_block(key : {UInt32, Int32, UInt128}) : Blk?
+      found = @digests[key]?
+      return found if found.nil? || usable?(found)
+
+      @repeats[key]?.try(&.bsearch { |blk| blk.offs >= @offs })
+    end
+
+    # Whether the receiver still holds this block's old bytes. An in-place
+    # receiver has written everything below the walk's offset by the time it
+    # copies a block, so a block that sat lower than that is gone, and one at
+    # the offset itself is already where it belongs.
+    @[AlwaysInline]
+    private def usable?(blk : Blk) : Bool
+      !@inplace || blk.offs >= @offs
     end
 
     # A (fast checksum, length) pair as one key, for the set's membership and

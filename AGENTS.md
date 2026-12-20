@@ -2825,6 +2825,25 @@ it did when every answer took the second pass.
   as rsync refuses it, `--partial` and `--temp-dir` are accepted and inert, and
   `--backup` copies the old bytes aside first, which makes that copy the basis.
 
+  The sender cooperates (`BlkMatcher`'s `inplace`, `Sender#overwritten_basis`):
+  a block whose old offset is below the walk's offset has been written over by
+  the time it would be copied, so it is not offered; one at or past that offset
+  (including the same offset, a block already in place) is. When the earliest of
+  several equal blocks is behind the walk, a later copy is taken by bisection.
+  Measured against stock rsync 3.5.0 (`--stats`) this gives the same matched and
+  literal counts at protocols 27, 30 and 31, and one pass instead of two
+  (`spec/interop_inplace_blocks_spec.cr`). The restriction is off when the old
+  copy survives: `--backup` (known from the option, since below protocol 29
+  nothing else says so) and, from protocol 29, a request whose basis byte is
+  anything but the destination itself (`--copy-dest`, `--link-dest`, `--fuzzy`,
+  a partial copy). The answer repeats the request's basis byte and name, which
+  it used to drop: a stock receiver reads matched blocks out of the basis the
+  answer names, so `--backup`, `--copy-dest` and `--fuzzy` against this side's
+  sender read the wrong file. A redo is restricted like the first pass; it asks
+  with the destination as written so far, which the same rule covers. This port's
+  *receiver* does not set the basis byte for a basis directory or a fuzzy match,
+  so a stock sender restricts a pull more than it needs to (still correct).
+
 - **`--fuzzy` is the receiver's last resort for a basis.** When neither the
   destination, nor a `--partial-dir` copy, nor an alternate basis directory
   holds a basis, `FuzzyBasis` scans the arriving file's own directory (and,
@@ -2949,5 +2968,17 @@ it did when every answer took the second pass.
   mode and mtime once the transfer and the deletions are done, because writing
   or removing a child puts the mtime back. `--omit-dir-times` skips the time
   and keeps the mode, and an in-place `--backup` turns it on as rsync does.
+
+- **Size limits and link times belong to the receiving side.** `--max-size` and
+  `--min-size` are applied by `Receiver#verdict` (`outside_size_limits?`) to
+  regular files: a stock sender lists every file and sends the limit to nobody
+  that sends (measured: a pull sends no `--max-size` word, a push sends it to
+  the server), so a push of a large file reaches this side and must be skipped
+  here. A sending server still refuses the word. `--omit-link-times` (`-J`) makes
+  `apply_symlink_times` leave each link with the stamp it was created with. A
+  device node's number comes from `st_rdev` (`FileStat::Info#rdev`); it used to
+  be sent as 0,0, which an unprivileged receiver can make. The interop specs
+  for these and for `-B`, `-x`, `--ignore-errors`, `--super` and `-XX` are in
+  `spec/interop_option_coverage_spec.cr`.
 
 [or]: https://github.com/kristapsdz/openrsync

@@ -460,12 +460,15 @@ class ServerArgvTest < Minitest::Test
     assert_includes error.message.to_s, "max-size"
   end
 
-  # A receiving side has had the list filtered for it already, so the same
-  # option asks for nothing there.
-  def test_a_size_filter_is_read_and_ignored_of_a_receiving_side
+  # A receiving side applies the limits itself: a stock sender lists every file
+  # and sends none of them to a peer that sends, so they reach this side only.
+  def test_a_size_filter_is_read_of_a_receiving_side
     invocation = parse_words("--server --min-size=1m --max-size=2m -r . dest/")
 
     refute invocation.sender?
+    assert_equal 1_048_576_i64, invocation.options.min_size
+    assert_equal 2_097_152_i64, invocation.options.max_size
+    assert_equal -1_i64, parse_words("--server -r . dest/").options.max_size
   end
 
   # Compression, in the shapes a stock rsync 3.5.0 client puts on this side's

@@ -24,6 +24,12 @@ module OpenRsyncCrystalCore
     ITEM_IS_NEW             = 0x2000_u16
     ITEM_TRANSFER           = 0x8000_u16
 
+    # The basis-type byte that follows the flags when `ITEM_BASIS_TYPE_FOLLOWS`
+    # is set: 0x80 is the destination file itself, which is the one value an
+    # in-place receiver overwrites as it writes. The others (a partial copy, a
+    # backup, a fuzzy match, a basis directory) are copies it leaves alone.
+    BASIS_DESTINATION = 0x80_u8
+
     # `-X`: the receiver's own comparison of the attribute sets found a
     # difference, which is what asks this side for a second message after the
     # flags of the item (`ITEM_REPORT_XATTR`).
@@ -160,6 +166,13 @@ module OpenRsyncCrystalCore
     # for a redo inside the round of the chunk the file belongs to: no marker
     # has gone by, so there is no round to ask about.
     @sent : Set(Int32)
+
+    # The basis type the last request named, or nil when it named none (below
+    # protocol 29, or the flag was clear, which means the destination itself).
+    @basis_type : UInt8?
+
+    # The name that went with it, which the answer repeats.
+    @basis_name : String?
 
     # The chunks a `--list-only` listing is standing in, innermost last: a
     # chunk and how far into its entries the lines have got. A listing prints a
@@ -1017,6 +1030,8 @@ module OpenRsyncCrystalCore
       # Below 29 a request says nothing but the index: every one of them is a
       # file to send, and no flags travel either way.
       flags = ITEM_TRANSFER
+      @basis_type = nil
+      @basis_name = nil
       if @session.protocol >= 29
         flags = read_request_attrs
         # A protocol-29 peer keeps the pipe alive by naming the index just past
@@ -1324,22 +1339,24 @@ module OpenRsyncCrystalCore
 
     # The change flags that follow an index at protocol 29, plus whatever they
     # promise: a byte naming the basis a delta came from and a short string
-    # naming it, neither of which changes what this side sends, since the
-    # block checksums arrived with the request.
+    # naming it. Neither changes what this side matches, since the block
+    # checksums arrived with the request, but the answer has to repeat them:
+    # the receiver reads the matched blocks out of the basis the answer names.
     private def read_request_attrs : UInt16
       flags = @session.wire.read_short
-      @session.wire.read_byte unless (flags & ITEM_BASIS_TYPE_FOLLOWS).zero?
-      @session.wire.read_vstring unless (flags & ITEM_XNAME_FOLLOWS).zero?
+      @basis_type = (flags & ITEM_BASIS_TYPE_FOLLOWS).zero? ? nil : @session.wire.read_byte
+      @basis_name = (flags & ITEM_XNAME_FOLLOWS).zero? ? nil : String.new(@session.wire.read_vstring)
       flags
     rescue IO::EOFError
       raise ProtocolError.new("peer stopped asking in the middle of a request")
     end
 
     # The change flags an answer carries at protocol 29, and the values the
-    # request message asked for. The two fields the flags can promise are
-    # cleared, because this side sends whole files: a basis it never used must
-    # not be named. The attribute bit is kept, because the peer reads the
-    # answer to its own request message next, and the answer is written
+    # request message asked for. The basis byte and name the request carried
+    # are repeated, because the receiver reads a matched block out of the file
+    # the answer names (a backup, a basis directory), not out of the one it
+    # would otherwise guess. The attribute bit is kept, because the peer reads
+    # the answer to its own request message next, and the answer is written
     # whenever that bit is set — a lone terminator when it asked for nothing,
     # which is what an item whose values all fit in the list gets.
     private def write_answer_attrs(index : Int32, flags : UInt16,
@@ -1347,7 +1364,9 @@ module OpenRsyncCrystalCore
                                    positions : Array(Int32)) : Nil
       @session.wire.coalesced_writes do
         @session.wire.write_ndx(index, @session.protocol)
-        @session.wire.write_short(flags & ~(ITEM_BASIS_TYPE_FOLLOWS | ITEM_XNAME_FOLLOWS))
+        @session.wire.write_short(flags)
+        @basis_type.try { |type| @session.wire.write_byte(type) }
+        @basis_name.try { |name| @session.wire.write_vstring(name) }
         write_xattr_answer(node, positions) if xattr_request?(flags)
       end
     end
@@ -1564,6 +1583,18 @@ module OpenRsyncCrystalCore
       @options.appending? && !@sent.includes?(index)
     end
 
+    # Whether the receiver's blocks are read from the file it is writing, so a
+    # block it has already written over cannot be named. Not so when it kept a
+    # copy aside (`--backup`) or built from another file (a partial copy, a
+    # fuzzy match or a basis directory, which only a protocol-29 request says).
+    private def overwritten_basis : Bool
+      return false unless @options.inplace || @options.appending?
+      return false if @options.backup
+
+      type = @basis_type
+      type.nil? || type == BASIS_DESTINATION
+    end
+
     # The strong checksum this session speaks: MD4 below protocol 30, MD5
     # from it.
     private def checksum_algorithm : Checksum::Algorithm
@@ -1643,7 +1674,8 @@ module OpenRsyncCrystalCore
         end
 
         matcher = BlkMatcher.new(blocks, BlkSource::FromFile.new(reader, blocks.len),
-          @session.block_seed, path, checksum_algorithm, @session.block_seed_first?)
+          @session.block_seed, path, checksum_algorithm, @session.block_seed_first?,
+          overwritten_basis)
         loop do
           step = matcher.next_step
           write_literals(reader, step.literal_offset, step.literal_size, buffer, writer, digest)

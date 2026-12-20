@@ -1140,6 +1140,8 @@ module OpenRsyncCrystalCore
           max_delete: max_delete,
           bwlimit: bwlimit,
           block_size: block_size,
+          max_size: size_limit("max-size"),
+          min_size: size_limit("min-size"),
           checksum: letter?('c'),
           checksum_choice: @checksum_choice,
           copy_dirlinks: letter?('k'),
@@ -1374,6 +1376,15 @@ module OpenRsyncCrystalCore
         return 0_i64 unless value
 
         number(value, "--bwlimit") * 1024
+      end
+
+      # `--max-size` or `--min-size` in bytes, -1 when absent. A stock client
+      # writes the byte count, and a suffix is read the way the client reads it.
+      private def size_limit(name : String) : Int64
+        value = @values[name]?
+        return -1_i64 unless value
+
+        SizeArg.parse_size(value, "--#{name}", 0_i64)
       end
 
       # `-B`, in its long spelling.

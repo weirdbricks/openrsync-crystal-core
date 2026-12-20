@@ -32,7 +32,8 @@ module OpenRsyncCrystalCore
       gid : UInt32,
       device : Int64,
       inode : Int64,
-      links : Int32 do
+      links : Int32,
+      rdev : Int32 do
       def directory? : Bool
         @type == File::Type::Directory
       end
@@ -63,6 +64,9 @@ module OpenRsyncCrystalCore
         stat.st_dev.to_i64,
         stat.st_ino.to_i64,
         stat.st_nlink.to_i32!,
+        # The device number of a device node, in the layout the list writer
+        # takes it apart from (the receiver's `mknod` puts it back the same way).
+        stat.st_rdev.to_u32!.to_i32!,
       )
     end
 

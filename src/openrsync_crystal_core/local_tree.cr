@@ -425,6 +425,7 @@ module OpenRsyncCrystalCore
             mode: type_bits(stat) | stat.permissions,
             uid: stat.uid,
             gid: stat.gid,
+            rdev: stat.rdev,
             link: link,
             device: stat.device,
             inode: stat.inode,
