@@ -1,0 +1,115 @@
+require "./spec_helper"
+require "./interop_local_errors_spec"
+
+# A destination name that holds another kind of thing than the source's (issues
+# 65, 66 and 69), against a stock rsync 3.5.0: the tree, the status and the source
+# have to be stock's, with this port as the pulling client and as the receiving
+# server, with one list and with a chunked one, at protocols 27 and 31 (the
+# shapes about the effect of one option at 31 alone).
+#
+# Stock replaces a link, a file or a special over a directory when the run
+# deletes (`--force` or any delete timing) and keeps the directory otherwise;
+# a dry run says what a real one would; and `--update` keeps only a newer
+# regular file.
+class InteropTypeChangeTest < Minitest::Test
+  include ShapeRunner
+
+  ALL = [27, 31]
+  # The shapes about one option's effect run at the newest protocol alone.
+  NEWEST = [31]
+
+  # The setups, in the shell: `@S@` is the source, `@T@` the destination and
+  # `@X@` the side directory. The stamps are fixed so a replaced name is told
+  # from a kept one.
+  FILE   = "echo 1 > @S@/x; touch -d @1000000000 @S@/x"
+  LINK   = "ln -s a @S@/x"
+  FIFO   = "mkfifo @S@/x"
+  EMPTY  = "mkdir @T@/x"
+  FULL   = "mkdir @T@/x; echo 1 > @T@/x/y; touch -d @1000000000 @T@/x/y"
+  DEEP   = "mkdir -p @T@/x/sub @T@/x/emp; echo 1 > @T@/x/sub/y; echo 1 > @T@/x/z; ln -s ../../source @T@/x/l"
+  NEWER  = "echo 2 > @T@/x; touch -d @1500000000 @T@/x"
+  OLDER  = "echo 2 > @T@/x; touch -d @500000000 @T@/x"
+  SYMLNK = "ln -s z @T@/x; touch -h -d @1500000000 @T@/x"
+  DFIFO  = "mkfifo @T@/x; touch -d @1500000000 @T@/x"
+
+  def test_a_name_replaces_a_directory_stock_replaces
+    list = [] of Shape
+    {"a file" => FILE, "a link" => LINK, "a fifo" => FIFO}.each do |kind, source|
+      [NONE, ["--delete"], ["--delete-before"], ["--delete-after"], ["--delete-delay"],
+       ["--delete-excluded"], ["--force"], ["--force", "--backup"], ["--delete", "--backup"],
+       ["--delete", "--backup-dir=@AUX@"]].each do |words|
+        list << shape("#{kind} over a directory with a file", source, FULL, words, protocols: ALL)
+      end
+      list << shape("#{kind} over an empty directory", source, EMPTY, NONE, protocols: ALL)
+    end
+    {"a file" => FILE, "a link" => LINK}.each do |kind, source|
+      [["--force"], ["--delete"], ["--delete", "--max-delete=1"], ["--force", "--max-delete=2"],
+       ["--delete", "--max-delete=0"]].each do |words|
+        list << shape("#{kind} over a deep directory", source, DEEP, words)
+      end
+    end
+    run_shapes(list)
+  end
+
+  # Only under a delete timing: a receiving server is sent no rules for `--force`
+  # alone, so stock's own server removes what stock's local run keeps.
+  def test_a_protected_name_keeps_the_directory
+    list = [] of Shape
+    {"a file" => FILE, "a link" => LINK}.each do |kind, source|
+      {"P x/y", "- x/y"}.each do |rule|
+        list << shape("#{kind} over a directory, #{rule}", source, FULL,
+          ["--delete", "-f", rule.tr(" ", "_")], [rule])
+      end
+      list << shape("#{kind} over a deep directory, a protected file", source, DEEP,
+        ["--delete", "-f", "P_x/sub/y"], ["P x/sub/y"])
+      list << shape("#{kind} over a directory, a rule and --delete-excluded", source, FULL,
+        ["--delete-excluded", "-f", "-_x/y"], ["- x/y"])
+    end
+    run_shapes(list)
+  end
+
+  def test_the_options_that_leave_a_name_alone_leave_its_directory
+    list = [] of Shape
+    [["--existing", "--force"], ["--ignore-existing", "--force"], ["--max-size=0", "--force"]].each do |words|
+      list << shape("a file over a full directory", FILE, FULL, words)
+    end
+    run_shapes(list)
+  end
+
+  NONE = [] of String
+
+  private def shape(label : String, source : String, dest : String, words : Array(String),
+                    rules : Array(String) = NONE, status : Int32 = AGREE,
+                    protocols : Array(Int32) = NEWEST) : Shape
+    all = ["-a", *words]
+    # What this port's own options are: the words without the dry run, which
+    # is an option of its own, and without the filter lines, which are rules.
+    own = [] of String
+    skip = false
+    words.each do |word|
+      if skip
+        skip = false
+      elsif word == "-f"
+        skip = true
+      elsif word != "-n"
+        own << word
+      end
+    end
+    Shape.new("#{label} #{words.join(' ')}",
+      ->(s : String, d : String, x : String) {
+        Dir.mkdir_p(x)
+        [source, dest].each do |command|
+          command = command.gsub("@S@", s).gsub("@T@", d).gsub("@X@", x)
+          assert Process.run("sh", ["-c", command], output: Process::Redirect::Close,
+            error: Process::Redirect::Close).success?, "#{label}: #{command}"
+        end
+      },
+      all, ["@SRC@/"],
+      ->(x : String) {
+        argv = own.map(&.gsub("@AUX@", x))
+        ServerArgv.parse(["--server", "-rlptgoD", *argv, ".", "dest"]).options.copy_with(
+          dry_run: words.includes?("-n") ? DryRun::Full : DryRun::Disabled)
+      },
+      status: status, filters: rules, protocols: protocols)
+  end
+end

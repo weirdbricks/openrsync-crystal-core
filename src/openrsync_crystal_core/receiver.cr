@@ -1441,6 +1441,12 @@ module OpenRsyncCrystalCore
                                 blocked : Bool? = nil, late : Bool = false) : Nil
       return if blocked.nil? ? deletions_blocked?(late) : blocked
 
+      perform_deletions(deletions)
+    end
+
+    # Removes (or, in a dry run, names) the candidates, within what `--max-delete`
+    # has left of the run's cap, and keeps the run's tallies.
+    private def perform_deletions(deletions : Array(Delete::Candidate)) : Delete::Counts
       # The cap is for the whole run, and a during-run removes one directory
       # at a time, so each call is given what the earlier ones left.
       options = @options
@@ -1463,6 +1469,7 @@ module OpenRsyncCrystalCore
       @deleted_total += counts.total
       @stats.count_deletions(counts)
       @deletions_skipped += counts.skipped
+      counts
     end
 
     # A stream whose lines go to the peer as `MSG_INFO` messages, one per line.
@@ -3213,14 +3220,15 @@ module OpenRsyncCrystalCore
         # `cL` for a link nothing happened to). Its metadata still goes on,
         # because the stored stat and the stamp are what make it a link.
         unless placeholder_settled?(path, target)
+          return unless make_way_for_link(entry, path)
+
           clear_for_link(entry, path)
           write_placeholder(path, target)
         end
         apply_metadata(entry, path)
       else
         unless link_settled?(path, target)
-          clear_for_link(entry, path)
-          File.symlink(target, path)
+          place_link(entry, path, target)
         end
       end
       # Its attribute set goes on later, in `apply_reported_xattrs()`: a value
@@ -3230,6 +3238,52 @@ module OpenRsyncCrystalCore
 
     rescue error : File::Error
       entry_failed("symlink failed:", entry.name, error)
+    end
+
+    # Puts the link at its name. A directory standing there is replaced only
+    # once the link is known to be makeable: it is made beside the name first,
+    # and moved into place after the directory has gone, so a link that cannot
+    # be made (a target the file system refuses) does not cost the directory
+    # as well, and neither does a directory that cannot be removed.
+    private def place_link(entry : FileEntry, path : String, target : String) : Nil
+      info = File.info?(path, follow_symlinks: false)
+      if info && info.directory? && !keep_dirlink?(path)
+        temp = link_beside(path, target)
+        begin
+          if make_way!(entry, path, info) && @options.dry_run.disabled?
+            File.rename(temp, path)
+            temp = nil
+          end
+        ensure
+          File.delete?(temp) if temp
+        end
+      else
+        clear_for_link(entry, path)
+        File.symlink(target, path)
+      end
+    end
+
+    # Makes way for a link where the sink holds a directory, for the fake-super
+    # form that has no second name to move: true when the name is free.
+    private def make_way_for_link(entry : FileEntry, path : String) : Bool
+      info = File.info?(path, follow_symlinks: false)
+      return true unless info && info.directory?
+
+      make_way!(entry, path, info)
+    end
+
+    # A fresh link of the target beside `path`; the create is exclusive.
+    private def link_beside(path : String, target : String) : String
+      tries = 0
+      loop do
+        temp = File.join(File.dirname(path), ".rsync-link-#{Random::Secure.hex(6)}")
+        begin
+          File.symlink(target, temp)
+          return temp
+        rescue error : File::AlreadyExistsError
+          raise error if (tries += 1) >= 8
+        end
+      end
     end
 
     # Whether the name already holds the link the entry describes, which is what
@@ -3264,7 +3318,8 @@ module OpenRsyncCrystalCore
     # itself. A directory is left alone here: making way for a non-directory is
     # `--force`'s business (`make_way!`).
     private def clear_for_link(entry : FileEntry, path : String) : Nil
-      return unless File.symlink?(path) || File.file?(path)
+      info = File.info?(path, follow_symlinks: false)
+      return if info.nil? || info.directory?
 
       File.delete(path) unless keep_backup(entry.name, path)
     end
@@ -3419,9 +3474,9 @@ module OpenRsyncCrystalCore
     end
 
     # Empties the name a special entry is about to take: a file or a link is
-    # unlinked, a directory only when it is empty, which is the `unlinkat()`
-    # pair `pre_fifo()` makes. A directory still holding something is left
-    # alone, and the entry fails instead of the transfer.
+    # unlinked, a directory is emptied as #make_way! empties one (only when it
+    # is empty, unless the run forces or deletes). A directory that stays is
+    # left alone, and the entry fails instead of the transfer.
     #
     # Under a backup scheme a file or a link is moved aside rather than
     # unlinked: rsync copies a regular file a fifo takes the place of, so the
@@ -3430,9 +3485,9 @@ module OpenRsyncCrystalCore
     private def clear_for_special(entry : FileEntry, path : String,
                                   info : File::Info) : Bool
       if info.directory?
-        return false unless Dir.empty?(path)
-
-        Dir.delete(path)
+        cleared = clear_replaced_directory(entry.name, path)
+        tell_peer("cannot delete non-empty directory: #{entry.name}") unless cleared
+        return cleared
       else
         return true if keep_backup(entry.name, path)
 
@@ -3675,14 +3730,16 @@ module OpenRsyncCrystalCore
     # directory, where the sink holds a directory. An empty one always goes —
     # rsync replaces it without being asked (measured: a file arriving over an
     # empty directory of the same name lands with exit 0 and no option) — and a
-    # non-empty one only under `--force`, which is what the option is for
-    # ("delete a non-empty directory when it is to be replaced by a
-    # non-directory"; measured: without it stock rsync 3.5.0 reports "cannot
-    # delete non-empty directory" and exits 23, keeping the tree).
+    # non-empty one only when the run deletes: `--force`, or any delete timing
+    # (measured against stock rsync 3.5.0: without either it reports "cannot
+    # delete non-empty directory" and exits 23, keeping the tree; with either
+    # the tree goes and the name is replaced, at every delete timing). A link
+    # and a special file make way the same way a file does.
     #
     # Returns whether the name is free for what the list describes, so the
     # caller can leave the entry alone instead of asking for bytes it has
-    # nowhere to put.
+    # nowhere to put. A dry run removes nothing and answers what a real run
+    # would.
     private def make_way!(entry : FileEntry, path : String, info : File::Info?) : Bool
       return true if entry.directory? || entry.missing? || entry.pruned?
       return true unless info
@@ -3691,23 +3748,70 @@ module OpenRsyncCrystalCore
       # A dirlink kept under `-K` is the sink's own, and the subtree is written
       # through it.
       return true if keep_dirlink?(path)
+      return true if clear_replaced_directory(entry.name, path)
+
+      tell_peer("cannot delete non-empty directory: #{entry.name}")
+      @errors += 1
+      report_problem("could not make way for new #{way_noun(entry)}: #{problem_text(entry.name)}")
+      false
+    rescue error : File::Error
+      entry_failed("could not make way for new #{way_noun(entry)}:", entry.name, error)
+      false
+    end
+
+    # A line of ordinary output, which stock prints on the client's side: a
+    # receiving server sends it as an info message, a client prints it.
+    private def tell_peer(line : String) : Nil
+      text = LogFile.escaped(line)
+      if @server
+        return unless @session.wire.multiplex_writes?
+
+        @session.wire.write_bytes("#{text}\n".to_slice, IOTag::Info)
+      else
+        @itemize_io.try(&.puts(text))
+      end
+    end
+
+    private def way_noun(entry : FileEntry) : String
+      if entry.regular?
+        "regular file"
+      elsif entry.symlink?
+        "symlink"
+      else
+        "special file"
+      end
+    end
+
+    # Empties a directory a non-directory is to replace and removes it, and
+    # reports whether it is gone (in a dry run: whether it would be). The
+    # directory's contents go the way stock's `--force` and `--delete` send
+    # them: children before parents and counted against `--max-delete`, and
+    # under a delete timing with the run's filter rules, so a name a rule
+    # protects (or hides, without `--delete-excluded`) stays and keeps the
+    # directory with it. `--force` alone removes whatever the rules this side
+    # holds do not protect, and a receiving server holds none without a delete
+    # timing, so it removes everything.
+    # A backup scheme keeps each file beside its place, which also keeps the
+    # directory. No link is followed, so a link in the tree is removed, not
+    # entered.
+    private def clear_replaced_directory(name : String, path : String) : Bool
+      empty = Dir.empty?(path)
+      unless empty
+        return false unless @options.force_delete || deleting?
+
+        guard_parents!(name)
+        candidates, kept = Delete.scan_replaced(path, name, @rules, @options,
+          backup: backup_protect, unusable: rule_file_unusable, protocol: @session.protocol)
+        counts = perform_deletions(candidates)
+        return false if !@options.dry_run.disabled? && (kept || counts.skipped > 0 || counts.failed > 0)
+      end
       return true unless @options.dry_run.disabled?
 
-      if Dir.empty?(path)
-        Dir.delete(path)
-        return true
-      end
-
-      unless @options.force_delete
-        @errors += 1
-        report_problem("could not make way for new regular file: #{problem_text(entry.name)}")
-        return false
-      end
-
-      remove_tree(entry.name, path)
+      Dir.delete(path)
       true
-    rescue error : File::Error
-      entry_failed("could not make way for new regular file:", entry.name, error)
+    rescue File::Error
+      # What is left in the directory (or a refusal to remove it) is the
+      # caller's "cannot make way".
       false
     end
 

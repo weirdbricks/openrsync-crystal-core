@@ -1610,16 +1610,32 @@ tree its runs leave behind — and each has a spec of its own in
   `-nw` beside it ("invalid modifier 'C' at position 2 in filter rule:
   `:-Cnw .cvsignore`", measured), and it refuses `-` after any other modifier
   too, which is why `-` and `+` lead the `FilterRule::MODIFIERS` order.
-- **`--force` deletes a non-empty directory a name has to replace**, which is
-  the whole of the option ("delete a non-empty directory when it is to be
-  replaced by a non-directory"): an *empty* one is replaced without being asked
-  (measured: exit 0, no option). `Receiver#make_way!` runs before a regular
-  file's request, removes the tree with `--force` and reports each name it
-  removed as a deletion (stock prints `*deleting x/keep.txt` and no line for
-  `x/`), and without the option counts one error and leaves the entry alone —
-  which is rsync's "cannot delete non-empty directory" and exit 23. It travels
-  only onto a receiving peer's command line (measured: a push asks for
-  `--force`, a pull asks for nothing).
+- **A non-empty directory a name has to replace goes when the run deletes**
+  (`--force` *or any delete timing*, issue 65; measured against stock 3.5.0 at
+  every timing, `--delete-excluded` included): an *empty* one is replaced
+  without being asked (measured: exit 0, no option). `Receiver#make_way!` runs
+  before a regular file's request, before a link is made (`place_link`) and
+  before a special is made (`clear_for_special`); all three go through
+  `#clear_replaced_directory`, which scans the directory with
+  `Delete.scan_replaced` (children before parents, in the order `--max-delete`
+  counts, no link followed) and applies the candidates with the run's cap, so
+  the same things hold as for any deletion: under a delete timing a name a
+  filter rule protects (or hides, without `--delete-excluded`) stays and keeps
+  the directory, `--max-delete` stops the removal part way (the rest stays,
+  exit 23), `--backup` keeps each file beside its place (which keeps the
+  directory too: exit 23) and `--backup-dir` moves it away. `--force` alone
+  honours only the rules a side holds (a receiving server is sent none for it,
+  so it removes everything). Each name removed is reported as a deletion, the
+  directory itself neither counted nor reported. Without the option the entry
+  counts one error and is left alone, with stock's "cannot delete non-empty
+  directory: x" line to the client. A link is made beside its name first and
+  moved in once the directory is gone (`link_beside`), and a directory that
+  replaces a file moves the file aside first (`make_directory_over`), so a
+  failure loses only one of the two. A deletion pass that finds a name below
+  what became a file (`--delete-after`) is not an error (`ENOTDIR` is gone).
+  A dry run asks the same questions and removes nothing (see "A dry run
+  changes nothing on disk"). `--force` travels only onto a receiving peer's
+  command line (measured: a push asks for `--force`, a pull asks for nothing).
 - **`--list-only` speaks the wire of a transfer that asks for no file.** A
   receiving side reads the list, prints it and creates nothing; the phases close
   the way an empty transfer's do (`Receiver#run_listing`), and the sink is never
@@ -3399,6 +3415,7 @@ it did when every answer took the second pass.
   not even ask the peer for a file (`-n` is on the peer's command line too);
   the transfer-only form does ask, reads the data to keep the stream in step
   and drops it. The report still says what a real run would have done.
+
 
   The *sending* side of the full form has to know that its peer asked for
   nothing, and `-n` rides on its own command line too, so the request it reads

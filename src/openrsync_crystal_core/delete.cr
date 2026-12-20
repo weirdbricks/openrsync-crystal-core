@@ -159,6 +159,28 @@ module OpenRsyncCrystalCore
       candidates
     end
 
+    # What a directory the sink holds has to lose before a name that is not a
+    # directory can take its place, and whether anything in it stays (a rule
+    # protects it, a backup scheme keeps its copy beside it, a directory cannot
+    # be read). Everything below the directory is unwanted, so the same walk as
+    # `scan` finds it, children before parents in the order `--max-delete`
+    # counts them; the directory itself is not in the answer, because stock
+    # neither reports nor counts it.
+    #
+    # *path* is where the directory lives and *name* its transfer-relative
+    # name. A caller that does not delete (`--force` alone) passes empty rules
+    # and no protection, which is what makes every name below it go.
+    def scan_replaced(path : String, name : String, rules : Rules,
+                      options : Options, backup : Backup? = nil,
+                      unusable : Unusable? = nil, protocol : Int32 = 31,
+                      max_depth : Int32 = MAX_DEPTH) : {Array(Candidate), Bool}
+      candidates = [] of Candidate
+      kept = scan_directory(candidates, path, normalise(name), Set(String).new, rules,
+        options, perishing: true, device: nil, depth: 0, max_depth: max_depth,
+        one_level: false, backup: backup, unusable: unusable, protocol: protocol)
+      {candidates, kept}
+    end
+
     # What one directory of the sink holds and the sender did not offer, which
     # is what a chunked transfer deletes: the receiving side of a push finishes
     # a directory's chunk, compares that one directory against what the chunk
@@ -638,8 +660,10 @@ module OpenRsyncCrystalCore
       end
       true
     rescue error : File::Error
-      # A name another process removed first is not a failure of ours.
-      yield error unless error.os_error == Errno::ENOENT
+      # A name another process removed first is not a failure of ours, and
+      # neither is one whose directory the run replaced with something else
+      # (a link or a file over a directory, which the candidate was scanned in).
+      yield error unless error.os_error.in?(Errno::ENOENT, Errno::ENOTDIR)
       false
     end
 
