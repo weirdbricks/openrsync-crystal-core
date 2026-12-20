@@ -936,18 +936,7 @@ module OpenRsyncCrystalCore
       # before this one (measured at 30 and 31). The directories are closed
       # after it, so a read-only one is still open for the removals and each
       # directory's time is set once they are done.
-      if late && why_pending?(redone)
-        # A file was skipped, or failed its digest, and the sender's word on why
-        # has not come: stock's `MSG_IO_ERROR` is queued behind other output and
-        # can land after the markers (measured), so the decision waits for the
-        # goodbye, the last thing the sender writes. A skipped file whose bit is
-        # still missing then is not a vanished one, and nothing is deleted.
-        close_transfer
-        delete_then_close(deletions, list)
-      else
-        delete_then_close(deletions, list) if late
-        close_transfer
-      end
+      close_after_deleting(deletions, list, late, redone)
       @stats.count_wire(@session.wire)
     end
 
@@ -956,6 +945,22 @@ module OpenRsyncCrystalCore
     private def close_directories(list : FileList) : Nil
       apply_symlink_times(list)
       apply_directory_metadata(list)
+    end
+
+    # Ends the transfer, with a `--delete-after` run's removals (*late*) on the
+    # right side of the goodbye.
+    #
+    # When a file was skipped, or failed its digest, and the sender has not said
+    # that it met a real error, the decision waits for the goodbye, the last
+    # thing the sender writes: stock's `MSG_IO_ERROR` is queued behind other
+    # output and can land after the markers (measured). A skipped file whose bit
+    # is still missing then is not a vanished one, and nothing is deleted.
+    private def close_after_deleting(deletions : Array(Delete::Candidate)?, list : FileList,
+                                     late : Bool, redone : Bool) : Nil
+      waits = late && why_pending?(redone)
+      close_transfer if waits
+      delete_then_close(deletions, list) if late
+      close_transfer unless waits
     end
 
     # A `--delete-after` run removes what the sink holds beyond the list while
@@ -1083,8 +1088,8 @@ module OpenRsyncCrystalCore
       close_directories(chunks.list) unless late
       @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
       expect_marker("the second phase")
-      delete_then_close(deletions, chunks.list) if late
-      close_transfer
+      # Which chunk redid a file is not kept, so a late run always waits here.
+      close_after_deleting(deletions, chunks.list, late, redone: true)
       @stats.count_wire(@session.wire)
     end
 
@@ -1367,20 +1372,23 @@ module OpenRsyncCrystalCore
 
     # Whether a `--delete-after` run has a skipped file, or one that failed its
     # digest and is being redone (a source cut short under its own answer is
-    # that, and its read error is the general bit), and no bit yet that says
-    # why: the one case where waiting changes the answer.
+    # that, and its read error is the general bit), and no general bit yet. The
+    # vanished bit does not settle it: the bits are one word for the whole run,
+    # so it can belong to another file while this one's general bit is still on
+    # its way.
     private def why_pending?(redone : Bool) : Bool
       absorb_wire_io_error
       return false if @options.ignore_errors
-      return false unless (@peer_io_error & (FileList::IOERR_GENERAL | FileList::IOERR_VANISHED)).zero?
+      return false unless (@peer_io_error & FileList::IOERR_GENERAL).zero?
 
       @not_sent > 0 || redone
     end
 
     # Whether the peer's I/O-error bits say files vanished and nothing else
-    # went wrong. The bits come right after a `MSG_NO_SEND` and are in hand by
-    # the first phase marker, so no skipped file is taken for a vanished one on
-    # a guess: with no bit at all, or the general one, it is an error.
+    # went wrong. A bit can trail its `MSG_NO_SEND` past the phase markers, so
+    # the answer is final only once the goodbye has been read, which is why a
+    # `--delete-after` run waits for it (#why_pending?). With no bit at all, or
+    # the general one, a skipped file is an error.
     private def vanished_only? : Bool
       bits = @peer_io_error
       !(bits & FileList::IOERR_VANISHED).zero? && (bits & FileList::IOERR_GENERAL).zero?
@@ -2261,9 +2269,8 @@ module OpenRsyncCrystalCore
     # values, if it was owed any, are not coming either.
     private def count_no_send(index : Int32) : Nil
       @xattr_answered << index
-      # Whether it is an error is the sender's word in `MSG_IO_ERROR`, which
-      # stock writes after the no-send and before the phase's marker (measured):
-      # see #errors and #deletions_blocked?.
+      # Whether it is an error is the sender's word in `MSG_IO_ERROR`, which can
+      # arrive later than this: see #errors and #why_pending?.
       @not_sent += 1
     end
 

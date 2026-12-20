@@ -1094,13 +1094,13 @@ a local run, a pull and a push.
   Our sender follows `MSG_NO_SEND` with `MSG_IO_ERROR` (1 for a file it could
   not read, 2 for one that was gone, as stock does). Stock's own message is
   queued behind other output and can arrive after the phase markers, so a
-  `--delete-after` receiver that has a skipped file (or a redo) and no bit yet
-  does not decide at the second marker: it finishes the transfer (the goodbye
+  `--delete-after` receiver that has a skipped file (or a redo) and no *general*
+  bit yet (a vanished bit may belong to another file) does not decide at the second marker: it finishes the transfer (the goodbye
   is the last thing a sender writes, and the bit has always been in by then,
   measured) and decides then. Vanished only (bit 2, no bit 1) deletes and is
   exit 24, as stock; the general bit, or no bit at all, holds the deletions
   back. The cost is that the delete count in the closing statistics reads 0 in
-  that one case, since the removals run after they are written.
+  those runs, since the removals run after they are written.
 - **Chunked during-runs are racy in stock, and here.** A directory handled
   before the chunk that carries the error arrives is cleaned in both (stock
   deleted `topold` locally and kept it over ssh). Nothing at or after the

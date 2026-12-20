@@ -25,10 +25,11 @@ class ReceiverNoSendTest < Minitest::Test
 
   private def transfer_options(hard_links : Bool = false,
                                ignore_existing : Bool = false,
-                               delay_updates : Bool = false) : OpenRsyncCrystalCore::Options
+                               delay_updates : Bool = false,
+                               del : OpenRsyncCrystalCore::DeleteMode = OpenRsyncCrystalCore::DeleteMode::None) : OpenRsyncCrystalCore::Options
     OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
       preserve_perms: true, hard_links: hard_links, ignore_existing: ignore_existing,
-      delay_updates: delay_updates)
+      delay_updates: delay_updates, del: del)
   end
 
   private def node(name : String, mode : UInt32, size : Int64,
@@ -116,8 +117,7 @@ class ReceiverNoSendTest < Minitest::Test
 
     peer = Wire.new(SpecDuplex.new(peer_in, peer_out), true)
     begin
-      peer.write_bytes(chunks[0])
-      peer.flush
+      open_walk(peer, transfer, chunks[0])
 
       # The script runs on a fiber of its own with a deadline, because a
       # receiver that never answers leaves it reading for ever: a regression
@@ -152,6 +152,14 @@ class ReceiverNoSendTest < Minitest::Test
       ours_in.close rescue nil
       ours_out.close rescue nil
     end
+  end
+
+  # What the peer says before any request: to a server that deletes, the
+  # client's filter rules (none here), and then the first chunk.
+  private def open_walk(peer : Wire, transfer : OpenRsyncCrystalCore::Options, chunk : Bytes) : Nil
+    peer.write_int(0) unless transfer.del.none?
+    peer.write_bytes(chunk)
+    peer.flush
   end
 
   private def cleanup(dest : String) : Nil
@@ -201,7 +209,7 @@ class ReceiverNoSendTest < Minitest::Test
   # The second chunk and the rest of a clean walk, once the first round's
   # marker has been read.
   private def finish_walk(peer : Wire, chunks : Array(Bytes), ending : Bytes,
-                          slots : Hash(String, Int32)) : Nil
+                          slots : Hash(String, Int32), late_bits : Int32 = 0) : Nil
     peer.write_bytes(chunks[1])
     peer.write_ndx(Wire::NDX_DONE, PROTOCOL)
     peer.flush
@@ -210,7 +218,10 @@ class ReceiverNoSendTest < Minitest::Test
     peer.flush
     expect_marker(peer)
     peer.write_bytes(ending)
-    4.times { peer.write_ndx(Wire::NDX_DONE, PROTOCOL) }
+    3.times { peer.write_ndx(Wire::NDX_DONE, PROTOCOL) }
+    # Stock's error message can be as late as this, behind the phase markers.
+    peer.write_int(late_bits, OpenRsyncCrystalCore::IOTag::IOError) unless late_bits.zero?
+    peer.write_ndx(Wire::NDX_DONE, PROTOCOL)
     peer.flush
   end
 
@@ -266,6 +277,34 @@ class ReceiverNoSendTest < Minitest::Test
         assert_nil error
         assert_equal expected, errors, "with bits #{bits}"
         assert_equal "good", File.read(File.join(dest, "b"))
+      ensure
+        cleanup(dest)
+      end
+    end
+  end
+
+  # The `IOERR_*` bits are one word for the whole run, so the vanished bit of one
+  # skipped file says nothing about another whose general bit is still on its
+  # way: a `--delete-after` run waits for the goodbye before it trusts it.
+  def test_a_late_general_bit_holds_deletions_back_after_a_vanished_file
+    vanished = OpenRsyncCrystalCore::FileList::IOERR_VANISHED
+    general = OpenRsyncCrystalCore::FileList::IOERR_GENERAL
+    setup = ->(dest : String) { File.write(File.join(dest, "stale"), "old") }
+    {0 => false, general => true}.each do |late_bits, kept|
+      options = transfer_options(del: OpenRsyncCrystalCore::DeleteMode::After)
+      error, errors, dest = with_pull(options, setup) do |peer, chunks, ending, slots|
+        assert_equal slots["a"], read_request(peer)
+        assert_equal slots["b"], read_request(peer)
+        write_no_send(peer, slots["a"])
+        peer.write_int(vanished, OpenRsyncCrystalCore::IOTag::IOError)
+        write_no_send(peer, slots["b"])
+        expect_marker(peer)
+        finish_walk(peer, chunks, ending, slots, late_bits)
+      end
+      begin
+        assert_nil error
+        assert_equal kept, errors > 0, "errors with late bits #{late_bits}"
+        assert_equal kept, File.exists?(File.join(dest, "stale")), "stale with late bits #{late_bits}"
       ensure
         cleanup(dest)
       end

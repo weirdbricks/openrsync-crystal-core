@@ -317,6 +317,28 @@ class SenderNoSendTest < Minitest::Test
     end
   end
 
+  # A file cut short while it is being read is closed out with a digest that
+  # cannot match, and the read error is said from protocol 30 only.
+  def test_a_source_cut_while_it_is_read_is_reported_from_protocol_30
+    {29 => 0, 31 => OpenRsyncCrystalCore::FileList::IOERR_GENERAL}.each do |protocol, bits|
+      with_tree do |source|
+        path = File.join(source, "bad")
+        # More than the pipe holds, so the sender is still reading at the cut.
+        File.write(path, Bytes.new(2_000_000))
+        with_transfer(source, protocol: protocol) do |peer, slots|
+          request(peer, slots["bad"], protocol)
+          sleep 50.milliseconds
+          File.open(path, "r+", &.truncate(10))
+          request(peer, slots["good"], protocol)
+
+          assert read_answer(peer, slots["bad"], protocol).bytesize < 2_000_000
+          assert_equal "goes\n", read_answer(peer, slots["good"], protocol)
+          assert_equal bits, peer.peer_io_error, "at protocol #{protocol}"
+        end
+      end
+    end
+  end
+
   # A side whose writes are not framed has nowhere to put a tag: nothing is
   # written, and the next answer is read as raw bytes, intact.
   def test_a_sender_that_writes_raw_announces_nothing_and_stays_in_step

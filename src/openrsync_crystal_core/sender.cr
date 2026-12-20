@@ -1538,9 +1538,10 @@ module OpenRsyncCrystalCore
     end
 
     # Tells the peer which kind of error this side met (`MSG_IO_ERROR`, the
-    # `IOERR_*` bits), on a stream that can carry the message.
+    # `IOERR_*` bits), on a stream that can carry the message. Stock rsync sends
+    # none below protocol 30.
     private def announce_io_error(bits : Int32) : Nil
-      return unless @session.wire.multiplex_writes?
+      return unless @session.protocol >= 30 && @session.wire.multiplex_writes?
 
       @session.wire.write_int(bits, IOTag::IOError)
     end
