@@ -58,6 +58,7 @@ module OpenRsyncCrystalCore
       # A name the list carries but does not describe — a pruned directory, a
       # missing argument — is not something this run did, so it earns no line.
       return true if undescribed?(entry)
+      return true if entry.regular? && !wanted?(entry)
       # A special entry this side cannot make is not reported as made.
       return true if skipped_special?(entry)
       # A file an alternate basis directory already holds is not one this run
@@ -73,7 +74,7 @@ module OpenRsyncCrystalCore
       stat = File.info?(path, follow_symlinks: false)
       # A follower of a hard-link group has no data of its own to move: the
       # name is linked to its leader at the end, which is what `h` says.
-      follower = links.try(&.follows?(entry.name)) || false
+      follower = !link_leader(entry, links).nil?
       moved = entry.regular? && !follower &&
               verdict(entry, stat, path, digest_readable?(entry)).transfer?
       flags = item_flags(entry, stat, moved, path, follower)

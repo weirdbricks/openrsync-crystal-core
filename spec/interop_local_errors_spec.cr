@@ -12,7 +12,7 @@ require "file_utils"
 # --no-implied-dirs` keeps it out of the list, so nothing makes it writable), a
 # temporary directory nobody may write, a symlink where a non-empty directory
 # is, a basis file nobody may read.
-class InteropLocalErrorsTest < Minitest::Test
+module ShapeRunner
   include OpenRsyncCrystalCore
 
   # The words a stock sender is told, in the order `--secluded-args` and the
@@ -43,7 +43,9 @@ class InteropLocalErrorsTest < Minitest::Test
   # stock's options and `options` the same for this port's client.
   record Shape, label : String, setup : Proc(String, String, String, Nil),
     words : Array(String), sources : Array(String), options : Proc(String, Options),
-    status : Int32 = PARTIAL, single : Bool = true, protocols : Array(Int32) = PROTOCOLS
+    status : Int32 = PARTIAL, single : Bool = true, protocols : Array(Int32) = PROTOCOLS,
+    itemized : Bool = false, times : Bool = false, umask : Int32 = -1,
+    groups : Bool = false
 
   # A fixture file with an old stamp, so a rewrite shows in the tree.
   private def put(path : String, text : String = "x\n", old : Bool = false) : Nil
@@ -57,7 +59,7 @@ class InteropLocalErrorsTest < Minitest::Test
       preserve_links: true).copy_with(**extra)
   end
 
-  private def shapes : Array(Shape)
+  private def local_error_shapes : Array(Shape)
     list = [] of Shape
 
     list << Shape.new("a symlink where a non-empty directory is",
@@ -231,6 +233,42 @@ class InteropLocalErrorsTest < Minitest::Test
     end
 
     list.concat(read_only_shapes)
+    list.concat(kept_mode_shapes)
+    list
+  end
+
+  # A file that is rewritten keeps the mode it had when `-p` is off, special
+  # bits included; a new one takes the sender's mode less the umask, without
+  # its special bits; `-E` lets only the execute bits follow the sender.
+  private def kept_mode_shapes : Array(Shape)
+    list = [] of Shape
+    setup = ->(s : String, d : String, _x : String) {
+      {"f1" => 0o644, "f2" => 0o755, "f3" => 0o644, "f4" => 0o600, "f5" => 0o644,
+       "n1" => 0o664, "n2" => 0o4755, "n3" => 0o600, "n4" => 0o755}.each do |name, mode|
+        put(File.join(s, name), "new #{name}\nmore\n")
+        File.chmod(File.join(s, name), mode)
+      end
+      {"f1" => 0o640, "f2" => 0o4755, "f3" => 0o2755, "f4" => 0o1755, "f5" => 0o755}.each do |name, mode|
+        put(File.join(d, name), "old #{name}\n", old: true)
+        File.chmod(File.join(d, name), mode)
+      end
+    }
+    plain = ->(_x : String) { Options.new(recursive: true, preserve_times: true) }
+    {
+      "-rt"                 => {["-rt"], plain, -1},
+      "-rt with umask 077"  => {["-rt"], plain, 0o077},
+      "-rt with umask 027"  => {["-rt"], plain, 0o027},
+      "-rt with umask 002"  => {["-rt"], plain, 0o002},
+      "-rtE"                => {["-rtE"], ->(x : String) { plain.call(x).copy_with(executability: true) }, -1},
+      "-rt --inplace"       => {["-rt", "--inplace"], ->(x : String) { plain.call(x).copy_with(inplace: true) }, -1},
+      "-rt --delay-updates" => {["-rt", "--delay-updates"], ->(x : String) { plain.call(x).copy_with(delay_updates: true) }, -1},
+      "-rt --backup"        => {["-rt", "--backup"], ->(x : String) { plain.call(x).copy_with(backup: true) }, -1},
+      "-rt --partial"       => {["-rt", "--partial"], ->(x : String) { plain.call(x).copy_with(partial: true) }, -1},
+      "-rtE --inplace"      => {["-rtE", "--inplace"], ->(x : String) { plain.call(x).copy_with(executability: true, inplace: true) }, -1},
+    }.each do |label, (words, options, umask)|
+      list << Shape.new("a rewritten file under #{label} keeps its mode",
+        setup, words, ["@SRC@/"], options, status: 0, umask: umask)
+    end
     list
   end
 
@@ -260,27 +298,31 @@ class InteropLocalErrorsTest < Minitest::Test
 
     list << Shape.new("a read-only directory updated under -a, nested too",
       update.call(0o555), ["-a"], ["@SRC@/"], ->(_x : String) { base }, status: 0)
+    stale = ->(s : String, d : String, x : String) {
+      update.call(0o700).call(s, d, x)
+      put(File.join(d, "ro", "gone"), "gone\n")
+      put(File.join(d, "ro", "sub", "gone2"), "gone\n")
+      File.chmod(File.join(d, "ro", "sub"), 0o555)
+      File.chmod(File.join(d, "ro"), 0o555)
+    }
+    # Stock cannot delete inside the directory before it has opened it, which
+    # is a different moment at protocol 27 (or without a timing) than later.
     list << Shape.new("a read-only directory deleted from",
-      ->(s : String, d : String, x : String) {
-        update.call(0o700).call(s, d, x)
-        put(File.join(d, "ro", "gone"), "gone\n")
-        put(File.join(d, "ro", "sub", "gone2"), "gone\n")
-        File.chmod(File.join(d, "ro", "sub"), 0o555)
-        File.chmod(File.join(d, "ro"), 0o555)
-      },
-      ["-a", "--delete"], ["@SRC@/"],
-      ->(_x : String) { base.copy_with(del: DeleteMode::Unspecified) }, status: TREE_ONLY)
-    list << Shape.new("a read-only directory deleted from under --delete-before",
-      ->(s : String, d : String, x : String) {
-        update.call(0o700).call(s, d, x)
-        put(File.join(d, "ro", "gone"), "gone\n")
-        put(File.join(d, "ro", "sub", "gone2"), "gone\n")
-        File.chmod(File.join(d, "ro", "sub"), 0o555)
-        File.chmod(File.join(d, "ro"), 0o555)
-      },
-      ["-a", "--delete-before"], ["@SRC@/"],
-      ->(_x : String) { base.copy_with(del: DeleteMode::Before) }, status: TREE_ONLY,
-      protocols: [30, 31])
+      stale, ["-a", "--delete"], ["@SRC@/"],
+      ->(_x : String) { base.copy_with(del: DeleteMode::Unspecified) }, status: AGREE, times: true)
+    {
+      "--delete-before"                => {["--delete-before"], DeleteMode::Before, PARTIAL},
+      "--delete-before --max-delete=1" => {["--delete-before", "--max-delete=1"], DeleteMode::Before, PARTIAL},
+      "--delete-after"                 => {["--delete-after"], DeleteMode::After, 0},
+      "--delete-delay"                 => {["--delete-delay"], DeleteMode::Delay, 0},
+    }.each do |label, (words, timing, status)|
+      list << Shape.new("a read-only directory deleted from under #{label}",
+        stale, ["-a", *words], ["@SRC@/"],
+        ->(_x : String) {
+          options = base.copy_with(del: timing)
+          words.includes?("--max-delete=1") ? options.copy_with(max_delete: 1_i64) : options
+        }, status: status, times: true)
+    end
     {0o000, 0o100, 0o200, 0o300, 0o400, 0o500, 0o600, 0o700}.each do |mode|
       # Without `-p` and with no search permission to come back to, stock
       # leaves the nested directory at 0700 (it puts the parent back first and
@@ -321,7 +363,7 @@ class InteropLocalErrorsTest < Minitest::Test
     list
   end
 
-  def test_a_local_failure_is_counted_and_the_run_carries_on
+  private def run_shapes(shapes : Array(Shape)) : Nil
     problems = [] of String
     shapes.each do |shape|
       shape.protocols.each do |protocol|
@@ -340,9 +382,13 @@ class InteropLocalErrorsTest < Minitest::Test
   # the pulling client and as the receiving server, and what differs.
   private def check(shape : Shape, protocol : Int32, chunked : Bool,
                     problems : Array(String)) : Nil
-    verdicts = {} of String => Tuple(Int32, Hash(String, String), Hash(String, String))
+    verdicts = {} of String => Tuple(Int32, Hash(String, String), Hash(String, String), Array(String))
+    @tree_times = shape.times
+    @tree_groups = shape.groups
+    previous = shape.umask >= 0 ? LibC.umask(shape.umask) : nil
     {"control", "pull", "push"}.each do |mode|
       with_roots(shape) do |source, dest, aux, program|
+        @report = IO::Memory.new
         status = begin
           run(mode, shape, source, dest, aux, program, protocol, chunked)
         rescue File::Error
@@ -350,10 +396,11 @@ class InteropLocalErrorsTest < Minitest::Test
         rescue
           -1
         end
-        verdicts[mode] = {status, tree(dest), tree(source)}
+        verdicts[mode] = {status, tree(dest), tree(source), report_lines(shape)}
       end
     end
 
+    LibC.umask(previous) if previous
     where = "#{shape.label} at protocol #{protocol} chunked=#{chunked}"
     control = verdicts["control"]
     unless same_status?(shape.status, control[0])
@@ -369,7 +416,26 @@ class InteropLocalErrorsTest < Minitest::Test
       unless control[1] == verdicts[mode][1]
         problems << "#{mode} tree differs: #{where}\n  stock #{control[1]}\n  ours  #{verdicts[mode][1]}"
       end
+      # A receiving server's lines travel back through the peer, which this
+      # spec does not read; only the pulling client's own are compared.
+      if mode == "pull" && control[3] != verdicts[mode][3]
+        problems << "#{mode} itemized output differs: #{where}\n  stock #{control[3]}\n  ours  #{verdicts[mode][3]}"
+      end
     end
+  end
+
+  # The itemized lines a run printed, sorted (the order a stock sender and
+  # receiver interleave them is not what is being compared), or none for a
+  # shape that does not look at them. The messages stock prints about errors
+  # are its own words.
+  private def report_lines(shape : Shape) : Array(String)
+    return [] of String unless shape.itemized
+
+    # The transfer root's own line, a link's `-> target` and the `c` stock puts
+    # on a link whose target changed are three places this port's `-i` is known
+    # to differ, so none is compared.
+    @report.to_s.lines.map { |line| line.chomp.sub(/ -> .*\z/, "").sub(/\AcLc/, "cL.") }
+      .reject { |line| line.empty? || line.starts_with?("rsync") || line.ends_with?(" ./") }.sort!
   end
 
   private def same_status?(wanted : Int32, got : Int32, stock : Int32? = nil) : Bool
@@ -402,7 +468,9 @@ class InteropLocalErrorsTest < Minitest::Test
   private def stock(argv : Array(String)) : Int32
     output = IO::Memory.new
     process = Process.new("timeout", ["60", "rsync", *argv], output: output, error: output)
-    process.wait.exit_code
+    status = process.wait.exit_code
+    @report.write(output.to_slice)
+    status
   end
 
   # This port's client: the exit status its caller would map the run to.
@@ -419,6 +487,7 @@ class InteropLocalErrorsTest < Minitest::Test
       session.wire.timeout = 60.seconds
       Handshake.client(session)
       receiver = Receiver.new(session, options, dest, Rules.new, nil, sources: sources)
+      receiver.itemize_io = @report
       receiver.run
       receiver.errors.zero? ? 0 : PARTIAL
     ensure
@@ -450,6 +519,8 @@ class InteropLocalErrorsTest < Minitest::Test
       relative = "#{prefix}#{name}"
       info = File.info(path, follow_symlinks: false)
       mode = (info.permissions.value & 0o7777).to_s(8)
+      mode += " t=#{info.modification_time.to_unix}" if @tree_times && info.directory?
+      mode += " g=#{info.group_id}" if @tree_groups
       if info.symlink?
         entries[relative] = "link #{File.readlink(path)}"
       elsif info.directory?
@@ -482,11 +553,21 @@ class InteropLocalErrorsTest < Minitest::Test
       File.write(program, STAND_IN)
       File.chmod(program, 0o755)
       shape.setup.call(source, dest, aux)
+      stamp_directories(source) if shape.times
       yield source, dest, aux, program
     ensure
       unlock(root)
       FileUtils.rm_rf(root)
     end
+  end
+
+  # The directories of a source get one fixed stamp, so the second a fixture
+  # happened to be made in is not part of what the runs are compared on.
+  private def stamp_directories(source : String) : Nil
+    stamp = Time.unix(1_000_000_000)
+    paths = Dir.glob("#{source}/**/*", match: :dot_files).select { |path| File.directory?(path) }
+    paths << source
+    paths.each { |path| File.utime(stamp, stamp, path) }
   end
 
   # A directory the shape made read-only has to be writable again before the
@@ -502,6 +583,9 @@ class InteropLocalErrorsTest < Minitest::Test
 
   @@server : String?
   @stand_in : String?
+  @report = IO::Memory.new
+  @tree_times = false
+  @tree_groups = false
 
   private def stand_in : String
     @stand_in ||= begin
@@ -526,6 +610,57 @@ class InteropLocalErrorsTest < Minitest::Test
 
       at_exit { FileUtils.rm_rf(root) }
       binary
+    end
+  end
+end
+
+# What the shape specs share: the three-way run and the tree comparison.
+class InteropLocalErrorsTest < Minitest::Test
+  include ShapeRunner
+
+  def test_a_local_failure_is_counted_and_the_run_carries_on
+    run_shapes(local_error_shapes)
+  end
+
+  # A directory this user may write into and does not own (the sticky socket
+  # directories of a shared `/tmp`) cannot be given the sender's time: stock
+  # counts that as one failed entry and ends in 23, and so must this port. The
+  # sink is `/tmp` itself and the source holds only that directory, empty, so
+  # nothing is written into it.
+  def test_a_directory_whose_times_cannot_be_set_is_counted
+    shared = "/tmp"
+    name = [".font-unix", ".X11-unix", ".ICE-unix", ".XIM-unix"].find do |candidate|
+      info = File.info?(File.join(shared, candidate), follow_symlinks: false)
+      info && info.directory? && info.owner_id != LibC.getuid.to_s &&
+        File::Info.writable?(File.join(shared, candidate))
+    end
+    return unless name
+
+    PROTOCOLS.each do |protocol|
+      {"control", "pull", "push"}.each do |mode|
+        root = File.join(Dir.tempdir, "openrsync-utime-#{Random::Secure.hex(5)}")
+        source = File.join(root, "source")
+        program = File.join(root, "stand-in")
+        begin
+          Dir.mkdir_p(File.join(source, name))
+          File.write(program, STAND_IN)
+          File.chmod(program, 0o755)
+          File.utime(Time.unix(1_000_000_000), Time.unix(1_000_000_000), File.join(source, name))
+          status = case mode
+                   when "control"
+                     stock(["--protocol=#{protocol}", "-rt", "#{source}/", "#{shared}/"])
+                   when "push"
+                     stock(["--protocol=#{protocol}", "-rt", "-e", program,
+                            "--rsync-path=#{server_binary}", "#{source}/", "host:#{shared}/"])
+                   else
+                     pull(Options.new(recursive: true, preserve_times: true),
+                       ["#{source}/"], "#{shared}/", protocol, false)
+                   end
+          assert_equal PARTIAL, status, "#{mode} at protocol #{protocol}"
+        ensure
+          FileUtils.rm_rf(root)
+        end
+      end
     end
   end
 end

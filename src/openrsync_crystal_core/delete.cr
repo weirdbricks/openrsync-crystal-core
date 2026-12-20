@@ -48,8 +48,13 @@ module OpenRsyncCrystalCore
     # `skipped` is how many names `--max-delete` kept from being removed, which
     # stock rsync reports as "(N skipped)" and settles its exit 25 on. It is
     # not part of #total: nothing was deleted.
+    #
+    # `failed` is how many removals the filesystem refused (a directory this
+    # side may not write into). Like a skip it is not part of #total, and it is
+    # what makes the run end as stock's does, in exit 23.
     record Counts, regular : Int32 = 0, dirs : Int32 = 0, symlinks : Int32 = 0,
-      devices : Int32 = 0, specials : Int32 = 0, skipped : Int32 = 0 do
+      devices : Int32 = 0, specials : Int32 = 0, skipped : Int32 = 0,
+      failed : Int32 = 0 do
       def total : Int32
         @regular + @dirs + @symlinks + @devices + @specials
       end
@@ -354,12 +359,19 @@ module OpenRsyncCrystalCore
     # is already a copy is not copied again, so both go the ordinary way; the
     # counts are the same either way, because rsync reports a backed-up name as
     # a deletion too.
+    #
+    # A removal the filesystem refuses is told to `warn` and counted in
+    # `Counts#failed`. It does not count against the cap (measured: with
+    # `--max-delete=1` and three names that cannot go, stock tries all three,
+    # exits 23 and skips none). A name that is already gone is neither.
     def apply(candidates : Array(Candidate), options : Options,
-              report : IO? = nil, backup : Backup? = nil) : Counts
+              report : IO? = nil, backup : Backup? = nil,
+              warn : Proc(Candidate, File::Error, Nil)? = nil) : Counts
       limit = options.max_delete
       counts = Counts.new
       count = 0
       skipped = 0
+      failed = 0
       # Directories that still hold a name the cap kept.
       blocked = Set(String).new
       candidates.each do |candidate|
@@ -378,14 +390,16 @@ module OpenRsyncCrystalCore
           next
         end
 
-        next unless remove(candidate, backup)
+        unless remove(candidate, backup) { |error| failed += 1; warn.try(&.call(candidate, error)) }
+          next
+        end
 
         count += 1
         counts = tally(counts, kind)
         report_deletion(report, candidate)
       end
       Counts.new(counts.regular, counts.dirs, counts.symlinks, counts.devices,
-        counts.specials, skipped)
+        counts.specials, skipped, failed)
     end
 
     # Adds one removed name to the counts. The kind is read from the sink, so
@@ -445,7 +459,7 @@ module OpenRsyncCrystalCore
     # name the sink already had survives in the place the caller named. Only a
     # name that is not there, which loses no data, and one that is already a
     # copy fall through to the removal.
-    private def remove(candidate : Candidate, backup : Backup?) : Bool
+    private def remove(candidate : Candidate, backup : Backup?, & : File::Error ->) : Bool
       if candidate.directory?
         # A protected entry inside kept the directory alive, which is not an
         # error: openrsync warns "not empty, cannot delete" and moves on.
@@ -460,7 +474,9 @@ module OpenRsyncCrystalCore
         File.delete(candidate.path)
       end
       true
-    rescue File::Error
+    rescue error : File::Error
+      # A name another process removed first is not a failure of ours.
+      yield error unless error.os_error == Errno::ENOENT
       false
     end
 

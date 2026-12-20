@@ -1926,11 +1926,61 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   renames and links come last). A run that raises leaves them open, as stock
   does after exit 11. Deletions at protocol 27 and `--delete-before` run before
   the directories are opened, as stock's do, and fail there.
+- **Deletions that fail are counted** (`Delete::Counts#failed`, told to the
+  caller through the receiver's `diagnostics` as "could not delete"): a name the
+  filesystem refuses ends the run in 23 at every timing, and, measured, does
+  not count against `--max-delete` (three refused names under
+  `--max-delete=1` are all tried, none is a skip). A name that is already gone
+  is neither. `--delete-after` and `--delete-delay` remove after the second
+  marker, so the directories are still open then: the closing pass (modes,
+  stamps) runs after them, which is what leaves a directory's own stamp the
+  sender's. `--delete-before` and, below protocol 30, plain `--delete` run
+  before the directories are opened, as stock's do, and fail in a read-only
+  one (23, the file stays).
+- **A stamp or a mode that cannot be set is that entry's failure**
+  (`stamp_entry`, `change_mode`; rsync's "failed to set times on"). The
+  transfer root's own mode and stamp are still never applied (stock sets them,
+  and fails on a shared `/tmp`; unresolved).
+- **A file that is rewritten keeps its mode without `-p`.** The temporary file
+  is `0600`, so `apply_mode` gives a regular file the sink held its old mode
+  back (special bits included) and a new one the sender's less the umask;
+  before, only the in-place paths kept it and a renamed file landed `0600`
+  (since the `-E` change, `8316fcf`). Directories, links and specials the sink
+  held are left as they are.
 - **Not matched.** Stock leaves a nested directory at `0700` when its parent was
   put back without search permission and `-p` is off; this port puts both back.
-  `Delete.apply` does not count a failed removal (stock exits 23). A file
-  rewritten without `-p` lands `0600` instead of keeping its old mode, and a
-  failed `utimensat` is not counted.
+  `--chmod` is not implemented at all.
+
+### `--existing`, `--ignore-existing`, and owners of links and directories
+
+- **Every kind of name follows the two options**, not only regular files
+  (`Receiver#wanted?`, asked once per name before the run has written
+  anything there). `--existing` wants only a name the sink holds,
+  `--ignore-existing` only one it does not; a directory the sink holds is still
+  given the sender's mode and stamp under `--ignore-existing` (measured). A name
+  that is not wanted is `undescribed?`, so no step creates, dresses or reports
+  it: a symlink or special is neither made nor replaced, and a directory
+  `--existing` does not want is put in `@failed_dirs` silently, so everything
+  below it is skipped without a message (stock says nothing either). The
+  itemized report leaves out what is not wanted, regular files included.
+- **Hard-link followers.** A follower the options leave alone is not linked
+  (`@unlinked_followers`). A follower whose *leader* is not wanted is a file of
+  its own: it is asked for like any other (stock does the same, measured with a
+  leader `--existing` skips and a follower the sink holds). The leader is asked
+  about by name, because a follower can come first in a list.
+- **A link's owner and group** are applied with `lchown` (never following the
+  link) in `apply_symlink_times`, and a directory's in `apply_one_directory`,
+  under the rule of every other name: a group only when this process is a
+  member of it, a user only for the superuser or `--super`. Specials and files
+  already did. The transfer root's own group is still not applied. The
+  superuser's side (`lchown` of a user) was not run here: the specs need an
+  unprivileged user with a supplementary group and skip without one.
+- **Known `-i` divergences the specs work around**, all older than this work:
+  the transfer root's own line, a link's `-> target`, the `c` stock sets on a
+  link whose target changed, and which member of a `-H` group is called the
+  leader at 30 and 31 (measured with two new names, stock reports the second
+  as the leader and `hf` on the first; this port the other way round, though
+  the trees are the same).
 
 ## Commands
 

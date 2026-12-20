@@ -294,6 +294,13 @@ module OpenRsyncCrystalCore
     # is skipped (stock rsync says "Skipping any contents from this failed
     # directory" and goes on), and so is the metadata of the directory itself.
     @failed_dirs : Set(String)
+    # What `--existing` / `--ignore-existing` made of each name, asked once, before
+    # the run writes anything under it (#wanted?).
+    @wanted : Hash(String, Bool)
+    # Hard-link followers this run does not link to their leader: one the
+    # options leave alone, or one whose leader is not coming and which is asked
+    # for on its own.
+    @unlinked_followers : Set(String)
 
     # The regular files whose transfer failed here, by name, which is what a
     # hard-link follower looks at before it links itself to a leader that was
@@ -363,6 +370,8 @@ module OpenRsyncCrystalCore
       @problems = [] of String
       @diagnostics = nil
       @failed_dirs = Set(String).new
+      @wanted = {} of String => Bool
+      @unlinked_followers = Set(String).new
       @failed_files = Set(String).new
       @problem_lines = 0
       @backup_failure = nil
@@ -914,15 +923,32 @@ module OpenRsyncCrystalCore
       link_followers(links) if links
       # The links' own stamps go first: a directory this side closes again may
       # no longer be searchable, and a link inside it could not be reached.
-      apply_symlink_times(list)
-      apply_directory_metadata(list)
+      late = !deletions.nil? && timing.after?
+      close_directories(list) unless late
       expect_marker("the second phase")
       # `--delete-after` waits for the second marker: a sender's `MSG_IO_ERROR`
       # for a file it could not open comes after the first phase's marker and
-      # before this one (measured at 30 and 31).
-      apply_deletions(deletions, late: true) if deletions && timing.after?
+      # before this one (measured at 30 and 31). The directories are closed
+      # after it, so a read-only one is still open for the removals and each
+      # directory's time is set once they are done.
+      delete_then_close(deletions, list) if late
       close_transfer
       @stats.count_wire(@session.wire)
+    end
+
+    # The links' own stamps go first: a directory this side closes again may no
+    # longer be searchable, and a link inside it could not be reached.
+    private def close_directories(list : FileList) : Nil
+      apply_symlink_times(list)
+      apply_directory_metadata(list)
+    end
+
+    # A `--delete-after` run removes what the sink holds beyond the list while
+    # its directories are still open, and closes them after, so the stamps the
+    # removals just moved are the sender's again.
+    private def delete_then_close(deletions : Array(Delete::Candidate)?, list : FileList) : Nil
+      apply_deletions(deletions, late: true) if deletions
+      close_directories(list)
     end
 
     # Runs the deletions at the moment the timing names: before the transfer
@@ -1038,11 +1064,11 @@ module OpenRsyncCrystalCore
       # rounds also end the first phase, so there is no marker left to read
       # here.
       link_followers(links) if links
-      apply_symlink_times(chunks.list)
-      apply_directory_metadata(chunks.list)
+      late = !deletions.nil? && timing.after?
+      close_directories(chunks.list) unless late
       @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
       expect_marker("the second phase")
-      apply_deletions(deletions, late: true) if deletions && timing.after?
+      delete_then_close(deletions, chunks.list) if late
       close_transfer
       @stats.count_wire(@session.wire)
     end
@@ -1299,7 +1325,10 @@ module OpenRsyncCrystalCore
       if limit = options.max_delete
         options = options.copy_with(max_delete: Math.max(limit - @deleted_total, 0_i64))
       end
-      counts = Delete.apply(deletions, options, @itemize_io, backup: @backup)
+      refused = ->(candidate : Delete::Candidate, error : File::Error) do
+        entry_failed("could not delete", candidate.name, error)
+      end
+      counts = Delete.apply(deletions, options, @itemize_io, backup: @backup, warn: refused)
       @deleted_total += counts.total
       @stats.count_deletions(counts)
       @deletions_skipped += counts.skipped
@@ -2587,6 +2616,12 @@ module OpenRsyncCrystalCore
 
       list.entries.each do |entry|
         next unless entry.directory?
+        # A directory `--existing` does not want is not made, and nothing below
+        # it is wanted either (stock skips the contents without a word).
+        if !entry.pruned? && !entry.missing? && !entry.folded? && !wanted?(entry)
+          @failed_dirs << entry.name
+          next
+        end
         next if undescribed?(entry)
         next if under_failed_dir?(entry.name)
 
@@ -3214,9 +3249,17 @@ module OpenRsyncCrystalCore
     # missing argument that only asks for a deletion.
     private def request_entry(index : Int32, entry : FileEntry, links : HardLinks?,
                               requests : Requests) : Nil
-      return if links.try(&.follows?(entry.name))
       return if undescribed?(entry)
       return if under_failed_dir?(entry.name)
+      # Asked before this file can land, which is when its answer is true.
+      wanted?(entry)
+      if links && links.follows?(entry.name)
+        return if link_leader(entry, links)
+
+        # Not linked: left alone, or asked for as a file of its own.
+        @unlinked_followers << entry.name
+        return unless wanted?(entry)
+      end
       guard_parents!(entry.name)
 
       if entry.regular?
@@ -3237,7 +3280,47 @@ module OpenRsyncCrystalCore
     # an entry is skipped by every step that creates, dresses or reports
     # something.
     private def undescribed?(entry : FileEntry) : Bool
-      entry.pruned? || entry.missing? || entry.folded?
+      entry.pruned? || entry.missing? || entry.folded? ||
+        (!entry.regular? && !wanted?(entry))
+    end
+
+    # Whether `--existing` and `--ignore-existing` leave this name to the run:
+    # `--existing` wants only a name the sink already holds, `--ignore-existing`
+    # only one it does not. A directory is the exception to the second: one the
+    # sink holds still takes the sender's mode and stamp (measured), while a
+    # directory `--existing` does not want is not made and takes everything below
+    # it with it (#prepare_directories).
+    #
+    # The sink is asked once per name, before the run has put anything there: a
+    # file this run lands would otherwise answer differently afterwards, and a
+    # hard-link follower is judged by what became of its leader.
+    private def wanted?(entry : FileEntry) : Bool
+      wanted_name?(entry.name, entry.directory?)
+    end
+
+    private def wanted_name?(name : String, directory : Bool = false) : Bool
+      return true unless @options.ignore_existing || @options.ignore_non_existing
+
+      @wanted.fetch(name) do
+        held = !File.info?(path_for_name(name), follow_symlinks: false).nil?
+        missing_unwanted = @options.ignore_non_existing && !held
+        present_unwanted = @options.ignore_existing && held && !directory
+        @wanted[name] = !(missing_unwanted || present_unwanted)
+      end
+    end
+
+    # The leader a hard-link follower is to be linked to, when it is to be
+    # linked at all: the follower and its leader are both wanted. A follower
+    # whose leader is skipped is a file of its own (stock asks for it, measured),
+    # and a follower the options leave alone is not touched.
+    private def link_leader(entry : FileEntry, links : HardLinks?) : String?
+      leader = links.try(&.followers[entry.name]?)
+      return unless leader && leader != entry.name
+      return leader unless @options.ignore_existing || @options.ignore_non_existing
+
+      # The leader is asked about by name: a follower can come before it in the
+      # list, and a leader is always a regular file.
+      leader if wanted?(entry) && wanted_name?(leader)
     end
 
     # Makes way for a name the list describes as something other than a
@@ -4993,9 +5076,16 @@ module OpenRsyncCrystalCore
       return unless times
 
       flags = link ? LibC::AT_SYMLINK_NOFOLLOW : 0
-      # A refusal is not this pass's to report: the file has landed, and a
-      # stamp that could not be set is the sink's own file system saying so.
-      LibC.utimensat(LibC::AT_FDCWD, path, times, flags)
+      return if LibC.utimensat(LibC::AT_FDCWD, path, times, flags).zero?
+
+      # A name this side may not stamp (a directory it does not own, such as a
+      # shared sink root) is that entry's failure, counted as rsync counts it
+      # ("failed to set times on"): the run goes on and ends in 23. A link on a
+      # system that cannot stamp a link at all is not a failure of the entry.
+      error = File::Error.from_errno("Unable to set times", file: path)
+      return if link && error.os_error.in?(Errno::EOPNOTSUPP, Errno::ENOSYS)
+
+      entry_failed("failed to set times on", entry.name, error)
     end
 
     # Whether the modification time this run would write is a change at all.
@@ -5070,8 +5160,13 @@ module OpenRsyncCrystalCore
       # permissions, and `-E` lets a regular file's execute bits follow the
       # sender while every other bit stays what the sink had.
       prior = entry.sink_mode
-      return if prior && !(@options.executability && entry.regular?)
+      # A directory, link or special the sink held is left as it is (a directory
+      # opened for the run is put back by #close_directory).
+      return if prior && !entry.regular?
 
+      # A file the sink held keeps its own mode, and one that arrived through a
+      # temporary file (made `0600`) has to be given it back: the compare below
+      # leaves a name that already has it, as an in-place update does.
       mode = Permissions.dest_mode(entry.mode, prior, @options.executability,
         @default_perms)
       # Only when it really moves: a chmod that changes nothing still costs a
@@ -5411,6 +5506,7 @@ module OpenRsyncCrystalCore
         return
       end
 
+      apply_owner(entry, path)
       apply_acls(entry, path)
       apply_mode(entry, path)
       close_directory(entry, path)
@@ -5453,22 +5549,34 @@ module OpenRsyncCrystalCore
     # timestamp outside the sink, which is the write this port refuses
     # everywhere else.
     private def apply_symlink_times(list : FileList) : Nil
-      return unless @options.preserve_times || @options.preserve_atimes?
-      # `--omit-link-times` leaves each link with the stamp it was made with.
-      return if @options.omit_link_times
+      return unless @options.preserve_times || @options.preserve_atimes? ||
+                    @options.preserve_uids? || @options.preserve_gids?
       return unless @options.dry_run.disabled?
 
       list.entries.each do |entry|
         next unless entry.symlink?
         next if entry.folded?
+        next if undescribed?(entry)
         next if under_failed_dir?(entry.name)
 
         path = path_for(entry)
         next unless File.symlink?(path)
         next unless parents_are_real?(entry.name)
 
-        stamp_entry(entry, path, link: true)
+        dress_link(entry, path)
       end
+    end
+
+    # The owner and group of the link itself (`lchown` never follows it), under
+    # the same rules as any other name: a group only if this process is a
+    # member, a user only for the superuser. Then its stamp.
+    private def dress_link(entry : FileEntry, path : String) : Nil
+      return unless apply_owner(entry, path)
+      return unless @options.preserve_times || @options.preserve_atimes?
+      # `--omit-link-times` leaves each link with the stamp it was made with.
+      return if @options.omit_link_times
+
+      stamp_entry(entry, path, link: true)
     end
 
     # Whether every parent of a received name is a real directory below the
@@ -5501,6 +5609,7 @@ module OpenRsyncCrystalCore
         # the name still holds what an earlier run left there: rsync leaves the
         # follower as it was and counts the leader's failure alone.
         next if @failed_files.includes?(leader)
+        next if @unlinked_followers.includes?(follower)
         next if under_failed_dir?(follower) || under_failed_dir?(leader)
 
         guard_parents!(follower)
