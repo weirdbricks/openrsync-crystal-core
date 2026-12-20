@@ -242,6 +242,37 @@ module ShapeRunner
     list.concat(replaced_mode_shapes)
     list.concat(unwritable_file_shapes)
     list.concat(backup_directory_shapes)
+    list.concat(skipped_entry_shapes)
+    list
+  end
+
+  # A directory the sink holds where the list has a non-directory this run
+  # skips keeps its content under every `--delete` timing: the scan does not go
+  # in, whatever the protocol (below 30 it scans the whole list at once).
+  private def skipped_entry_shapes : Array(Shape)
+    list = [] of Shape
+    {
+      "an existing name under --ignore-existing" => {"file", "--ignore-existing", ->(o : Options) { o.copy_with(ignore_existing: true) }},
+      "a file over --max-size"                   => {"big", "--max-size=5", ->(o : Options) { o.copy_with(max_size: 5_i64) }},
+      "an unsafe link under --safe-links"        => {"unsafe", "--safe-links", ->(o : Options) { o.copy_with(safe_links: true) }},
+      "a link under --no-l"                      => {"link", "--no-l", ->(o : Options) { o.copy_with(preserve_links: false) }},
+    }.each do |label, (kind, word, tweak)|
+      {"--delete-before" => DeleteMode::Before, "--delete-during" => DeleteMode::During,
+       "--delete-delay" => DeleteMode::Delay, "--delete-after" => DeleteMode::After}.each do |timing, mode|
+        list << Shape.new("a directory kept for #{label} under #{timing}",
+          ->(s : String, d : String, _x : String) {
+            case kind
+            when "file"   then put(File.join(s, "x"), "1\n")
+            when "big"    then put(File.join(s, "x"), "123456789\n")
+            when "unsafe" then File.symlink("../../etc", File.join(s, "x"))
+            else               File.symlink("foo", File.join(s, "x"))
+            end
+            put(File.join(d, "x", "y"), "precious\n")
+          },
+          ["-a", word, timing], ["@SRC@/"], ->(_x : String) { tweak.call(base.copy_with(del: mode)) },
+          status: 0, protocols: [27, 29, 31])
+      end
+    end
     list
   end
 

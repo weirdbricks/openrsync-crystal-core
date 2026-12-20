@@ -104,7 +104,8 @@ module OpenRsyncCrystalCore
     def scan(root : String, list : FileList, rules : Rules,
              options : Options, walk_device : Int64? = nil,
              max_depth : Int32 = MAX_DEPTH, backup : Backup? = nil,
-             unusable : Unusable? = nil, protocol : Int32 = 31) : Array(Candidate)
+             unusable : Unusable? = nil, protocol : Int32 = 31,
+             kept : Set(String) = Set(String).new) : Array(Candidate)
       candidates = [] of Candidate
       return candidates unless options.deletes_directories?
 
@@ -125,6 +126,7 @@ module OpenRsyncCrystalCore
         wanted << normalise(entry.name)
       end
 
+      kept = kept.map { |name| normalise(name) }.to_set
       tops = list.entries.select { |entry| entry.directory? && entry.top_level? }
         .map { |entry| normalise(entry.name) }
       return candidates if tops.empty?
@@ -151,7 +153,7 @@ module OpenRsyncCrystalCore
         # so a directory the list names is never entered; one it does not name
         # is emptied and removed whole by the scan itself.
         scan_directory(candidates, path, top == "." ? "" : top,
-          wanted, rules, options, perishing: false, device: device,
+          wanted, kept, rules, options, perishing: false, device: device,
           depth: 0, max_depth: max_depth, one_level: !options.recursive,
           backup: backup, unusable: unusable, protocol: protocol)
       end
@@ -175,8 +177,8 @@ module OpenRsyncCrystalCore
                       unusable : Unusable? = nil, protocol : Int32 = 31,
                       max_depth : Int32 = MAX_DEPTH) : {Array(Candidate), Bool}
       candidates = [] of Candidate
-      kept = scan_directory(candidates, path, normalise(name), Set(String).new, rules,
-        options, perishing: true, device: nil, depth: 0, max_depth: max_depth,
+      kept = scan_directory(candidates, path, normalise(name), Set(String).new,
+        Set(String).new, rules, options, perishing: true, device: nil, depth: 0, max_depth: max_depth,
         one_level: false, backup: backup, unusable: unusable, protocol: protocol)
       {candidates, kept}
     end
@@ -225,7 +227,7 @@ module OpenRsyncCrystalCore
         end
 
         scan_directory(candidates, path, name == "." ? "" : name,
-          wanted, rules, options, perishing: false, device: device,
+          wanted, Set(String).new, rules, options, perishing: false, device: device,
           depth: 0, max_depth: max_depth, one_level: true, backup: backup,
           unusable: unusable, protocol: protocol)
       ensure
@@ -344,8 +346,8 @@ module OpenRsyncCrystalCore
     # A directory this scan is not looking for is still emptied and removed, so
     # its contents travel with it.
     private def scan_directory(candidates : Array(Candidate), path : String,
-                               prefix : String, wanted : Set(String), rules : Rules,
-                               options : Options, perishing : Bool,
+                               prefix : String, wanted : Set(String), kept : Set(String),
+                               rules : Rules, options : Options, perishing : Bool,
                                device : Int64?, depth : Int32,
                                max_depth : Int32, one_level : Bool,
                                backup : Backup?, unusable : Unusable?,
@@ -378,12 +380,12 @@ module OpenRsyncCrystalCore
         # order.
         later = [] of Tuple(String, String)
         sorted_children(path, children, protocol).reverse_each do |child, info|
-          survivors = true if scan_child(candidates, child, info, path, prefix, wanted,
+          survivors = true if scan_child(candidates, child, info, path, prefix, wanted, kept,
                                 rules, options, perishing, device, depth, max_depth,
                                 one_level, backup, unusable, protocol, later) || survivors
         end
         later.reverse_each do |child_path, name|
-          scan_directory(candidates, child_path, name, wanted, rules, options,
+          scan_directory(candidates, child_path, name, wanted, kept, rules, options,
             perishing, device, depth + 1, max_depth, one_level, backup, unusable, protocol)
         end
       ensure
@@ -398,7 +400,8 @@ module OpenRsyncCrystalCore
     # because it cannot be examined at all. A directory the sender offered is
     # not entered here but added to `later`.
     private def scan_child(candidates : Array(Candidate), child : String, info : File::Info?,
-                           path : String, prefix : String, wanted : Set(String), rules : Rules,
+                           path : String, prefix : String, wanted : Set(String),
+                           kept : Set(String), rules : Rules,
                            options : Options, perishing : Bool, device : Int64?,
                            depth : Int32, max_depth : Int32,
                            one_level : Bool, backup : Backup?,
@@ -418,7 +421,11 @@ module OpenRsyncCrystalCore
         # already a survivor, so the mount stays put. A chunked transfer's
         # per-directory cleanup stops here as well: a chunk describes one
         # directory and says nothing about the ones below it.
-        if info.directory? && !one_level && same_device?(device, child_path)
+        #
+        # A name the list holds as something else that this run leaves alone
+        # (`kept`) is not searched: the directory stays whole, as it does in
+        # stock rsync (issue 73).
+        if info.directory? && !one_level && !kept.includes?(name) && same_device?(device, child_path)
           later << {child_path, name}
         end
         return true
@@ -437,7 +444,7 @@ module OpenRsyncCrystalCore
 
       # Something inside survives, so this directory stays too: it could not be
       # removed, and its parent must not be scheduled either.
-      return true if scan_directory(candidates, child_path, name, wanted, rules,
+      return true if scan_directory(candidates, child_path, name, wanted, kept, rules,
                        options, perishing: true, device: device, depth: depth + 1,
                        max_depth: max_depth, one_level: false, backup: backup,
                        unusable: unusable, protocol: protocol)

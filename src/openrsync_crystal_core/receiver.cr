@@ -925,7 +925,7 @@ module OpenRsyncCrystalCore
       timing = delete_timing
       @rules.snapshot! if deleting? && @rules.per_directory?
       deletions = deleting? ? Delete.scan(@sink, list, @rules, @options, backup: backup_protect, unusable: rule_file_unusable,
-        protocol: @session.protocol) : nil
+        protocol: @session.protocol, kept: names_left_alone(list)) : nil
       # Whether the list already carries the error bit. Only `--delete-after`
       # looks again later (a `MSG_IO_ERROR` for a file that failed to send
       # keeps it from deleting; measured at 30 and 31, while before, during and
@@ -1036,7 +1036,7 @@ module OpenRsyncCrystalCore
 
       scanned = @rules.fresh do
         Delete.scan(@sink, list, @rules, @options, backup: backup_protect,
-          protocol: @session.protocol)
+          protocol: @session.protocol, kept: names_left_alone(list))
       end
       again = scanned.map(&.path).to_set
       deletions.select { |candidate| again.includes?(candidate.path) }
@@ -1140,7 +1140,7 @@ module OpenRsyncCrystalCore
       # during-run reaches.
       apply_delayed_updates
       deletions = deleting? && !deletes_per_chunk? ? Delete.scan(@sink, chunks.list, @rules, @options, backup: backup_protect, unusable: rule_file_unusable,
-        protocol: @session.protocol) : nil
+        protocol: @session.protocol, kept: names_left_alone(chunks.list)) : nil
       # Only `--delete-after` looks again after the transfer (see #run_single).
       timing = delete_timing
       blocked_at_scan = deletions_blocked?
@@ -3738,6 +3738,36 @@ module OpenRsyncCrystalCore
       end
 
       @errors += 1
+    end
+
+    # The names the list holds as something other than a directory that this run
+    # will not write (`--ignore-existing`, a size limit, `-u`, a link or special
+    # it does not carry or may not make). Where the sink holds a directory at one
+    # of them the directory stays whole, and so does what is in it: a delete scan
+    # does not go in (issue 73; measured: stock rsync 3.5.0 keeps the content at
+    # every protocol and every `--delete-*` timing). A name that *will* replace
+    # the directory is not in the set, and its content is deleted as before.
+    private def names_left_alone(list : FileList) : Set(String)
+      names = Set(String).new
+      list.entries.each do |entry|
+        next if entry.directory? || entry.pruned? || entry.missing?
+
+        names << entry.name if entry_skipped?(entry)
+      end
+      names
+    end
+
+    private def entry_skipped?(entry : FileEntry) : Bool
+      return true unless wanted?(entry)
+      return left_alone?(entry) if entry.regular?
+      return !@options.preserve_links || (@options.safe_links && unsafe_link?(entry)) if entry.symlink?
+
+      special?(entry) && skipped_special?(entry)
+    end
+
+    private def unsafe_link?(entry : FileEntry) : Bool
+      target = entry.link
+      !target.nil? && LinkTarget.unsafe?(target, entry.name)
     end
 
     # Whether the list carries this entry without describing a name to write:

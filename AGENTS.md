@@ -1165,6 +1165,17 @@ a local run, a pull and a push.
   sorted order, depth first. `Delete.scan` and `scan_one` take the protocol
   (`protocol:`, 31 when a library caller leaves it out).
 
+- **A directory under a name the list skips keeps its content (issue 73).** The
+  scan searches a directory the list names, for what the sender no longer has.
+  When the list holds that name as a *non-directory* the run leaves alone
+  (`--ignore-existing`, a size limit, `-u`, `--no-l`, `--safe-links`, a special it
+  does not carry), the directory stays whole in stock at every protocol and every
+  `--delete-*` timing; below protocol 30 (one scan of the whole list) and under
+  the before/delay/after timings this port went in and emptied it.
+  `Receiver#names_left_alone` gives `Delete.scan` those names (`kept:`) and the
+  scan does not search them. A non-directory that *will* replace the directory is
+  not in the set and its content is deleted as before.
+
 ### Removing source files (`--remove-source-files`)
 
 The only wire element here that travels *backwards*: a sending side removes a
