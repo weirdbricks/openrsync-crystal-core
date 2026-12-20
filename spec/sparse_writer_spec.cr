@@ -24,7 +24,7 @@ class SparseWriterTest < Minitest::Test
       writer = OpenRsyncCrystalCore::SparseWriter.new(file, BLOCK)
       writer.write(Bytes.new(hole))
       writer.write("data".to_slice)
-      writer.finish(4 + hole)
+      writer.finish
     end
 
     assert_equal 4 + hole, File.size(path)
@@ -41,7 +41,7 @@ class SparseWriterTest < Minitest::Test
       writer = OpenRsyncCrystalCore::SparseWriter.new(file, BLOCK)
       writer.write("head".to_slice)
       writer.write(Bytes.new(hole))
-      writer.finish(4 + hole)
+      writer.finish
     end
 
     assert_equal 4 + hole, File.size(path)
@@ -58,7 +58,7 @@ class SparseWriterTest < Minitest::Test
       writer.write("a".to_slice)
       writer.write(Bytes.new(10))
       writer.write("b".to_slice)
-      writer.finish(12)
+      writer.finish
     end
 
     assert_equal "a#{String.new(Bytes.new(10))}b", File.read(path)
@@ -72,7 +72,7 @@ class SparseWriterTest < Minitest::Test
       writer = OpenRsyncCrystalCore::SparseWriter.new(file, BLOCK)
       writer.write("a".to_slice)
       writer.write(Bytes.new(10))
-      writer.finish(11)
+      writer.finish
     end
 
     assert_equal 11, File.size(path)
@@ -84,7 +84,7 @@ class SparseWriterTest < Minitest::Test
     File.open(path, "w") do |file|
       writer = OpenRsyncCrystalCore::SparseWriter.new(file, 0)
       writer.write(Bytes.new(BLOCK * 2))
-      writer.finish(BLOCK * 2)
+      writer.finish
     end
 
     assert_equal BLOCK * 2, File.size(path)
@@ -112,27 +112,29 @@ class SparseWriterTest < Minitest::Test
         writer.write(zeros[0, piece])
         remaining -= piece
       end
-      writer.finish(run)
+      writer.finish
     end
 
     assert_equal run, File.size(path)
     assert allocated(path) >= run, "a hole was left without -S"
   end
 
-  # A trailing hole sets the length from the `Int64` `size` argument, so a
-  # file past `Int32::MAX` is spelled correctly even though it stays sparse
-  # and costs nothing to create.
+  # A trailing hole sets the length from the file's own `Int64` position, so a
+  # file that lies past `Int32::MAX` (an append starts there) is spelled
+  # correctly even though it stays sparse and costs nothing to create.
   def test_a_trailing_hole_past_int32_keeps_the_int64_size
-    limit = Int32::MAX.to_i64 + 1
+    start = Int32::MAX.to_i64 + 1
     path = File.join(@root, "tail-huge.bin")
 
     File.open(path, "w") do |file|
+      file.seek(start)
       writer = OpenRsyncCrystalCore::SparseWriter.new(file, BLOCK)
+      writer.write("head".to_slice)
       writer.write(Bytes.new(BLOCK))
-      writer.finish(limit)
+      writer.finish
     end
 
-    assert_equal limit, File.size(path)
+    assert_equal start + 4 + BLOCK, File.size(path)
     assert allocated(path) < BLOCK * 8, "the huge trailing hole was written out"
   end
 
@@ -150,7 +152,7 @@ class SparseWriterTest < Minitest::Test
     writer = OpenRsyncCrystalCore::SparseWriter.new(io, BLOCK)
     writer.write("head".to_slice)
     writer.write(Bytes.new(hole))
-    writer.finish(4 + hole)
+    writer.finish
     io.close
 
     assert_equal 4 + hole, File.size(path)
@@ -158,62 +160,54 @@ class SparseWriterTest < Minitest::Test
     assert allocated(path) < hole, "the trailing zeros were written out"
   end
 
-  # A stream that ran on past the size the sender described is refused on the
-  # exact path, where every byte of the file went through the writer.
-  def test_an_over_run_is_refused_without_a_hole
-    path = File.join(@root, "over.bin")
+  # The size the list gave is not an identity check on the stream: a file the
+  # sender is still writing to arrives longer or shorter than it was described,
+  # and the file ends where the bytes end (stock rsync does the same; the
+  # whole-file digest is what judges the content).
+  def test_the_file_ends_where_the_stream_ends
+    path = File.join(@root, "length.bin")
     File.open(path, "w") do |file|
       writer = OpenRsyncCrystalCore::SparseWriter.new(file, 0)
-      writer.write("abc".to_slice)
-
-      error = assert_raises(OpenRsyncCrystalCore::Error) { writer.finish(2) }
-      assert_match(/bytes arrived where the sender described/, error.message)
+      writer.write("abcdef".to_slice)
+      writer.finish
+      assert_equal 6, writer.written
     end
+
+    assert_equal "abcdef", File.read(path)
   end
 
-  # The same refusal on the trailing-hole path, where the length comes from
-  # `size`: the hole branch stays lenient on the short side, never on the
-  # long one.
-  def test_an_over_run_is_refused_before_a_trailing_hole
+  # The same through a trailing hole: the length is what arrived, zeros
+  # included, not anything the caller said.
+  def test_a_trailing_hole_ends_at_the_bytes_that_arrived
     hole = BLOCK * 4
-    path = File.join(@root, "over-hole.bin")
+    path = File.join(@root, "length-hole.bin")
     File.open(path, "w") do |file|
       writer = OpenRsyncCrystalCore::SparseWriter.new(file, BLOCK)
       writer.write("head".to_slice)
       writer.write(Bytes.new(hole))
-
-      error = assert_raises(OpenRsyncCrystalCore::Error) { writer.finish(4 + hole - 1) }
-      assert_match(/bytes arrived where the sender described/, error.message)
+      writer.finish
+      assert_equal 4 + hole, writer.written
     end
+
+    assert_equal 4 + hole, File.size(path)
+    assert allocated(path) < hole, "the trailing zeros were written out"
   end
 
-  # A stream that stopped short is refused on the exact path too, where no
-  # hole can hide the difference.
-  def test_an_under_run_is_refused_without_a_hole
-    path = File.join(@root, "under.bin")
-    File.open(path, "w") do |file|
-      writer = OpenRsyncCrystalCore::SparseWriter.new(file, BLOCK)
-      writer.write("abc".to_slice)
-
-      error = assert_raises(OpenRsyncCrystalCore::Error) { writer.finish(5) }
-      assert_match(/bytes arrived where the sender described/, error.message)
-    end
-  end
-
-  # The trailing-hole path is lenient only on the short side and only because
-  # the length comes from `size`; a stream longer than that length is still
-  # refused there.
-  def test_an_over_run_before_a_trailing_hole_is_refused
+  # A hole before data and a hole at the end together, from a file that was
+  # longer when it was written to than the list said it would be.
+  def test_a_stale_tail_is_cut_when_a_trailing_hole_ends_a_shorter_file
     hole = BLOCK * 4
-    path = File.join(@root, "over-tail.bin")
-    File.open(path, "w") do |file|
-      writer = OpenRsyncCrystalCore::SparseWriter.new(file, BLOCK)
-      writer.write(Bytes.new(hole))
-      writer.write("tail".to_slice)
+    path = File.join(@root, "stale.bin")
+    File.write(path, Bytes.new(hole * 3, 7_u8))
+    fd = LibC.open(path, LibC::O_WRONLY)
+    io = IO::FileDescriptor.new(fd)
+    writer = OpenRsyncCrystalCore::SparseWriter.new(io, BLOCK)
+    writer.write("x".to_slice)
+    writer.write(Bytes.new(hole))
+    writer.finish
+    io.close
 
-      error = assert_raises(OpenRsyncCrystalCore::Error) { writer.finish(hole) }
-      assert_match(/bytes arrived where the sender described/, error.message)
-    end
+    assert_equal 1 + hole, File.size(path)
   end
 
   # Blocks the file actually occupies, in bytes.

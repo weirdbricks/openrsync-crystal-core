@@ -19,9 +19,11 @@ module OpenRsyncCrystalCore
   # openrsync's `buf_copy()` (`downloader.c`) and of rsync's `write_sparse()`.
   #
   # The run has to be at least a filesystem block long to be worth a hole, so
-  # a short run is written out as zeros. The file still has to end at the size
-  # the sender described: a trailing hole is a seek followed by a truncate,
-  # because a seek on its own never lengthens a file.
+  # a short run is written out as zeros. The file ends where the bytes that
+  # arrived end, not at the size the list gave it (a file the sender is still
+  # writing to is not that size by the time it is read): a trailing hole is a
+  # seek followed by a truncate, because a seek on its own never lengthens a
+  # file.
   class SparseWriter
     # A zero buffer of a modest, fixed size. A run of zeros is written out of
     # this in pieces instead of being materialised whole, so a 300 MB run (the
@@ -45,7 +47,10 @@ module OpenRsyncCrystalCore
     @hole_size : Int64
     @name : String
     @zeros : Int64
-    @written : Int64
+
+    # How many bytes the stream has carried so far, holes and the zeros held
+    # back included: the length the file ends at once #finish has run.
+    getter written : Int64
 
     def initialize(@file : IO::FileDescriptor, @hole_size : Int64 = 0_i64,
                    @name : String = "a received file")
@@ -85,32 +90,27 @@ module OpenRsyncCrystalCore
       raise write_failure(error)
     end
 
-    # Ends the file at `size` bytes: the bytes still held back are either a
-    # trailing hole or a short run of zeros that has to be written.
+    # Ends the file where the stream ended: the bytes still held back are
+    # either a trailing hole, which a truncate makes real, or a short run of
+    # zeros that has to be written.
     #
-    # The length is checked on both paths now, not only by the truncate below.
-    # Where every byte of the file went to the writer the stream has to add up
-    # to the size it claims, which is what a stream that stopped early or ran
-    # on never did; where the tail is the hole the caller described, the
-    # length comes from `size` and only a stream longer than the file is
-    # refused. The hole branch stays lenient on the short side on purpose: a
-    # trailing hole means the length is whatever `size` says, and a stream
-    # that stopped early is caught anyway by the digest over the bytes that
-    # arrived, which the truncated zeros contribute nothing to.
-    def finish(size : Int64) : Nil
+    # The length is whatever arrived. The sender's description of the file is
+    # not an identity check on it (stock rsync takes a body longer or shorter
+    # than the list said), and the digest over the bytes is what says whether
+    # they are the sender's.
+    def finish : Nil
       if @zeros >= @hole_size && @hole_size > 0
         @written += @zeros
+        @file.seek(@zeros, IO::Seek::Current)
         @zeros = 0_i64
-        @file.seek(size)
+        size = @file.pos
         if LibC.ftruncate(@file.fd, size) != 0
           raise Error.new("cannot set the length to #{size} bytes (errno #{Errno.value})")
         end
-        check_length(size, exact: false)
         return
       end
 
       release_zeros
-      check_length(size, exact: true)
     rescue error : IO::Error
       raise write_failure(error)
     end
@@ -124,13 +124,6 @@ module OpenRsyncCrystalCore
       return error if error.is_a?(WriteFailure)
 
       WriteFailure.new("write failed: #{error.message}", file: @name)
-    end
-
-    # Refuses a stream that does not add up to the file the sender described.
-    private def check_length(size : Int64, exact : Bool) : Nil
-      return if exact ? @written == size : @written <= size
-
-      raise Error.new("#{@written} bytes arrived where the sender described #{size}")
     end
 
     # Flushes the held-back run: a hole when it is long enough to be one,

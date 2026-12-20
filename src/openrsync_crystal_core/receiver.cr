@@ -99,9 +99,12 @@ module OpenRsyncCrystalCore
       # A sender that could not open a file says so twice, `MSG_NO_SEND` and then
       # `MSG_IO_ERROR`, which is one error. The message only adds one when no
       # skipped file was counted beside it, and it may come before or after the
-      # no-send is settled, so the sum is made here and not as they arrive.
+      # no-send is settled, so the sum is made here and not as they arrive. A
+      # skipped file the sender reported as vanished and nothing worse is not an
+      # error (exit 24, see #vanished?).
       absorb_wire_io_error
-      @errors + (@message_io_error && !@file_not_sent ? 1_i64 : 0_i64)
+      skipped = vanished_only? ? 0_i64 : @not_sent + @unanswered
+      @errors + skipped + (@message_io_error && @not_sent.zero? ? 1_i64 : 0_i64)
     end
 
     # How many names `--max-delete` kept this side from removing. Stock rsync
@@ -378,7 +381,8 @@ module OpenRsyncCrystalCore
       @opened_dirs = {} of String => UInt32
       @vanished = false
       @peer_io_error = 0
-      @file_not_sent = false
+      @not_sent = 0_i64
+      @unanswered = 0_i64
       @message_io_error = false
       @deleted_total = 0_i64
       @wire_io_seen = 0
@@ -913,6 +917,7 @@ module OpenRsyncCrystalCore
       # where this side still expects a round: measured as an intermittent
       # "Broken pipe" on the goodbye, because that peer has already exited.
       expect_marker("the first phase")
+      redone = !failed.empty?
       @marker_seen = true if exchange_redo(failed)
       # A file the redo brought is staged like the rest and is renamed here,
       # before anything that depends on its place: the hard links below, the
@@ -931,8 +936,18 @@ module OpenRsyncCrystalCore
       # before this one (measured at 30 and 31). The directories are closed
       # after it, so a read-only one is still open for the removals and each
       # directory's time is set once they are done.
-      delete_then_close(deletions, list) if late
-      close_transfer
+      if late && why_pending?(redone)
+        # A file was skipped, or failed its digest, and the sender's word on why
+        # has not come: stock's `MSG_IO_ERROR` is queued behind other output and
+        # can land after the markers (measured), so the decision waits for the
+        # goodbye, the last thing the sender writes. A skipped file whose bit is
+        # still missing then is not a vanished one, and nothing is deleted.
+        close_transfer
+        delete_then_close(deletions, list)
+      else
+        delete_then_close(deletions, list) if late
+        close_transfer
+      end
       @stats.count_wire(@session.wire)
     end
 
@@ -1337,15 +1352,38 @@ module OpenRsyncCrystalCore
     # Whether the peer's reported I/O errors forbid deleting now.
     #
     # *late* is a `--delete-after` run's question: it also counts a file the
-    # peer announced it would not send. Before, during and delay still delete
-    # after such a file (measured at 30 and 31).
+    # peer announced it would not send, unless the bits the peer reported say
+    # that every such file was gone (measured at 30 and 31: stock deletes then,
+    # and does not after a file it could not read). Before, during and delay
+    # still delete after such a file.
     private def deletions_blocked?(late : Bool = false) : Bool
       absorb_wire_io_error
 
       return false if @options.ignore_errors
-      return true if late && @file_not_sent
+      return true if late && @not_sent > 0 && !vanished_only?
 
       !(@peer_io_error & (FileList::IOERR_GENERAL | FileList::IOERR_DEL_LIMIT)).zero?
+    end
+
+    # Whether a `--delete-after` run has a skipped file, or one that failed its
+    # digest and is being redone (a source cut short under its own answer is
+    # that, and its read error is the general bit), and no bit yet that says
+    # why: the one case where waiting changes the answer.
+    private def why_pending?(redone : Bool) : Bool
+      absorb_wire_io_error
+      return false if @options.ignore_errors
+      return false unless (@peer_io_error & (FileList::IOERR_GENERAL | FileList::IOERR_VANISHED)).zero?
+
+      @not_sent > 0 || redone
+    end
+
+    # Whether the peer's I/O-error bits say files vanished and nothing else
+    # went wrong. The bits come right after a `MSG_NO_SEND` and are in hand by
+    # the first phase marker, so no skipped file is taken for a vanished one on
+    # a guess: with no bit at all, or the general one, it is an error.
+    private def vanished_only? : Bool
+      bits = @peer_io_error
+      !(bits & FileList::IOERR_VANISHED).zero? && (bits & FileList::IOERR_GENERAL).zero?
     end
 
     # Takes in the `MSG_IO_ERROR` bits the wire has collected since the last
@@ -2028,7 +2066,7 @@ module OpenRsyncCrystalCore
           # unanswered and counts an error instead of ending the transfer, so
           # the end of the phase turns up where an answer would have been.
           # Whatever is still pending at that point is what it gave up on.
-          @errors += requests.waiting
+          count_unanswered(requests.waiting)
           @marker_seen = true
           break
         end
@@ -2207,15 +2245,26 @@ module OpenRsyncCrystalCore
       entry
     end
 
+    # Files a sender below protocol 30 gave up on, which turn up as a round's
+    # marker where their answers should have been. They are errors only to a
+    # side that can be told otherwise: a peer whose writes are not framed has
+    # no message to say a file was gone, and counts what it could not read in
+    # its own exit status (stock's receiver counts nothing here either), so
+    # this side's status does not stand in for it.
+    private def count_unanswered(count : Int32 | Int64) : Nil
+      return if @server && !@session.wire.multiplex_reads?
+
+      @unanswered += count
+    end
+
     # A file the peer will not send is an error here too, and its attribute
     # values, if it was owed any, are not coming either.
     private def count_no_send(index : Int32) : Nil
       @xattr_answered << index
-      @errors += 1
-      # Stock's sender follows `MSG_NO_SEND` with a `MSG_IO_ERROR` that can reach
-      # this side after the point a `--delete-after` run has to decide, so for
-      # that run the skipped file itself counts (see #deletions_blocked?).
-      @file_not_sent = true
+      # Whether it is an error is the sender's word in `MSG_IO_ERROR`, which
+      # stock writes after the no-send and before the phase's marker (measured):
+      # see #errors and #deletions_blocked?.
+      @not_sent += 1
     end
 
     # A negative index that is not the end of a round: a deletion report to
@@ -2368,7 +2417,7 @@ module OpenRsyncCrystalCore
         next unless answer
 
         if answer == Wire::NDX_DONE
-          @errors += asked.size - cursor - count_skipped_in(asked, cursor, asked.size, skipped, passed)
+          count_unanswered(asked.size - cursor - count_skipped_in(asked, cursor, asked.size, skipped, passed))
           marker[0] = true
           break
         end
@@ -2399,7 +2448,7 @@ module OpenRsyncCrystalCore
           raise ProtocolError.new(
             "peer answered #{answer} where the redo of #{expected} was asked for")
         end
-        @errors += position - cursor - count_skipped_in(asked, cursor, position, skipped, passed)
+        count_unanswered(position - cursor - count_skipped_in(asked, cursor, position, skipped, passed))
         cursor = position + 1
         taken[answer] = (taken[answer]? || 0) + 1
 
@@ -3927,7 +3976,12 @@ module OpenRsyncCrystalCore
       begin
         writer = SparseWriter.new(file, @options.sparse ? hole_size(file) : 0_i64, entry.name)
         Chunks.each(from, noatime: @options.open_noatime) { |piece| writer.write(piece) }
-        writer.finish(entry.size)
+        writer.finish
+        # A local copy has no digest to judge it, so a basis file that changed
+        # size under the copy is not the entry the list described.
+        unless writer.written == entry.size
+          raise Error.new("#{entry.name}: the basis copy changed while it was being copied")
+        end
         apply_temp_xattrs(entry, file, from)
         apply_temp_acls(entry, file)
         keep_backup(entry.name, path)
@@ -4309,17 +4363,18 @@ module OpenRsyncCrystalCore
     # temporary copy it could not make: it reads the data to its end and goes on
     # to the next answer.
     #
-    # Nothing is kept: the bytes are thrown away as they arrive and the total is
-    # held to the length the list gave the file, so a peer cannot make this side
-    # read for ever by answering with more than the entry allows. The blocks are
-    # still read out of the basis when the answer points at one, because a
-    # compressed stream is only readable when the history is rebuilt from them.
+    # Nothing is kept: the bytes are thrown away as they arrive. The total is
+    # not held to the length the list gave the file, because a file that grew
+    # while its answer was being dropped is longer than its entry and must not
+    # end the run (stock rsync takes it). The blocks are still read out of the
+    # basis when the answer points at one, because a compressed stream is only
+    # readable when the history is rebuilt from them.
     private def refuse_answer(entry : FileEntry, blocks : BlkSet, basis : Basis,
                               digest : Checksum::Stream, what : String,
                               error : Exception) : Landing
       entry_failed(what, entry.name, error)
       @failed_files << entry.name
-      write_tokens(Discard.new(entry.size), blocks, basis, digest, entry.name)
+      write_tokens(Discard.new, blocks, basis, digest, entry.name)
       @session.wire.read_bytes(@session.checksum_length)
       Landing::Failed
     end
@@ -4359,7 +4414,7 @@ module OpenRsyncCrystalCore
           reserve_length(file, entry)
           writer = SparseWriter.new(file, @options.sparse ? hole_size(file) : 0_i64, entry.name)
           write_tokens(writer, blocks, basis, digest, entry.name)
-          writer.finish(entry.size)
+          writer.finish
           # Flushed here rather than after the attributes go on, which is where
           # stock rsync 3.5.0 does it: its `receive_data()` calls `fsync()` on
           # the descriptor once the length is settled and before the digest is
@@ -4491,7 +4546,7 @@ module OpenRsyncCrystalCore
           reserve_length(file, entry, current: in_place_length(file))
           writer = SparseWriter.new(file, 0_i64, entry.name)
           write_tokens(writer, blocks, basis, digest, entry.name)
-          writer.finish(entry.size)
+          writer.finish
           intact = matches_digest?(finished_digest(digest))
           if intact
             # The attributes and the length go on only once the bytes are known
@@ -4506,7 +4561,7 @@ module OpenRsyncCrystalCore
             # still has the old copy under its own name.
             apply_temp_xattrs(entry, file, source)
             apply_temp_acls(entry, file)
-            set_length(file, entry.size, entry)
+            set_length(file, writer.written, entry)
             # There is no rename to flush before here, and the length is only
             # settled by the line above, so the flush comes last: an in-place
             # write that is flushed before its own truncate would leave the
@@ -4581,15 +4636,14 @@ module OpenRsyncCrystalCore
           file.seek(prefix)
           writer = SparseWriter.new(file, 0_i64, entry.name)
           write_tokens(writer, blocks, basis, digest, entry.name)
-          # The tokens describe the part that was appended, so that is the
-          # length the stream has to add up to; the file's own length is set
-          # below, once the bytes are known to be the sender's.
-          writer.finish(entry.size - prefix)
+          # The file's own length is set below, once the bytes are known to be
+          # the sender's: the prefix plus whatever the tokens carried.
+          writer.finish
           intact = matches_digest?(finished_digest(digest))
           if intact
             apply_temp_xattrs(entry, file, path)
             apply_temp_acls(entry, file)
-            set_length(file, entry.size, entry)
+            set_length(file, prefix + writer.written, entry)
           end
           intact ? Landing::Landed : Landing::Redo
         ensure
@@ -4777,12 +4831,12 @@ module OpenRsyncCrystalCore
       raise File::Error.new("fsync failed: #{error.message}", file: entry.name)
     end
 
-    # Ends an in-place write at the length the sender described, `ftruncate`.
+    # Ends an in-place write at the length that arrived, `ftruncate`.
     #
     # An in-place write only ever writes the bytes that arrived, so a destination
     # that was longer still holds its old tail until this runs. The
     # temporary-file path gets the same result for free: the file it renames into
-    # place was created empty and only ever grew to the sender's size.
+    # place was created empty and only ever grew as far as the bytes that arrived.
     private def set_length(file : IO::FileDescriptor, size : Int64,
                            entry : FileEntry) : Nil
       return if LibC.ftruncate(file.fd, size).zero?

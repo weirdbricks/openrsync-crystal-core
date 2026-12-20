@@ -229,27 +229,29 @@ class SenderTest < Minitest::Test
         root, [1, 2], plan: PeerPlan.new(skipped: Set{2}, drop: -> { File.delete(gone) }))
 
       assert_equal 1, peer.answered
-      assert_equal 1, owner.errors
+      # A name that is gone is the vanished bit and exit 24, not a general error.
+      assert_equal 0, owner.errors
+      assert_equal 1, owner.vanished
       assert_equal [2, 0], peer.tokens
     end
   end
 
-  # A source that is no longer the size the list described cannot be sent as
-  # it was described: the peer asked on the strength of that size and its own
-  # length check is exact. It is counted with the files that could not be
-  # opened rather than streamed as something the peer would refuse.
-  def test_a_source_that_changed_size_is_counted
+  # A source that is no longer the size the list described is sent as it is
+  # now, which is what stock rsync does (its `fstat` at open decides): the peer
+  # takes the body for what it is and the whole-file digest judges it.
+  def test_a_source_that_changed_size_is_sent_as_it_is
     with_tree do |root|
       path = File.join(root, "a.txt")
       File.write(path, "some text\n")
 
       owner, peer = send_pair(OpenRsyncCrystalCore::Options.new(recursive: true),
         root, [1],
-        plan: PeerPlan.new(skipped: Set{1},
+        plan: PeerPlan.new(
           drop: -> { File.open(path, "w") { |file| file << "shorter\n" } }))
 
-      assert_equal 0, peer.answered
-      assert_equal 1, owner.errors
+      assert_equal 1, peer.answered
+      assert_equal 0, owner.errors
+      assert_equal 0, owner.vanished
     end
   end
 

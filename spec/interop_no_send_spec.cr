@@ -77,10 +77,9 @@ class InteropNoSendTest < Minitest::Test
   end
 
   # The second row: a log file somebody is appending to is not the size the list
-  # said by the time it is asked for. The sender skips it, and the rest of the
-  # tree arrives. Stock rsync sends such a file as it finds it; this side's
-  # sender refuses it on purpose (its receiver's length check is exact), so what
-  # the two share is that neither hangs.
+  # said by the time it is asked for. Stock rsync sends such a file as it finds
+  # it, and so does this side's sender (issue 43): the run is clean, the rest of
+  # the tree arrives, and nothing hangs.
   def test_a_stock_client_pull_of_a_growing_file_does_not_hang
     with_growing_tree do |source, dest|
       appender = Process.new("/bin/sh", ["-c", "while :; do echo more >> #{File.join(source, "log")}; done"])
@@ -88,8 +87,8 @@ class InteropNoSendTest < Minitest::Test
         outcome = run_stock(["-a", "--protocol=31", "-e", stand_in,
                              "--rsync-path=#{server_binary}",
                              "host:#{source}/", "#{dest}/"])
-        assert_equal 23, outcome.exit_code, "the client said: #{outcome.diagnostics}"
-        assert_equal %w[f1 f2 f3], Dir.children(dest).sort!
+        assert_equal 0, outcome.exit_code, "the client said: #{outcome.diagnostics}"
+        assert_equal %w[f1 f2 f3 log], Dir.children(dest).sort!
         assert_equal "2\n", File.read(File.join(dest, "f2"))
       ensure
         appender.terminate rescue nil

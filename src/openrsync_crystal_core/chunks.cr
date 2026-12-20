@@ -66,8 +66,10 @@ module OpenRsyncCrystalCore
                   noatime : Bool) : IO::FileDescriptor
       fd = open_descriptor(path, flags, mode, noatime)
       if fd < 0
-        raise File::Error.new("Cannot open #{path} (errno #{Errno.value})",
-          file: path)
+        # A name that is gone is told apart from one that cannot be read: it is
+        # what a sender reports as vanished rather than as an error.
+        error = Errno.value == Errno::ENOENT ? File::NotFoundError : File::Error
+        raise error.new("Cannot open #{path} (errno #{Errno.value})", file: path)
       end
 
       IO::FileDescriptor.new(fd)

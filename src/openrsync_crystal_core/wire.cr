@@ -841,6 +841,9 @@ module OpenRsyncCrystalCore
     # A `MSG_IO_ERROR` carries the `IOERR_*` bits and nothing else.
     IO_ERROR_SIZE = 4
 
+    # How a sender that cannot send `MSG_IO_ERROR` words a vanished file.
+    VANISHED_NOTICE = "file has vanished: "
+
     # The two lengths a `MSG_SUCCESS` may have: the index, or the index and the
     # pair.
     CONFIRMATION_SIZE       = 4
@@ -872,6 +875,8 @@ module OpenRsyncCrystalCore
         return
       end
 
+      note_vanished(frame)
+
       frame = truncated(frame)
       @peer_messages << frame
       @peer_bytes += frame.payload.size
@@ -879,6 +884,18 @@ module OpenRsyncCrystalCore
             (@peer_messages.size > PEER_MESSAGES || @peer_bytes > PEER_MESSAGE_BUDGET)
         @peer_bytes -= @peer_messages.shift.payload.size
       end
+    end
+
+    # A sender below protocol 30 has no `MSG_NO_SEND` and no way to say that a
+    # file was gone but its words: stock rsync's receiving side takes the
+    # notice "file has vanished: ..." as the vanished bit (measured at 27, where
+    # it is the only thing that tells the two ends apart).
+    private def note_vanished(frame : Mplex::Frame) : Nil
+      return unless frame.tag.info? || frame.tag.warning? || frame.tag.error_xfer?
+      return unless frame.payload.size >= VANISHED_NOTICE.bytesize
+      return unless frame.payload[0, VANISHED_NOTICE.bytesize] == VANISHED_NOTICE.to_slice
+
+      @peer_io_error |= FileList::IOERR_VANISHED
     end
 
     # One `MSG_NO_SEND`: a single 32-bit index, nothing else. Any other length

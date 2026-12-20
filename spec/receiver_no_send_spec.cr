@@ -243,6 +243,35 @@ class ReceiverNoSendTest < Minitest::Test
     end
   end
 
+  # A skipped file the sender says was gone is the vanished bit and not an
+  # error (stock settles exit 24 on it, and still deletes); the same skip with
+  # the general bit, or with no bit at all, is the error it always was.
+  def test_a_vanished_skip_is_not_an_error_and_the_others_are
+    {OpenRsyncCrystalCore::FileList::IOERR_VANISHED => 0_i64,
+     OpenRsyncCrystalCore::FileList::IOERR_GENERAL  => 1_i64,
+                                                  0 => 1_i64}.each do |bits, expected|
+      error, errors, dest = with_pull(transfer_options) do |peer, chunks, ending, slots|
+        assert_equal slots["a"], read_request(peer)
+        assert_equal slots["b"], read_request(peer)
+        write_no_send(peer, slots["a"])
+        unless bits.zero?
+          peer.write_int(bits, OpenRsyncCrystalCore::IOTag::IOError)
+          peer.flush
+        end
+        write_data(peer, slots["b"], "good")
+        expect_marker(peer)
+        finish_walk(peer, chunks, ending, slots)
+      end
+      begin
+        assert_nil error
+        assert_equal expected, errors, "with bits #{bits}"
+        assert_equal "good", File.read(File.join(dest, "b"))
+      ensure
+        cleanup(dest)
+      end
+    end
+  end
+
   # The last answer a window waits for is the one that never comes: this is the
   # case that hung, because the receiver sat in a read with nothing left to
   # read until the peer's next message, which only its own requests could earn.

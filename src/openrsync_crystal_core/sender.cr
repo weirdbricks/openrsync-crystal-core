@@ -68,13 +68,17 @@ module OpenRsyncCrystalCore
     # peer was asking for it. The transfer carries on past every one of them,
     # and the count is what a caller turns into rsync's exit 23, the way it
     # reads `Receiver#errors` after a pull.
-    getter errors : Int64
+    def errors : Int64
+      @errors + @answer_errors
+    end
 
     # How many names vanished below a parent that is not there, the
     # `--delete-missing-args` shape stock rsync reports as `IOERR_VANISHED`
     # and exit 24. Kept apart from #errors: a general error anywhere settles
     # the run on 23, and only a vanished-only run exits 24 (measured).
-    getter vanished : Int64 = 0_i64
+    def vanished : Int64
+      @vanished + @answer_vanished
+    end
 
     # How many extended-attribute values this side answered with. A peer that
     # already holds a long value asks for nothing, so a transfer that resolved
@@ -121,6 +125,20 @@ module OpenRsyncCrystalCore
     # The names that vanished below a missing parent, kept apart from
     # @skipped so they travel as `IOERR_VANISHED` rather than a general error.
     @vanished_names : Array(String) = [] of String
+
+    # What answering requests has cost, kept apart from the walk's own counts
+    # (a chunk refreshes those from the names it has seen): a file that could
+    # not be sent, and one that was gone by the time it was asked for, which
+    # is `IOERR_VANISHED` and exit 24 rather than a general error.
+    @answer_errors = 0_i64
+    @answer_vanished = 0_i64
+
+    # Whether the last #open_source found the name gone, which tells a vanished
+    # file from one that cannot be read.
+    @source_gone = false
+
+    # Whether the answer being written ended on a source that went short.
+    @read_failed = false
 
     # The part of @skipped that stock rsync sends as `IOERR_GENERAL`: a
     # directory the walk could not read, or an entry below one it could not
@@ -1268,7 +1286,7 @@ module OpenRsyncCrystalCore
     # A removal this side refused, counted as a transfer error the way rsync's
     # `FERROR_XFER` is: the run is not clean, and its status says so.
     private def warn_removal(reason : String, path : String) : Nil
-      @errors += 1
+      @answer_errors += 1
       @removal_diagnostics << "sender skipped removing #{path}: #{reason}"
     end
 
@@ -1449,8 +1467,7 @@ module OpenRsyncCrystalCore
       # still a skip rather than half an answer on the wire.
       reader = open_source(node)
       unless reader
-        @errors += 1
-        announce_no_send(index)
+        skip_answer(index)
         return
       end
 
@@ -1475,12 +1492,31 @@ module OpenRsyncCrystalCore
       ensure
         reader.close
       end
+      # A file that changed again while it was being read has been answered with
+      # a digest that cannot match, so the peer will ask for it again. Stock
+      # rsync also reports the read error (measured: exit 23 and no deletions
+      # after `--delete-after`, with the file right once it is redone).
+      announce_io_error(FileList::IOERR_GENERAL) if @read_failed
+      @read_failed = false
       # Only an append asks the question, so an ordinary run keeps no list of
       # what it has sent.
       @sent << index if @options.appending?
 
       left = @stats.total_files - @stats.files_transferred
       @progress.try(&.update(node.entry.size, node.entry.size, true, left))
+    end
+
+    # Counts a file this side will not answer, and tells the peer so. A name
+    # that is gone is `IOERR_VANISHED` (exit 24, and a `--delete-after` run
+    # still deletes), anything else that cannot be opened is a general error.
+    private def skip_answer(index : Int32) : Nil
+      if @source_gone
+        @answer_vanished += 1
+        announce_no_send(index, FileList::IOERR_VANISHED)
+      else
+        @answer_errors += 1
+        announce_no_send(index, FileList::IOERR_GENERAL)
+      end
     end
 
     # Tells the peer this file will not be answered, so it stops waiting for it
@@ -1490,30 +1526,45 @@ module OpenRsyncCrystalCore
     # protocol 27 client's own case. The peer's single-list round ends at its
     # marker and counts the skipped file there, so a side that cannot say it
     # loses nothing.
-    private def announce_no_send(index : Int32) : Nil
+    private def announce_no_send(index : Int32, reason : Int32) : Nil
       return unless @session.protocol >= 30 && @session.wire.multiplex_writes?
 
       @session.wire.write_int(index, IOTag::NoSend)
-      # Stock rsync follows it with the general I/O error bit (measured at 31),
-      # which is what makes a receiver that deletes late keep what it has.
-      @session.wire.write_int(FileList::IOERR_GENERAL, IOTag::IOError)
+      # Stock rsync follows it with the `IOERR_*` bit that says why (measured at
+      # 31: 1 for a file it could not read, 2 for one that was gone), which is
+      # what makes a receiver that deletes late keep what it has in the one case
+      # and delete in the other.
+      announce_io_error(reason)
     end
 
-    # The source opened for the answer, or nil when it is no longer the file
-    # the list described and so cannot be sent as it was described: it cannot
-    # be opened, it is not a regular file now, or its size moved.
+    # Tells the peer which kind of error this side met (`MSG_IO_ERROR`, the
+    # `IOERR_*` bits), on a stream that can carry the message.
+    private def announce_io_error(bits : Int32) : Nil
+      return unless @session.wire.multiplex_writes?
+
+      @session.wire.write_int(bits, IOTag::IOError)
+    end
+
+    # The source opened for the answer, or nil when it cannot be sent: it cannot
+    # be opened, or it is not a regular file now (#source_gone says if the name
+    # is simply gone).
     #
-    # A source that changed size since the walk is refused rather than sent:
-    # the peer asked on the strength of the listed size, its receiver's length
-    # check is exact, and the window this side reads through is bounded by the
-    # size the file has now. openrsync re-maps whatever it finds and streams
-    # that, which describes an entry the peer was never offered; here the
-    # entry is counted instead.
+    # The size the file has *now* is what is sent, as stock rsync does (its
+    # `fstat` at open is the length its answer carries): a log somebody is
+    # appending to is not the size the list said, and refusing it would leave
+    # the peer without the file and, under `--delete-after`, without its
+    # deletions. The peer's receiver takes the stream for what it is and lets the
+    # whole-file digest judge the bytes, so a file that changes yet again while
+    # it is read fails that digest and is redone (#answered_digest).
     private def open_source(node : LocalTree::Node) : Chunks::Reader?
+      @source_gone = false
       reader = Chunks::Reader.new(node.path, @options.open_noatime)
-      return reader if reader.regular? && reader.size == node.entry.size
+      return reader if reader.regular?
 
       reader.close
+      nil
+    rescue File::NotFoundError
+      @source_gone = true
       nil
     rescue File::Error
       nil
@@ -1618,7 +1669,8 @@ module OpenRsyncCrystalCore
         end
       end
 
-      @errors += 1
+      @answer_errors += 1
+      @read_failed = true
       Sender.mismatch_digest(@session.checksum_length)
     end
 

@@ -187,10 +187,10 @@ class SenderNoSendTest < Minitest::Test
     end
   end
 
-  # The size the list said is the size the receiver asked on the strength of,
-  # so a file that grew or shrank since is skipped rather than sent short or
-  # long.
-  def test_a_file_that_changed_size_is_announced
+  # The file is sent as it is now, the way stock rsync sends what its `fstat`
+  # at open finds: a log somebody is appending to is not the size the list
+  # said, and the receiver takes it for what it is.
+  def test_a_file_that_grew_is_sent_as_it_is_now
     with_tree do |source|
       with_transfer(source) do |peer, slots|
         bad = slots["bad"]
@@ -199,8 +199,61 @@ class SenderNoSendTest < Minitest::Test
         request(peer, bad)
         request(peer, good)
 
+        assert_equal "will not go\nmore\n", read_answer(peer, bad)
+        assert_equal "goes\n", read_answer(peer, good)
+        assert_empty no_sends(peer)
+        assert_equal 0, peer.peer_io_error
+      end
+    end
+  end
+
+  def test_a_file_that_shrank_is_sent_as_it_is_now
+    with_tree do |source|
+      with_transfer(source) do |peer, slots|
+        bad = slots["bad"]
+        good = slots["good"]
+        File.write(File.join(source, "bad"), "ab")
+        request(peer, bad)
+        request(peer, good)
+
+        assert_equal "ab", read_answer(peer, bad)
+        assert_equal "goes\n", read_answer(peer, good)
+        assert_empty no_sends(peer)
+      end
+    end
+  end
+
+  # A name that is gone says why it was skipped: the vanished bit, which a
+  # receiver settles on exit 24 and still deletes after (stock rsync does the
+  # same), where a file that cannot be read says the general one.
+  def test_a_vanished_file_is_reported_as_vanished_and_not_as_an_error
+    with_tree do |source|
+      with_transfer(source) do |peer, slots|
+        bad = slots["bad"]
+        good = slots["good"]
+        File.delete(File.join(source, "bad"))
+        request(peer, bad)
+        request(peer, good)
+
         assert_equal "goes\n", read_answer(peer, good)
         assert_equal [bad], no_sends(peer)
+        assert_equal OpenRsyncCrystalCore::FileList::IOERR_VANISHED, peer.peer_io_error
+      end
+    end
+  end
+
+  def test_an_unreadable_file_is_reported_with_the_general_bit
+    with_tree do |source|
+      skip_when_root(source) do
+        with_transfer(source) do |peer, slots|
+          bad = slots["bad"]
+          good = slots["good"]
+          request(peer, bad)
+          request(peer, good)
+
+          assert_equal "goes\n", read_answer(peer, good)
+          assert_equal OpenRsyncCrystalCore::FileList::IOERR_GENERAL, peer.peer_io_error
+        end
       end
     end
   end

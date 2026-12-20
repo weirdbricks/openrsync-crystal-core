@@ -5,8 +5,8 @@ require "file_utils"
 # on, with the stream in step. The peer is scripted (the failing shapes against
 # a stock rsync are in `interop_local_errors_spec.cr`), so what is pinned here
 # is what stock cannot be made to show: that the answer of a file that could
-# not be written is read to its end, that it is read only as far as the file
-# allows, and that the failures a guard owns still end the run.
+# not be written is read to its end however long it is, and that the failures a
+# guard owns still end the run.
 class ReceiverLocalErrorsTest < Minitest::Test
   include OpenRsyncCrystalCore
 
@@ -129,19 +129,17 @@ class ReceiverLocalErrorsTest < Minitest::Test
       end
     end
 
-    # The answer of a file this side cannot write is dropped as it arrives, and
-    # no further than the entry's own length: a peer that keeps going is
-    # refused, not read for ever.
-    def test_a_refused_answer_is_bounded_by_the_entry_at_protocol_{{ protocol }}
+    # The answer of a file this side cannot write is dropped as it arrives, however
+    # long it is: a file that grew while its answer was being dropped is longer
+    # than its entry, and that must not end the run (stock rsync takes it).
+    def test_a_refused_answer_longer_than_the_entry_is_read_to_its_end_at_protocol_{{ protocol }}
       with_dest do |dest, scratch|
         receiver, peer = setup(dest, {{ protocol }}, scratch, files: %w[a],
           excess: Excess::TooMuch)
-        done = spawn_watching { peer.run }
+        run_pair(receiver, peer)
 
-        assert_raises(ProtocolError) { receiver.run }
-        # The peer is still writing into a pipe nobody reads: let it go.
-        done.close
         assert_equal 1, receiver.errors
+        assert_empty Dir.children(dest)
       end
     end
 

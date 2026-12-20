@@ -363,7 +363,8 @@ connection changes, so it is the one to be careful with.
   nobody has answered yet.
 - **A skipped file is announced, and the announcement ends the wait.** A sender
   that cannot send a file it was asked for (it cannot be opened, it is gone, it
-  is no longer a regular file, or its size moved since the list) counts an
+  is no longer a regular file; a size that moved is *not* a reason, see
+  "A source that changes while it is sent") counts an
   error and writes `MSG_NO_SEND` (`IOTag::NoSend`, 102): a frame of its own
   holding the requested index as four bytes, written at the moment of the skip
   and ahead of the next answer. Stock rsync does this from protocol 30 and not
@@ -1090,11 +1091,16 @@ a local run, a pull and a push.
   once per timing: before, during and delay look when they scan, and only
   `--delete-after` looks again at the end, so a file the sender could not open
   keeps `--delete-after` from deleting at 30 and 31 and not the other timings.
-  Our sender follows `MSG_NO_SEND` with `MSG_IO_ERROR` 1 as stock does; our
-  receiver treats a `MSG_NO_SEND` itself as that error for `--delete-after`,
-  because stock's message can arrive after the phase markers the deletion is
-  decided at. (That also holds back a deletion when stock would have sent only
-  the vanished bit; the safe side.)
+  Our sender follows `MSG_NO_SEND` with `MSG_IO_ERROR` (1 for a file it could
+  not read, 2 for one that was gone, as stock does). Stock's own message is
+  queued behind other output and can arrive after the phase markers, so a
+  `--delete-after` receiver that has a skipped file (or a redo) and no bit yet
+  does not decide at the second marker: it finishes the transfer (the goodbye
+  is the last thing a sender writes, and the bit has always been in by then,
+  measured) and decides then. Vanished only (bit 2, no bit 1) deletes and is
+  exit 24, as stock; the general bit, or no bit at all, holds the deletions
+  back. The cost is that the delete count in the closing statistics reads 0 in
+  that one case, since the removals run after they are written.
 - **Chunked during-runs are racy in stock, and here.** A directory handled
   before the chunk that carries the error arrives is cleaned in both (stock
   deleted `topold` locally and kept it over ssh). Nothing at or after the
@@ -1931,8 +1937,9 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   hard-link follower. A follower of a leader in `@failed_files` is left as it
   was.
 - **The wire stays in step.** A file whose copy cannot be opened has its answer
-  read to the end and dropped (`refuse_answer`), held to the entry's own length
-  (`Discard` with a limit; more is a `ProtocolError`) and with the block tokens
+  read to the end and dropped (`refuse_answer`), read to its end whatever
+  its length (`Discard`, no limit: a file that grew while its answer was being
+  dropped must not end the run) and with the block tokens
   still read out of the basis, because a compressed stream needs them. The file
   is not asked for again (`Landing::Failed`, as against `Landing::Redo`), is not
   reported to `--remove-source-files`, and nothing is kept as a partial. A
@@ -1942,7 +1949,7 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   destination is kept, and the run goes on; each such file is counted.
 - **Still ends the run** (stock agrees where it was measured): every
   `ProtocolError` and refusal (`guard_parents!`, `RequestedNames`, a block
-  outside the basis, a stream longer than the entry), a dead connection, a
+  outside the basis), a dead connection, a
   failed write of the file's own bytes (`WriteFailure`, a `File::Error` so the
   server answers 11; ENOSPC while writing is 11 in stock, while *creating* a
   temp file, directory or open is a counted entry, as here), `fsync`, a failed
@@ -1985,6 +1992,53 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
 - **Not matched.** Stock leaves a nested directory at `0700` when its parent was
   put back without search permission and `-p` is off; this port puts both back.
   `--chmod` is not implemented at all.
+
+### A source that changes while it is sent (issues 43 and 44)
+
+Measured against stock rsync 3.5.0 (`-a --delete-after --bwlimit`, one file
+changed while another is on the wire; protocols 27, 30 and 31, one list and
+chunked, all four roles; `spec/interop_changing_source_spec.cr`).
+
+| source `b` ... | stock to stock |
+| --- | --- |
+| grows or shrinks | exit 0, the new content lands, deletions run |
+| is removed | exit 24, deletions run |
+| is cut again while read | exit 23 (read error), deletions held back, `b` right after the redo |
+
+- **The sender sends what the file holds when opened** (`fstat` at open), not
+  what the list said (`Sender#open_source` no longer compares sizes). A file
+  that goes short *while* it is read ends its token stream, sends a digest that
+  cannot match and a general `MSG_IO_ERROR`, so it is redone and nothing is
+  deleted (`@read_failed`). A name that is gone (`File::NotFoundError` from
+  `Chunks.open_file`) is `IOERR_VANISHED` (`#vanished`, exit 24); anything else
+  that cannot be opened stays general/23. The answer-time counts are kept apart
+  from the walk's (`@answer_errors`, `@answer_vanished`), because a chunk
+  refreshes the walk's own.
+- **The receiver takes the body it is given.** The listed length is not an
+  identity check: `SparseWriter#finish` ends the file where the bytes ended
+  (`#written`; a trailing hole is truncated to the real position, an in-place
+  or append write is cut with `set_length` to what arrived), and only the
+  whole-file digest judges the content. Stock does the same in every mode
+  measured (plain, `--inplace`, `--append`, `--sparse`, `--partial`, `-W`, `-z`,
+  `--preallocate`, with and without a basis, longer and shorter: exit 0). A
+  local `--copy-dest` copy has no digest, so it still insists on the length.
+- **What bounds a peer's body is not the list.** The listed size is itself the
+  peer's claim, so checking against it bounds nothing a hostile sender cannot
+  restate. The real bounds are unchanged and kept: every token's length, a
+  block reference inside the basis, `--max-alloc` for any single allocation,
+  streaming to disk (no memory from the body), a failed write ending the run
+  (11), and the disk itself. `--max-size` is honoured where stock honours it, in
+  deciding what to ask for, not on the stream. Size sums stay saturating, and a
+  listed size of `Int64::MAX` no longer overflows `Preallocation`.
+- **Vanished, below protocol 30.** There is no `MSG_NO_SEND` and stock sends no
+  `MSG_IO_ERROR` either: the receiving side learns of it from the notice
+  `file has vanished: ...` (`Wire#note_vanished` sets the bit from it), and an
+  unanswered file counts as an error only on a stream that could have said
+  more (`Receiver#count_unanswered`: a server receiver whose peer writes raw
+  leaves it to the sender's own status, as stock does).
+- **`--remove-source-files`** is untouched: the sender removes a source only if
+  its size and time still match the list, so a file that grew is landed and kept
+  (counted, exit 23), never removed unlanded.
 
 ### `--existing`, `--ignore-existing`, and owners of links and directories
 
@@ -2188,8 +2242,7 @@ used for everything else.
   there a data answer for a regular file is taken once, ahead of the request.
 
 - **A push counts what it could not send.** `Sender#errors` mirrors
-  `Receiver#errors`: a source the walk could not read, one whose size moved
-  since the walk described it, and one that could not be opened or read while
+  `Receiver#errors`: a source the walk could not read, and one that could not be opened or read while
   the peer was asking each count once, and the transfer carries on. A skipped
   entry is not answered at all, which is what the reference's failed `openat()`
   in `send_files()` does, so the receiving side reads the next answer in its

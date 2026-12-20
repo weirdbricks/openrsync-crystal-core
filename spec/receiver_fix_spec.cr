@@ -288,45 +288,45 @@ class ReceiverFixTest < Minitest::Test
     end
   end
 
-  # The size in the file list is the sender's claim about the file, and the
-  # writer is what has to end the file at it however the token stream ended.
-  def test_a_writer_that_came_up_short_says_so
+  # The size in the file list is the sender's claim about the file, and a file
+  # that changed since is not that long: the writer ends it where the bytes
+  # ended, short or long, and says how many there were.
+  def test_a_writer_that_came_up_short_ends_where_the_bytes_ended
     with_file do |file, path|
       writer = OpenRsyncCrystalCore::SparseWriter.new(file)
       writer.write("abc".to_slice)
+      writer.finish
 
-      error = assert_raises(OpenRsyncCrystalCore::Error) { writer.finish(5_i64) }
-      assert error.message.to_s.includes?("3 bytes"), error.message.to_s
+      assert_equal 3, writer.written
       file.flush
       assert_equal 3, File.size(path)
     end
   end
 
-  def test_a_writer_that_overran_says_so
+  def test_a_writer_that_overran_ends_where_the_bytes_ended
     with_file do |file, path|
       writer = OpenRsyncCrystalCore::SparseWriter.new(file)
       writer.write("abcdef".to_slice)
+      writer.finish
 
-      error = assert_raises(OpenRsyncCrystalCore::Error) { writer.finish(3_i64) }
-      assert error.message.to_s.includes?("6 bytes"), error.message.to_s
+      assert_equal 6, writer.written
       file.flush
       assert_equal 6, File.size(path)
     end
   end
 
   # A run of zeros held back to be a hole counts towards the length just as
-  # written bytes do, so a stream that carried more than the sender claimed is
-  # noticed even though truncating at the claim would have hidden it.
+  # written bytes do.
   def test_a_trailing_hole_is_counted_towards_the_length
     with_file do |file, path|
       writer = OpenRsyncCrystalCore::SparseWriter.new(file, 4096_i64)
       writer.write("ab".to_slice)
       writer.write(Bytes.new(8192))
+      writer.finish
 
-      error = assert_raises(OpenRsyncCrystalCore::Error) { writer.finish(4098_i64) }
-      assert error.message.to_s.includes?("8194 bytes"), error.message.to_s
+      assert_equal 8194, writer.written
       file.flush
-      assert_equal 4098, File.size(path)
+      assert_equal 8194, File.size(path)
     end
   end
 

@@ -49,6 +49,10 @@ module OpenRsyncCrystalCore
     def reservation_length(size : Int64) : Int64
       return 0_i64 if size <= 0
 
+      # A size the peer claimed can be the top of the range: odd, but with no
+      # successor, so it is reserved one short like an even size.
+      return size - 1 if size == Int64::MAX
+
       size.odd? ? size + 1 : size - 1
     end
 
