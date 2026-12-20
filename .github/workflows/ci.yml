@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: crystal-lang/install-crystal@v1
         with:
@@ -37,7 +37,7 @@ jobs:
 
       - name: Cache stock rsync
         id: rsync
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/rsync
           key: rsync-${{ runner.os }}-24.04-${{ env.RSYNC_SHA256 }}
@@ -63,6 +63,9 @@ jobs:
 
       - name: Install shards
         run: shards install
+
+      - name: Build ameba
+        run: crystal build lib/ameba/src/cli.cr -o lib/ameba/bin/ameba
 
       - name: Format
         run: crystal tool format --check src spec

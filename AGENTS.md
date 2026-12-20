@@ -1883,7 +1883,8 @@ The suite spawns stock `rsync` as the reference peer, so it must be on
 `PATH`.
 
 ```sh
-shards install                             # once per clone; builds lib/ameba
+shards install                             # once per clone
+crystal build lib/ameba/src/cli.cr -o lib/ameba/bin/ameba  # once, with an official Crystal
 crystal run spec/all_spec.cr               # full suite (minitest fork)
 crystal run spec/all_spec.cr -- --seed 42  # reproduce a random order
 lib/ameba/bin/ameba --no-color             # must be fully clean
