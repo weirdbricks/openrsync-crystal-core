@@ -223,7 +223,7 @@ class WireTest < Minitest::Test
     io = IO::Memory.new
     writer = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
     writer.write_bytes("redo".to_slice, OpenRsyncCrystalCore::IOTag::Redo)
-    writer.write_bytes("disk".to_slice, OpenRsyncCrystalCore::IOTag::IOError)
+    writer.write_bytes("dsk".to_slice, OpenRsyncCrystalCore::IOTag::IOError)
     writer.write_int(7)
 
     io.rewind
@@ -231,6 +231,23 @@ class WireTest < Minitest::Test
     assert_equal 7, reader.read_int
     assert_equal [OpenRsyncCrystalCore::IOTag::Redo, OpenRsyncCrystalCore::IOTag::IOError],
       reader.peer_messages.map(&.tag)
+  end
+
+  # A well-formed `MSG_IO_ERROR` is a four-byte mask and is folded into
+  # #peer_io_error; the bits of several messages add up, and a message of any
+  # other length is only kept as a message.
+  def test_an_io_error_message_sets_the_peer_io_error_bits
+    io = IO::Memory.new
+    writer = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
+    writer.write_int(1, OpenRsyncCrystalCore::IOTag::IOError)
+    writer.write_int(2, OpenRsyncCrystalCore::IOTag::IOError)
+    writer.write_int(7)
+
+    io.rewind
+    reader = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
+    assert_equal 7, reader.read_int
+    assert_equal 3, reader.peer_io_error
+    assert_empty reader.peer_messages
   end
 
   # Nothing reads #peer_messages, so a peer that chatters while we write must

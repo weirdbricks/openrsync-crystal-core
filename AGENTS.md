@@ -1053,6 +1053,48 @@ rules below are all `am_root` tests upstream.
   lands the real one) — and this side keeps no order to read that from. A
   refusal says so instead of picking one.
 
+### Deleting safely (`--delete`, `--max-delete`; issues 25 and 26)
+
+Everything here was measured against stock rsync 3.5.0 at 27, 29, 30 and 31, as
+a local run, a pull and a push.
+
+- **An unreadable source directory is an I/O error, not an empty directory.**
+  The walks (`LocalTree::Problems`, used by `scan`, `from_list` and the chunked
+  `Walk`) record a directory they cannot read, and an entry below one they
+  cannot examine, in `failures` as well as `errors`. The sender sends
+  `IOERR_GENERAL` from `failures` only (the integer after the list below 30, the
+  end-of-list marker with `f`, and the closing word of every chunk) and counts
+  the error toward exit 23. An entry that went between listing and describing
+  is `IOERR_VANISHED` (exit 24, deletions go on). A missing source *argument* is
+  an error but is **not** flagged: stock still deletes then and exits 23.
+- **The receiving side does not delete after the general bit**, in every
+  timing, a single list or chunks, unless `--ignore-errors`
+  (`Receiver#apply_deletions`). The bit comes from the list's closing word, a
+  chunk's, or a `MSG_IO_ERROR` (4-byte little-endian mask; `Wire#peer_io_error`,
+  anything of another length is stashed like any other message). Stock decides
+  once per timing: before, during and delay look when they scan, and only
+  `--delete-after` looks again at the end, so a file the sender could not open
+  keeps `--delete-after` from deleting at 30 and 31 and not the other timings.
+  Our sender follows `MSG_NO_SEND` with `MSG_IO_ERROR` 1 as stock does; our
+  receiver treats a `MSG_NO_SEND` itself as that error for `--delete-after`,
+  because stock's message can arrive after the phase markers the deletion is
+  decided at. (That also holds back a deletion when stock would have sent only
+  the vanished bit; the safe side.)
+- **Chunked during-runs are racy in stock, and here.** A directory handled
+  before the chunk that carries the error arrives is cleaned in both (stock
+  deleted `topold` locally and kept it over ssh). Nothing at or after the
+  unreadable directory is deleted. A chunked pull keeps the whole-list scan, so
+  it deletes nothing once the bit is known.
+- **`Options#max_delete` is `Int64?`.** nil is no cap, 0 and any negative number
+  delete nothing, a positive number is the cap for the whole run (a per-chunk
+  run is handed what is left). A peer's `--max-delete=-1` reads as 0; ours spells
+  0 as `-1` on a peer's command line, as stock does for 0, -1 and -3.
+  `Delete::Counts#skipped` counts what the cap kept, a directory it could not
+  empty not being a skip of its own; `Receiver#deletions_skipped` and
+  `#delete_limit_reached?` are the caller's exit-25 state, and the server
+  settles 23 over 24 over 25 (measured: an error and the cap exit 23, vanished
+  and the cap exit 24; at 27 stock lets 25 win in a local run).
+
 ### Removing source files (`--remove-source-files`)
 
 The only wire element here that travels *backwards*: a sending side removes a

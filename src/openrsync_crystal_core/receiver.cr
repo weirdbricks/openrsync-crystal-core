@@ -90,13 +90,29 @@ module OpenRsyncCrystalCore
     # a failed `pre_xxx()` in `sess->total_errors` and warns about the ones it
     # skips on purpose, and this is where both land. The transfer carries on
     # past every one of them.
-    getter errors : Int64
+    def errors : Int64
+      # A sender that could not open a file says so twice, `MSG_NO_SEND` and then
+      # `MSG_IO_ERROR`, which is one error. The message only adds one when no
+      # skipped file was counted beside it, and it may come before or after the
+      # no-send is settled, so the sum is made here and not as they arrive.
+      absorb_wire_io_error
+      @errors + (@message_io_error && !@file_not_sent ? 1_i64 : 0_i64)
+    end
+
+    # How many names `--max-delete` kept this side from removing. Stock rsync
+    # reports it as "Deletions stopped due to --max-delete limit (N skipped)"
+    # and ends with exit 25 when nothing worse went wrong; a caller reads
+    # #delete_limit_reached? the way it reads #errors.
+    getter deletions_skipped : Int64 = 0_i64
 
     # Whether the sending peer reported vanished files (`IOERR_VANISHED` in
     # the word that closed its list): a name the walk found gone below a
     # missing parent, which stock rsync settles on exit 24 when nothing else
     # failed and on 23 beside a general error.
-    getter? vanished : Bool = false
+    def vanished? : Bool
+      absorb_wire_io_error
+      @vanished
+    end
 
     # How many file-list chunks this transfer read. One for a list that
     # arrived in one piece, and one per directory of a chunked pull, which is
@@ -283,6 +299,11 @@ module OpenRsyncCrystalCore
       @default_perms = Permissions.default_perms
       @errors = 0_i64
       @vanished = false
+      @peer_io_error = 0
+      @file_not_sent = false
+      @message_io_error = false
+      @deleted_total = 0_i64
+      @wire_io_seen = 0
       @marker_seen = false
       @replayed = Set(Int32).new
       @xattr_values_received = 0
@@ -772,9 +793,12 @@ module OpenRsyncCrystalCore
       # protect rule covers the ordinary `--delete` case there.
       timing = delete_timing
       deletions = deleting? ? Delete.scan(@sink, list, @rules, @options, backup: backup_protect) : nil
-      if deletions && timing.deletes_first?
-        @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io, backup: @backup))
-      end
+      # Whether the list already carries the error bit. Only `--delete-after`
+      # looks again later (a `MSG_IO_ERROR` for a file that failed to send
+      # keeps it from deleting; measured at 30 and 31, while before, during and
+      # delay still delete there).
+      blocked_at_scan = deletions_blocked?
+      apply_timed(deletions, timing, blocked_at_scan, first: true)
 
       create_implied_dirs(list)
       report_items(list, links)
@@ -797,9 +821,7 @@ module OpenRsyncCrystalCore
       # deleted from a tree that already holds what this run brought.
       apply_delayed_updates
 
-      if deletions && !timing.deletes_first?
-        @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io, backup: @backup))
-      end
+      apply_timed(deletions, timing, blocked_at_scan, first: false)
 
       # The sender closes the first phase with its own marker. A file whose
       # bytes did not match its digest is asked for again in the round the
@@ -823,8 +845,23 @@ module OpenRsyncCrystalCore
       apply_directory_metadata(list)
       apply_symlink_times(list)
       expect_marker("the second phase")
+      # `--delete-after` waits for the second marker: a sender's `MSG_IO_ERROR`
+      # for a file it could not open comes after the first phase's marker and
+      # before this one (measured at 30 and 31).
+      apply_deletions(deletions, late: true) if deletions && timing.after?
       close_transfer
       @stats.count_wire(@session.wire)
+    end
+
+    # Runs the deletions at the moment the timing names: before the transfer
+    # for a before-run, after its requests for a during- or delay-run. A
+    # `--delete-after` run waits for the end (#run_single).
+    private def apply_timed(deletions : Array(Delete::Candidate)?, timing : DeleteMode,
+                            blocked : Bool, first : Bool) : Nil
+      return unless deletions
+      return unless first ? timing.deletes_first? : !(timing.deletes_first? || timing.after?)
+
+      apply_deletions(deletions, blocked)
     end
 
     # How many requests of one chunk go out in one batch. The requests are
@@ -914,7 +951,10 @@ module OpenRsyncCrystalCore
       # during-run reaches.
       apply_delayed_updates
       deletions = deleting? && !deletes_per_chunk? ? Delete.scan(@sink, chunks.list, @rules, @options, backup: backup_protect) : nil
-      @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io, backup: @backup)) if deletions
+      # Only `--delete-after` looks again after the transfer (see #run_single).
+      timing = delete_timing
+      blocked_at_scan = deletions_blocked?
+      apply_deletions(deletions, blocked_at_scan) if deletions && !timing.after?
 
       apply_reported_xattrs(chunks.list)
       # With -H the whole list says which names are one file, including the
@@ -930,6 +970,7 @@ module OpenRsyncCrystalCore
       apply_symlink_times(chunks.list)
       @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
       expect_marker("the second phase")
+      apply_deletions(deletions, late: true) if deletions && timing.after?
       close_transfer
       @stats.count_wire(@session.wire)
     end
@@ -1134,8 +1175,7 @@ module OpenRsyncCrystalCore
       view = FileList.new(entries)
       deletions = Delete.scan_one(@sink, directory.name, view, @rules, @options,
         backup: backup_protect)
-      @stats.count_deletions(Delete.apply(deletions, @options, @itemize_io,
-        backup: @backup))
+      apply_deletions(deletions)
     end
 
     # A directory's own attributes go on when the chunk it owns retires, which
@@ -1164,6 +1204,62 @@ module OpenRsyncCrystalCore
       record_io_error(chunks.list.io_error)
     end
 
+    # Removes what a scan found, unless an I/O error on the sending side says
+    # the list may be short: a name missing from it might be one the peer could
+    # not read, and deleting the sink's copy would turn a read error into data
+    # loss. Stock rsync skips every delete mode on the general bit (measured:
+    # before, during, after and delay, a single list and a chunked one), and
+    # `--ignore-errors` turns the check off. The bit can come in the list's
+    # closing word, in a chunk's, or later in a `MSG_IO_ERROR`, so it is read
+    # when the removal is about to happen and not once at the start.
+    private def apply_deletions(deletions : Array(Delete::Candidate),
+                                blocked : Bool? = nil, late : Bool = false) : Nil
+      return if blocked.nil? ? deletions_blocked?(late) : blocked
+
+      # The cap is for the whole run, and a during-run removes one directory
+      # at a time, so each call is given what the earlier ones left.
+      options = @options
+      if limit = options.max_delete
+        options = options.copy_with(max_delete: Math.max(limit - @deleted_total, 0_i64))
+      end
+      counts = Delete.apply(deletions, options, @itemize_io, backup: @backup)
+      @deleted_total += counts.total
+      @stats.count_deletions(counts)
+      @deletions_skipped += counts.skipped
+    end
+
+    # Whether the peer's reported I/O errors forbid deleting now.
+    #
+    # *late* is a `--delete-after` run's question: it also counts a file the
+    # peer announced it would not send. Before, during and delay still delete
+    # after such a file (measured at 30 and 31).
+    private def deletions_blocked?(late : Bool = false) : Bool
+      absorb_wire_io_error
+
+      return false if @options.ignore_errors
+      return true if late && @file_not_sent
+
+      !(@peer_io_error & (FileList::IOERR_GENERAL | FileList::IOERR_DEL_LIMIT)).zero?
+    end
+
+    # Takes in the `MSG_IO_ERROR` bits the wire has collected since the last
+    # look.
+    private def absorb_wire_io_error : Nil
+      news = @session.wire.peer_io_error & ~@wire_io_seen
+      return if news.zero?
+
+      @wire_io_seen |= news
+      @peer_io_error |= news
+      @message_io_error = true unless (news & FileList::IOERR_GENERAL).zero?
+      @vanished = true unless (news & FileList::IOERR_VANISHED).zero?
+    end
+
+    # Whether `--max-delete` stopped this run's deletions, which stock rsync
+    # settles on exit 25 when nothing else failed.
+    def delete_limit_reached? : Bool
+      @deletions_skipped > 0
+    end
+
     # Records the `IOERR_*` bitmask a sending peer put in the closing word of
     # its list, instead of stopping the transfer on it: stock rsync carries
     # on with what the list holds and settles its exit code on the bits — the
@@ -1174,6 +1270,7 @@ module OpenRsyncCrystalCore
     private def record_io_error(errors : Int32) : Nil
       return if errors.zero?
 
+      @peer_io_error |= errors
       @errors += 1 unless (errors & FileList::IOERR_GENERAL).zero?
       @vanished = true unless (errors & FileList::IOERR_VANISHED).zero?
     end
@@ -2009,6 +2106,10 @@ module OpenRsyncCrystalCore
     private def count_no_send(index : Int32) : Nil
       @xattr_answered << index
       @errors += 1
+      # Stock's sender follows `MSG_NO_SEND` with a `MSG_IO_ERROR` that can reach
+      # this side after the point a `--delete-after` run has to decide, so for
+      # that run the skipped file itself counts (see #deletions_blocked?).
+      @file_not_sent = true
     end
 
     # A negative index that is not the end of a round: a deletion report to

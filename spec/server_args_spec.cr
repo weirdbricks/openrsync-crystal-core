@@ -279,6 +279,9 @@ class ServerArgsTest < Minitest::Test
     # --max-delete, including the -1 that means "no limit but still ask".
     CommandCase.new(name: "max_delete", options: Options.new(max_delete: 5),
       expected: %w[ssh -- example.com rsync --server --max-delete=5 .]),
+    # 0 is "delete nothing", which stock spells -1 to its peer (measured).
+    CommandCase.new(name: "max_delete_zero", options: Options.new(max_delete: 0_i64),
+      expected: %w[ssh -- example.com rsync --server --max-delete=-1 .]),
     CommandCase.new(name: "max_delete_negative", options: Options.new(max_delete: -1),
       expected: %w[ssh -- example.com rsync --server --max-delete=-1 .]),
 

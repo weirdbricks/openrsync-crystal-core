@@ -84,6 +84,13 @@ module OpenRsyncCrystalCore
     # other messages, so nothing here can grow with nobody to drain it.
     getter no_sends : Array(Int32)
 
+    # The `IOERR_*` bits the peer has announced in `MSG_IO_ERROR` messages so
+    # far: a sender that could not read a file says so this way, after its list
+    # has gone, and a receiving side that deletes late must still hear it. Only
+    # a well-formed four-byte message counts; the bits are a mask, so a hostile
+    # peer can set nothing here that the list's own closing word could not.
+    getter peer_io_error : Int32 = 0
+
     # Whether a `MSG_NO_SEND` is decoded and queued in #no_sends instead of
     # being stashed as an ordinary message. Set by a receiving side that speaks
     # protocol 30 or later, which is the only place the message exists.
@@ -831,6 +838,9 @@ module OpenRsyncCrystalCore
     # A `MSG_NO_SEND` carries the index alone.
     NO_SEND_SIZE = 4
 
+    # A `MSG_IO_ERROR` carries the `IOERR_*` bits and nothing else.
+    IO_ERROR_SIZE = 4
+
     # The two lengths a `MSG_SUCCESS` may have: the index, or the index and the
     # pair.
     CONFIRMATION_SIZE       = 4
@@ -854,6 +864,11 @@ module OpenRsyncCrystalCore
 
       if frame.tag.no_send? && @collect_no_sends
         queue_no_send(frame.payload)
+        return
+      end
+
+      if frame.tag.io_error? && frame.payload.size == IO_ERROR_SIZE
+        @peer_io_error |= IO::ByteFormat::LittleEndian.decode(Int32, frame.payload)
         return
       end
 

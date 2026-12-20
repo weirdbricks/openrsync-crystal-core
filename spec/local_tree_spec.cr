@@ -592,6 +592,76 @@ class LocalTreeTest < Minitest::Test
     end
   end
 
+  # The same directory is recorded, not just dropped: it counts as an error and
+  # it is the kind the I/O error word carries (stock rsync then tells the
+  # receiving side not to delete). A source argument that does not exist is an
+  # error too, but not that kind, because stock still deletes then.
+  def test_an_unreadable_directory_is_recorded_as_an_io_failure
+    skip "root sees through directory permissions" if LibC.getuid == 0
+
+    locked = File.join(@root, "locked")
+    Dir.mkdir_p(locked)
+    File.chmod(locked, 0o000)
+
+    begin
+      errors = [] of String
+      failures = [] of String
+      LocalTree.scan(["#{@root}/"], recursive: true, errors: errors, failures: failures)
+
+      assert_equal 1, errors.size
+      assert_equal 1, failures.size
+      assert_includes failures.first, "locked"
+
+      errors.clear
+      failures.clear
+      LocalTree.scan(["#{@root}/nothere"], recursive: true, errors: errors, failures: failures)
+
+      assert_equal 1, errors.size
+      assert_empty failures
+    ensure
+      File.chmod(locked, 0o755)
+    end
+  end
+
+  # The chunked walk records the same failure as the whole-tree one.
+  def test_a_chunked_walk_records_an_unreadable_directory_as_an_io_failure
+    skip "root sees through directory permissions" if LibC.getuid == 0
+
+    locked = File.join(@root, "locked")
+    Dir.mkdir_p(locked)
+    File.chmod(locked, 0o000)
+
+    begin
+      errors = [] of String
+      failures = [] of String
+      walk = LocalTree::Walk.new(["#{@root}/"], true, errors: errors, failures: failures)
+      walk.start
+      while walk.next_chunk
+      end
+
+      assert_equal 1, failures.size
+      assert_equal 1, errors.size
+    ensure
+      File.chmod(locked, 0o755)
+    end
+  end
+
+  # A name that went between the listing and its stat is the vanished kind,
+  # which settles exit 24 and lets deletions go on.
+  def test_a_name_gone_since_the_listing_is_recorded_as_vanished
+    errors = [] of String
+    failures = [] of String
+    vanished = [] of String
+    gone = File.join(@root, "gone")
+    error = assert_raises(File::Error) { FileStat.of(gone) }
+
+    LocalTree::Problems.new(errors, failures, vanished).unexaminable(gone, error)
+
+    assert_equal 1, vanished.size
+    assert_empty errors
+    assert_empty failures
+  end
+
   # A fifo and a socket are described as the things they are, so the peer
   # knows what to make on its side.
   def test_special_files_carry_their_own_type_bits

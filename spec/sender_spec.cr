@@ -278,14 +278,37 @@ class SenderTest < Minitest::Test
   end
 
   # The file list trailer is where the peer is told the list may be
-  # incomplete: the reference sets it from `total_errors` right after the
-  # walk, which is where a source it could not read has already been counted.
-  def test_a_source_the_walk_could_not_read_reaches_the_trailer
+  # incomplete. A directory the walk could not open is what it carries (stock
+  # rsync's `IOERR_GENERAL`, measured), and it is what keeps the peer from
+  # deleting what the list does not show.
+  def test_a_directory_the_walk_could_not_read_reaches_the_trailer
+    skip "root sees through directory permissions" if LibC.getuid == 0
+
+    with_tree do |root|
+      File.write(File.join(root, "a.txt"), "a\n")
+      locked = File.join(root, "locked")
+      Dir.mkdir_p(locked)
+      File.chmod(locked, 0o000)
+
+      begin
+        owner, _peer = send_pair(OpenRsyncCrystalCore::Options.new(recursive: true),
+          root, [] of Int32, plan: PeerPlan.new(io_errors: 1))
+
+        assert_equal 1, owner.errors
+      ensure
+        File.chmod(locked, 0o755)
+      end
+    end
+  end
+
+  # A source argument that is not there is counted (exit 23) but the trailer
+  # stays clear: measured, stock rsync sends 0 and its peer still deletes.
+  def test_a_missing_source_argument_is_counted_but_not_flagged
     with_tree do |root|
       File.write(File.join(root, "a.txt"), "a\n")
 
       owner, _peer = send_pair(OpenRsyncCrystalCore::Options.new(recursive: true),
-        root, [] of Int32, plan: PeerPlan.new(io_errors: 1),
+        root, [] of Int32, plan: PeerPlan.new(io_errors: 0),
         sources: ["#{root}/", "#{root}/missing.txt"])
 
       assert_equal 1, owner.errors

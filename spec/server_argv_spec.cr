@@ -430,10 +430,18 @@ class ServerArgvTest < Minitest::Test
     assert_includes error.message.to_s, "out of range"
   end
 
-  def test_max_delete_reads_rsyncs_spelling_of_no_limit
-    invocation = parse_words("--server --max-delete=-1 . dest/")
+  # Stock rsync spells "delete nothing" as -1 on a peer's command line (a stock
+  # client turns its own 0 into -1), so a negative number is the cap of zero and
+  # an absent option is no cap at all.
+  def test_max_delete_reads_rsyncs_spelling_of_delete_nothing
+    assert_equal 0_i64, parse_words("--server --max-delete=-1 . dest/").options.max_delete
+    assert_equal 0_i64, parse_words("--server --max-delete=-9 . dest/").options.max_delete
+    assert_equal 0_i64, parse_words("--server --max-delete=0 . dest/").options.max_delete
+    assert_equal 3_i64, parse_words("--server --max-delete=3 . dest/").options.max_delete
+  end
 
-    assert_equal 0_i64, invocation.options.max_delete
+  def test_max_delete_not_given_is_no_limit
+    assert_nil parse_words("--server . dest/").options.max_delete
   end
 
   def test_a_timeout_becomes_the_read_deadline

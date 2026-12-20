@@ -2428,7 +2428,7 @@ class InteropTest < Minitest::Test
                       ignore_non_existing : Bool = false,
                       del : OpenRsyncCrystalCore::DeleteMode = OpenRsyncCrystalCore::DeleteMode::None,
                       del_excl : Bool = false,
-                      max_delete : Int64 = 0_i64,
+                      max_delete : Int64? = nil,
                       dry_run : OpenRsyncCrystalCore::DryRun = OpenRsyncCrystalCore::DryRun::Disabled,
                       compress : Bool = false,
                       compress_choice : OpenRsyncCrystalCore::Compression? = nil,

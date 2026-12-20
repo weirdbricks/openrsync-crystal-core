@@ -116,6 +116,13 @@ module OpenRsyncCrystalCore
     # @skipped so they travel as `IOERR_VANISHED` rather than a general error.
     @vanished_names : Array(String) = [] of String
 
+    # The part of @skipped that stock rsync sends as `IOERR_GENERAL`: a
+    # directory the walk could not read, or an entry below one it could not
+    # examine. A source argument that is not there counts as an error but is not
+    # in this list, because stock still lets the receiving side delete then
+    # (measured), and the flag is what stops it.
+    @io_failures : Array(String) = [] of String
+
     # The named sources this side does not have, when a chunked transfer is the
     # one carrying them: they are not the walk's to describe.
     @missing : Array(String)?
@@ -420,7 +427,7 @@ module OpenRsyncCrystalCore
         errors: @skipped, dirs: @options.dirs,
         prune_empty: @options.prune_empty,
         missing: @options.delete_missing_args ? missing : [] of String,
-        vanished: @vanished_names)
+        vanished: @vanished_names, failures: @io_failures)
     end
 
     # The typeless entries this side owes for the named sources it does not
@@ -710,7 +717,8 @@ module OpenRsyncCrystalCore
           end
 
           LocalTree.from_list(@sources.first, names, @options.recursive, @rules,
-            follow, @options.one_file_system > 0, errors: skipped)
+            follow, @options.one_file_system > 0, errors: skipped,
+            failures: @io_failures, vanished: @vanished_names)
         else
           sources, missing = present_sources
           @missing = missing
@@ -718,7 +726,8 @@ module OpenRsyncCrystalCore
             @options.one_file_system > 0, relative: @options.relative,
             no_implied_dirs: @options.noimpdirs, errors: skipped,
             dirs: @options.dirs, prune_empty: @options.prune_empty,
-            protocol: @session.protocol)
+            protocol: @session.protocol, failures: @io_failures,
+            vanished: @vanished_names)
           walked.concat(missing_nodes(walked))
         end
 
@@ -943,14 +952,15 @@ module OpenRsyncCrystalCore
     end
 
     # The `IOERR_*` bitmask this side's walk has earned so far: the general
-    # bit for every source it could not read, and the vanished bit for a
+    # bit for every directory it could not read or entry it could not examine
+    # (not for a source argument that is missing), and the vanished bit for a
     # `--delete-missing-args` name below a parent that is not there. Stock
     # rsync sends the same word (measured: a vanished-only walk writes 2), and
     # its receiving side settles 24 on that bit alone and 23 when the general
     # bit is set beside it.
     private def io_error_flag : Int32
       flag = 0
-      flag |= FileList::IOERR_GENERAL unless @errors.zero?
+      flag |= FileList::IOERR_GENERAL unless @io_failures.empty?
       # Both walk shapes collect the names as they go (the chunked walk
       # refreshes #vanished from them per chunk), so the names are the count
       # that is never stale.
@@ -1465,6 +1475,9 @@ module OpenRsyncCrystalCore
       return unless @session.protocol >= 30 && @session.wire.multiplex_writes?
 
       @session.wire.write_int(index, IOTag::NoSend)
+      # Stock rsync follows it with the general I/O error bit (measured at 31),
+      # which is what makes a receiver that deletes late keep what it has.
+      @session.wire.write_int(FileList::IOERR_GENERAL, IOTag::IOError)
     end
 
     # The source opened for the answer, or nil when it is no longer the file

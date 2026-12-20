@@ -1384,10 +1384,12 @@ module OpenRsyncCrystalCore
         number(value, "--block-size")
       end
 
-      # `--max-delete`, where rsync spells "no limit" as -1.
-      private def max_delete : Int64
+      # `--max-delete`: absent is no limit, and rsync spells "delete nothing"
+      # as -1 (a stock client turns its own 0 into -1 before it sends), so any
+      # negative number reads as 0, the cap that lets nothing through.
+      private def max_delete : Int64?
         value = @values["max-delete"]?
-        return 0_i64 unless value
+        return unless value
 
         limit = number(value, "--max-delete")
         limit < 0 ? 0_i64 : limit

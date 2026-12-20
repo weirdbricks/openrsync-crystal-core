@@ -91,6 +91,57 @@ class DeleteTest < Minitest::Test
     assert_equal 1, Dir.children(@sink).size
   end
 
+  def test_a_max_delete_of_zero_removes_nothing_and_counts_the_skips
+    File.write(File.join(@sink, "one.txt"), "stale\n")
+    File.write(File.join(@sink, "two.txt"), "stale\n")
+    options = Options.new(recursive: true, del: DeleteMode::Before, max_delete: 0_i64)
+
+    counts = Delete.apply(Delete.scan(@sink, list("keep.txt"), Rules.new, options), options)
+
+    assert_equal %w[one.txt two.txt], Dir.children(@sink).sort!
+    assert_equal 0, counts.total
+    assert_equal 2, counts.skipped
+  end
+
+  # Not given is no cap, which is what 0 used to mean.
+  def test_no_max_delete_removes_everything
+    File.write(File.join(@sink, "one.txt"), "stale\n")
+
+    apply(list("keep.txt"), max_delete: nil)
+
+    assert_empty Dir.children(@sink)
+  end
+
+  # A directory the cap kept from emptying is not one more skip: stock counts
+  # the names it could not remove, and the directory was never going to go.
+  def test_a_directory_held_by_the_cap_is_not_counted_again
+    Dir.mkdir_p(File.join(@sink, "dd"))
+    File.write(File.join(@sink, "dd", "y"), "stale\n")
+    File.write(File.join(@sink, "x"), "stale\n")
+    options = Options.new(recursive: true, del: DeleteMode::Before, max_delete: 0_i64)
+
+    counts = Delete.apply(Delete.scan(@sink, list("keep.txt"), Rules.new, options), options)
+
+    assert_equal 2, counts.skipped
+    assert File.exists?(File.join(@sink, "dd", "y"))
+  end
+
+  # A dry run honours the cap and counts the skips the way a real run does
+  # (measured: stock says "(6 skipped)" for both with a cap of 0).
+  def test_a_dry_run_counts_the_cap_like_a_real_run
+    Dir.mkdir_p(File.join(@sink, "dd"))
+    File.write(File.join(@sink, "dd", "y"), "stale\n")
+    %w[x1 x2 x3 x4 x5].each { |name| File.write(File.join(@sink, name), "stale\n") }
+    options = Options.new(recursive: true, del: DeleteMode::Before, max_delete: 0_i64,
+      dry_run: DryRun::TransferOnly)
+
+    counts = Delete.apply(Delete.scan(@sink, list("keep.txt"), Rules.new, options), options)
+
+    assert_equal 0, counts.total
+    assert_equal 6, counts.skipped
+    assert_equal 6, Dir.children(@sink).size
+  end
+
   def test_a_negative_max_delete_removes_nothing
     File.write(File.join(@sink, "stale.txt"), "stale\n")
 
@@ -424,7 +475,7 @@ class DeleteTest < Minitest::Test
   end
 
   private def apply(list : FileList, recursive : Bool = true, rules : Rules = Rules.new,
-                    del_excl : Bool = false, max_delete : Int64 = 0_i64,
+                    del_excl : Bool = false, max_delete : Int64? = nil,
                     dry_run : DryRun = DryRun::Disabled) : Nil
     options = Options.new(recursive: recursive, del: DeleteMode::Before,
       del_excl: del_excl, max_delete: max_delete, dry_run: dry_run)

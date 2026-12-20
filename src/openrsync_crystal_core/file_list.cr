@@ -370,8 +370,9 @@ module OpenRsyncCrystalCore
     # `--delete-missing-args` name hangs below a parent that is not there sets
     # the vanished bit instead; a receiving side exits 23 for the first and 24
     # for the second alone, and 23 when both are set.
-    IOERR_GENERAL  = 1
-    IOERR_VANISHED = 2
+    IOERR_GENERAL   = 1
+    IOERR_VANISHED  = 2
+    IOERR_DEL_LIMIT = 4
 
     # Longest path the receiver accepts.
     MAX_PATH = 4096

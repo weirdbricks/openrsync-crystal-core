@@ -10,6 +10,50 @@ module OpenRsyncCrystalCore
     # One entry and where it lives on this machine.
     record Node, entry : FileEntry, path : String
 
+    # Where a walk records what it could not read, as "path: reason" lines.
+    #
+    # `errors` is every skip that counts toward the run's exit 23. `failures`
+    # is the subset that stock rsync also puts in its I/O error word
+    # (`IOERR_GENERAL`): a directory that could not be read, or an entry below
+    # one that could not be examined. That word is what tells the receiving
+    # side not to delete, so a source argument that does not exist is *not* in
+    # it (measured: stock still deletes then, and exits 23). `vanished` is the
+    # `IOERR_VANISHED` kind, a name that was listed and gone by the time it was
+    # described, which settles exit 24 and does not stop deletions.
+    class Problems
+      def initialize(@errors : Array(String)? = nil, @failures : Array(String)? = nil,
+                     @vanished : Array(String)? = nil)
+      end
+
+      # A path the walk met and could not read.
+      def unreadable(path : String, error : File::Error) : Nil
+        line = "#{path}: #{error.message}"
+        @errors.try(&.<<(line))
+        @failures.try(&.<<(line))
+      end
+
+      # A source argument or a `--files-from` name that could not be examined.
+      # One that is not there is an error without the flag (see the class); any
+      # other refusal may hide names the sink has, so it keeps them (measured:
+      # stock skips deletions for an argument below a directory it may not
+      # enter).
+      def argument(path : String, error : File::Error) : Nil
+        return unreadable(path, error) unless error.os_error == Errno::ENOENT
+
+        @errors.try(&.<<("#{path}: #{error.message}"))
+      end
+
+      # An entry the walk could not examine: gone since the directory was
+      # listed, or unreachable for some other reason.
+      def unexaminable(path : String, error : File::Error) : Nil
+        return unreadable(path, error) unless error.os_error == Errno::ENOENT
+        # A link whose target is gone is not a vanished name: its own lstat works.
+        return unreadable(path, error) if File.info?(path, follow_symlinks: false)
+
+        @vanished.try(&.<<("#{path}: #{error.message}"))
+      end
+    end
+
     # File type bits for the entry's mode, from `stat(2)`.
     TYPE_BITS = {
       File::Type::File            => FileEntry::FORMAT_FILE,
@@ -458,17 +502,20 @@ module OpenRsyncCrystalCore
              no_implied_dirs : Bool = false, max_depth : Int32 = MAX_DEPTH,
              errors : Array(String)? = nil, dirs : Bool = false,
              prune_empty : Bool = false,
-             protocol : Int32 = Session::DEFAULT_PROTOCOL) : Array(Node)
+             protocol : Int32 = Session::DEFAULT_PROTOCOL,
+             failures : Array(String)? = nil,
+             vanished : Array(String)? = nil) : Array(Node)
       nodes = [] of Node
       contents = Set(String).new
+      problems = Problems.new(errors, failures, vanished)
       settings = Settings.new(recursive, rules, follow, one_file_system,
         walk_device, relative, no_implied_dirs, max_depth, dirs, prune_empty,
-        protocol)
+        protocol, problems)
 
       sources.each do |source|
         add_source(nodes, contents, source, settings)
       rescue error : File::Error
-        errors.try(&.<<("#{source}: #{error.message}"))
+        problems.argument(source, error)
       end
 
       mark_top_dirs(nodes, recursive, contents)
@@ -489,7 +536,8 @@ module OpenRsyncCrystalCore
       max_depth : Int32,
       dirs : Bool,
       prune_empty : Bool,
-      protocol : Int32 do
+      protocol : Int32,
+      problems : Problems do
       # Whether this scan lists directories without walking into them, which is
       # `-d` and only `-d`: `-r` makes the walk recursive.
       def bare_directories? : Bool
@@ -572,14 +620,14 @@ module OpenRsyncCrystalCore
         return unless root
 
         list_one(nodes, source, name == "." ? "" : name, settings.rules,
-          settings.follow)
+          settings.follow, settings.problems)
         return
       end
 
       walk(nodes, source, name == "." ? "" : name, settings.recursive,
         settings.rules, settings.follow, Ancestors.new,
         {stat.device, stat.inode}, walk_device_for(stat, settings), 0,
-        settings.max_depth)
+        settings.max_depth, settings.problems)
     end
 
     # One directory's immediate contents, listed the way `-d` lists them: no
@@ -587,12 +635,12 @@ module OpenRsyncCrystalCore
     # this list. The rules still shape the names it contributes, and its own
     # rule file is loaded for exactly the length of this listing.
     private def list_one(nodes : Array(Node), path : String, prefix : String,
-                         rules : Rules?, follow : Follow) : Nil
+                         rules : Rules?, follow : Follow, problems : Problems?) : Nil
       strip = (prefix.empty? ? path : path.chomp('/')).bytesize - prefix.bytesize
       rules.try(&.dir_push(path, strip))
       begin
         collect(nodes, path, prefix, false, rules, follow, Ancestors.new, nil,
-          0, MAX_DEPTH)
+          0, MAX_DEPTH, problems)
       ensure
         rules.try(&.dir_pop(path, strip))
       end
@@ -681,7 +729,10 @@ module OpenRsyncCrystalCore
                   rules : Rules? = nil, follow : Follow = Follow.new,
                   one_file_system : Bool = false, walk_device : Int64? = nil,
                   max_depth : Int32 = MAX_DEPTH,
-                  errors : Array(String)? = nil) : Array(Node)
+                  errors : Array(String)? = nil,
+                  failures : Array(String)? = nil,
+                  vanished : Array(String)? = nil) : Array(Node)
+      problems = Problems.new(errors, failures, vanished)
       nodes = [] of Node
       seen = Set(String).new
       walked = Set(String).new
@@ -690,9 +741,9 @@ module OpenRsyncCrystalCore
 
       names.each do |name|
         add_listed_name(nodes, seen, walked, contents, root, name,
-          recursive, rules, follow, device, max_depth)
+          recursive, rules, follow, device, max_depth, problems)
       rescue error : File::Error
-        errors.try(&.<<("#{name.path}: #{error.message}"))
+        problems.argument(name.path, error)
       end
 
       mark_top_dirs(nodes, recursive, contents)
@@ -707,7 +758,7 @@ module OpenRsyncCrystalCore
                                 root : String, name : FilesFrom::Name,
                                 recursive : Bool, rules : Rules?,
                                 follow : Follow, device : Int64?,
-                                max_depth : Int32) : Nil
+                                max_depth : Int32, problems : Problems) : Nil
       wire = name.path.empty? ? "." : name.path
       path = name.path.empty? ? root : File.join(root, name.path)
       stat = resolved(path, wire, follow)
@@ -723,7 +774,7 @@ module OpenRsyncCrystalCore
       return unless walked.add?(wire)
 
       walk(nodes, path, wire == "." ? "" : wire, recursive, rules, follow,
-        Ancestors.new, {stat.device, stat.inode}, device, 0, max_depth)
+        Ancestors.new, {stat.device, stat.inode}, device, 0, max_depth, problems)
     end
 
     # The filesystem the listed names stay on under -x, or nil when -x is
@@ -774,7 +825,8 @@ module OpenRsyncCrystalCore
     private def walk(nodes : Array(Node), path : String, prefix : String,
                      recursive : Bool, rules : Rules?, follow : Follow,
                      ancestors : Ancestors, identity : {Int64, Int64},
-                     device : Int64?, depth : Int32, max_depth : Int32) : Nil
+                     device : Int64?, depth : Int32, max_depth : Int32,
+                     problems : Problems? = nil) : Nil
       if depth >= max_depth
         raise Error.new("#{path}: directory nesting is deeper than the " \
                         "#{max_depth} levels a walk descends")
@@ -791,7 +843,7 @@ module OpenRsyncCrystalCore
       ancestors << identity
       begin
         collect(nodes, path, prefix, recursive, rules, follow, ancestors, device,
-          depth, max_depth)
+          depth, max_depth, problems)
       ensure
         ancestors.delete(identity)
         rules.try(&.dir_pop(path, strip))
@@ -806,10 +858,11 @@ module OpenRsyncCrystalCore
     private def collect(nodes : Array(Node), path : String, prefix : String,
                         recursive : Bool, rules : Rules?, follow : Follow,
                         ancestors : Ancestors, device : Int64?, depth : Int32,
-                        max_depth : Int32) : Nil
+                        max_depth : Int32, problems : Problems? = nil) : Nil
       children = begin
         Dir.children(path)
-      rescue File::Error
+      rescue error : File::Error
+        problems.try(&.unreadable(path, error))
         return
       end
 
@@ -818,7 +871,8 @@ module OpenRsyncCrystalCore
         name = prefix.empty? ? child : "#{prefix}/#{child}"
         stat = begin
           resolved(child_path, name, follow)
-        rescue File::Error
+        rescue error : File::Error
+          problems.try(&.unexaminable(child_path, error))
           next
         end
         next if hidden?(rules, name, stat)
@@ -831,7 +885,7 @@ module OpenRsyncCrystalCore
         next if device && stat.device != device
 
         walk(nodes, child_path, name, recursive, rules, follow, ancestors,
-          {stat.device, stat.inode}, device, depth + 1, max_depth)
+          {stat.device, stat.inode}, device, depth + 1, max_depth, problems)
       end
     end
 
@@ -848,6 +902,9 @@ module OpenRsyncCrystalCore
         else
           missing << source
         end
+      rescue File::Error
+        # It may well be there: the walk meets it again and records the error.
+        present << source
       end
       {present, missing}
     end
@@ -1058,7 +1115,9 @@ module OpenRsyncCrystalCore
                      @errors : Array(String)? = nil, @dirs : Bool = false,
                      @prune_empty : Bool = false,
                      @missing : Array(String) = [] of String,
-                     @vanished : Array(String)? = nil)
+                     @vanished : Array(String)? = nil,
+                     @failures : Array(String)? = nil)
+        @problems = Problems.new(@errors, @failures, @vanished)
         @roots = [] of Frame
         @stack = [] of Frame
         @deferred = Hash(String, Array(Node)).new
@@ -1096,13 +1155,13 @@ module OpenRsyncCrystalCore
         @sources.each do |source|
           add_source(entries, contents, source)
         rescue error : File::Error
-          @errors.try(&.<<("#{source}: #{error.message}"))
+          @problems.argument(source, error)
         end
 
         @missing.each do |source|
           add_missing(entries, source)
         rescue error : File::Error
-          @errors.try(&.<<("#{source}: #{error.message}"))
+          @problems.argument(source, error)
         end
 
         # Every directory a delete scan may walk into is one the caller named,
@@ -1506,7 +1565,8 @@ module OpenRsyncCrystalCore
 
         children = begin
           Dir.children(path)
-        rescue File::Error
+        rescue error : File::Error
+          @problems.unreadable(path, error)
           return Listing.new(entries, dirs)
         end
 
@@ -1515,7 +1575,8 @@ module OpenRsyncCrystalCore
           name = prefix.empty? ? child : "#{prefix}/#{child}"
           stat = begin
             resolved(child_path, name, @follow)
-          rescue File::Error
+          rescue error : File::Error
+            @problems.unexaminable(child_path, error)
             next
           end
           next if hidden?(@rules, name, stat)

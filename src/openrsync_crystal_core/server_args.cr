@@ -272,8 +272,10 @@ module OpenRsyncCrystalCore
     max_size : Int64 = -1_i64,
     min_size : Int64 = -1_i64,
 
-    # `--max-delete`, 0 when unset.
-    max_delete : Int64 = 0_i64,
+    # `--max-delete`: nil when not given (no limit), a positive count for the
+    # cap, and 0 for "delete nothing" (a negative number means the same and is
+    # carried as 0 or as stock's -1 on the peer's command line).
+    max_delete : Int64? = nil,
 
     # `--bwlimit` in bytes per second, 0 when unset.
     bwlimit : Int64 = 0_i64,
@@ -1389,7 +1391,11 @@ module OpenRsyncCrystalCore
     # Transfer limits: how many deletes, whole-file mode and the backup
     # scheme.
     private def append_limits(args : Array(String), options : Options) : Nil
-      args << "--max-delete=#{options.max_delete}" unless options.max_delete.zero?
+      if limit = options.max_delete
+        # Stock rsync spells "delete nothing" as -1 on a peer's command line
+        # (measured for 0, -1 and -3), never as 0.
+        args << "--max-delete=#{limit > 0 ? limit : -1}"
+      end
       args << "-W" if options.whole_file
       args << "--backup" if options.backup
       append_backup_names(args, options)

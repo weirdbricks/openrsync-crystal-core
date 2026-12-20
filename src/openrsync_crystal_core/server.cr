@@ -38,13 +38,14 @@ module OpenRsyncCrystalCore
   # any IO pair for a caller that has its own channel.
   class Server
     # rsync's `RERR_*` codes, the subset a server can settle on.
-    EXIT_OK       =  0
-    EXIT_SYNTAX   =  1 # RERR_SYNTAX: the command line was wrong
-    EXIT_PROTOCOL =  2 # RERR_PROTOCOL: the peer broke the protocol
-    EXIT_FILEIO   = 11 # RERR_FILEIO: a local file could not be reached
-    EXIT_STREAMIO = 12 # RERR_STREAMIO: the stream itself failed
-    EXIT_PARTIAL  = 23 # RERR_PARTIAL: some entries did not transfer
-    EXIT_VANISHED = 24 # RERR_VANISHED: files vanished before transfer
+    EXIT_OK        =  0
+    EXIT_SYNTAX    =  1 # RERR_SYNTAX: the command line was wrong
+    EXIT_PROTOCOL  =  2 # RERR_PROTOCOL: the peer broke the protocol
+    EXIT_FILEIO    = 11 # RERR_FILEIO: a local file could not be reached
+    EXIT_STREAMIO  = 12 # RERR_STREAMIO: the stream itself failed
+    EXIT_PARTIAL   = 23 # RERR_PARTIAL: some entries did not transfer
+    EXIT_VANISHED  = 24 # RERR_VANISHED: files vanished before transfer
+    EXIT_DEL_LIMIT = 25 # RERR_DEL_LIMIT: --max-delete stopped the deletions
 
     # The protocol this side announces unless a caller says otherwise. The
     # peer answers with its own and both settle on the lower one, so this is
@@ -292,7 +293,16 @@ module OpenRsyncCrystalCore
           sources: nil, server: true, dest: dest)
         @receiver = receiver
         receiver.run
-        @status = receiver.errors.zero? ? (receiver.vanished? ? EXIT_VANISHED : EXIT_OK) : EXIT_PARTIAL
+        # Stock settles 23 over 24 over 25 when more than one applies (measured).
+        @status = if !receiver.errors.zero?
+                    EXIT_PARTIAL
+                  elsif receiver.vanished?
+                    EXIT_VANISHED
+                  elsif receiver.delete_limit_reached?
+                    EXIT_DEL_LIMIT
+                  else
+                    EXIT_OK
+                  end
       end
     end
 

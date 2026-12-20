@@ -44,8 +44,12 @@ module OpenRsyncCrystalCore
     # How many names a deletion round removed, one count per kind, which is the
     # breakdown a protocol-31 peer's closing statistics report
     # (`write_del_stats()` in rsync's `main.c`).
+    #
+    # `skipped` is how many names `--max-delete` kept from being removed, which
+    # stock rsync reports as "(N skipped)" and settles its exit 25 on. It is
+    # not part of #total: nothing was deleted.
     record Counts, regular : Int32 = 0, dirs : Int32 = 0, symlinks : Int32 = 0,
-      devices : Int32 = 0, specials : Int32 = 0 do
+      devices : Int32 = 0, specials : Int32 = 0, skipped : Int32 = 0 do
       def total : Int32
         @regular + @dirs + @symlinks + @devices + @specials
       end
@@ -333,8 +337,11 @@ module OpenRsyncCrystalCore
     # Deletes the candidates. They are collected children first, so a
     # directory is emptied before it is removed itself.
     #
-    # `--max-delete` caps the run: zero means no cap, a positive number is the
-    # cap, and a negative one deletes nothing, as in `flist_del()`. A dry run
+    # `--max-delete` caps the run: nil means no cap, a positive number is the
+    # cap, and 0 (or any negative number) deletes nothing. The names the cap
+    # kept are counted in `Counts#skipped`, the way stock rsync counts them: a
+    # directory that could not be emptied because of the cap is not a skip of
+    # its own, since it would not have been removed anyway. A dry run
     # removes nothing but still names what a real run would have taken, which
     # is what every other dry-run report here says.
     #
@@ -350,12 +357,17 @@ module OpenRsyncCrystalCore
     def apply(candidates : Array(Candidate), options : Options,
               report : IO? = nil, backup : Backup? = nil) : Counts
       limit = options.max_delete
-      return Counts.new if limit < 0
-
       counts = Counts.new
       count = 0
+      skipped = 0
+      # Directories that still hold a name the cap kept.
+      blocked = Set(String).new
       candidates.each do |candidate|
-        break if limit > 0 && count.to_i64 >= limit
+        if limit && count.to_i64 >= limit
+          skipped += 1 unless candidate.directory? && blocked.includes?(candidate.path)
+          blocked << File.dirname(candidate.path)
+          next
+        end
         # The kind is read before anything is removed: a name that has left the
         # sink by the time the removal comes back has nothing left to read.
         kind = kind_of(candidate)
@@ -372,7 +384,8 @@ module OpenRsyncCrystalCore
         counts = tally(counts, kind)
         report_deletion(report, candidate)
       end
-      counts
+      Counts.new(counts.regular, counts.dirs, counts.symlinks, counts.devices,
+        counts.specials, skipped)
     end
 
     # Adds one removed name to the counts. The kind is read from the sink, so
