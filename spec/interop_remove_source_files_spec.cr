@@ -146,6 +146,21 @@ class InteropRemoveSourceFilesTest < Minitest::Test
     end
   end
 
+  # A file that fails its check is sent again, and is reported before the marker
+  # that retires its chunk: stock ends the run over a later report (issue 77).
+  def test_a_file_sent_again_is_reported_in_time
+    setup = ->(d : String) {
+      held_name(d, "a", "xx")
+      held_name(d, "d/y", "yy")
+      held_name(d, "e/z", "zz")
+    }
+    [27, 30, 31].each do |protocol|
+      expected = moved(["--no-H", "--append-verify"], protocol, setup, pull: false, port: false)
+      assert_equal expected, moved(["--no-H", "--append-verify"], protocol, setup, pull: false, port: true),
+        "at protocol #{protocol}"
+    end
+  end
+
   NO_SETUP = ->(_d : String) { }
 
   private def held_name(dest : String, name : String, text : String, stamp = 1_600_000_000) : Nil

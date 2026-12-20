@@ -1219,6 +1219,15 @@ report is `MSG_SUCCESS` (tag 100). Measured off stock rsync 3.5.0 at protocols
   the chunk (`#link_chunk_followers`), because stock ends the run over a report
   for a chunk it has freed. A name whose leader went to a redo is linked at the
   end and not reported, so its source stays.
+- **A redo's reports go before the marker** of a chunked run
+  (`Receiver#exchange_redo`, issue 77), for the same reason: with
+  `--remove-source-files` the marker that retires the chunk waits for the redo's
+  answers instead of riding behind its requests.
+- **`--append` with a basis directory differs from stock on purpose.** Where the
+  sink has no copy, stock 3.5.0 appends to the length of the basis file and ends
+  with no file, or with zeros before the tail, at exit 0; this port asks for the
+  whole file. A copy the append leaves alone also stays here where stock's
+  `--compare-dest` removes it and `--link-dest` links over it.
 - **The two spellings are different values, not a repeat.**
   `--remove-source-files` is 1 and `--remove-sent-files` is 2
   (`Options#remove_source_files`), which is how rsync's own table encodes them,

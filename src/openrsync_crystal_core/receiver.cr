@@ -2592,10 +2592,14 @@ module OpenRsyncCrystalCore
       # after the exchange would never see it, because the collector runs as a
       # proc, not as this method's own body.
       marker = [false]
+      # The marker retires a chunk at the sender, and stock ends the run over a
+      # success report for a chunk it has retired (issue 77): a run that makes
+      # such reports sends the marker after them, once the redo is answered.
+      late_marker = !@chunks.nil? && @options.removes_sources?
       failed_redo = run_exchange(
         ->(requests : Requests) {
           redo_requests(asked, requests)
-          @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
+          @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol) unless late_marker
         },
         ->(requests : Requests) { collect_redo_answers(requests, asked, marker) })
       # A file whose second copy fails its digest too is not the run's end: the
@@ -2612,6 +2616,7 @@ module OpenRsyncCrystalCore
       end
 
       held_reports_flush
+      @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol) if late_marker
       marker.first
     end
 
@@ -4724,12 +4729,22 @@ module OpenRsyncCrystalCore
     # Only a name that is there and is not already a directory goes: nothing
     # this side did not write is removed from below the sink otherwise.
     private def remove_stale(entry : FileEntry, path : String) : Nil
-      return unless File.exists?(path) || File.symlink?(path)
-      return if File.directory?(path) && !File.symlink?(path)
+      info = File.info?(path, follow_symlinks: false)
+      return if info.nil? || info.directory?
 
-      File.delete(path)
+      File.delete(path) unless keep_replaced(entry, path)
     rescue File::Error
       @errors += 1
+    end
+
+    # The backup of a link or a special that a basis directory's copy replaces.
+    # A regular file there is not kept: stock rsync 3.5.0 makes no copy of one it
+    # takes away or links over in this case (measured, issue 78).
+    private def keep_replaced(entry : FileEntry, path : String) : Bool
+      info = File.info?(path, follow_symlinks: false)
+      return false if info.nil? || info.file? || info.directory?
+
+      keep_backup(entry.name, path)
     end
 
     # Builds the destination from a copy in a basis directory: a local copy,
@@ -4790,6 +4805,7 @@ module OpenRsyncCrystalCore
       # following it.
       temp = link_temp(path, from)
       begin
+        keep_replaced(entry, path)
         File.rename(temp, path)
         true
       rescue File::Error
@@ -6434,7 +6450,9 @@ module OpenRsyncCrystalCore
           # What `--ignore-existing` kept at a directory's name still takes the
           # directory's stamp (measured: stock sets it on the file, fifo or link
           # itself, and nothing else).
-          stamp_directory(entry, path_for(entry)) if @held_dirs.includes?(entry.name)
+          # A link is stamped itself: following it would change a name outside the
+          # sink (issue 76).
+          stamp_directory(entry, path_for(entry), link: true) if @held_dirs.includes?(entry.name)
           next
         end
 
@@ -6490,11 +6508,11 @@ module OpenRsyncCrystalCore
     # A directory is the one entry `-U` does not reach: the wire carries no
     # access time for it, and writing a child below it puts its own back
     # anyway.
-    private def stamp_directory(entry : FileEntry, path : String) : Nil
+    private def stamp_directory(entry : FileEntry, path : String, link : Bool = false) : Nil
       return unless @options.preserve_times
       return if omit_dir_times?
 
-      stamp_entry(entry, path)
+      stamp_entry(entry, path, link: link)
     end
 
     # The directory the transfer root names: the destination the caller gave,

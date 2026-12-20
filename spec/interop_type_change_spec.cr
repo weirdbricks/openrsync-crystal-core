@@ -68,6 +68,37 @@ class InteropTypeChangeTest < Minitest::Test
     run_shapes(list)
   end
 
+  # A link `--ignore-existing` keeps at a directory's name takes the directory's
+  # time itself, and what it points to is not touched (issue 76).
+  def test_the_target_of_a_kept_link_keeps_its_time
+    list = [] of Shape
+    source = "mkdir @S@/x; touch -d @1000000000 @S@/x"
+    target = "mkdir @T@/out; touch -d @1200000000 @T@/out"
+    {"a directory" => "#{target}; ln -s out @T@/x", "nothing" => "ln -s nowhere @T@/x",
+     "a file" => "echo 1 > @T@/f; touch -d @1200000000 @T@/f; ln -s f @T@/x"}.each do |what, dest|
+      list << shape("a directory over a kept link to #{what}", source, dest,
+        ["--ignore-existing"], protocols: ALL, times: true)
+    end
+    run_shapes(list)
+  end
+
+  # What a basis directory's copy replaces or takes away: a link or a fifo is
+  # backed up, a regular file is not (issue 78).
+  def test_a_basis_match_over_something_held
+    list = [] of Shape
+    basis = "cp -p @S@/x @X@/x"
+    {"a link to itself" => "ln -s x @T@/x", "a link" => SYMLNK, "a fifo" => DFIFO,
+     "an older file" => OLDER}.each do |held, dest|
+      {"--compare-dest", "--link-dest"}.each do |option|
+        [NONE, ["--backup"]].each do |more|
+          list << shape("a file over #{held}, #{option}", "#{FILE}; #{basis}", dest,
+            ["#{option}=@AUX@", *more])
+        end
+      end
+    end
+    run_shapes(list)
+  end
+
   # `--update` keeps a newer regular file and nothing else (issue 69).
   def test_update_keeps_only_a_newer_regular_file
     list = [] of Shape
@@ -136,7 +167,7 @@ class InteropTypeChangeTest < Minitest::Test
 
   private def shape(label : String, source : String, dest : String, words : Array(String),
                     rules : Array(String) = NONE, status : Int32 = AGREE,
-                    protocols : Array(Int32) = NEWEST) : Shape
+                    protocols : Array(Int32) = NEWEST, times : Bool = false) : Shape
     all = ["-a", *words]
     # What this port's own options are: the words without the dry run, which
     # is an option of its own, and without the filter lines, which are rules.
@@ -166,6 +197,6 @@ class InteropTypeChangeTest < Minitest::Test
         ServerArgv.parse(["--server", "-rlptgoD", *argv, ".", "dest"]).options.copy_with(
           dry_run: words.includes?("-n") ? DryRun::Full : DryRun::Disabled)
       },
-      status: status, filters: rules, protocols: protocols)
+      status: status, filters: rules, times: times, protocols: protocols)
   end
 end
