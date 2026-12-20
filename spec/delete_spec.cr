@@ -622,6 +622,36 @@ class DeleteTest < Minitest::Test
     Options.new(recursive: true, del: DeleteMode::Before)
   end
 
+  # The destination the caller named is the one link the scan follows (issue
+  # 55): a link to a directory is cleaned out, and a link below it is not
+  # entered. A link that leads nowhere is no directory and holds nothing.
+  def test_a_destination_that_is_a_link_to_a_directory_is_scanned
+    real = File.join(@root, "real")
+    Dir.mkdir_p(File.join(real, "x"))
+    File.write(File.join(real, "x", "q"), "q\n")
+    File.write(File.join(real, "keep.txt"), "keep\n")
+    outside = File.join(@root, "outside")
+    Dir.mkdir_p(outside)
+    File.write(File.join(outside, "precious"), "p\n")
+    File.symlink(outside, File.join(real, "lnk"))
+    FileUtils.rm_rf(@sink)
+    File.symlink("real", @sink)
+
+    options = Options.new(recursive: true, del: DeleteMode::Before)
+    Delete.apply(Delete.scan(@sink, list("keep.txt"), Rules.new, options), options)
+
+    assert_equal ["keep.txt"], Dir.children(real)
+    assert_equal ["precious"], Dir.children(outside)
+  end
+
+  def test_a_dangling_destination_link_is_scanned_as_nothing
+    FileUtils.rm_rf(@sink)
+    File.symlink("nowhere", @sink)
+
+    assert_empty scan(list("keep.txt"))
+    assert_empty Delete.scan_one(@sink, ".", list("keep.txt"), Rules.new, scan_options)
+  end
+
   private def scan(list : FileList) : Array(Delete::Candidate)
     Delete.scan(@sink, list, Rules.new, scan_options)
   end

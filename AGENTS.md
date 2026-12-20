@@ -2040,7 +2040,10 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   `--fake-super` root stores the mode it kept. The root is the one directory
   that may be a symlink to a directory, because it is the destination the caller
   named: `root_path` resolves it, and every other directory that is a link is
-  skipped or replaced as before, so nothing a peer sent is followed.
+  skipped or replaced as before, so nothing a peer sent is followed. The delete
+  scan follows it too (issue 55, `Delete.named_root`: `realpath` of the root once,
+  everything below is lstat'ed as before, a dangling link scans as nothing), in
+  every timing, per chunk, with `-x`, `-K`, `--backup` and `--max-delete`.
   `Permissions.in_group?` counts the process's effective group as well as its
   supplementary ones, as rsync's own `is_in_group` does.
 - **A file that is rewritten keeps its mode without `-p`.** The temporary file

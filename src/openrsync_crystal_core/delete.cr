@@ -108,6 +108,8 @@ module OpenRsyncCrystalCore
       candidates = [] of Candidate
       return candidates unless options.deletes_directories?
 
+      root = named_root(root)
+
       # The sender's names and the sink names are compared in the same form.
       # A wire name may carry `./`, a doubled slash or a trailing one, all of
       # which `validate_path!` lets through, while a name met on disk is
@@ -174,6 +176,7 @@ module OpenRsyncCrystalCore
       candidates = [] of Candidate
       return candidates unless options.recursive
 
+      root = named_root(root)
       wanted = Set(String).new
       list.entries.each do |entry|
         next if entry.pruned? || entry.missing?
@@ -268,6 +271,16 @@ module OpenRsyncCrystalCore
     private def rule_strip(path : String, prefix : String) : Int32
       base = prefix.empty? ? path : path.chomp('/')
       base.bytesize - prefix.bytesize
+    end
+
+    # The destination the caller named, with a link to a directory followed
+    # once. It is the one link a scan enters: everything below it is met with
+    # lstat, so a link the sink holds (or the peer sent) is still a leaf. A link
+    # that leads nowhere stays as it is and the scan finds no directory in it.
+    private def named_root(root : String) : String
+      File.symlink?(root) ? File.realpath(root) : root
+    rescue File::Error
+      root
     end
 
     # The path a top directory is walked from, or nil when it is not one this
