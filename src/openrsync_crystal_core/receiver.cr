@@ -313,6 +313,9 @@ module OpenRsyncCrystalCore
     # is skipped (stock rsync says "Skipping any contents from this failed
     # directory" and goes on), and so is the metadata of the directory itself.
     @failed_dirs : Set(String)
+    # Directories the list describes where `--ignore-existing` keeps something
+    # that is not one: each name below them fails, as it does in stock.
+    @held_dirs : Set(String)
     # What `--existing` / `--ignore-existing` made of each name, asked once, before
     # the run writes anything under it (#wanted?).
     @wanted : Hash(String, Bool)
@@ -405,6 +408,7 @@ module OpenRsyncCrystalCore
       @problems = [] of String
       @diagnostics = nil
       @failed_dirs = Set(String).new
+      @held_dirs = Set(String).new
       @wanted = {} of String => Bool
       @unlinked_followers = Set(String).new
       @left_alone = {} of String => Bool
@@ -1409,6 +1413,8 @@ module OpenRsyncCrystalCore
       # it is reached through it in later chunks, and a deletion pass, the
       # renames of a delayed update and the hard links come after the last one.
       return if @opened_dirs.has_key?(entry.name)
+      # A directory that was never made has nothing to dress.
+      return if @failed_dirs.includes?(entry.name) || under_failed_dir?(entry.name)
 
       apply_one_directory(entry)
     end
@@ -2877,16 +2883,12 @@ module OpenRsyncCrystalCore
     # `pre_dir()` does: keeping it would write the transfer through a path
     # the sender never described, which can lead out of the sink.
     private def prepare_directories(list : FileList) : Nil
-      return unless @options.dry_run.disabled?
-
       list.entries.each do |entry|
         next unless entry.directory?
-        # A directory `--existing` does not want is not made, and nothing below
-        # it is wanted either (stock skips the contents without a word).
-        if !entry.pruned? && !entry.missing? && !entry.folded? && !wanted?(entry)
-          @failed_dirs << entry.name
-          next
-        end
+        next if unwanted_directory?(entry)
+        # A dry run makes nothing; it only learns which directories a real run
+        # would not make.
+        next unless @options.dry_run.disabled?
         next if undescribed?(entry)
         next if under_failed_dir?(entry.name)
 
@@ -2902,6 +2904,17 @@ module OpenRsyncCrystalCore
         # Before any child is created, because a child inherits it.
         apply_dir_default_acl(entry, path)
       end
+    end
+
+    # A directory `--existing` does not want is not made, and nothing below it is
+    # wanted either (stock skips the contents without a word); one
+    # `--ignore-existing` keeps something else at is the same, and its names fail.
+    private def unwanted_directory?(entry : FileEntry) : Bool
+      return false if entry.pruned? || entry.missing? || entry.folded? || wanted?(entry)
+
+      @failed_dirs << entry.name
+      @held_dirs << entry.name if held_by_other?(entry)
+      true
     end
 
     # Makes one directory the list describes, and reports whether it is there.
@@ -3576,7 +3589,7 @@ module OpenRsyncCrystalCore
     private def request_entry(index : Int32, entry : FileEntry, links : HardLinks?,
                               requests : Requests) : Nil
       return if undescribed?(entry)
-      return if under_failed_dir?(entry.name)
+      return if skipped_below_failed?(entry)
       # Asked before this file can land, which is when its answer is true.
       wanted?(entry)
       # With -H even a name with no group yet: the rest of its group may come in
@@ -3605,6 +3618,33 @@ module OpenRsyncCrystalCore
       # Whatever failed here happened before this entry's request began to be
       # written (see #request), so the stream is still in step.
       entry_failed("failed to examine", entry.name, error)
+    end
+
+    # Whether the entry is below a directory that was not made, which skips it;
+    # a name `--ignore-existing` left below something it kept is also a failure.
+    private def skipped_below_failed?(entry : FileEntry) : Bool
+      return false unless under_failed_dir?(entry.name)
+
+      held_child_failed(entry) if !@held_dirs.empty? && held_child?(entry.name) && wanted?(entry)
+      true
+    end
+
+    private def held_child?(name : String) : Bool
+      parent = name.rpartition('/')[0]
+      !parent.empty? && @held_dirs.includes?(parent)
+    end
+
+    # One name below a directory `--ignore-existing` did not make. A dry run
+    # makes no directory, so a directory below it does not fail, and a name below
+    # a link does not either (measured: stock looks at `x/y` through the link,
+    # finds nothing and says it is new, where a file at `x` fails).
+    private def held_child_failed(entry : FileEntry) : Nil
+      unless @options.dry_run.disabled?
+        return if entry.directory?
+        return if File.symlink?(path_for_name(entry.name.rpartition('/')[0]))
+      end
+
+      @errors += 1
     end
 
     # Whether the list carries this entry without describing a name to write:
@@ -3637,9 +3677,22 @@ module OpenRsyncCrystalCore
       @wanted.fetch(name) do
         held = !File.info?(path_for_name(name), follow_symlinks: false).nil?
         missing_unwanted = @options.ignore_non_existing && !held
-        present_unwanted = @options.ignore_existing && held && !directory
+        present_unwanted = @options.ignore_existing && held && !(directory && sink_directory?(name))
         @wanted[name] = !(missing_unwanted || present_unwanted)
       end
+    end
+
+    # Whether the sink holds *name* as a real directory (a link to one is not).
+    private def sink_directory?(name : String) : Bool
+      File.info?(path_for_name(name), follow_symlinks: false).try(&.directory?) == true
+    end
+
+    # Whether this directory is not made because `--ignore-existing` keeps a
+    # file, a link or a special at its name (measured: stock keeps it, and every
+    # name the list puts below it fails, so the run ends in 23).
+    private def held_by_other?(entry : FileEntry) : Bool
+      @options.ignore_existing && !sink_directory?(entry.name) &&
+        !File.info?(path_for(entry), follow_symlinks: false).nil?
     end
 
     # The leader a hard-link follower is to be linked to, when it is to be
@@ -6183,7 +6236,14 @@ module OpenRsyncCrystalCore
         next if entry.implied_dir? && @options.noimpdirs
         # A directory that was never made has nothing to dress, and what is
         # below it was skipped with it.
-        next if @failed_dirs.includes?(entry.name) || under_failed_dir?(entry.name)
+        next if under_failed_dir?(entry.name)
+        if @failed_dirs.includes?(entry.name)
+          # What `--ignore-existing` kept at a directory's name still takes the
+          # directory's stamp (measured: stock sets it on the file, fifo or link
+          # itself, and nothing else).
+          stamp_directory(entry, path_for(entry)) if @held_dirs.includes?(entry.name)
+          next
+        end
 
         apply_one_directory(entry)
       end

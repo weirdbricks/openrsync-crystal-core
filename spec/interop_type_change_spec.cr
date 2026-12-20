@@ -76,6 +76,22 @@ class InteropTypeChangeTest < Minitest::Test
     run_shapes(list)
   end
 
+  # `--ignore-existing` keeps what stands where the source has a directory, and
+  # every name below the directory fails (stock ends in 23 when there is one).
+  def test_ignore_existing_keeps_what_a_directory_would_replace
+    list = [] of Shape
+    {"a file" => "echo 2 > @T@/x", "a link" => "ln -s z @T@/x", "a fifo" => "mkfifo @T@/x"}.each do |held, dest|
+      {"an empty directory" => "mkdir @S@/x", "a directory with a file" => "mkdir @S@/x; echo 1 > @S@/x/y",
+       "a directory with a directory" => "mkdir -p @S@/x/s; echo 1 > @S@/x/s/y"}.each do |what, source|
+        [["--ignore-existing"], ["--ignore-existing", "--backup"], ["--ignore-existing", "-n"]].each do |words|
+          list << shape("#{what} over #{held}", source, dest, words, protocols: ALL)
+        end
+      end
+    end
+    list << shape("a directory over a directory", "mkdir @S@/x", "mkdir @T@/x", ["--ignore-existing"])
+    run_shapes(list)
+  end
+
   NONE = [] of String
 
   private def shape(label : String, source : String, dest : String, words : Array(String),

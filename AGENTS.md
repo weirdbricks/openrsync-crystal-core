@@ -2222,6 +2222,13 @@ chunked, all four roles; `spec/interop_changing_source_spec.cr`).
   `--existing` does not want is put in `@failed_dirs` silently, so everything
   below it is skipped without a message (stock says nothing either). The
   itemized report leaves out what is not wanted, regular files included.
+- **`--ignore-existing` keeps whatever stands where the source has a
+  directory** (measured: a file, link or special there stays, not replaced),
+  and every name the list puts directly below it fails (`@held_dirs`, one error
+  each, exit 23 as stock); an empty directory over it is exit 0. A link to a
+  directory is kept too, and stock writes *through* it where this port does
+  not (exit 23 here, 0 there). Stock also sets the directory's stamp (not its
+  mode) on the file, fifo or link it kept, and so does this port (`-t`, not `-O`).
 - **Hard-link followers.** A follower the options leave alone is not linked
   (`@unlinked_followers`). A follower whose *leader* is not wanted is a file of
   its own: it is asked for like any other (stock does the same, measured with a
