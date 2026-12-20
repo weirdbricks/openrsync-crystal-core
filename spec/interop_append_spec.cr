@@ -275,6 +275,30 @@ class InteropAppendTest < Minitest::Test
     end
   end
 
+  # The redo comes after the requests of the whole round, so the peer's echoes
+  # of the items written behind the failing file (new directories, which a
+  # receiving server asks for as reports with no data) are still on the wire
+  # when the redo's answers are read. They are owed, and the redo's limit on
+  # reports has to count them: it used to allow one per file asked for again and
+  # ended the run with "peer sent 3 reports without the redo they answer".
+  def test_a_push_redo_reads_the_echoes_owed_by_the_requests_behind_it
+    [30, 31].each do |protocol|
+      with_pair do |source, dest, reference|
+        4.times do |i|
+          path = File.join(source, "t#{i}")
+          Dir.mkdir_p(path)
+          File.utime(OLD, OLD, path)
+        end
+        run_rsync(push_argv(source, dest, ["-i", "--append-verify", "--protocol=#{protocol}"]))
+        stock(source, reference, ["--append-verify"], protocol)
+
+        assert_equal tree(reference), tree(dest), "at protocol #{protocol}"
+        assert_equal stale_source, File.read(File.join(dest, "stale.txt")),
+          "the redo did not replace the wrong prefix at protocol #{protocol}"
+      end
+    end
+  end
+
   # A chunked pull against a stock *sender*, which is the half that was refused
   # outright: asked after the last chunk retired, the redo named an index that
   # peer had already dropped ("File-list index 3 not in 0 - -1

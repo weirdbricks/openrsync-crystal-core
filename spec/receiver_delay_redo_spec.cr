@@ -24,6 +24,14 @@ class ReceiverDelayRedoTest < Minitest::Test
 
     # Both files answer wrongly, twice.
     EveryFileFailsAgain
+
+    # The redo is answered behind two reports without data, which is the most a
+    # redo of one file may carry when no earlier request is owed an echo (one
+    # per request of the redo, and one more).
+    RedoBehindTwoReports
+
+    # The same behind three, which no redo of one file has the right to.
+    RedoBehindThreeReports
   end
 
   OLD = "old content of a"
@@ -86,6 +94,17 @@ class ReceiverDelayRedoTest < Minitest::Test
       true
     end
 
+    # Reports with no data, written ahead of the redo's answer.
+    private def write_reports(name : String, attempt : Int32) : Nil
+      return unless name == "a" && attempt == 2
+
+      count = @behaviour.redo_behind_two_reports? ? 2 : (@behaviour.redo_behind_three_reports? ? 3 : 0)
+      count.times do
+        @wire.write_ndx(1, @protocol)
+        @wire.write_short(0_u16)
+      end
+    end
+
     private def answer(index : Int32) : Nil
       return if item_only?
       @requests << index
@@ -101,6 +120,8 @@ class ReceiverDelayRedoTest < Minitest::Test
       wrong = name == "a" && (attempt == 1 || @behaviour.redo_fails_again?)
       wrong ||= @behaviour.every_file_fails_again?
       data = wrong ? (name == "a" ? "badd!" : "bad") : right
+
+      write_reports(name, attempt)
 
       @wire.write_ndx(index, @protocol)
       @wire.write_short(Receiver::ITEM_TRANSFER) if @protocol >= 29
@@ -166,6 +187,28 @@ class ReceiverDelayRedoTest < Minitest::Test
       end
     end
   {% end %}
+
+  # The reports without data a redo may carry are counted, because a peer could
+  # stream them for ever instead of answering. One file asked for again may have
+  # two (its own and the one more), and the third ends the run.
+  def test_a_redo_behind_two_reports_lands
+    with_dest do |dest|
+      receiver, peer = setup(dest, 31, Behaviour::RedoBehindTwoReports)
+      run_pair(receiver, peer)
+
+      assert_equal NEW, File.read(File.join(dest, "a"))
+      assert_equal 0, receiver.errors
+    end
+  end
+
+  def test_a_redo_behind_three_reports_is_refused
+    with_dest do |dest|
+      receiver, peer = setup(dest, 31, Behaviour::RedoBehindThreeReports)
+      spawn_watching { peer.run }
+      error = assert_raises(ProtocolError) { receiver.run }
+      assert_match "reports without the redo they answer", error.message.to_s
+    end
+  end
 
   # A follower is linked to its leader once the leader is final, so the link
   # has to be made to the redone copy and not the one it replaced.

@@ -3307,6 +3307,20 @@ it did when every answer took the second pass.
   30 and 31 in both directions, where the letter and `CF_INC_RECURSE` survive,
   the failed files are redone and the trees match stock's
   (`spec/interop_append_spec.cr`).
+- **A redo's limit on reports counts the echoes the round still owes (issue 71).**
+  A receiving server's request for a name that only has something to say (a new
+  directory, say) has no data to wait for, and its peer echoes it back as a
+  report with no data, in order and behind the data answers written before it. A
+  round ends when its last *data* answer is in, so the echoes of the requests
+  written after the failing file are still on the wire when the redo's answers
+  are read; the redo's limit used to be one report per file asked for again plus
+  one, and a push of several new directories behind a failed `--append-verify`
+  or `--fuzzy` file ended with "peer sent N reports without the redo they
+  answer". `@echoes_owed` counts the requests written without a transfer minus
+  the reports read (all three readers decrement it), and the redo allows
+  `asked.size + 1 + owed` where `owed` is read as the redo begins; the redo's own
+  requests are transfers and add none. A peer still cannot stream reports: the
+  bound is the requests this side really wrote.
 
 - **`--delay-updates` stages files and renames them at the end.** Every received
   file is written into a holding directory — `--partial-dir` when the caller

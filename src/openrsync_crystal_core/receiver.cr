@@ -271,6 +271,16 @@ module OpenRsyncCrystalCore
     # out as soon as it is made.
     @held_reports : Array(Int32)?
 
+    # The requests written without a transfer (a name that only has something to
+    # say) minus the answers read that were a report alone. Each of those
+    # requests is echoed back once by the peer, in the order it was written and
+    # behind the data answers that came before it, so a round that ends when its
+    # last data answer arrived can leave echoes of the requests written after
+    # that file still on the wire, for the next read to find (the redo of a file
+    # whose digest failed is the case). Below zero means a peer that reported
+    # more than it was asked about. The writer and the reader are two fibers.
+    @echoes_owed : Atomic(Int64) = Atomic(Int64).new(0_i64)
+
     SLASH_BYTE = '/'.ord.to_u8
     DOT_BYTE   = '.'.ord.to_u8
 
@@ -1278,7 +1288,10 @@ module OpenRsyncCrystalCore
       flags = read_answer_flags
       entry = entry_at(index)
       read_xattr_answer(entry, index, flags)
-      return if reported_only?(flags)
+      if reported_only?(flags)
+        @echoes_owed.sub(1_i64)
+        return
+      end
 
       unless entry
         raise ProtocolError.new("peer answered unknown file index #{index}")
@@ -2220,6 +2233,7 @@ module OpenRsyncCrystalCore
         # report per entry it holds.
         if reported_only?(flags)
           @xattr_answered << index
+          @echoes_owed.sub(1_i64)
           reports += 1
           if reports > entry_limit + 1
             raise ProtocolError.new("peer sent #{reports} reports without the files they answer")
@@ -2525,6 +2539,9 @@ module OpenRsyncCrystalCore
                                      marker : Array(Bool)) : Array(Int32)
       failed = [] of Int32
       reports = 0
+      # What the round's own earlier requests still owe, as the redo begins: the
+      # writer adds none to it (a redo request carries a transfer).
+      owed = Math.max(@echoes_owed.get, 0_i64)
       cursor = 0
       taken = Hash(Int32, Int32).new
       # The files the peer announced it would not send again, and how many of
@@ -2566,7 +2583,8 @@ module OpenRsyncCrystalCore
         # and counted, since it never shortens the queue.
         if (flags & ITEM_TRANSFER).zero?
           reports += 1
-          refuse_redo_reports(reports, asked)
+          refuse_redo_reports(reports, asked, owed)
+          @echoes_owed.sub(1_i64)
           @xattr_answered << answer
           next
         end
@@ -2596,9 +2614,12 @@ module OpenRsyncCrystalCore
     end
 
     # Each report-only answer in a redo is a frame a hostile peer could stream
-    # for ever without answering, so the peer may have one per request and one more.
-    private def refuse_redo_reports(reports : Int32, asked : Array(Int32)) : Nil
-      return unless reports > asked.size + 1
+    # for ever without answering, so they are counted: the peer may have one per
+    # request of the redo and one more, plus the echoes the earlier requests of
+    # the round still owed when the redo began (they are written behind the data
+    # answers, which is where the round stopped reading).
+    private def refuse_redo_reports(reports : Int32, asked : Array(Int32), owed : Int64) : Nil
+      return unless reports > asked.size + 1 + owed
 
       raise ProtocolError.new("peer sent #{reports} reports without the redo they answer")
     end
@@ -3869,6 +3890,7 @@ module OpenRsyncCrystalCore
       # written: a copy that cannot be read must not leave a request half on
       # the wire (see #offer_for).
       offer = transfer ? offer_for(index, entry, csum) : nil
+      @echoes_owed.add(1_i64) unless transfer
       entry.offered_size = offer ? BlkSet.prefix_length(offer.blksz, offer.len, offer.rem) : 0_i64
       @session.wire.coalesced_writes do
         @session.wire.write_ndx(index, @session.protocol)
