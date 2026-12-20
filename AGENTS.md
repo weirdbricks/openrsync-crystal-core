@@ -1210,6 +1210,15 @@ is how a file system with sub-second stamps is compared at that accuracy.
   refuses a value that is not a number or does not fit 32 bits rather than
   clamping it into a window nobody asked for.
 
+- **`--update` asks the window too, in whole seconds.** `Receiver#newer?` keeps
+  the sink's copy when the sender's stamp minus the sink's is *less than* the
+  window (measured against stock 3.5.0, with sizes differing, `-c`, `-I` and
+  `--inplace` changing nothing): window 5 keeps copies up to 4 seconds older
+  than the sender's and equal ones, replaces at exactly 5; none or 0 keeps only
+  strictly newer copies; `-3` keeps a copy only when it is more than 3 seconds
+  newer. The nanoseconds are never looked at here, even for a negative window.
+  Symlinks are not subject to `--update` at all, in stock or here.
+
 ### Executability (`-E`)
 
 `-E` is the only permission rule that moves a bit without `-p`, and the whole of

@@ -135,6 +135,83 @@ class InteropModifyWindowTest < Minitest::Test
     end
   end
 
+  # `--update` asks the window too: a copy stays when the sender's stamp is
+  # newer than it by less than the window (a stamp a window of 5 calls the same
+  # is not "older"), whatever the sizes say. One file per stamp difference in a
+  # single run, pulled by this side's receiver and pushed to it by stock's
+  # client, against stock's own run over the same tree.
+  UPDATE_DELTAS  = [0, 3, 4, 5, 6, -3, -4, -5]
+  UPDATE_WINDOWS = [nil, 0, 5, -3]
+
+  def test_update_follows_the_window_when_pulling
+    UPDATE_WINDOWS.each do |window|
+      [27, 30, 31].each do |protocol|
+        with_update_tree do |source, dest, reference|
+          pull(update_options(window), source, dest, protocol)
+          stock(reference, ["-u"] + window_args(window))
+
+          assert_equal contents(reference), contents(dest),
+            "window #{window.inspect} at protocol #{protocol}"
+        end
+      end
+    end
+  end
+
+  def test_update_follows_the_window_when_receiving_a_push
+    UPDATE_WINDOWS.each do |window|
+      [30, 31].each do |protocol|
+        with_update_tree do |source, dest, reference|
+          run_rsync(["-rtu", "--protocol=#{protocol}"] + window_args(window) +
+                    ["-e", stand_in, "--rsync-path=#{server_binary}",
+                     "#{source}/", "host:#{dest}/"])
+          stock(reference, ["-u"] + window_args(window))
+
+          assert_equal contents(reference), contents(dest),
+            "window #{window.inspect} at protocol #{protocol}"
+        end
+      end
+    end
+  end
+
+  private def window_args(window : Int32?) : Array(String)
+    window ? ["--modify-window=#{window}"] : [] of String
+  end
+
+  private def update_options(window : Int32?) : Options
+    Options.new(recursive: true, preserve_times: true, preserve_links: true,
+      preserve_perms: true, modify_window: window, update: true)
+  end
+
+  # One file per stamp difference: the sender's copy is `delta` seconds newer
+  # than the sink's, and the sizes differ.
+  private def with_update_tree(&)
+    root = File.join(Dir.tempdir, "openrsync-update-#{Random::Secure.hex(6)}")
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    reference = File.join(root, "reference")
+    begin
+      [source, dest, reference].each { |dir| Dir.mkdir_p(dir) }
+      UPDATE_DELTAS.each do |delta|
+        name = "d#{delta < 0 ? "m#{-delta}" : delta}.txt"
+        File.write(File.join(source, name), "the sender's longer copy\n")
+        File.utime(Time.unix(SENDER_STAMP + delta), Time.unix(SENDER_STAMP + delta),
+          File.join(source, name))
+        {dest, reference}.each do |sink|
+          File.write(File.join(sink, name), "old\n")
+          File.utime(Time.unix(SENDER_STAMP), Time.unix(SENDER_STAMP),
+            File.join(sink, name))
+        end
+      end
+      yield source, dest, reference
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  private def contents(root : String) : Hash(String, String)
+    Dir.children(root).sort!.to_h { |name| {name, File.read(File.join(root, name))} }
+  end
+
   private def options(window : Int32? = nil,
                       basedir : Array(String) = [] of String,
                       alt_base_mode : BaseMode = BaseMode::Off) : Options

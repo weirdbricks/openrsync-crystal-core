@@ -4186,11 +4186,17 @@ module OpenRsyncCrystalCore
         entry.mtime_nsec, @options.stamp_window)
     end
 
-    # Whether the destination copy is newer than the sender's: `--update`
-    # keeps it.
+    # Whether `--update` keeps the destination copy: the sender's stamp is not
+    # newer than the sink's by the window or more. Measured against stock rsync
+    # 3.5.0, whole seconds only (no nanoseconds, even for a negative window):
+    # the copy stays when the sender's stamp minus the sink's is less than the
+    # window, so a window of 5 keeps a copy up to 4 seconds older than the
+    # sender's and, with the same stamp, even a copy that differs in size; a
+    # window of 0 or none keeps only a copy that is strictly newer; and a
+    # negative window of -3 keeps one only when it is more than 3 seconds newer.
     private def newer?(path : String, entry : FileEntry) : Bool
       held = FileStat.of?(path)
-      !held.nil? && held.mtime_sec > entry.mtime
+      !held.nil? && (entry.mtime.to_i128 - held.mtime_sec.to_i128) < @options.stamp_window
     end
 
     # Whether the copy at the destination holds the digest the sender listed.
