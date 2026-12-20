@@ -1032,7 +1032,7 @@ rules below are all `am_root` tests upstream.
   condition. `--no-super` is read as clearing it.
 - **What it turns on** is `Options#super_work?` = `super_user || getuid.zero?`,
   and it decides two things: whether an *owner* is set at all (`-o`'s chown;
-  `Receiver#apply_owner`), and whether a socket or device node is attempted
+  `Receiver#apply_owner`), and whether a device node is attempted
   (`Receiver#skipped_special?`). Without it a non-root receiver sets no owner at
   all, which is rsync's `change_uid = am_root && uid_ndx && …`.
 - **A gid is a different question**, and not `--super`'s alone: the reference
@@ -1975,6 +1975,11 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   already did. The transfer root's own group is still not applied. The
   superuser's side (`lchown` of a user) was not run here: the specs need an
   unprivileged user with a supplementary group and skip without one.
+- **Names a run leaves alone** (measured). A special it does not carry, or a
+  device node an ordinary user cannot make, is a notice and exits 0; a socket is
+  made by any user under `--specials`. Without `-l` a link the sink holds keeps
+  its stamp and group. A hard-link group outside `--max-size`/`--min-size` is
+  not linked either.
 - **Known `-i` divergences the specs work around**, all older than this work:
   the transfer root's own line, a link's `-> target`, the `c` stock sets on a
   link whose target changed, and which member of a `-H` group is called the

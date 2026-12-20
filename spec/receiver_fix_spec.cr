@@ -349,9 +349,9 @@ class ReceiverFixTest < Minitest::Test
     end
   end
 
-  # A transfer that does not carry specials makes nothing, and says so by
-  # counting the name instead of reporting a change it did not make.
-  def test_a_fifo_the_transfer_does_not_carry_is_counted
+  # A transfer that does not carry specials makes nothing and says so in a
+  # notice. It is not an error: stock exits 0 (measured against 3.5.0).
+  def test_a_fifo_the_transfer_does_not_carry_is_a_notice
     with_sink do |sink|
       entry = OpenRsyncCrystalCore::FileEntry.new("pipe", mode: 0o010644_u32,
         mtime: 1_700_000_000_u32)
@@ -361,13 +361,14 @@ class ReceiverFixTest < Minitest::Test
       run_pair(receiver, peer)
 
       refute File.exists?(File.join(sink, "pipe"))
-      assert_equal 1, receiver.errors
+      assert_equal 0, receiver.errors
+      assert_equal ["skipping non-regular file pipe"], receiver.problems
       assert_empty lines.to_s
     end
   end
 
   # A device node is a `mknod()` call only a superuser may make, so a run that
-  # is not root makes none and reports nothing it did not do.
+  # is not root makes none and says so in a notice, as stock does (exit 0).
   def test_a_device_node_needs_root
     skip "root makes the node instead" if LibC.geteuid.zero?
 
@@ -380,7 +381,8 @@ class ReceiverFixTest < Minitest::Test
       run_pair(receiver, peer)
 
       refute File.exists?(File.join(sink, "dev"))
-      assert_equal 1, receiver.errors
+      assert_equal 0, receiver.errors
+      assert_equal ["skipping non-regular file dev"], receiver.problems
       assert_empty lines.to_s
     end
   end

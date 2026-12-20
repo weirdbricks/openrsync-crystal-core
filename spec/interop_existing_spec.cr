@@ -1,3 +1,4 @@
+require "socket"
 require "./spec_helper"
 require "./interop_local_errors_spec"
 
@@ -77,7 +78,27 @@ class InteropExistingTest < Minitest::Test
         ->(_x : String) { tweak.call(full) }, status: 0, times: true)
     end
     list.concat(group_shapes)
+    list.concat(left_alone_shapes)
     list
+  end
+
+  # Names the options leave out of the run, which is no error and must not
+  # touch what the sink holds under them.
+  private def left_alone_shapes : Array(Shape)
+    plain = Options.new(recursive: true, preserve_times: true)
+    socket = ->(s : String, _d : String, _x : String) {
+      Dir.cd(s) { UNIXServer.new("k").close(delete: false) }
+      File.chmod(File.join(s, "k"), 0o640)
+    }
+    [
+      Shape.new("a socket an ordinary user receives", socket,
+        ["-a"], ["@SRC@/"], ->(_x : String) { full }, status: 0),
+      Shape.new("a fifo and links a run without -l and -D passes over", existing_fixture,
+        ["-rt"], ["@SRC@/"], ->(_x : String) { plain }, status: 0, times: true),
+      Shape.new("a hard-link group over --max-size", existing_fixture,
+        ["-aH", "--max-size=1"], ["@SRC@/"], ->(_x : String) { full(max_size: 1_i64) },
+        status: 0, times: true),
+    ]
   end
 
   # A group of the current user that is not the primary one, which is the only

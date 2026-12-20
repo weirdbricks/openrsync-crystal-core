@@ -3073,10 +3073,9 @@ module OpenRsyncCrystalCore
 
         # The reference warns "skipping non-regular file" and goes on when the
         # transfer does not carry the kind, or when a node needs a privilege
-        # this side does not have. Nothing is made, so the count is where that
-        # shows, and nothing claimed it in the itemized report either.
+        # this side does not have. It is a notice and not an error: stock still
+        # exits 0 (measured), and the itemized report has no line for it.
         if skipped_special?(entry)
-          @errors += 1
           report_problem("skipping non-regular file #{problem_text(entry.name)}")
           next
         end
@@ -3090,22 +3089,21 @@ module OpenRsyncCrystalCore
       entry.fifo? || entry.socket? || entry.char_device? || entry.block_device?
     end
 
-    # Whether this side will not make a special entry at all. A fifo only
-    # needs the option that carries specials; a socket and a device node are
-    # `mknod()` calls that only a superuser may make, which is the test
+    # Whether this side will not make a special entry at all. A fifo or a socket
+    # only needs the option that carries specials (Linux lets anyone `mknod` a
+    # socket, and stock tries it as any user, measured); a device node is a
+    # `mknod()` call that only a superuser may make, which is the test
     # openrsync's `pre_dev()` makes before it tries.
     private def skipped_special?(entry : FileEntry) : Bool
       return false unless special?(entry)
-      return !@options.specials if entry.fifo?
+      return !@options.specials if entry.fifo? || entry.socket?
 
-      # A socket and a device node are `mknod()` calls only a super-user may
-      # make, which is the test `--super` is for: with it this side attempts
-      # them anyway and reports what it could not do, instead of leaving the
-      # peer's entry silently missing. A fake-super transfer always has
+      # A device node is a `mknod()` call only a super-user may make, which is
+      # the test `--super` is for: with it this side attempts one anyway and
+      # reports what it could not do, instead of leaving the peer's entry out. A fake-super transfer always has
       # somewhere to put a special it may not create — the placeholder
       # `create_special` makes — so that one never needs the privilege.
       privileged = @options.super_work?
-      return !@options.specials || (!@options.fake_super && !privileged) if entry.socket?
       return true unless @options.devices
 
       !@options.fake_super && !privileged
@@ -3316,6 +3314,9 @@ module OpenRsyncCrystalCore
     private def link_leader(entry : FileEntry, links : HardLinks?) : String?
       leader = links.try(&.followers[entry.name]?)
       return unless leader && leader != entry.name
+      # `--max-size` and `--min-size` leave the whole group alone: its members
+      # are one file of one size.
+      return if outside_size_limits?(entry)
       return leader unless @options.ignore_existing || @options.ignore_non_existing
 
       # The leader is asked about by name: a follower can come before it in the
@@ -5551,11 +5552,12 @@ module OpenRsyncCrystalCore
     private def apply_symlink_times(list : FileList) : Nil
       return unless @options.preserve_times || @options.preserve_atimes? ||
                     @options.preserve_uids? || @options.preserve_gids?
+      # A run that carries no links leaves one the sink holds alone.
+      return unless @options.preserve_links
       return unless @options.dry_run.disabled?
 
       list.entries.each do |entry|
         next unless entry.symlink?
-        next if entry.folded?
         next if undescribed?(entry)
         next if under_failed_dir?(entry.name)
 
