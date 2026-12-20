@@ -2099,16 +2099,16 @@ chunked, all four roles; `spec/interop_changing_source_spec.cr`).
   `deleting name`); every line a caller's `itemize_io` gets is escaped (`\#ooo`
   for a control byte, a stray byte and a C1 control; a whole UTF-8 character is
   kept, which is stock's output under a UTF-8 locale). Known divergences left:
-  which member of a `-H` group is called the leader (stock transfers the *last*
-  name of the group in list order and links the others to it, with a chunked list
-  too; this port transfers the first, so `-H` lines are not compared with
-  stock's, though the trees are the same), `-ii`, protocol 27 (stock prints
+  which member of a `-H` group is called the leader when the group spans
+  directories, and that stock links the group to whichever name the sink already
+  holds where this port transfers its leader again (issue 58; `-H` lines are not
+  compared with stock's, the trees are the same), `-ii`, protocol 27 (stock prints
   `>f?????????` and no other line), what a pushing sender prints (nothing; a
   stock server's lines reach it only as `Wire#peer_messages`, bounded and
   unescaped), and the lines of a receiving server (it sends none, and the flags
   in its requests carry no `+`/change letters, so a stock client pushing with
   `-i` prints `<f.........` for a file and nothing for a directory, link or the
-  root).
+  root; issue 56).
 
 ## Commands
 
