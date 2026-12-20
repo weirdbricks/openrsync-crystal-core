@@ -99,6 +99,25 @@ class InteropTypeChangeTest < Minitest::Test
     run_shapes(list)
   end
 
+  # `--checksum` outranks `--size-only`, in the sink and in a basis directory
+  # (issue 79).
+  def test_checksum_outranks_size_only
+    list = [] of Shape
+    source = "echo SRC > @S@/x; touch -d @1000000000 @S@/x"
+    {"a same-size file" => "echo TTT > @T@/x; touch -d @1000000000 @T@/x",
+     "the same file"    => "echo SRC > @T@/x"}.each do |held, dest|
+      list << shape("a file over #{held}", source, dest, ["-c", "--size-only"], protocols: ALL)
+    end
+    {"--compare-dest", "--link-dest", "--copy-dest"}.each do |option|
+      {"other content" => "LLL", "the same content" => "SRC"}.each do |what, text|
+        list << shape("a basis copy with #{what}, #{option}",
+          "#{source}; echo #{text} > @X@/x; touch -d @1000000000 @X@/x", "",
+          ["-c", "--size-only", "#{option}=@AUX@"])
+      end
+    end
+    run_shapes(list)
+  end
+
   # `--update` keeps a newer regular file and nothing else (issue 69).
   def test_update_keeps_only_a_newer_regular_file
     list = [] of Shape

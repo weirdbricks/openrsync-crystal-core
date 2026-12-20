@@ -4521,7 +4521,10 @@ module OpenRsyncCrystalCore
       stat = File.info?(candidate, follow_symlinks: false)
       return false unless stat && stat.file?
       return false unless stat.size == entry.size
-      return true if @options.size_only
+      # Under `--size-only` the stamp is no evidence, and `--checksum` still asks
+      # for the content (issue 79): a basis copy of the same size with other
+      # content would otherwise be linked, copied or left to stand in for it.
+      return !@options.checksum || digest_at?(entry, candidate) if @options.size_only
       return false if @options.ignore_times
       # The stamp is required even under `--checksum`, which is where this test
       # is not the sink's own quick check: stock rsync 3.5.0 leaves a copy that
@@ -5012,8 +5015,8 @@ module OpenRsyncCrystalCore
     end
 
     # Whether the destination file matches what the sender described: the
-    # size comes first, then `--size-only`, then the digest that `--checksum`
-    # put in the list, then the timestamp. A digest or size-only match is
+    # size comes first, then the digest that `--checksum` put in the list, then
+    # `--size-only`, then the timestamp. A digest or size-only match is
     # final, even under `--ignore-times`, and under `--checksum` a size that
     # differs settles it without hashing anything.
     #
@@ -5024,10 +5027,12 @@ module OpenRsyncCrystalCore
     private def quick_check(entry : FileEntry, stat : File::Info, path : String,
                             readable : Bool) : Bool
       return false if stat.size != entry.size
-      return true if @options.size_only
+      # `--checksum` outranks `--size-only` (measured, issue 79): a copy of the
+      # same size with other content is transferred.
       if @options.checksum
         return readable && digest_matches?(entry)
       end
+      return true if @options.size_only
       return false if @options.ignore_times
 
       same_stamp?(entry, path)
