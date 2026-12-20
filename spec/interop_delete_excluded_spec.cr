@@ -21,7 +21,7 @@ class InteropDeleteExcludedTest < Minitest::Test
   # of which the source has; the source holds `keep.txt`, `a/m.txt` and `s.o`.
   record Case, label : String, filters : Array(String), file : String? = nil,
     protocols : Array(Int32) = [29, 31], skip : Array(Symbol) = [] of Symbol,
-    delete : String = "--delete"
+    delete : String = "--delete", cvs : Bool = false, remote : Bool = false
 
   ROWS = [
     "-rs *.o", "-sr *.o", "+rs *.o", "-r *.o", "-s *.o", "- *.o", "+ *.o", "P *.o", "H *.o",
@@ -79,6 +79,28 @@ class InteropDeleteExcludedTest < Minitest::Test
     compare(cases, [false])
   end
 
+  # `-C` when this port sends (#51): a stock client pulling from it writes an
+  # empty filter list, so the sending server expands the CVS rules itself.
+  def test_cvs_exclude_hides_the_names_a_stock_sender_hides
+    cases = [] of Case
+    [[] of String, ["+ s.o"], ["- keep.txt"]].each do |filters|
+      ["--delete", ""].each do |delete|
+        cases << Case.new("-C with #{filters} #{delete}", filters, protocols: delete.empty? ? [29, 30, 31] : [29],
+          delete: delete, cvs: true)
+      end
+    end
+    compare(cases, [false])
+  end
+
+  # Protocol 27 cannot be run stock-to-stock locally (`-C` is "too modern" there),
+  # so the reference is a stock client pulling from a stock server.
+  def test_cvs_exclude_at_protocol_27_hides_the_names_a_stock_sender_hides
+    cases = [[] of String, ["+ s.o"], ["- keep.txt"]].map do |filters|
+      Case.new("-C with #{filters}", filters, protocols: [27], delete: "", cvs: true, remote: true)
+    end
+    compare(cases, [false], roles: [:stock_pull_ours])
+  end
+
   # What a merge directive's own letters do to the rules its file holds, and a
   # rule that names both sides inside the file.
   def test_a_merge_file_hands_its_side_letters_to_the_rules_it_holds
@@ -127,7 +149,7 @@ class InteropDeleteExcludedTest < Minitest::Test
     cases.each do |item|
       item.protocols.each do |protocol|
         del_excl_modes.each do |del_excl|
-          words = del_excl ? [item.delete, "--delete-excluded"] : [item.delete]
+          words = [item.delete, (del_excl ? "--delete-excluded" : "")].reject(&.empty?)
           control = run(:control, item, words, del_excl, protocol)
           roles.each do |role|
             next if item.skip.includes?(role)
@@ -146,18 +168,23 @@ class InteropDeleteExcludedTest < Minitest::Test
 
   private def run(role : Symbol, item : Case, words : Array(String), del_excl : Bool,
                   protocol : Int32) : Hash(String, String)
-    with_trees(item.file) do |source, dest|
+    with_trees(item.file, item.cvs) do |source, dest|
       filters = item.filters.map { |line| "--filter=#{line}" }
       base = ["-a", "--protocol=#{protocol}", *words, *filters]
+      base << "-C" if item.cvs
       case role
       when :control
-        stock([*base, "#{source}/", "#{dest}/"])
+        if item.remote
+          stock([*base, "-e", stand_in, "--rsync-path=/usr/bin/rsync", "host:#{source}/", "#{dest}/"])
+        else
+          stock([*base, "#{source}/", "#{dest}/"])
+        end
       when :stock_push_ours
         stock([*base, "-e", stand_in, "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
       when :stock_pull_ours
         stock([*base, "-e", stand_in, "--rsync-path=#{server_binary}", "host:#{source}/", "#{dest}/"])
       else
-        client(role, item, del_excl, source, dest, protocol)
+        client(role, item, del_excl, words, source, dest, protocol)
       end
       tree(dest)
     end
@@ -171,10 +198,11 @@ class InteropDeleteExcludedTest < Minitest::Test
   end
 
   # This port's client against a stock peer.
-  private def client(role : Symbol, item : Case, del_excl : Bool, source : String,
-                     dest : String, protocol : Int32) : Nil
+  private def client(role : Symbol, item : Case, del_excl : Bool, words : Array(String),
+                     source : String, dest : String, protocol : Int32) : Nil
     options = Options.new(recursive: true, preserve_times: true, preserve_perms: true,
-      del: DeleteMode::Unspecified, del_excl: del_excl)
+      del: words.includes?("--delete") ? DeleteMode::Unspecified : DeleteMode::None,
+      del_excl: del_excl, cvs_exclude: item.cvs)
     rules = Rules.new
     rules.base = source
     item.filters.each { |line| rules.add(line) }
@@ -210,7 +238,7 @@ class InteropDeleteExcludedTest < Minitest::Test
     entries
   end
 
-  private def with_trees(file : String?, &)
+  private def with_trees(file : String?, cvs : Bool = false, &)
     root = File.join(Dir.tempdir, "openrsync-delete-excluded-#{Random::Secure.hex(6)}")
     source = File.join(root, "source")
     dest = File.join(root, "dest")
@@ -218,6 +246,13 @@ class InteropDeleteExcludedTest < Minitest::Test
       {"keep.txt" => "keep\n", "a/m.txt" => "m\n", "s.o" => "s\n"}.each { |name, text| put(source, name, text) }
       {"y.o" => "x\n", "a/x.o" => "x\n", "gone/z.o" => "x\n", "gone/w.txt" => "x\n",
        "old.txt" => "x\n"}.each { |name, text| put(dest, name, text) }
+      if cvs
+        {"core" => "c\n", "t.tmp~" => "t\n", "sub/.git/head" => "h\n", "sub/n.txt" => "n\n",
+         "z.keep" => "z\n", ".cvsignore" => "z.keep\n", "sub/.cvsignore" => "n.txt\n"}.each do |name, text|
+          put(source, name, text)
+        end
+        put(dest, "core", "old\n")
+      end
       if file
         put(source, ".f", file)
         put(dest, ".f", file)

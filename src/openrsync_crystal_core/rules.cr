@@ -179,9 +179,9 @@ module OpenRsyncCrystalCore
 
     # The ignore list CVS users expect, which the `C` modifier turns on.
     CVSIGNORE = "RCS SCCS CVS CVS.adm RCSLOG cvslog.* tags TAGS " \
-                ".make.state .nse.depinfo *~ #* .#* ,* _$* *$ *.old *.bak " \
+                ".make.state .nse_depinfo *~ #* .#* ,* _$* *$ *.old *.bak " \
                 "*.BAK *.orig *.rej .del-* *.a *.olb *.o *.obj *.so *.exe " \
-                "*.Z *.elc *.ln core .svn/ "
+                "*.Z *.elc *.ln core .svn/ .git/ .hg/ .bzr/ "
 
     # Acts on a directive after it has joined the list, ported from the tail
     # of `parse_rule_impl`: the `e` modifier reads the pattern as a rule of

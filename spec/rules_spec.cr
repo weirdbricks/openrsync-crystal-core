@@ -430,6 +430,17 @@ class RulesTest < Minitest::Test
     FileUtils.rm_rf(File.join(Dir.tempdir, "openrsync-rules-patterns"))
   end
 
+  # The built-in `-C` list is stock 3.5.0's: `.nse_depinfo` with an underscore
+  # and the three VCS directories after `.svn/` (read off its own wire).
+  def test_the_cvs_list_is_the_one_stock_expands
+    rules = Rules.new
+    rules.add_cvs_exclude(27)
+    names = rules.rules.map(&.pattern)
+    assert_includes names, ".nse_depinfo"
+    refute_includes names, ".nse.depinfo"
+    [".git", ".hg", ".bzr", ".svn"].each { |name| assert_includes names, name }
+  end
+
   private def round_trip(rules : Rules, side : Side, protocol : Int32,
                          delta_excluded : Bool = false) : Rules
     io = IO::Memory.new

@@ -248,17 +248,23 @@ module OpenRsyncCrystalCore
       # `--max-alloc` bounds every allocation this process makes from a
       # length the peer named, so it is set before the first message is read.
       @session.wire.max_alloc = @options.max_alloc
-      # `-C` expands into rules on the side that holds the tree being sent, and
-      # a server sender already has the peer's list — which carries the same
-      # rules, because the client that named the option sent them with its
-      # filter list. Adding them again here would read the server account's own
-      # `~/.cvsignore` for a list the client already decided.
-      # A client sender's `-C` expansion is its own: the rules shape the walk,
-      # and they only travel when the peer wants a list at all. Adding the
-      # per-directory half regardless of protocol is therefore right here — a
-      # run that does send the list below 29 meets the existing refusal for a
-      # dir-merge on the wire, which is the same answer openrsync gives.
-      @rules.add_cvs_exclude if @options.cvs_exclude && !@server
+      # `-C` expands into rules on the side that holds the tree being sent. A
+      # client sender adds the whole thing, because its rules only travel when
+      # the peer asked for a list at all (adding the per-directory half
+      # regardless of protocol is right here: a run that does send the list
+      # below 29 meets the existing refusal for a dir-merge on the wire, which
+      # is the same answer openrsync gives).
+      #
+      # A server sender gets none from the client: a stock pulling client
+      # writes an empty list whatever `-C` says (measured at 27, 29, 30 and
+      # 31), and expands for itself only the rules it applies to its own tree.
+      # So this side expands too, after the list it read, which is the order
+      # stock's server has (`-f '+ s.o' -C` sends `s.o`, `-C -f '+ s.o'`
+      # does as well: the user's rules come first either way).
+      # Both halves are added at every protocol: nothing a server sender adds
+      # goes on the wire, and stock's own sending server applies the per-
+      # directory `.cvsignore` files at 27 too (measured).
+      @rules.add_cvs_exclude if @options.cvs_exclude
       send_rules unless @server
       # A push that only records has to keep its bytes off the wire, and the
       # receiving peer is the side that holds them back (stock rsync tells it
