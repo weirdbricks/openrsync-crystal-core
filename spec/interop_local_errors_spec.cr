@@ -240,6 +240,49 @@ module ShapeRunner
     list.concat(read_only_shapes)
     list.concat(kept_mode_shapes)
     list.concat(replaced_mode_shapes)
+    list.concat(unwritable_file_shapes)
+    list
+  end
+
+  # A file its owner may not write is still updated in place, as it is by stock
+  # (the mode is opened up for the open and put back at once), and ends with the
+  # mode the run's own rules give it: the sender's under `-p`, the one it held
+  # otherwise. A file its owner may not read is no basis, so it is a new file to
+  # the mode rules.
+  private def unwritable_file_shapes : Array(Shape)
+    list = [] of Shape
+    modes = {"r1" => 0o444, "r2" => 0o400, "r3" => 0o555, "r4" => 0o440, "r5" => 0o004,
+             "r6" => 0o200, "r7" => 0o000, "r8" => 0o640}
+    setup = ->(s : String, d : String, _x : String) {
+      modes.each do |name, mode|
+        put(File.join(s, name), "old #{name}\nmore\n")
+        File.chmod(File.join(s, name), 0o664)
+        put(File.join(d, name), "old #{name}\n", old: true)
+        File.chmod(File.join(d, name), mode)
+      end
+    }
+    plain = ->(_x : String) { Options.new(recursive: true, preserve_times: true) }
+    {
+      "-rt --inplace"       => {["-rt", "--inplace"], plain.call("").copy_with(inplace: true)},
+      "-a --inplace"        => {["-a", "--inplace"], base.copy_with(inplace: true)},
+      "-rt --append"        => {["-rt", "--append"], plain.call("").copy_with(inplace: true, append: AppendMode::Append)},
+      "-a --append"         => {["-a", "--append"], base.copy_with(inplace: true, append: AppendMode::Append)},
+      "-a --append-verify"  => {["-a", "--append-verify"], base.copy_with(inplace: true, append: AppendMode::Verify)},
+      "-rt"                 => {["-rt"], plain.call("")},
+      "-rt --delay-updates" => {["-rt", "--delay-updates"], plain.call("").copy_with(delay_updates: true)},
+    }.each do |label, (words, options)|
+      list << Shape.new("read-only and unreadable files under #{label}",
+        setup, words, ["@SRC@/"], ->(_x : String) { options }, status: 0, protocols: [31])
+    end
+    list << Shape.new("a read-only file in a read-only directory under --inplace",
+      ->(s : String, d : String, _x : String) {
+        put(File.join(s, "ro", "f"), "old\nmore\n")
+        put(File.join(d, "ro", "f"), "old\n", old: true)
+        File.chmod(File.join(d, "ro", "f"), 0o444)
+        File.chmod(File.join(d, "ro"), 0o555)
+      },
+      ["-a", "--inplace"], ["@SRC@/"], ->(_x : String) { base.copy_with(inplace: true) },
+      status: 0, protocols: [31])
     list
   end
 
@@ -636,7 +679,7 @@ module ShapeRunner
   # meets them, so two runs agree on which names are linked and not on the
   # inode numbers themselves.
   private def file_line(path : String, mode : String) : String
-    line = "file #{mode} #{File.read(path)}"
+    line = "file #{mode} #{File::Info.readable?(path) ? File.read(path) : "(unreadable)"}"
     line += " ino=#{inode_rank(path)}" if @tree_links
     line += " n=#{FileIdentity.links(path)}" if @tree_counts
     line

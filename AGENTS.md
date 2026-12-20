@@ -2044,6 +2044,26 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   reported to `--remove-source-files`, and nothing is kept as a partial. A
   destination that cannot be read is no basis: the file is asked for whole and
   nothing is counted (stock exits 0). `--delete` is not gated by these errors.
+  An unreadable destination (no owner read bit) is also *new* to the mode rules
+  without `-p`: measured, stock ends it with the sender's mode under the umask
+  where a readable one keeps its own (`Receiver#lent_mode`); its `-i` line says
+  `+++++++++` in stock and this port's does not (not changed).
+- **`--inplace` and `--append` update a file its owner may not write (issue 67).**
+  Stock 3.5.0 (strace): the open is refused (EACCES), `chmod(held | 0200)`, the
+  open is made again, and `chmod(held)` goes back *at once*, before the first
+  byte, so the file is writable only for the moment of the open and a run that
+  fails or is cut leaves the mode it found; the run's own mode pass then ends
+  it at the sender's mode under `-p` or leaves it. The same for every mode
+  that lacks `u+w` (`0444`, `0400`, `0555`, `0440`, `0004`, `0000`...), in a
+  read-only directory too. `Receiver#open_unwritable_destination` does the same
+  and is stricter in three ways: only a regular file this process owns is
+  touched, the mode goes up through `fchmodat(AT_SYMLINK_NOFOLLOW)` (never
+  through a link) and back through the descriptor the open returned after
+  checking its device and inode against the stat the decision was made on, and
+  when the mode cannot go back the descriptor is closed and the file refused,
+  so nothing is left writable. A file that is not ours keeps the old refusal
+  (exit 23, "open failed"). Not measured: a file owned by someone else (a
+  normal user cannot make one).
 - **A file whose redo fails its checksum again** is counted, its old
   destination is kept, and the run goes on; each such file is counted.
 - **Still ends the run** (stock agrees where it was measured): every

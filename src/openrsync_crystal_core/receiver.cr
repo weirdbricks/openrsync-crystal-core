@@ -7,6 +7,7 @@ lib LibC
   # answers `AT_SYMLINK_NOFOLLOW` by opening the name with `O_PATH` and
   # refusing a link, which is the whole point of using it here.
   fun fchmodat(dirfd : Int, path : Char*, mode : ModeT, flags : Int) : Int
+  fun fchmod(fd : Int, mode : ModeT) : Int
 end
 
 module OpenRsyncCrystalCore
@@ -3727,9 +3728,14 @@ module OpenRsyncCrystalCore
     end
 
     # The mode a name lends to the file that lands on it: a regular file's own,
-    # nothing for a link, a directory or a special (they are replaced).
-    private def lent_mode(info : File::Info?) : UInt32?
-      Permissions.mode_of(info) if info && info.file?
+    # nothing for a link, a directory or a special (they are replaced), and
+    # nothing for a file this process cannot read either (measured: stock ends a
+    # file it could not open as a basis with the sender's mode, as a new one).
+    private def lent_mode(info : File::Info?, path : String) : UInt32?
+      return unless info && info.file?
+      return if !@options.preserve_perms? && !File::Info.readable?(path)
+
+      Permissions.mode_of(info)
     end
 
     # One regular file's request: the data when the sink does not hold it, or
@@ -3745,7 +3751,7 @@ module OpenRsyncCrystalCore
       # permissions for one that was not. Only a regular file lends its mode:
       # a link (0777), a directory or a special at the name is replaced, and the
       # file that takes its place is new.
-      entry.sink_mode = lent_mode(stat)
+      entry.sink_mode = lent_mode(stat, path)
       case verdict(entry, stat, path)
       when Verdict::Skip
         nil
@@ -5133,9 +5139,7 @@ module OpenRsyncCrystalCore
         # (measured: a fifo at the destination holds a regular file afterwards).
         clear_in_place_destination(entry, path)
 
-        fd = Chunks.open_descriptor(path,
-          LibC::O_WRONLY | LibC::O_CREAT | LibC::O_NOFOLLOW | LibC::O_NONBLOCK,
-          0o600, @options.open_noatime)
+        fd = open_destination(path)
         if fd >= 0
           return IO::FileDescriptor.new(fd) if regular_file?(fd)
 
@@ -5155,6 +5159,84 @@ module OpenRsyncCrystalCore
       end
 
       raise Error.new("#{entry.name}: the destination kept turning into something else")
+    end
+
+    # One open of an in-place destination for writing, which is the descriptor or
+    # -1 with `errno` set. A file its owner may not write is the one case that is
+    # worked around, as stock rsync 3.5.0 does (measured with strace): the open
+    # is refused (EACCES), the owner's write bit is added to the mode the name
+    # holds, the open is made again and the mode goes back at once, before the
+    # first byte is written, so the file is only writable for the moment of the
+    # open and a run that fails or is cut leaves the mode it found. The mode
+    # the run ends with is the ordinary pass's (`-p`'s, or the one held).
+    private def open_destination(path : String) : Int32
+      flags = LibC::O_WRONLY | LibC::O_CREAT | LibC::O_NOFOLLOW | LibC::O_NONBLOCK
+      fd = Chunks.open_descriptor(path, flags, 0o600, @options.open_noatime)
+      return fd unless fd < 0 && Errno.value == Errno::EACCES
+
+      open_unwritable_destination(path, flags)
+    end
+
+    # The second half of #open_destination, for a name that refused the open. Only
+    # a regular file this process owns whose owner-write bit is missing is made
+    # writable, through a mode change that follows no link, and it is put back
+    # through the descriptor that the open returned (or through the name when
+    # there is none). A name that is anything else, or not ours, keeps the refusal.
+    private def open_unwritable_destination(path : String, flags : Int32) : Int32
+      info = begin
+        FileStat.of(path)
+      rescue File::Error
+        nil
+      end
+      return refused_open unless info && info.type.file? && info.uid == LibC.geteuid
+      return refused_open unless (info.permissions & 0o200_u32).zero?
+      return refused_open unless chmod_regular(path, info.permissions | 0o200_u32)
+
+      fd = Chunks.open_descriptor(path, flags, 0o600, @options.open_noatime)
+      refusal = Errno.value
+      if fd < 0
+        chmod_regular(path, info.permissions)
+        Errno.value = refusal
+        return fd
+      end
+
+      return fd if same_file?(fd, info) && LibC.fchmod(fd, info.permissions).zero?
+
+      # Not the file that was seen, or the mode would not go back: nothing is
+      # left writable and the file is refused.
+      LibC.close(fd)
+      chmod_regular(path, info.permissions)
+      refused_open
+    end
+
+    private def refused_open : Int32
+      Errno.value = Errno::EACCES
+      -1
+    end
+
+    # Whether a descriptor is the file a stat described.
+    private def same_file?(fd : Int32, info : FileStat::Info) : Bool
+      stat = LibC::Stat.new
+      return false unless LibC.fstat(fd, pointerof(stat)).zero?
+
+      stat.st_dev.to_i64 == info.device && stat.st_ino.to_i64 == info.inode
+    end
+
+    # One `chmod` of a regular file's name that does not follow a link, and
+    # whether it took. A system whose `fchmodat` cannot refuse a link (no `/proc`
+    # for glibc to go through) falls back to a plain `chmod` of a name just seen to
+    # be a regular file.
+    private def chmod_regular(path : String, mode : UInt32) : Bool
+      return true if LibC.fchmodat(LibC::AT_FDCWD, path, mode, LibC::AT_SYMLINK_NOFOLLOW).zero?
+      return false unless Errno.value.in?(Errno::EOPNOTSUPP, Errno::ENOSYS)
+
+      info = File.info?(path, follow_symlinks: false)
+      return false unless info && info.file?
+
+      File.chmod(path, mode.to_i)
+      true
+    rescue File::Error
+      false
     end
 
     # Makes way for an in-place write at `path`: a name that is not a regular

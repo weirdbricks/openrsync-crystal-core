@@ -188,6 +188,20 @@ class ReceiverDelayRedoTest < Minitest::Test
     end
   {% end %}
 
+  # A read-only file written in place is opened up for the open alone: a file
+  # whose bytes fail their digest twice is counted, and the mode it was found
+  # with is the mode it keeps (a run that fails must not leave it writable).
+  def test_a_read_only_file_is_not_left_writable_when_its_redo_fails
+    with_dest do |dest|
+      receiver, peer = setup(dest, 31, Behaviour::RedoFailsAgain, inplace: true)
+      run_pair(receiver, peer)
+
+      assert_equal 1, receiver.errors
+      refute_equal OLD, File.read(File.join(dest, "a")), "the read-only file was never opened"
+      assert_equal 0o444, File.info(File.join(dest, "a")).permissions.value & 0o7777
+    end
+  end
+
   # The reports without data a redo may carry are counted, because a peer could
   # stream them for ever instead of answering. One file asked for again may have
   # two (its own and the one more), and the third ends the run.
@@ -237,12 +251,14 @@ class ReceiverDelayRedoTest < Minitest::Test
   end
 
   private def setup(dest : String, protocol : Int32, behaviour : Behaviour,
-                    linked : Bool = false, backup : Bool = false) : {Receiver, Peer}
+                    linked : Bool = false, backup : Bool = false,
+                    inplace : Bool = false) : {Receiver, Peer}
     seed = 0x1234_5678
     File.write(File.join(dest, "a"), OLD)
+    File.chmod(File.join(dest, "a"), 0o444) if inplace
     File.write(File.join(dest, "b"), "old b") unless linked || File.exists?(File.join(dest, "b"))
     options = Options.new(recursive: true, preserve_times: true, preserve_perms: true,
-      delay_updates: true, hard_links: linked, backup: backup)
+      delay_updates: !inplace, inplace: inplace, hard_links: linked, backup: backup)
     ours_in, peer_out = IO.pipe
     peer_in, ours_out = IO.pipe
     session = Session.new(Wire.new(SpecDuplex.new(ours_in, ours_out)),
