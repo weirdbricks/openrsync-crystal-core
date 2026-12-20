@@ -54,7 +54,7 @@ shell — used by specs to drive a stock `rsync --server`.
 dependencies:
   openrsync-crystal-core:
     github: weirdbricks/openrsync-crystal-core
-    version: ~> 0.6.0
+    version: ~> 0.7.0
 ```
 
 ```crystal
