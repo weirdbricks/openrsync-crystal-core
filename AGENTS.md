@@ -1306,6 +1306,14 @@ transfer against stock rsync 3.5.0).
   `Receiver#request_file`, nil for a name that was not there — because by the
   time the mode is applied the temporary copy has hidden whether the name
   existed.
+  Only a **regular file** lends its mode: a link (0777), a directory or a fifo
+  at the name is replaced, so the file that takes its place is new and gets the
+  sender's mode under the umask (a file that replaced a link used to land
+  world-writable). Measured against 3.5.0 for `--no-p`, `-E`, `--inplace`,
+  `--delay-updates`, `--backup`, `--partial-dir`, `-c` and several umasks, in
+  both directions. One deliberate difference: with `--copy-dest` and a matching
+  basis, stock keeps the link's or the fifo's own mode (0777 for a link); this
+  port gives the new file the sender's mode as everywhere else.
 - **`-p` wins, and so does the `-p` that `-A` implies.** rsync reads `-E` only
   in the `else` branch of `if (preserve_perms)`, so `Options#executability?` is
   `executability && !preserve_perms?` and every reader asks that; `-a -E` writes

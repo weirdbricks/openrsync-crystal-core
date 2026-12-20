@@ -3705,6 +3705,12 @@ module OpenRsyncCrystalCore
       report_success(index, entry, confirmed: true)
     end
 
+    # The mode a name lends to the file that lands on it: a regular file's own,
+    # nothing for a link, a directory or a special (they are replaced).
+    private def lent_mode(info : File::Info?) : UInt32?
+      Permissions.mode_of(info) if info && info.file?
+    end
+
     # One regular file's request: the data when the sink does not hold it, or
     # the attribute values alone when it does. A dry run asks for neither, and
     # the attributes still follow locally when nothing has to be fetched.
@@ -3715,8 +3721,10 @@ module OpenRsyncCrystalCore
       # What the sink held under this name before this run wrote to it, which
       # is what decides the mode a landed file gets when `-p` is off: the sink's
       # own bits for a name that was there, the sender's masked by the default
-      # permissions for one that was not.
-      entry.sink_mode = stat.try { |info| Permissions.mode_of(info) }
+      # permissions for one that was not. Only a regular file lends its mode:
+      # a link (0777), a directory or a special at the name is replaced, and the
+      # file that takes its place is new.
+      entry.sink_mode = lent_mode(stat)
       case verdict(entry, stat, path)
       when Verdict::Skip
         nil

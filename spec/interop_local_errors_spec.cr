@@ -239,6 +239,59 @@ module ShapeRunner
 
     list.concat(read_only_shapes)
     list.concat(kept_mode_shapes)
+    list.concat(replaced_mode_shapes)
+    list
+  end
+
+  # What stood at a name when a file arrives. A link, a directory or a fifo is
+  # replaced, so the file is new and takes the sender's mode under the umask;
+  # only a regular file lends its own mode (a link's is 0777).
+  REPLACED = {
+    "a symlink"          => ->(path : String) { File.symlink("nowhere", path) },
+    "an empty directory" => ->(path : String) { Dir.mkdir(path) },
+    "a fifo"             => ->(path : String) { LibC.mkfifo(path, 0o666) },
+  }
+
+  private def replaced_mode_shapes : Array(Shape)
+    list = [] of Shape
+    plain = ->(_x : String) { Options.new(recursive: true, preserve_times: true) }
+    {
+      "-rt"                 => {["-rt"], plain},
+      "-rtE"                => {["-rtE"], ->(x : String) { plain.call(x).copy_with(executability: true) }},
+      "-rt --inplace"       => {["-rt", "--inplace"], ->(x : String) { plain.call(x).copy_with(inplace: true) }},
+      "-rt --delay-updates" => {["-rt", "--delay-updates"], ->(x : String) { plain.call(x).copy_with(delay_updates: true) }},
+      "-rt --backup"        => {["-rt", "--backup"], ->(x : String) { plain.call(x).copy_with(backup: true) }},
+    }.each do |label, (words, options)|
+      REPLACED.each do |kind, make|
+        {-1, 0o077}.each do |umask|
+          next if umask >= 0 && label != "-rt"
+
+          list << Shape.new("a file replacing #{kind} under #{label}#{umask >= 0 ? " with umask 077" : ""}",
+            ->(s : String, d : String, _x : String) {
+              {"n1" => 0o664, "n2" => 0o4755, "n3" => 0o600, "n4" => 0o755}.each do |name, mode|
+                put(File.join(s, name), "new #{name}\nmore\n")
+                File.chmod(File.join(s, name), mode)
+                make.call(File.join(d, name))
+              end
+            },
+            words, ["@SRC@/"], options, status: 0, umask: umask, protocols: [31])
+        end
+      end
+    end
+    # A basis that is only a copy source does not lend a mode either, and an
+    # empty directory is the one kind stock agrees on there (see the spec for
+    # a link and a fifo under --copy-dest).
+    list << Shape.new("a file replacing an empty directory under --copy-dest",
+      ->(s : String, d : String, x : String) {
+        put(File.join(s, "n1"), "new n1\n", old: true)
+        File.chmod(File.join(s, "n1"), 0o600)
+        put(File.join(x, "n1"), "new n1\n", old: true)
+        File.chmod(File.join(x, "n1"), 0o666)
+        Dir.mkdir(File.join(d, "n1"))
+      },
+      ["-rt", "--copy-dest=@AUX@"], ["@SRC@/"],
+      ->(x : String) { Options.new(recursive: true, preserve_times: true, basedir: [x], alt_base_mode: BaseMode::Copy) },
+      status: 0, umask: 0o002, protocols: [31])
     list
   end
 
@@ -697,6 +750,39 @@ class InteropLocalErrorsTest < Minitest::Test
 
   def test_a_local_failure_is_counted_and_the_run_carries_on
     run_shapes(local_error_shapes)
+  end
+
+  # Stock keeps the mode of a link or a fifo for a file that lands on it
+  # through a `--copy-dest` copy (a link's is 0777, so the file ends up
+  # world-writable). This port gives that file the sender's mode under the umask
+  # as it does everywhere else, which is a deliberate difference.
+  def test_a_file_replacing_a_link_or_a_fifo_under_copy_dest_is_new
+    previous = LibC.umask(0o022)
+    REPLACED.each do |kind, make|
+      next if kind == "an empty directory"
+
+      root = File.join(Dir.tempdir, "openrsync-replaced-mode-#{Random::Secure.hex(5)}")
+      begin
+        Dir.mkdir_p(File.join(root, "source"))
+        Dir.mkdir_p(File.join(root, "dest"))
+        Dir.mkdir_p(File.join(root, "aux"))
+        put(File.join(root, "source", "x"), "same\n", old: true)
+        File.chmod(File.join(root, "source", "x"), 0o600)
+        put(File.join(root, "aux", "x"), "same\n", old: true)
+        File.chmod(File.join(root, "aux", "x"), 0o666)
+        make.call(File.join(root, "dest", "x"))
+        options = Options.new(recursive: true, preserve_times: true,
+          basedir: [File.join(root, "aux")], alt_base_mode: BaseMode::Copy)
+        assert_equal 0, pull(options, ["#{root}/source/"], "#{root}/dest/", 31, false), kind
+        info = File.info(File.join(root, "dest", "x"), follow_symlinks: false)
+        assert info.file?, kind
+        assert_equal 0o600, info.permissions.value & 0o7777, kind
+      ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+  ensure
+    LibC.umask(previous) if previous
   end
 
   # A directory this user may write into and does not own (the sticky socket
