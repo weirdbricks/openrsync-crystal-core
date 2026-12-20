@@ -434,11 +434,8 @@ module ShapeRunner
   private def report_lines(shape : Shape) : Array(String)
     return [] of String unless shape.itemized
 
-    # The transfer root's own line, a link's `-> target` and the `c` stock puts
-    # on a link whose target changed are three places this port's `-i` is known
-    # to differ, so none is compared.
-    @report.to_s.lines.map { |line| line.chomp.sub(/ -> .*\z/, "").sub(/\AcLc/, "cL.") }
-      .reject { |line| line.empty? || line.starts_with?("rsync") || line.ends_with?(" ./") }.sort!
+    @report.to_s.lines.map(&.chomp)
+      .reject { |line| line.empty? || line.starts_with?("rsync") }.sort!
   end
 
   private def same_status?(wanted : Int32, got : Int32, stock : Int32? = nil) : Bool

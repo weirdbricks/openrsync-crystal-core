@@ -4,10 +4,12 @@ require "./interop_local_errors_spec"
 # The transfer root, the directory the caller named as the destination, is a
 # directory like the others: `rsync -a src/ dest/` gives `dest` the source's
 # mode, time and (with `-g`) group, and counts a root it may not change as one
-# failed entry. Every shape is run stock-to-stock first, then with this
+# failed entry. The `-i` report has a line for it (`.d..t...... ./`) and says
+# what a link points at. Every shape is run stock-to-stock first, then with this
 # port as the pulling client and as the receiving server, one list and a chunked
 # one, at protocols 27, 30 and 31, and the destination's own mode, stamp and
-# group (`root: true`), the tree under it and the status have to agree.
+# group (`root: true`), the tree under it and the status have to agree; a shape
+# marked `itemized` compares the pulling client's lines with stock's as well.
 class InteropTransferRootTest < Minitest::Test
   include ShapeRunner
 
@@ -16,6 +18,10 @@ class InteropTransferRootTest < Minitest::Test
 
   def test_the_root_follows_stock
     run_shapes(root_shapes)
+  end
+
+  def test_the_report_follows_stock
+    run_shapes(report_shapes)
   end
 
   # The options this port runs with are read from the same words stock is given,
@@ -167,6 +173,50 @@ class InteropTransferRootTest < Minitest::Test
     raise File::Error.from_errno("chgrp", file: path) unless LibC.lchown(path, UInt32::MAX, gid).zero?
   end
 
+  # What `-i` prints, which has to be stock's line for line (sorted): the root,
+  # a link and where it points, a link that changed its target, one that
+  # replaces a file, a directory made over, a special, a name with a control
+  # byte, deletions and a dry run.
+  private def report_shapes : Array(Shape)
+    items = ->(s : String, d : String, x : String) {
+      tree_setup.call(s, d, x)
+      File.symlink("n", File.join(s, "l2"))
+      File.symlink("/abs/target", File.join(s, "labs"))
+      File.symlink("new", File.join(s, "l"))
+      File.symlink("same", File.join(s, "ls"))
+      File.symlink("old", File.join(d, "l"))
+      File.symlink("same", File.join(d, "ls"))
+      File.symlink("tgt", File.join(s, "lf"))
+      put(File.join(d, "lf"), "was a file\n")
+      put(File.join(s, "ld"), "was a directory\n")
+      Dir.mkdir_p(File.join(d, "ld"))
+      LibC.mkfifo(File.join(s, "ff"), 0o644)
+      put(File.join(s, "ctl\u0001x"), "control\n")
+      put(File.join(s, "nl\nx"), "newline\n")
+      File.symlink("t\u0001\nu", File.join(s, "lctl"))
+      File.symlink("v\xffw", File.join(s, "lraw"))
+      put(File.join(d, "stale"), "stale\n")
+      put(File.join(d, "gone", "z"), "zzz\n")
+    }
+    list = [] of Shape
+    {
+      ["-ai"]                                     => "-ai",
+      ["-ai", "-n"]                               => "-ai with -n",
+      ["-ai", "--delete"]                         => "-ai --delete",
+      ["-ai", "--delete-after"]                   => "-ai --delete-after",
+      ["-ai", "--delete", "-n"]                   => "-ai --delete -n",
+      ["-a", "--out-format=%n"]                   => "--out-format=%n",
+      ["-a", "--delete", "--out-format=%n"]       => "--delete with --out-format=%n",
+      ["-a", "--delete", "--out-format=%i|%n|%L"] => "--delete with --out-format=%i|%n|%L",
+    }.each do |words, label|
+      list << shape("the lines of #{label}", items, words, itemized: true,
+        protocols: [30, 31])
+    end
+    list << shape("the lines of -aD, specials", items, ["-aiD"], itemized: true,
+      protocols: [30, 31])
+    list
+  end
+
   # A destination the user may write into and does not own cannot be given the
   # source's time: stock counts that as one failed entry (exit 23) and so does
   # this port, as the pulling client and as the receiving server. Nothing is
@@ -241,6 +291,32 @@ class InteropTransferRootTest < Minitest::Test
       ensure
         FileUtils.rm_rf(root)
       end
+    end
+  end
+
+  # A hard-link follower's line names the leader it was linked to. Which member
+  # of a group is the leader is not stock's choice (see AGENTS.md), so only the
+  # shape of the lines is compared: every other name of the group follows the
+  # one that was transferred.
+  def test_a_hard_link_follower_names_its_leader
+    root = File.join(Dir.tempdir, "openrsync-root-hl-#{Random::Secure.hex(5)}")
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    begin
+      put(File.join(source, "h2"), "h\n")
+      File.link(File.join(source, "h2"), File.join(source, "h1"))
+      File.link(File.join(source, "h2"), File.join(source, "h0"))
+      Dir.mkdir_p(dest)
+      @report = IO::Memory.new
+      pull(parsed(["-aH"]), ["#{source}/"], dest, 31, false)
+
+      lines = @report.to_s.lines.map(&.chomp)
+      leader = lines.find!(&.starts_with?(">f+++++++++ h")).split(' ').last
+      followers = lines.select(&.starts_with?("hf+++++++++ "))
+      assert_equal 2, followers.size, lines.inspect
+      followers.each { |line| assert line.ends_with?(" => #{leader}"), lines.inspect }
+    ensure
+      FileUtils.rm_rf(root)
     end
   end
 end

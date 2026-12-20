@@ -29,7 +29,9 @@ module OpenRsyncCrystalCore
     ESCAPES = "%i %n %L %l %M %o %p %t %B %%"
 
     # One item's worth of a line, as the expander reads it. `link` is a
-    # symlink's target or a hard link's leader, and `hard` says which.
+    # symlink's target or a hard link's leader, and `hard` says which. A
+    # `deletion` is an item this side removed, whose `%i` is rsync's
+    # `*deleting` marker.
     record Line,
       name : String,
       mode : UInt32,
@@ -38,7 +40,8 @@ module OpenRsyncCrystalCore
       link : String?,
       hard : Bool,
       itemized : Itemized,
-      operation : String
+      operation : String,
+      deletion : Bool = false
 
     # `time` as rsync's `timestring()` writes it: local time to the second.
     def self.timestring(time : Time) : String
@@ -100,21 +103,77 @@ module OpenRsyncCrystalCore
       @file.close
     end
 
+    # The same text as a string, for a line that goes to the caller's own sink.
+    def self.escaped(text : String) : String
+      String.build { |io| escape(text, io) }
+    end
+
     # `text` with every byte rsync's `filtered_fwrite()` escapes written as
-    # `\#ooo`: a control byte, a C1 byte, and an existing `\#ddd` sequence,
-    # which would otherwise be ambiguous with what this writes. A tab is left
-    # alone, as the C leaves it.
+    # `\#ooo`: a control byte, a byte that is not part of a valid UTF-8
+    # character, a C1 control character, and an existing `\#ddd` sequence, which
+    # would otherwise be ambiguous with what this writes. A tab is left alone,
+    # as the C leaves it, and so is a valid character (measured: stock's own
+    # output keeps `\xc4\x81` whole under a UTF-8 locale and escapes its two
+    # bytes in the C locale, which this port cannot tell from; keeping it is the
+    # readable of the two). The C1 controls are escaped though stock prints them
+    # whole in a UTF-8 locale, because a terminal acts on them.
     def self.escape(text : String, io : IO) : Nil
       bytes = text.to_slice
       index = 0
       while index < bytes.size
         byte = bytes[index]
-        if escaped_sequence?(bytes, index) || (byte != 0x09_u8 && (byte < 0x20 || (0x80..0x9f).includes?(byte)))
+        if escaped_sequence?(bytes, index) || (byte < 0x20_u8 && byte != 0x09_u8)
           io << "\\#" << byte.to_s(8).rjust(3, '0')
-        else
+          index += 1
+        elsif byte < 0x80_u8
           io.write_byte(byte)
+          index += 1
+        else
+          index = escape_multibyte(bytes, index, io)
         end
-        index += 1
+      end
+    end
+
+    # One byte at or above 0x80: the whole character when it is valid UTF-8 and
+    # not a C1 control, an escape for each byte otherwise. Returns the index
+    # after what was written.
+    private def self.escape_multibyte(bytes : Bytes, index : Int32, io : IO) : Int32
+      width = utf8_width(bytes, index)
+      c1 = width == 2 && bytes[index] == 0xc2_u8 && bytes[index + 1] < 0xa0_u8
+      width = 1 if width.zero?
+      if width > 1 && !c1
+        io.write(bytes[index, width])
+      else
+        bytes[index, width].each { |byte| io << "\\#" << byte.to_s(8).rjust(3, '0') }
+      end
+      index + width
+    end
+
+    # The length of the valid UTF-8 character that starts at `index`, or 0 when
+    # what is there is not one (a stray continuation byte, an overlong form, a
+    # surrogate, a value past U+10FFFF, or a sequence cut short).
+    private def self.utf8_width(bytes : Bytes, index : Int32) : Int32
+      width, low, high = utf8_shape(bytes[index])
+      return 0 if width.zero? || index + width > bytes.size
+      return 0 unless bytes[index + 1] >= low && bytes[index + 1] <= high
+
+      (2...width).each { |offset| return 0 unless (bytes[index + offset] & 0xc0_u8) == 0x80_u8 }
+      width
+    end
+
+    # What a UTF-8 lead byte promises: the width of the character and the range
+    # its second byte may take (which is what rules out an overlong form, a
+    # surrogate and a value past U+10FFFF). A byte that leads nothing is 0.
+    private def self.utf8_shape(lead : UInt8) : Tuple(Int32, UInt8, UInt8)
+      case lead
+      when 0xc2_u8..0xdf_u8                   then {2, 0x80_u8, 0xbf_u8}
+      when 0xe0_u8                            then {3, 0xa0_u8, 0xbf_u8}
+      when 0xe1_u8..0xec_u8, 0xee_u8..0xef_u8 then {3, 0x80_u8, 0xbf_u8}
+      when 0xed_u8                            then {3, 0x80_u8, 0x9f_u8}
+      when 0xf0_u8                            then {4, 0x90_u8, 0xbf_u8}
+      when 0xf1_u8..0xf3_u8                   then {4, 0x80_u8, 0xbf_u8}
+      when 0xf4_u8                            then {4, 0x80_u8, 0x8f_u8}
+      else                                         {0, 0_u8, 0_u8}
       end
     end
 
@@ -205,7 +264,7 @@ module OpenRsyncCrystalCore
 
       private def escape(letter : Char, line : Line) : String
         case letter
-        when 'i' then line.itemized.render(line.mode)
+        when 'i' then line.deletion ? "*deleting  " : line.itemized.render(line.mode)
         when 'n' then directory?(line.mode) ? "#{line.name}/" : line.name
         when 'L' then link_of(line)
         when 'l' then line.length.to_s

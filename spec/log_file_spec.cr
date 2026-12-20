@@ -263,6 +263,11 @@ class LogFileTest < Minitest::Test
       Dir.mkdir_p(source)
       Dir.mkdir_p(dest)
       File.write(File.join(source, "a.txt"), "hello\n")
+      # The transfer root earns a line when it differs from the source's own, so
+      # the two are made alike and the line below is the file's alone.
+      File.utime(Time.unix(1_000_000_000), Time.unix(1_000_000_000), source)
+      File.utime(Time.unix(1_000_000_000), Time.unix(1_000_000_000), dest)
+      File.chmod(dest, File.info(source).permissions.value.to_i)
 
       options = OpenRsyncCrystalCore::Options.new(recursive: true,
         preserve_times: true, preserve_perms: true, out_format: "OUT %n %l")
@@ -274,8 +279,9 @@ class LogFileTest < Minitest::Test
     end
   end
 
-  # And with no format named, a printed line is the `%i %n` this port has always
-  # printed: the eleven change characters and the name.
+  # And with no format named, a printed line is rsync's own `%i %n%L`: the eleven
+  # change characters, the name, and where a link points. The transfer root has
+  # a line of its own, as in rsync's report.
   def test_an_itemized_line_without_a_format_is_the_change_string_and_the_name
     root = File.join(Dir.tempdir, "openrsync-log-#{Random::Secure.hex(6)}")
     source = File.join(root, "source")
@@ -285,15 +291,38 @@ class LogFileTest < Minitest::Test
       Dir.mkdir_p(source)
       Dir.mkdir_p(dest)
       File.write(File.join(source, "a.txt"), "hello\n")
+      File.symlink("a.txt", File.join(source, "ln"))
+      File.utime(Time.unix(1_000_000_000), Time.unix(1_000_000_000), source)
 
       options = OpenRsyncCrystalCore::Options.new(recursive: true,
-        preserve_times: true, preserve_perms: true)
+        preserve_times: true, preserve_perms: true, preserve_links: true)
       pull(options, source, dest, 31) { |receiver| receiver.itemize_io = printed }
 
-      assert_match(/\A>f\+{9} a\.txt\z/, printed.to_s.strip)
+      assert_equal [".d..t...... ./", ">f+++++++++ a.txt", "cL+++++++++ ln -> a.txt"],
+        printed.to_s.lines.map(&.chomp).sort!
     ensure
       FileUtils.rm_rf(root)
     end
+  end
+
+  # What a caller's own sink is written: a control byte, a byte that is not part
+  # of a character and a C1 control are escaped, and a whole character is not.
+  def test_a_character_is_kept_whole_and_a_stray_byte_is_escaped
+    assert_equal "caf\u00e9 \\#377 \\#302\\#205 \\#001 \u0101", LogFile.escaped("caf\u00e9 \xff \u0085 \u0001 \u0101")
+    assert_equal "\\#303", LogFile.escaped("\xc3")
+    assert_equal "\\#355\\#240\\#200", LogFile.escaped("\xed\xa0\x80")
+    assert_equal "\\#340\\#200\\#200", LogFile.escaped("\xe0\x80\x80")
+    assert_equal "a\tb", LogFile.escaped("a\tb")
+  end
+
+  # A line for a removed name is `*deleting` where the format has `%i` and `del.`
+  # where it has `%o`; a format with neither is not used at all (measured).
+  def test_a_deleted_name_fills_the_formats_the_way_rsync_does
+    line = LogFile::Line.new("gone", 0_u32, 0_i64, 0_i64, nil, false, Itemized.new, "del.",
+      deletion: true)
+    assert_equal "*deleting   gone", LogFile::Format.parse("%i %n%L", "x").render(line)
+    assert_equal "*deleting  |gone|0|---------", LogFile::Format.parse("%i|%n|%l|%B", "x").render(line)
+    assert_equal "del. gone", LogFile::Format.parse("%o %n", "x").render(line)
   end
 
   private def log_line(name : String, mode : UInt32, length : Int64,

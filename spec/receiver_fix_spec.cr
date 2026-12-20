@@ -260,7 +260,7 @@ class ReceiverFixTest < Minitest::Test
 
       assert File.exists?(blocked)
       refute File.exists?(gone)
-      assert_equal "*deleting gone.txt\n", report.to_s
+      assert_equal "*deleting   gone.txt\n", report.to_s
     ensure
       File.chmod(blocked_dir, 0o700)
       FileUtils.rm_rf(sink)
@@ -281,7 +281,7 @@ class ReceiverFixTest < Minitest::Test
         OpenRsyncCrystalCore::Options.new(del: OpenRsyncCrystalCore::DeleteMode::Before,
           dry_run: OpenRsyncCrystalCore::DryRun::Full), report)
 
-      assert_equal "*deleting stale.txt\n", report.to_s
+      assert_equal "*deleting   stale.txt\n", report.to_s
       assert File.exists?(stale)
     ensure
       FileUtils.rm_rf(sink)

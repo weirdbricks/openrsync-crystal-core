@@ -395,7 +395,33 @@ class DeleteTest < Minitest::Test
     ]
     Delete.apply(candidates, Options.new(del: DeleteMode::Before), report)
 
-    assert_equal "*deleting stale.txt\n*deleting empty/\n", report.to_s
+    assert_equal "*deleting   stale.txt\n*deleting   empty/\n", report.to_s
+  end
+
+  # The line for a removed name follows the caller's `--out-format` the way
+  # rsync fills it (measured): `%i` is `*deleting  `, `%o` is `del.`, and a
+  # format with neither is not used, the line being `deleting NAME`. A name with
+  # a control byte in it is escaped, as every line is.
+  def test_the_report_follows_the_out_format
+    {
+      nil        => "*deleting   stale\\#001.txt\n*deleting   empty/\n",
+      "%n"       => "deleting stale\\#001.txt\ndeleting empty/\n",
+      "%i|%n|%L" => "*deleting  |stale\\#001.txt|\n*deleting  |empty/|\n",
+      "%o %n"    => "del. stale\\#001.txt\ndel. empty/\n",
+    }.each do |format, wanted|
+      file = File.join(@sink, "stale\u0001.txt")
+      File.write(file, "stale\n")
+      empty = File.join(@sink, "empty")
+      Dir.mkdir_p(empty)
+      report = IO::Memory.new
+      candidates = [
+        Delete::Candidate.new("stale\u0001.txt", file, false),
+        Delete::Candidate.new("empty", empty, true),
+      ]
+      Delete.apply(candidates, Options.new(del: DeleteMode::Before, out_format: format), report)
+
+      assert_equal wanted, report.to_s, "format #{format.inspect}"
+    end
   end
 
   # The counts an apply reports are per kind, and a name that left the sink

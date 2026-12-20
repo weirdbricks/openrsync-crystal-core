@@ -900,7 +900,7 @@ class InteropTest < Minitest::Test
       assert_includes lines, ">f+++++++++ hello.txt"
       assert_includes lines, ">f+++++++++ empty.txt"
       assert_includes lines, "cd+++++++++ sub/"
-      assert_includes lines, "cL+++++++++ hello.link"
+      assert_includes lines, "cL+++++++++ hello.link -> hello.txt"
 
       second = IO::Memory.new
       run_client(OpenRsyncCrystalCore::ServerArgs.build(pull, :receiver,
@@ -924,7 +924,9 @@ class InteropTest < Minitest::Test
         receiver.run
       end
 
-      assert third.to_s.lines.any? { |line| line.starts_with?("cL") && line.ends_with?("hello.link") }
+      # The checksum slot says the target changed, and the line says to what; the
+      # time slot depends on the second the new link was made in.
+      assert third.to_s.lines.any? { |line| line.starts_with?("cLc") && line.ends_with?(" hello.link -> empty.txt") }
       assert_equal "empty.txt", File.readlink(File.join(dest, "hello.link"))
     end
   end
@@ -989,9 +991,9 @@ class InteropTest < Minitest::Test
       end
 
       lines = io.to_s.lines
-      assert_includes lines, "*deleting stale.txt"
-      assert_includes lines, "*deleting gone/old.txt"
-      assert_includes lines, "*deleting gone/"
+      assert_includes lines, "*deleting   stale.txt"
+      assert_includes lines, "*deleting   gone/old.txt"
+      assert_includes lines, "*deleting   gone/"
       refute File.exists?(File.join(dest, "stale.txt"))
     end
   end
@@ -1102,7 +1104,7 @@ class InteropTest < Minitest::Test
       # its data is the one that travels and "hello.txt" is the follower.
       lines = io.to_s.lines
       assert_includes lines, ">f+++++++++ hello.again.txt"
-      assert_includes lines, "hf+++++++++ hello.txt"
+      assert_includes lines, "hf+++++++++ hello.txt => hello.again.txt"
       assert File.info(File.join(dest, "hello.txt"))
         .same_file?(File.info(File.join(dest, "hello.again.txt")))
     end

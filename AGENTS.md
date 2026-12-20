@@ -2089,12 +2089,26 @@ chunked, all four roles; `spec/interop_changing_source_spec.cr`).
   made by any user under `--specials`. Without `-l` a link the sink holds keeps
   its stamp and group. A hard-link group outside `--max-size`/`--min-size` is
   not linked either.
-- **Known `-i` divergences the specs work around**, all older than this work:
-  the transfer root's own line, a link's `-> target`, the `c` stock sets on a
-  link whose target changed, and which member of a `-H` group is called the
-  leader at 30 and 31 (measured with two new names, stock reports the second
-  as the leader and `hf` on the first; this port the other way round, though
-  the trees are the same).
+- **`-i` against stock** (issue 48). `%i %n%L` is the default, so a link's
+  ` -> target` and a hard-link follower's ` => leader` are printed; a link whose
+  target is made again earns `cLc........` (the checksum slot) and a name that
+  replaces another kind of thing (a link over a file, a file over a directory) is
+  a new name, `+` in every slot; the transfer root has its line
+  (`.d..t...... ./`); a removed name is `*deleting   name` (`%i` is
+  `*deleting  `, `%o` is `del.`, and a format with neither prints
+  `deleting name`); every line a caller's `itemize_io` gets is escaped (`\#ooo`
+  for a control byte, a stray byte and a C1 control; a whole UTF-8 character is
+  kept, which is stock's output under a UTF-8 locale). Known divergences left:
+  which member of a `-H` group is called the leader (stock transfers the *last*
+  name of the group in list order and links the others to it, with a chunked list
+  too; this port transfers the first, so `-H` lines are not compared with
+  stock's, though the trees are the same), `-ii`, protocol 27 (stock prints
+  `>f?????????` and no other line), what a pushing sender prints (nothing; a
+  stock server's lines reach it only as `Wire#peer_messages`, bounded and
+  unescaped), and the lines of a receiving server (it sends none, and the flags
+  in its requests carry no `+`/change letters, so a stock client pushing with
+  `-i` prints `<f.........` for a file and nothing for a directory, link or the
+  root).
 
 ## Commands
 
@@ -2188,13 +2202,9 @@ used for everything else.
 - **`-i` is the receiving side's report, and it computes its flags.** Only
   the generator can compare the sink as it was against what the sender
   described, so `Itemized` is filled by `Receiver`; a pushing sender knows
-  nothing but that a file was asked for. Two measured differences from stock
-  rsync's own report remain, and both are the format rather than the run: its
-  default appends `%L`, so it prints a link's ` -> target` where this port
-  prints the name alone, and it prints the transfer root's own line
-  (`.d..t...... ./`) in `-i` where this port writes that line only into a
-  `--log-file`. Every other line under `--fake-super` is stock's, column for
-  column (`spec/interop_fake_super_spec.cr`, which compares a stock client's
+  nothing but that a file was asked for. Every line under `--fake-super` is
+  stock's, column for column, the root's included
+  (`spec/interop_fake_super_spec.cr`, which compares a stock client's
   own `-i` output with this side's for the same transfer). That includes the two attribute slots
   at the end of the string (`a` for an access control list, `x` for an
   attribute set), because only the receiver can read the sink's own
@@ -2650,8 +2660,7 @@ used for everything else.
     stock never prints. `receiver_itemize.cr#held_mode`/`#held_owner`
     /`#held_group` ask the stored stat first. Measured, `-i` and stock's own
     `-i` agree column for column and name for name on the first run and on the
-    second (the transfer root's own line excepted, which is a `-i` divergence
-    recorded below).
+    second.
   - **The server role is a fake-super receiver when a client says
     `-M--fake-super`.** No spec reached that route before, because the option
     never travels on a command line this port builds. Measured: a stock client
@@ -2787,9 +2796,8 @@ used for everything else.
   the two-field itemize forms. Writing something a reader would believe is worse
   than refusing. `--out-format` and `--log-format` are one switch in rsync, and
   they name the *caller's* sink: `Receiver#itemize_io` prints with it, where the
-  default stays `%i %n` — rsync's own `-i` default appends `%L`, which this port
-  has never printed, so a symlink's target appears only when asked for. The log
-  file keeps its own format; rsync's two sinks are two formats.
+  default is rsync's own `%i %n%L`. The log file keeps its own format; rsync's
+  two sinks are two formats.
 - **A push tells its peer only whether it wants itemized output.** rsync's own
   comment is the whole contract ("The server side doesn't use our log-format,
   but in certain circumstances they need to know a little about the option"), and

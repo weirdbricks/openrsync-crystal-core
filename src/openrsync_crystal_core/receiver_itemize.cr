@@ -28,27 +28,20 @@ module OpenRsyncCrystalCore
     #
     # The two sinks take different formats: `--out-format` shapes the caller's
     # own output and `--log-file-format` the file's, which is rsync's own split.
-    # With neither named, a printed line is `%i %n` — the eleven change
-    # characters and the name — which is what this port has always printed;
-    # rsync's default also appends `%L`, so a symlink's target appears here only
-    # when a caller asks for it.
+    # With neither named, a printed line is rsync's own default, `%i %n%L`: the
+    # eleven change characters, the name, and a link's ` -> target` or a hard
+    # link's ` => leader`.
     private def report_items(list : FileList, links : HardLinks?) : Nil
       io = @itemize_io
       log = @log
       return unless io || log
-      io_format = LogFile::Format.parse(@options.out_format || "%i %n", "--out-format")
+      io_format = LogFile::Format.parse(@options.out_format || LogFile::DEFAULT_FORMAT, "--out-format")
 
       list.entries.each do |entry|
-        # The transfer root is a line of the log file and not of the `-i`
-        # report: rsync prints `.d..t...... ./` in both (measured on its own
-        # receiving server's log), where this port's `-i` has never printed it,
-        # and adding it there would change what every caller already sees.
-        root = entry.directory? && entry.name == "."
-        next if root && io
         next if unearned?(entry)
         next unless line = earned_line(entry, links)
 
-        io.try(&.puts(io_format.render(line)))
+        io.try { |sink| sink.puts(LogFile.escaped(io_format.render(line))) }
         log.try(&.item(line))
       end
     end
@@ -146,18 +139,21 @@ module OpenRsyncCrystalCore
     private def item_flags(entry : FileEntry, stat : File::Info?, moved : Bool,
                            path : String, follower : Bool) : Itemized
       times = @options.preserve_times
-      if stat.nil?
+      if stat.nil? || !same_kind?(entry, stat)
         # A new file came from the peer, so it is a transfer; a new directory
         # or link was made here, so it is a local change.
         return Itemized.new(new_file: true, transfer: moved, local_change: !moved,
           hard_link: follower, preserving_times: times)
       end
 
+      # A link whose target is made again is a change of the link's content,
+      # which the checksum slot says (`c`) the way it says it of a file.
+      retargeted = !follower && entry.symlink? && link_moved?(path, entry)
       Itemized.new(
         hard_link: follower,
-        local_change: !follower && entry.symlink? && link_moved?(path, entry),
+        local_change: retargeted,
         transfer: moved,
-        checksum: moved && @options.checksum,
+        checksum: (moved && @options.checksum) || retargeted,
         size: entry.regular? && stat.size != entry.size,
         time: !same_stamp?(entry, path),
         perms: perms_moved?(entry, stat, path),
@@ -168,6 +164,25 @@ module OpenRsyncCrystalCore
         xattr: xattr_moved?(entry, path),
         preserving_times: times,
       )
+    end
+
+    # Whether what the sink holds at a name is the kind of thing the sender
+    # describes there. One that is not is replaced rather than updated, and
+    # reported as a new name (measured: a link where a file was, and a file where
+    # a directory was, earn the `+` slots). A `--fake-super` sink holds anything
+    # that is not a directory as a regular file, so the kind says nothing there.
+    private def same_kind?(entry : FileEntry, stat : File::Info) : Bool
+      return stat.directory? if entry.directory?
+      return true if @options.fake_super
+
+      case entry.mode & FileEntry::FORMAT_MASK
+      when FileEntry::FORMAT_LINK   then stat.symlink?
+      when FileEntry::FORMAT_BLOCK  then stat.type.block_device?
+      when FileEntry::FORMAT_CHAR   then stat.type.character_device?
+      when FileEntry::FORMAT_SOCKET then stat.type.socket?
+      when FileEntry::FORMAT_FIFO   then stat.type.pipe?
+      else                               stat.file?
+      end
     end
 
     # What the sink says the name's mode, owner and group are, which is not

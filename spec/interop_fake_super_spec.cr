@@ -336,10 +336,8 @@ class InteropFakeSuperTest < Minitest::Test
         status, stock = itemized_reference(source, reference, protocol)
         assert status.success?, "the reference run failed: #{stock}"
 
-        assert_equal itemized_names(stock), itemized_names(ours.to_s),
+        assert_equal stock.lines.map(&.chomp), ours.to_s.lines.map(&.chomp),
           "the first run's report differs from stock rsync's"
-        assert_equal itemized_flags(stock), itemized_flags(ours.to_s),
-          "the first run's change strings differ from stock rsync's"
 
         # And a second run, where stock rsync prints nothing at all.
         again = pull_with_report(
@@ -348,7 +346,7 @@ class InteropFakeSuperTest < Minitest::Test
         status, stock_again = itemized_reference(source, reference, protocol)
         assert status.success?, "the second reference run failed: #{stock_again}"
 
-        assert_empty itemized_names(stock_again)
+        assert_empty stock_again.lines
         assert_empty again.to_s.lines,
           "a second run reported #{again.to_s.lines.inspect} where stock rsync reported nothing"
       end
@@ -413,33 +411,6 @@ class InteropFakeSuperTest < Minitest::Test
        "--rsh", REMOTE_SHELL, "host:#{source}/", "#{dest}/"],
       output: output, error: Process::Redirect::Close)
     {process.wait, output.to_s}
-  end
-
-  # The change strings of an `-i` report, one per line that has one.
-  private def itemized_flags(report : String) : Array(String)
-    itemized_lines(report).map(&.split(' ').first)
-  end
-
-  # The names of an `-i` report, with a link's ` -> target` suffix dropped: this
-  # port's own default format is `%i %n` where rsync's is `%i %n%L`, which is a
-  # difference in the format rather than in what the run did.
-  #
-  # The transfer root's own line is dropped for a reason of the same kind: stock
-  # rsync prints `.d..t...... ./` in its `-i` report, and this port's has never
-  # printed the root there (it is a line of the `--log-file` output, which does
-  # carry it). Every other name is compared exactly.
-  private def itemized_names(report : String) : Array(String)
-    itemized_lines(report).map do |line|
-      rest = line.split(' ', 2).last? || ""
-      rest.split(" -> ").first
-    end
-  end
-
-  private def itemized_lines(report : String) : Array(String)
-    report.lines.map(&.chomp).reject(&.empty?).reject do |line|
-      name = (line.split(' ', 2).last? || "").split(" -> ").first
-      name == "." || name == "./"
-    end
   end
 
   # The source tree every spec starts from: one file per thing the encoding has
