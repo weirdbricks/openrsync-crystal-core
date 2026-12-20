@@ -3115,7 +3115,9 @@ used for everything else.
   (`spec/interop_link_dest_same_spec.cr`.) Under `--size-only` (without `-c`,
   which outranks it) a basis copy that is not a full match (a link's attributes
   differ, or any `--copy-dest` copy) stands in only for a name the sink does not
-  hold (`size_only_basis_waits?`, issue 80): where the sink holds one, its own
+  hold as a regular file (`size_only_basis_waits?`, issues 80 and 81; a
+  directory, a link or a special at the name counts as no file): where the sink
+  holds one, its own
   size decides, so it is kept or transferred and the basis copy is not read.
   Not matched: stock's `--compare-dest --size-only` copies a basis copy of
   another stamp or mode into an absent name (the basis content, not the

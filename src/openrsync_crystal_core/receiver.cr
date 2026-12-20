@@ -4660,13 +4660,15 @@ module OpenRsyncCrystalCore
     # name the sink does not hold: where the sink holds one, its own size
     # decides, so it is kept as it is or transferred, and the basis copy of the
     # same size is not read for it (measured, issue 80). `--checksum` outranks
-    # `--size-only` and keeps the ordinary answer. Whether the name was held is
-    # asked once, before this run writes to it.
+    # `--size-only` and keeps the ordinary answer. Only a regular file counts as
+    # held: a directory, a link or a special at the name is no file of any size,
+    # and stock uses the basis copy there as for an absent name (measured). Whether
+    # the name was held is asked once, before this run writes to it.
     private def size_only_basis_waits?(entry : FileEntry) : Bool
       return false if @options.checksum || !@options.size_only
 
       @held_at_start.fetch(entry.name) do |name|
-        @held_at_start[name] = !File.info?(path_for(entry), follow_symlinks: false).nil?
+        @held_at_start[name] = File.info?(path_for(entry), follow_symlinks: false).try(&.file?) || false
       end
     end
 

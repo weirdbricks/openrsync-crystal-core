@@ -143,6 +143,25 @@ class InteropTypeChangeTest < Minitest::Test
     run_shapes(list)
   end
 
+  # Under `--size-only` a directory, a link or a fifo at the name is no file,
+  # so a basis copy stands in there as it does for an absent name (issue 81).
+  def test_size_only_takes_a_non_file_at_the_name_for_no_file
+    list = [] of Shape
+    source = "echo SRC > @S@/x; touch -d @1000000000 @S@/x"
+    {"--link-dest", "--copy-dest"}.each do |option|
+      {"a link" => "echo OTH > @T@/o; ln -s o @T@/x", "a dangling link" => "ln -s nowhere @T@/x",
+       "a link to a directory" => "mkdir @T@/d; echo 1 > @T@/d/k; ln -s d @T@/x",
+       "a fifo" => "mkfifo @T@/x", "an empty directory" => "mkdir @T@/x"}.each do |held, dest|
+        [NONE, ["--delete"], ["--backup"]].each do |more|
+          list << shape("a basis copy of another stamp, #{option}, over #{held}",
+            "#{source}; echo LLL > @X@/x; touch -d @1100000000 @X@/x", dest,
+            ["--size-only", "#{option}=@AUX@", *more], protocols: ALL)
+        end
+      end
+    end
+    run_shapes(list)
+  end
+
   # `--update` keeps a newer regular file and nothing else (issue 69).
   def test_update_keeps_only_a_newer_regular_file
     list = [] of Shape
