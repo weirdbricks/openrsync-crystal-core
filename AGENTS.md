@@ -3423,6 +3423,16 @@ it did when every answer took the second pass.
   the transfer-only form does ask, reads the data to keep the stream in step
   and drops it. The report still says what a real run would have done.
 
+  What a real run would refuse, a dry run reports too (issue 66): a link, a
+  special or a file whose name holds a directory it may not remove ends in 23
+  (`Receiver#check_ways`, `#make_way!`), and a directory the list puts where the
+  sink holds a file, a link or a special goes on instead of ending the run: the
+  sink guard (`x is not a directory inside the sink`) stays for every run that
+  writes, and in a dry run only (`guard_parents!`) a name below such a thing is
+  one the real run would make, so `replaced_below?` reads it as absent. A name
+  that the delete pass and the make-way scan both find is counted once
+  (`@dry_named`), because nothing was removed between them.
+
 
   The *sending* side of the full form has to know that its peer asked for
   nothing, and `-n` rides on its own command line too, so the request it reads

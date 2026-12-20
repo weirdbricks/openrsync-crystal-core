@@ -76,6 +76,34 @@ class InteropTypeChangeTest < Minitest::Test
     run_shapes(list)
   end
 
+  # A directory the source holds where the sink holds a file, a link or a
+  # special: a dry run lists what it would do instead of ending (issue 66).
+  def test_a_dry_run_goes_on_where_a_directory_replaces_something
+    list = [] of Shape
+    {"a file" => "echo 1 > @T@/x", "a link" => "ln -s z @T@/x",
+     "a link to a directory" => "mkdir @T@/d; echo 1 > @T@/d/y; ln -s d @T@/x",
+     "a fifo" => "mkfifo @T@/x"}.each do |held, dest|
+      {""                     => "mkdir @S@/x; echo 1 > @S@/x/y; echo 1 > @S@/z",
+       " with a subdirectory" => "mkdir -p @S@/x/s; echo 1 > @S@/x/s/y; echo 1 > @S@/z"}.each do |what, source|
+        [["-n"], ["-n", "--delete"]].each do |words|
+          list << shape("a directory#{what} over #{held}", source, dest, words, protocols: ALL)
+        end
+      end
+    end
+    run_shapes(list)
+  end
+
+  def test_a_dry_run_reports_the_failure_a_real_run_has
+    list = [] of Shape
+    {"a file" => FILE, "a link" => LINK, "a fifo" => FIFO}.each do |kind, source|
+      [["-n"], ["-n", "--delete"], ["-n", "--force"], ["-n", "--delete", "--max-delete=1"]].each do |words|
+        list << shape("#{kind} over a directory, a dry run", source, FULL, words)
+      end
+    end
+    list << shape("a file over a deep directory, a dry run", FILE, DEEP, ["-n", "--delete", "--backup"])
+    run_shapes(list)
+  end
+
   # `--ignore-existing` keeps what stands where the source has a directory, and
   # every name below the directory fails (stock ends in 23 when there is one).
   def test_ignore_existing_keeps_what_a_directory_would_replace

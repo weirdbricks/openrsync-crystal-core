@@ -327,6 +327,8 @@ module OpenRsyncCrystalCore
     # Whether an option leaves a regular file as the sink holds it, by name, as
     # it was before the run touched anything (see #left_alone?).
     @left_alone : Hash(String, Bool)
+    # What a dry run has already counted as removed, so no scan counts it twice.
+    @dry_named : Set(String)
 
     # What a receiving server sends its sender about each name for `-i`: the
     # change flags and, for a hard link, the leader's name (#collect_wire_items).
@@ -425,6 +427,7 @@ module OpenRsyncCrystalCore
       @unanswered = 0_i64
       @message_io_error = false
       @deleted_total = 0_i64
+      @dry_named = Set(String).new
       @wire_io_seen = 0
       @marker_seen = false
       @replayed = Set(Int32).new
@@ -936,6 +939,7 @@ module OpenRsyncCrystalCore
       prepare_directories(list)
       prepare_links(list)
       prepare_specials(list)
+      check_ways(list)
 
       failed = exchange_requests do |requests|
         request_files(list, links, requests)
@@ -1227,6 +1231,7 @@ module OpenRsyncCrystalCore
       prepare_directories(view)
       prepare_links(view)
       prepare_specials(view)
+      check_ways(view)
       entries.each_slice(WINDOW) do |window|
         request_window(window.to_a, links, failed)
       end
@@ -1453,6 +1458,13 @@ module OpenRsyncCrystalCore
     # Removes (or, in a dry run, names) the candidates, within what `--max-delete`
     # has left of the run's cap, and keeps the run's tallies.
     private def perform_deletions(deletions : Array(Delete::Candidate)) : Delete::Counts
+      unless @options.dry_run.disabled?
+        # A dry run removes nothing, so a name that two scans of the run both
+        # find (the delete pass and the directory a link replaces) is named,
+        # counted and held against `--max-delete` once.
+        deletions = deletions.reject { |candidate| @dry_named.includes?(candidate.path) }
+        deletions.each { |candidate| @dry_named << candidate.path }
+      end
       # The cap is for the whole run, and a during-run removes one directory
       # at a time, so each call is given what the earlier ones left.
       options = @options
@@ -2928,14 +2940,32 @@ module OpenRsyncCrystalCore
       # a file becoming a directory leaves its old bytes beside it rather than
       # losing them; rsync does the same.
       kept = info && !info.directory? && keep_backup(entry.name, path)
-      File.delete(path) if info && !info.directory? && !kept
-      Dir.mkdir_p(path)
+      if info && !info.directory? && !kept
+        make_directory_over(path)
+      else
+        Dir.mkdir_p(path)
+      end
       true
     rescue error : File::Error
       entry_failed("mkdir failed:", entry.name, error)
       @failed_dirs << entry.name
       report_problem("*** Skipping any contents from this failed directory ***")
       false
+    end
+
+    # Makes a directory where the sink holds something that is not one. The
+    # old name is moved aside first and only removed once the directory is
+    # there, so a directory that cannot be made does not cost the file as well.
+    private def make_directory_over(path : String) : Nil
+      aside = File.join(File.dirname(path), ".rsync-aside-#{Random::Secure.hex(6)}")
+      File.rename(path, aside)
+      begin
+        Dir.mkdir_p(path)
+      rescue error : File::Error
+        File.rename(aside, path)
+        raise error
+      end
+      File.delete?(aside)
     end
 
     # Makes every directory of a list that the sink already holds usable (see
@@ -3127,7 +3157,35 @@ module OpenRsyncCrystalCore
     # between would still win. Nothing here can, because only this process
     # writes below the sink, and pinning a directory for the whole write needs
     # `openat2()` with `RESOLVE_BENEATH`, which this port does not have.
+    #
+    # A dry run writes nothing, so the sink's own state is all it reads, and a
+    # name below something that is not a directory is simply not there (the
+    # list replaces that something with a directory, as the real run does):
+    # only a real run refuses, and #replaced_below? tells a dry run which names
+    # are in that case.
     private def guard_parents!(name : String) : Nil
+      component = broken_parent(name)
+      return unless component
+      return unless @options.dry_run.disabled?
+
+      raise ProtocolError.new("#{name}: #{component} is not a directory inside the sink")
+    end
+
+    # Whether a dry run must take *name* for absent because a parent of it is
+    # held by a file, a link or a special, which the list's directory replaces.
+    # Always false for a real run, which refuses such a name instead.
+    private def replaced_below?(name : String) : Bool
+      return false if @options.dry_run.disabled?
+
+      !broken_parent(name).nil?
+    rescue File::Error
+      false
+    end
+
+    # The first component of *name*'s parent path that is not a real directory
+    # (or a kept dirlink inside the sink), or nil when the path is sound or
+    # ends in a component that is not there yet.
+    private def broken_parent(name : String) : String?
       bytes = name.to_slice
       return unless bytes.index(SLASH_BYTE)
 
@@ -3155,8 +3213,7 @@ module OpenRsyncCrystalCore
           end
           if (stat.st_mode & FileEntry::FORMAT_MASK) != FileEntry::FORMAT_DIR &&
              !dirlink_component?(buffer.to_unsafe, used + length)
-            component = name.byte_slice(offset, length)
-            raise ProtocolError.new("#{name}: #{component} is not a directory inside the sink")
+            return name.byte_slice(offset, length)
           end
           # The NUL above was for lstat; the next component needs the separator.
           buffer[used + length] = SLASH_BYTE
@@ -3164,6 +3221,7 @@ module OpenRsyncCrystalCore
         end
         offset = at + 1
       end
+      nil
     end
 
     private def guard_scratch(needed : Int32) : Bytes
@@ -3412,6 +3470,41 @@ module OpenRsyncCrystalCore
 
         make_special(entry)
       end
+    end
+
+    # What a dry run can say of the names a real run makes before any data
+    # arrives: a link or a special that has to replace a directory the run may
+    # not remove fails there, and so does the dry run (exit 23, as stock's).
+    # Nothing is removed.
+    private def check_ways(list : FileList) : Nil
+      return if @options.dry_run.disabled?
+
+      list.entries.each do |entry|
+        next unless way_made?(entry)
+
+        path = path_for(entry)
+        make_way!(entry, path, File.info?(path, follow_symlinks: false))
+      rescue error : File::Error
+        entry_failed("failed to examine", entry.name, error)
+      end
+    end
+
+    # Whether a real run makes this link or special before any data arrives.
+    private def way_made?(entry : FileEntry) : Bool
+      return false unless entry.symlink? || special?(entry)
+      return false if undescribed?(entry) || under_failed_dir?(entry.name)
+      return false if replaced_below?(entry.name)
+      return skipped_special?(entry) == false unless entry.symlink?
+
+      @options.preserve_links && !(@options.safe_links && LinkTarget.unsafe?(entry.link || "", entry.name))
+    end
+
+    # The sink's own lstat of a name, or nothing for a name a dry run knows to
+    # be below what the list replaces.
+    private def held_info(entry : FileEntry, path : String) : File::Info?
+      return if replaced_below?(entry.name)
+
+      File.info?(path, follow_symlinks: false)
     end
 
     # Whether the entry is one of the things with no data behind it.
@@ -3944,7 +4037,7 @@ module OpenRsyncCrystalCore
     private def request_file(index : Int32, entry : FileEntry,
                              requests : Requests) : Nil
       path = path_for(entry)
-      stat = File.info?(path, follow_symlinks: false)
+      stat = held_info(entry, path)
       # What the sink held under this name before this run wrote to it, which
       # is what decides the mode a landed file gets when `-p` is off: the sink's
       # own bits for a name that was there, the sender's masked by the default

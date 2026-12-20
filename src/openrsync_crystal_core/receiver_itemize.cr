@@ -78,7 +78,7 @@ module OpenRsyncCrystalCore
     private def earned_item(entry : FileEntry, links : HardLinks?,
                             unchanged : Bool = false) : {Itemized, String?}?
       path = path_for(entry)
-      stat = File.info?(path, follow_symlinks: false)
+      stat = replaced_below?(entry.name) ? nil : File.info?(path, follow_symlinks: false)
       # A follower of a hard-link group has no data of its own to move: the
       # name is linked to its leader at the end, which is what `h` says.
       follower = !link_leader(entry, links).nil?
