@@ -3711,6 +3711,18 @@ module OpenRsyncCrystalCore
         # taken off the sink without the file travelling again. A value the
         # list could only describe by digest is asked for on its own, which is
         # a report and not a transfer.
+        #
+        # A `--link-dest` copy that is the same file in every attribute this run
+        # preserves replaces the sink's copy with a link to it, though the sink's
+        # was already right (measured: stock rsync 3.5.0 does, whatever the
+        # sink's own mode or stamp, and `-n` makes no link): the space is shared
+        # and a `-H` group the name is in follows the basis copy. A matching
+        # `--compare-dest` copy takes the sink's away.
+        if settle_held_from_basis(entry, path)
+          report_confirmed(index, entry)
+          return
+        end
+
         positions = xattr_requests(entry, path)
         # A file the sink already holds as the sender describes it has landed in
         # every sense the sender cares about, so `--remove-source-files` is told
@@ -3834,6 +3846,7 @@ module OpenRsyncCrystalCore
       # written: a copy that cannot be read must not leave a request half on
       # the wire (see #offer_for).
       offer = transfer ? offer_for(index, entry, csum) : nil
+      entry.offered_size = offer ? BlkSet.prefix_length(offer.blksz, offer.len, offer.rem) : 0_i64
       @session.wire.coalesced_writes do
         @session.wire.write_ndx(index, @session.protocol)
         # A protocol-29 generator says what it wants in a change-flag word after
@@ -3846,7 +3859,6 @@ module OpenRsyncCrystalCore
         end
         # `-X`: the values this side could only name by digest, after the flags
         # and before the block prologue, which the sender answers in the same
-      entry.offered_size = offer ? BlkSet.prefix_length(offer.blksz, offer.len, offer.rem) : 0_i64
         # message as its own flags (`send_xattr_request()`).
         unless xattr_positions.empty?
           @share_lock.synchronize { @xattr_reported << index }
@@ -4160,7 +4172,11 @@ module OpenRsyncCrystalCore
       dirs = @basis
       return false unless dirs
 
-      matched = dirs.match(entry.name) { |candidate| basis_agrees?(entry, candidate) }
+      # A link wants a copy that is the file in every attribute too, and the
+      # first directory whose copy is not one does not end the search: stock
+      # rsync 3.5.0 goes on to the next directory (measured), and only when none
+      # has such a copy is the first agreeing one the basis of a copy.
+      matched = settling_copy(dirs, entry)
       return false unless matched
 
       settle_by_mode(dirs.mode, entry, path, matched) if @options.dry_run.disabled?
@@ -4171,6 +4187,55 @@ module OpenRsyncCrystalCore
       # no basis had held it: that is what rsync's generator falls back to.
       entry_failed("failed to copy", entry.name, error)
       false
+    end
+
+    # The copy a basis directory settles `entry` with. A link or a
+    # `--compare-dest` omission wants a copy that is the file in every
+    # attribute this run preserves too, and the first directory whose copy is
+    # not one does not end the search: stock rsync 3.5.0 goes on to the next
+    # directory (measured). Only a link or a copy may use a copy that agrees in
+    # content alone, as the basis of a local copy; a `--compare-dest` name whose
+    # attributes differ is transferred, where leaving it absent would lose it.
+    private def settling_copy(dirs : BasisDirs, entry : FileEntry) : String?
+      full = dirs.match(entry.name) { |candidate| linkable?(dirs, entry, candidate) }
+      return full if full || dirs.mode.compare?
+
+      dirs.match(entry.name) { |candidate| basis_agrees?(entry, candidate) }
+    end
+
+    # Whether a copy in a `--link-dest` or `--compare-dest` directory is the file the sender
+    # described in content and in every attribute this run preserves, so the
+    # sink can be made a second name for it.
+    private def linkable?(dirs : BasisDirs, entry : FileEntry, candidate : String) : Bool
+      !dirs.mode.copy? && basis_agrees?(entry, candidate) && link_agrees?(entry, candidate)
+    end
+
+    # What a basis directory does to a sink copy that was already up to date,
+    # and whether it settled the name. `--link-dest` replaces the copy by a
+    # link to its own when that is the same file (a name that is already the
+    # same inode has nothing to change, and a link that cannot be made leaves
+    # the sink's copy as it is), and `--compare-dest` takes the copy away,
+    # because the directory is where the file is kept. `--copy-dest` leaves it.
+    # A dry run does nothing.
+    private def settle_held_from_basis(entry : FileEntry, path : String) : Bool
+      dirs = @basis
+      return false unless dirs && @options.dry_run.disabled?
+      return false if dirs.mode.copy? || dirs.mode.off?
+
+      matched = dirs.match(entry.name) { |candidate| linkable?(dirs, entry, candidate) }
+      return false unless matched
+
+      if dirs.mode.compare?
+        remove_stale(entry, path)
+        return true
+      end
+
+      held = File.info?(path, follow_symlinks: false)
+      copy = File.info?(matched, follow_symlinks: false)
+      return false unless held && copy
+      return false if held.same_file?(copy)
+
+      link_from_basis(entry, path, matched)
     end
 
     # What a basis directory's agreeing copy does to the sink, by family.
@@ -4199,7 +4264,7 @@ module OpenRsyncCrystalCore
       dirs = @basis
       return false unless dirs
 
-      !dirs.match(entry.name) { |candidate| basis_agrees?(entry, candidate) }.nil?
+      !settling_copy(dirs, entry).nil?
     end
 
     # Removes the sink's own copy of a file the basis directories answered for.
@@ -4209,7 +4274,7 @@ module OpenRsyncCrystalCore
       return unless File.exists?(path) || File.symlink?(path)
       return if File.directory?(path) && !File.symlink?(path)
 
-      @backup.try(&.keep(entry.name, path)) || File.delete(path)
+      File.delete(path)
     rescue File::Error
       @errors += 1
     end
@@ -4265,12 +4330,36 @@ module OpenRsyncCrystalCore
     # the file instead, which is what stock rsync falls back to.
     private def link_from_basis(entry : FileEntry, path : String, from : String) : Bool
       guard_parents!(entry.name)
-      @backup.try(&.keep(entry.name, path))
-      File.delete(path) if File.exists?(path) || File.symlink?(path)
-      File.link(from, path)
-      true
+      # The link is made under a name of its own and renamed over the sink's
+      # copy, so the name is never absent and a link that cannot be made
+      # leaves what the sink held. `link(2)` does not follow a symlink at
+      # `from`, and the rename replaces a symlink at `path` rather than
+      # following it.
+      temp = link_temp(path, from)
+      begin
+        File.rename(temp, path)
+        true
+      rescue File::Error
+        File.delete?(temp)
+        false
+      end
     rescue File::Error
       false
+    end
+
+    # A fresh name beside `path`, made as a second name of `from`. The create is
+    # exclusive, so a name that is already there is never replaced.
+    private def link_temp(path : String, from : String) : String
+      tries = 0
+      loop do
+        temp = File.join(File.dirname(path), ".rsync-link-#{Random::Secure.hex(6)}")
+        begin
+          File.link(from, temp)
+          return temp
+        rescue error : File::AlreadyExistsError
+          raise error if (tries += 1) >= 8
+        end
+      end
     end
 
     # Whether the path is a copy this side may read as one: a regular file, and

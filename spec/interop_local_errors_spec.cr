@@ -49,7 +49,8 @@ module ShapeRunner
     groups : Bool = false, root : Bool = false, bare : Bool = false,
     tail : String = "", ordered : Bool = false,
     filters : Array(String) = [] of String, links : Bool = false,
-    chunked : Bool = true, lines_chunked : Bool = true, push_lines : Bool = false
+    chunked : Bool = true, lines_chunked : Bool = true, push_lines : Bool = false,
+    counts : Bool = false
 
   # A fixture file with an old stamp, so a rewrite shows in the tree.
   private def put(path : String, text : String = "x\n", old : Bool = false) : Nil
@@ -392,6 +393,7 @@ module ShapeRunner
     @tree_groups = shape.groups
     @tree_root = shape.root
     @tree_links = shape.links
+    @tree_counts = shape.counts
     previous = shape.umask >= 0 ? LibC.umask(shape.umask) : nil
     {"control", "pull", "push"}.each do |mode|
       with_roots(shape) do |source, dest, aux, program|
@@ -569,8 +571,7 @@ module ShapeRunner
           File.chmod(path, original) unless (original & 0o700) == 0o700
         end
       elsif info.file?
-        entries[relative] = "file #{mode} #{File.read(path)}"
-        entries[relative] += " ino=#{inode_rank(path)}" if @tree_links
+        entries[relative] = file_line(path, mode)
       else
         entries[relative] = "other #{mode}"
       end
@@ -581,6 +582,13 @@ module ShapeRunner
   # The names that share a file share a rank, numbered in the order the walk
   # meets them, so two runs agree on which names are linked and not on the
   # inode numbers themselves.
+  private def file_line(path : String, mode : String) : String
+    line = "file #{mode} #{File.read(path)}"
+    line += " ino=#{inode_rank(path)}" if @tree_links
+    line += " n=#{FileIdentity.links(path)}" if @tree_counts
+    line
+  end
+
   private def inode_rank(path : String) : Int32
     inode = FileIdentity.of(path).last
     ranks = (@inode_ranks ||= {} of UInt64 => Int32)
@@ -653,6 +661,7 @@ module ShapeRunner
   @tree_groups = false
   @tree_root = false
   @tree_links = false
+  @tree_counts = false
   @inode_ranks : Hash(UInt64, Int32)?
 
   private def stand_in : String

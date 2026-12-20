@@ -2936,7 +2936,7 @@ used for everything else.
   first copy found is the delta basis and the first copy that agrees is the one
   that settles the file (size, then `--size-only`/`--ignore-times`, then the
   stamp, then the digest under `-c`). `--compare-dest` leaves a stale
-  destination copy removed and writes nothing; `--copy-dest` and `--link-dest`
+  destination copy removed (without a backup) and writes nothing; `--copy-dest` and `--link-dest`
   build through the exclusive temp name like a received file, a link falling
   back to a copy when the link itself fails. Three divergences: a hard-linked
   name is never given metadata, since after linking that name *is* the caller's
@@ -2946,6 +2946,31 @@ used for everything else.
   agrees, because this port stamps link times; and a relative `--partial-dir`
   copy is preferred over the caller's directories, where rsync keeps both in
   one list.
+
+- **A basis directory also settles a name the sink already holds.** Measured
+  against stock rsync 3.5.0: when the sink's copy passes the quick check
+  (`Verdict::Same`) and a `--link-dest` copy is the same file in content *and* in
+  every attribute the run preserves (`linkable?`: `basis_agrees?` plus
+  `link_agrees?`), stock replaces the sink's copy by a link to it, whatever the
+  sink's own mode or stamp. `Receiver#settle_held_from_basis` does the same, and
+  `--compare-dest` removes the sink's copy (no backup is kept for either: stock
+  makes none). `--copy-dest` leaves it. Nothing happens under `-n`, `-I`,
+  `--update` (when the sink's copy is newer), `--ignore-existing`, `--existing`
+  with no sink copy, or when the two names already share an inode; `--inplace`,
+  `--backup`, `--delay-updates`, `-c`, `--size-only` and `-H` (the group follows
+  the basis copy, a name outside the transfer stays linked to the old inode) link
+  as usual. With several directories, one whose copy differs in an attribute does
+  not end the search: the next directory's full match links (a `--link-dest`
+  whose only copies differ in attributes still copies the first agreeing one),
+  and `--compare-dest` treats such a copy as no match, so the name is transferred
+  rather than left absent. `link_from_basis` makes the link under a fresh
+  `.rsync-link-*` name beside the target (an exclusive `link(2)`, which does not
+  follow a symlink at the basis) and renames it over the name, so the sink's copy
+  is never missing and a link that cannot be made (another file system) leaves it
+  untouched; a symlink standing at the name is replaced, never followed. Stock
+  refuses a second `--link-dest`, and `--link-dest` with `--inplace`, below
+  protocol 29. Stock hangs on a chunked `--compare-dest -H`.
+  (`spec/interop_link_dest_same_spec.cr`.)
 
 - **Device and inode travel for every regular file.** At protocol 27 the
   identity is sent for all regular entries, not only for names with `nlink >
