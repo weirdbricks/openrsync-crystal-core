@@ -40,12 +40,13 @@ module ShapeRunner
 
   # One failing transfer. `setup` makes the source, the destination and the
   # side directory (`@AUX@` in the words below) before the run; `words` are
-  # stock's options and `options` the same for this port's client.
+  # stock's options and `options` the same for this port's client. With `root`,
+  # the destination's own mode, stamp and group are part of the tree compared.
   record Shape, label : String, setup : Proc(String, String, String, Nil),
     words : Array(String), sources : Array(String), options : Proc(String, Options),
     status : Int32 = PARTIAL, single : Bool = true, protocols : Array(Int32) = PROTOCOLS,
     itemized : Bool = false, times : Bool = false, umask : Int32 = -1,
-    groups : Bool = false
+    groups : Bool = false, root : Bool = false
 
   # A fixture file with an old stamp, so a rewrite shows in the tree.
   private def put(path : String, text : String = "x\n", old : Bool = false) : Nil
@@ -386,6 +387,7 @@ module ShapeRunner
     verdicts = {} of String => Tuple(Int32, Hash(String, String), Hash(String, String), Array(String))
     @tree_times = shape.times
     @tree_groups = shape.groups
+    @tree_root = shape.root
     previous = shape.umask >= 0 ? LibC.umask(shape.umask) : nil
     {"control", "pull", "push"}.each do |mode|
       with_roots(shape) do |source, dest, aux, program|
@@ -397,7 +399,7 @@ module ShapeRunner
         rescue
           -1
         end
-        verdicts[mode] = {status, tree(dest), tree(source), report_lines(shape)}
+        verdicts[mode] = {status, tree_of(dest), tree(source), report_lines(shape)}
       end
     end
 
@@ -520,7 +522,7 @@ module ShapeRunner
       relative = "#{prefix}#{name}"
       info = File.info(path, follow_symlinks: false)
       mode = (info.permissions.value & 0o7777).to_s(8)
-      mode += " t=#{info.modification_time.to_unix}" if @tree_times && info.directory?
+      mode += " t=#{stamp_text(info)}" if @tree_times && info.directory?
       mode += " g=#{info.group_id}" if @tree_groups
       if info.symlink?
         entries[relative] = "link #{File.readlink(path)}"
@@ -540,6 +542,25 @@ module ShapeRunner
       end
     end
     entries
+  end
+
+  # The tree under the destination, and the destination's own mode, stamp and
+  # group when the shape compares them.
+  private def tree_of(root : String) : Hash(String, String)
+    entries = tree(root)
+    if @tree_root
+      info = File.info(root)
+      entries["."] = "root #{(info.permissions.value & 0o7777).to_s(8)} " \
+                     "t=#{stamp_text(info)} g=#{info.group_id}"
+    end
+    entries
+  end
+
+  # A stamp the fixture chose, or `now` for one the run made: the second a
+  # directory was written in is not part of what the runs are compared on.
+  private def stamp_text(info : File::Info) : String
+    seconds = info.modification_time.to_unix
+    seconds > 1_700_000_000 ? "now" : seconds.to_s
   end
 
   private def with_roots(shape : Shape, &)
@@ -587,6 +608,7 @@ module ShapeRunner
   @report = IO::Memory.new
   @tree_times = false
   @tree_groups = false
+  @tree_root = false
 
   private def stand_in : String
     @stand_in ||= begin

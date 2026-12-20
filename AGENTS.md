@@ -889,7 +889,8 @@ left.
   `prepare_directories`, before a single child is created, because that is what
   children inherit; the directory's own attributes (its access ACL included)
   still land late with its mode and stamp. The transfer root completes its own
-  ACL from the sink's mode, since its mode stays the caller's.
+  ACL from the sink's mode when `-p` is off, since its mode then stays the
+  caller's.
 - **`-A` is inert under both dry-run forms**, like every other metadata step.
 - **Bounds, all with a spec** (`spec/acls_spec.cr`): an ACL index past the cache
   is refused rather than clamped, a name count over 65536, an object permission
@@ -1981,8 +1982,27 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   one (23, the file stays).
 - **A stamp or a mode that cannot be set is that entry's failure**
   (`stamp_entry`, `change_mode`; rsync's "failed to set times on"). The
-  transfer root's own mode and stamp are still never applied (stock sets them,
-  and fails on a shared `/tmp`; unresolved).
+  transfer root is one of those entries ("The transfer root" below).
+- **The transfer root is dressed like any other directory** (issue 47).
+  `rsync -a src/ dest/` gives `dest` the source's mode, time and, with `-g`, group,
+  in the closing pass (`apply_one_directory`), after everything inside has been
+  created, renamed or deleted, in every `--delete` timing and with
+  `--delay-updates`; a read-only root is opened for the run and ends with the mode
+  it was sent (without `-p`, the one it had). `-O`, `-p`/`-t` alone, `-n`, `-E`,
+  `--existing` and `--ignore-existing` act on it as on any directory, and a root
+  a list marks implied under `--no-implied-dirs`, a source named without its slash
+  and a single file source leave it alone (all measured against stock 3.5.0, at
+  27, 30 and 31, one list and chunked, pull and receiving server). A root the
+  user may not change (a shared `/tmp`; measured in a user namespace with
+  `unshare --map-root-user --map-auto` and `setpriv`) is counted once, exit 23,
+  and the run goes on; as for a file, a failed `chgrp` ends that entry's
+  attributes, so mode and time are not tried after it. Without `-p` a
+  `--fake-super` root stores the mode it kept. The root is the one directory
+  that may be a symlink to a directory, because it is the destination the caller
+  named: `root_path` resolves it, and every other directory that is a link is
+  skipped or replaced as before, so nothing a peer sent is followed.
+  `Permissions.in_group?` counts the process's effective group as well as its
+  supplementary ones, as rsync's own `is_in_group` does.
 - **A file that is rewritten keeps its mode without `-p`.** The temporary file
   is `0600`, so `apply_mode` gives a regular file the sink held its old mode
   back (special bits included) and a new one the sender's less the umask;
@@ -2061,8 +2081,8 @@ chunked, all four roles; `spec/interop_changing_source_spec.cr`).
   link) in `apply_symlink_times`, and a directory's in `apply_one_directory`,
   under the rule of every other name: a group only when this process is a
   member of it, a user only for the superuser or `--super`. Specials and files
-  already did. The transfer root's own group is still not applied. The
-  superuser's side (`lchown` of a user) was not run here: the specs need an
+  already did. The transfer root's own group is applied like its mode and time.
+  The superuser's side (`lchown` of a user) was not run here: the specs need an
   unprivileged user with a supplementary group and skip without one.
 - **Names a run leaves alone** (measured). A special it does not carry, or a
   device node an ordinary user cannot make, is a notice and exits 0; a socket is

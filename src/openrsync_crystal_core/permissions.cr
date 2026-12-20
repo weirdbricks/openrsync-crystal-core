@@ -1,7 +1,8 @@
-# Crystal's own bindings declare no `getgroups`, which is what says whether a
-# group is one this process may give a file to.
+# Crystal's own bindings declare no `getgroups` or `getegid`, which are what say
+# whether a group is one this process may give a file to.
 lib LibC
   fun getgroups(size : SizeT, list : GidT*) : Int
+  fun getegid : GidT
 end
 
 module OpenRsyncCrystalCore
@@ -109,8 +110,12 @@ module OpenRsyncCrystalCore
     # and every entry asks the cached copy: rsync reads its groups at startup
     # for the same reason, and 5000 landed files would otherwise cost 10000
     # `getgroups` calls.
+    #
+    # The process's own effective group counts whether or not `getgroups` lists
+    # it: a process started with its supplementary groups cleared still owns
+    # files of its primary group.
     def in_group?(gid : UInt32) : Bool
-      groups.includes?(gid.to_u64)
+      gid == LibC.getegid || groups.includes?(gid.to_u64)
     end
 
     # The same question for a uid: only root may give a file away.

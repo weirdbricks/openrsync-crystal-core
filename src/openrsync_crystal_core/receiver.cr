@@ -2758,6 +2758,9 @@ module OpenRsyncCrystalCore
       end
       return if keep_dirlink?(path)
 
+      # The transfer root is the destination the caller named, and a link to a
+      # directory there is written through (see #apply_one_directory).
+      path = root_path(path) if entry.name == "."
       info = File.info?(path, follow_symlinks: false)
       return unless info && info.directory?
 
@@ -5284,9 +5287,14 @@ module OpenRsyncCrystalCore
     # can never match what is on disk.
     private def apply_fake_stat(entry : FileEntry, path : String) : Nil
       return unless @options.fake_super
-      return if entry.name == "."
 
       described = Xattrs::Stat.for_entry(entry)
+      # The transfer root without `-p` keeps the mode it had, so that is the
+      # mode it stores (measured).
+      if entry.name == "." && !@options.preserve_perms? && (held = entry.sink_mode)
+        described = Xattrs::Stat.new((entry.mode & ~0o7777_u32) | (held & 0o7777_u32),
+          described.uid, described.gid, described.major, described.minor)
+      end
       if landed = landed_stat(path)
         if landed == described
           Xattrs.clear_stat(path)
@@ -5550,26 +5558,34 @@ module OpenRsyncCrystalCore
     # name that is a symlink is the caller's business, not this: under `-K` it
     # is a link into the sink that the transfer does not own.
     #
-    # The transfer root is the directory the caller named. Its mode and time
-    # have always been the sink's own here, and an extended-attribute set and an
-    # access ACL are still the peer's to describe, so only those are applied
-    # there: `-X` and `-A` reach the root of a transfer the way they reach every
-    # other name. Its default ACL went in early, like every directory's (see
-    # `prepare_directories`).
+    # The transfer root is a directory like the others: it is given the
+    # sender's mode, time and group (rsync does, and counts a root it may not
+    # change as that entry's failure), with two differences. It is the one name
+    # that may be a link to a directory, because it is the destination the
+    # caller named and writing through it is what they asked for; the link is
+    # resolved here, so nothing a peer sent is ever followed. And an access ACL
+    # that leaves its entries to the mode is completed from the mode the root
+    # keeps, which is the sink's own when `-p` is off.
     private def apply_one_directory(entry : FileEntry) : Nil
       path = path_for(entry)
       guard_parents!(entry.name)
+      root = entry.name == "."
+      path = root_path(path) if root
       return unless File.directory?(path)
-      return if File.symlink?(path)
+      return if !root && File.symlink?(path)
 
       apply_xattrs(entry, path)
-      # The transfer root keeps the mode the caller gave it, so an ACL that
-      # leaves its entries to the mode is filled in from that mode and not from
-      # the source's: applying it then neither widens nor narrows permissions
-      # nobody described. An ACL with entries of its own still lands, and an
-      # empty one still clears whatever the sink held.
-      if entry.name == "."
-        apply_acls(entry, path, @opened_dirs[entry.name]? || sink_mode(path))
+      if root
+        # An owner that cannot be set ends that entry's attributes, as it does
+        # for a file (`apply_metadata`), but the directory still has to be
+        # closed.
+        if apply_owner(entry, path)
+          keep = @options.preserve_perms? ? nil : @opened_dirs[entry.name]? || sink_mode(path)
+          apply_acls(entry, path, keep)
+          apply_mode(entry, path)
+          apply_fake_stat(entry, path)
+          stamp_directory(entry, path)
+        end
         close_directory(entry, path)
         return
       end
@@ -5579,13 +5595,26 @@ module OpenRsyncCrystalCore
       apply_mode(entry, path)
       close_directory(entry, path)
       apply_fake_stat(entry, path)
+      stamp_directory(entry, path)
+    end
+
+    # A directory's modification time, unless the run keeps the sink's own.
+    # A directory is the one entry `-U` does not reach: the wire carries no
+    # access time for it, and writing a child below it puts its own back
+    # anyway.
+    private def stamp_directory(entry : FileEntry, path : String) : Nil
       return unless @options.preserve_times
       return if omit_dir_times?
 
-      # A directory is the one entry `-U` does not reach: the wire carries no
-      # access time for it, and writing a child below it puts its own back
-      # anyway.
       stamp_entry(entry, path)
+    end
+
+    # The directory the transfer root names: the destination the caller gave,
+    # with a link to a directory followed.
+    private def root_path(path : String) : String
+      File.symlink?(path) ? File.realpath(path) : path
+    rescue File::Error
+      path
     end
 
     # Whether a directory keeps the sink's own stamp rather than the sender's.
