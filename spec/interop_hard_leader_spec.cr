@@ -19,6 +19,34 @@ class InteropHardLeaderTest < Minitest::Test
     run_shapes(option_shapes)
   end
 
+  # A name whose group arrives in a later chunk is no follower when it is left
+  # alone, and the links made at the end must still leave it alone.
+  def test_a_name_an_option_keeps_is_not_linked_over_later
+    run_shapes([
+      apart("-u, a newer name", ["-u"], "newer\n", 1_900_000_000),
+      apart("--ignore-existing, a held name", ["--ignore-existing"], "other\n", 1_000_000_000),
+      apart("--existing, a name not held", ["--existing"], nil, 0),
+    ])
+  end
+
+  # One file as `c`, `d/a` and `d/x`: `c` alone is in the first chunk.
+  private def apart(label : String, words : Array(String), held : String?, stamp : Int32) : Shape
+    shape(label, words, NONE, ->(s : String, d : String, _x : String) {
+      FileUtils.rm_rf(s)
+      Dir.mkdir_p(File.join(s, "d"))
+      put(File.join(s, "c"), "hello\n", old: true)
+      File.link(File.join(s, "c"), File.join(s, "d", "a"))
+      File.link(File.join(s, "c"), File.join(s, "d", "x"))
+      Dir.mkdir_p(File.join(d, "d"))
+      if held
+        put(File.join(d, "c"), held)
+        File.utime(Time.unix(stamp), Time.unix(stamp), File.join(d, "c"))
+      else
+        put(File.join(d, "d", "a"), "stale\n", old: true)
+      end
+    })
+  end
+
   private def parsed(words : Array(String), aux : String) : Options
     expanded = words.map do |word|
       word.starts_with?("--") ? word.gsub("@AUX@", aux) : word.sub(/\A-a/, "-rlptgoD").delete('i')

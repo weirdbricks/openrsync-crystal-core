@@ -310,6 +310,10 @@ module OpenRsyncCrystalCore
     # for on its own.
     @unlinked_followers : Set(String)
 
+    # Whether an option leaves a regular file as the sink holds it, by name, as
+    # it was before the run touched anything (see #left_alone?).
+    @left_alone : Hash(String, Bool)
+
     # What a receiving server sends its sender about each name for `-i`: the
     # change flags and, for a hard link, the leader's name (#collect_wire_items).
     @wire_items : Hash(String, {UInt16, String?})
@@ -388,6 +392,7 @@ module OpenRsyncCrystalCore
       @failed_dirs = Set(String).new
       @wanted = {} of String => Bool
       @unlinked_followers = Set(String).new
+      @left_alone = {} of String => Bool
       @group_leaders = {} of String => String
       @wire_items = {} of String => {UInt16, String?}
       @failed_files = Set(String).new
@@ -3448,6 +3453,10 @@ module OpenRsyncCrystalCore
       return if under_failed_dir?(entry.name)
       # Asked before this file can land, which is when its answer is true.
       wanted?(entry)
+      # With -H even a name with no group yet: the rest of its group may come in
+      # a later chunk, and the links made at the end must not replace a file an
+      # option kept.
+      left_alone?(entry) if links && entry.regular?
       if links && links.follows?(entry.name)
         if link_leader(entry, links)
           request_item(index, entry, requests)
@@ -3557,8 +3566,13 @@ module OpenRsyncCrystalCore
 
     # Whether an option leaves this regular file as it is: `--existing` or
     # `--ignore-existing` do not want it, a size limit rules it out, or
-    # `--update` keeps a newer copy.
+    # `--update` keeps a newer copy. Asked once per name, before the run has put
+    # anything there: a file this run lands would answer differently afterwards.
     private def left_alone?(entry : FileEntry) : Bool
+      @left_alone.fetch(entry.name) { |name| @left_alone[name] = leaves_alone?(entry) }
+    end
+
+    private def leaves_alone?(entry : FileEntry) : Bool
       return true unless wanted?(entry)
       return true if outside_size_limits?(entry)
 
@@ -5915,9 +5929,11 @@ module OpenRsyncCrystalCore
     end
 
     # Whether a link between the two names is no longer wanted: a leader that
-    # failed, a follower already left alone, or either under a directory that
-    # could not be made.
+    # failed, a follower an option left alone or that became a file of its own,
+    # or either under a directory that could not be made.
     private def unlinkable?(follower : String, leader : String) : Bool
+      return true if @left_alone[follower]?
+
       @failed_files.includes?(leader) || @unlinked_followers.includes?(follower) ||
         under_failed_dir?(follower) || under_failed_dir?(leader)
     end
