@@ -118,6 +118,31 @@ class InteropTypeChangeTest < Minitest::Test
     run_shapes(list)
   end
 
+  # `--size-only` takes a basis copy of the source's size as the same file, but
+  # only where the sink holds no name of its own: a name it holds is judged by
+  # its own size, and a basis copy that is not the file in every attribute does
+  # not stand in for it (issue 80). A `--compare-dest` copy of another stamp over
+  # an absent name is stock's one loss of data, kept apart in AGENTS.md.
+  def test_size_only_leaves_a_basis_copy_to_a_name_the_sink_lacks
+    list = [] of Shape
+    source = "echo SRC > @S@/x; touch -d @1000000000 @S@/x"
+    {"--link-dest", "--copy-dest", "--compare-dest"}.each do |option|
+      {"the same stamp" => 1000000000, "another stamp" => 1100000000}.each do |what, stamp|
+        {"a copy of another size"  => "echo TTTTT > @T@/x; touch -d @1200000000 @T@/x",
+         "a copy of the same size" => "echo TTT > @T@/x; touch -d @1200000000 @T@/x",
+         "the same file"           => "echo SRC > @T@/x; touch -d @1200000000 @T@/x"}.each do |held, dest|
+          list << shape("a basis copy of #{what}, #{option}, over #{held}",
+            "#{source}; echo LLL > @X@/x; touch -d @#{stamp} @X@/x", dest,
+            ["--size-only", "#{option}=@AUX@"])
+        end
+      end
+      list << shape("a basis copy of the same stamp, #{option}, over no file",
+        "#{source}; echo LLL > @X@/x; touch -d @1000000000 @X@/x", "",
+        ["--size-only", "#{option}=@AUX@"])
+    end
+    run_shapes(list)
+  end
+
   # `--update` keeps a newer regular file and nothing else (issue 69).
   def test_update_keeps_only_a_newer_regular_file
     list = [] of Shape

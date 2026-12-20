@@ -3112,7 +3112,16 @@ used for everything else.
   only copy and this port keeps it (`same_name?`). With `-H` a name the
   compare directory holds never leads its group (`kept_elsewhere?`); stock lets it,
   and then a name the directory does not hold is in neither place.
-  (`spec/interop_link_dest_same_spec.cr`.)
+  (`spec/interop_link_dest_same_spec.cr`.) Under `--size-only` (without `-c`,
+  which outranks it) a basis copy that is not a full match (a link's attributes
+  differ, or any `--copy-dest` copy) stands in only for a name the sink does not
+  hold (`size_only_basis_waits?`, issue 80): where the sink holds one, its own
+  size decides, so it is kept or transferred and the basis copy is not read.
+  Not matched: stock's `--compare-dest --size-only` copies a basis copy of
+  another stamp or mode into an absent name (the basis content, not the
+  source's); this port transfers the source's. Its `-i` line for a basis copy
+  that differs in attributes (`cf...p`) is not printed either
+  (`spec/interop_type_change_spec.cr`).
 
 - **Device and inode travel for every regular file.** At protocol 27 the
   identity is sent for all regular entries, not only for names with `nlink >

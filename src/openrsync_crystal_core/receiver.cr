@@ -331,6 +331,7 @@ module OpenRsyncCrystalCore
     # Whether an option leaves a regular file as the sink holds it, by name, as
     # it was before the run touched anything (see #left_alone?).
     @left_alone : Hash(String, Bool)
+    @held_at_start : Hash(String, Bool)
     # What a dry run has already counted as removed, so no scan counts it twice.
     @dry_named : Set(String)
 
@@ -418,6 +419,7 @@ module OpenRsyncCrystalCore
       @wanted = {} of String => Bool
       @unlinked_followers = Set(String).new
       @left_alone = {} of String => Bool
+      @held_at_start = {} of String => Bool
       @group_leaders = {} of String => String
       @wire_items = {} of String => {UInt16, String?}
       @failed_files = Set(String).new
@@ -4647,8 +4649,25 @@ module OpenRsyncCrystalCore
     private def settling_copy(dirs : BasisDirs, entry : FileEntry) : String?
       full = dirs.match(entry.name) { |candidate| linkable?(dirs, entry, candidate) }
       return full if full || dirs.mode.compare?
+      return if size_only_basis_waits?(entry)
 
       dirs.match(entry.name) { |candidate| basis_agrees?(entry, candidate) }
+    end
+
+    # Whether a basis copy that agrees in content alone has to stand aside for
+    # the sink's own name. Under `--size-only` stock rsync 3.5.0 lets such a copy
+    # (one a link cannot use, or any `--copy-dest` copy) stand in only for a
+    # name the sink does not hold: where the sink holds one, its own size
+    # decides, so it is kept as it is or transferred, and the basis copy of the
+    # same size is not read for it (measured, issue 80). `--checksum` outranks
+    # `--size-only` and keeps the ordinary answer. Whether the name was held is
+    # asked once, before this run writes to it.
+    private def size_only_basis_waits?(entry : FileEntry) : Bool
+      return false if @options.checksum || !@options.size_only
+
+      @held_at_start.fetch(entry.name) do |name|
+        @held_at_start[name] = !File.info?(path_for(entry), follow_symlinks: false).nil?
+      end
     end
 
     # Whether a copy in a `--link-dest` or `--compare-dest` directory is the file the sender
