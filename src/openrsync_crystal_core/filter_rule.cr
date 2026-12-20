@@ -256,7 +256,7 @@ module OpenRsyncCrystalCore
     # type's letter, the modifiers in the order the C's table spells them, a
     # space, and the '/' an anchored pattern was stripped of. Ported from
     # `send_command`.
-    def wire_command : String
+    def wire_command(perishable : Bool = true) : String
       String.build do |io|
         io << type_letter
         # The CVS compat modifier is the whole modifier string: it *implies*
@@ -266,8 +266,34 @@ module OpenRsyncCrystalCore
         if type.dir_merge? && original_modifiers.merge_cvs_compat?
           io << 'C'
         else
-          io << wire_modifiers(original_modifiers)
+          io << wire_modifiers(perishable ? original_modifiers : original_modifiers & ~RuleModifier::Perishable)
         end
+        io << ' '
+        io << '/' if anchored?
+      end
+    end
+
+    # The command a receiving side sends a sender for this rule, which is what a
+    # stock client writes: a hide or a show is the exclude or include with the
+    # `s` letter, and with `--delete-excluded` so is an exclude or include that
+    # names no side (the sender hides by it, this side does not protect by it).
+    # Below protocol 29 there is no room for a letter, so the plain command stays.
+    def wire_command_for_sender(letters : Bool, delta_excluded : Bool,
+                                perishable : Bool = true) : String
+      return wire_command(perishable) unless letters
+
+      sided = case type
+              when RuleType::Hide, RuleType::Show then true
+              when RuleType::Exclude, RuleType::Include
+                delta_excluded && (original_modifiers & SEND_RECV_MASK) == RuleModifier::None
+              else false
+              end
+      return wire_command(perishable) unless sided
+
+      letter = type.hide? || type.exclude? ? '-' : '+'
+      String.build do |io|
+        io << letter
+        io << wire_modifiers((perishable ? original_modifiers : original_modifiers & ~RuleModifier::Perishable) | RuleModifier::Sending)
         io << ' '
         io << '/' if anchored?
       end

@@ -56,6 +56,18 @@ module OpenRsyncCrystalCore
     # the order the directories were walked.
     @chains : Hash(Int32, Array(MergeRule))
 
+    # Where the rules `-C` stands for begin in the list, and which of them is
+    # the `-C` exclude that carries the built-in names: a stock client never
+    # writes the marker, and a pulling client writes none of them (the `C` on
+    # the command line has the sender expand for itself).
+    @cvs_start : Int32?
+    @cvs_marker : Int32?
+
+    # Whether the built-in names are added as perishable rules, which stock does
+    # from protocol 30: they then do not protect a name inside a directory that
+    # is being deleted.
+    @cvs_perishable : Bool = false
+
     # Whether this list is the contents of a per-directory rule file, which is
     # read with bounds: a regular file of a sane size and nothing else (see
     # #read_rule_file).
@@ -241,20 +253,21 @@ module OpenRsyncCrystalCore
     # The two are appended in the order rsync's own parser appends them
     # (`options.c`, after the user's rules), so a later `-f` still wins over
     # them, which is the order the reference documents.
-    def add_cvs_exclude(protocol : Int32 = Session::SUPPORTED_MAX) : Nil
-      # Below protocol 29 neither half can travel as the spelling it has here: a
-      # per-directory rule file is a dir-merge, and the `C` modifier is a modern
-      # prefix. That costs nothing, because the `C` letter is on *both* command
-      # lines and each end therefore expands the same rules for itself
-      # (measured: stock rsync 3.5.0 excludes the same names at protocol 27 in
-      # either direction). So the list is expanded in place, as ordinary
-      # excludes, which every protocol can carry.
-      if protocol >= 29
+    def add_cvs_exclude(protocol : Int32 = Session::SUPPORTED_MAX,
+                        per_directory : Bool = protocol >= 29) : Nil
+      @cvs_start = @rules.size
+      # Perishable from protocol 30, and only the names: the per-directory
+      # file is an ordinary rule file (measured: stock's `-p` is on each name
+      # of its list at 30 and 31 and on none at 29).
+      @cvs_perishable = protocol >= 30
+      if per_directory
         add(":C")
+        @cvs_marker = @rules.size
         add("-C")
       else
         add_cvsignore_list
       end
+      @cvs_perishable = false
     end
 
     # The built-in CVS ignore list with the two places a transfer may add to it,
@@ -273,17 +286,18 @@ module OpenRsyncCrystalCore
     # would read as well. There is no part of a rule that reaches this path,
     # and a home without the file is normal, so a missing one is not an error.
     private def add_cvsignore_rules : Nil
-      add(CVSIGNORE, RuleType::Exclude, RuleModifier::MergeWordSplit)
+      words = RuleModifier::MergeWordSplit
+      words |= RuleModifier::Perishable if @cvs_perishable
+      add(CVSIGNORE, RuleType::Exclude, words)
 
       home = ENV["HOME"]?
       unless home.nil? || home.empty?
-        add_file("#{home}/.cvsignore", RuleType::Exclude,
-          RuleModifier::MergeWordSplit, must_exist: false)
+        add_file("#{home}/.cvsignore", RuleType::Exclude, words, must_exist: false)
       end
 
       cvsignore = ENV["CVSIGNORE"]?
       unless cvsignore.nil? || cvsignore.empty?
-        add(cvsignore, RuleType::Exclude, RuleModifier::MergeWordSplit)
+        add(cvsignore, RuleType::Exclude, words)
       end
     end
 
@@ -574,9 +588,9 @@ module OpenRsyncCrystalCore
       if protocol < 29 && @rules.any?(&.type.dir_merge?)
         raise FilterError.new("dir-merge rules need protocol 29, peer speaks #{protocol}")
       end
+      lines = wire_lines(side, protocol, delta_excluded)
       if protocol < 29
-        @rules.each do |rule|
-          next unless transferable?(rule, side, delta_excluded)
+        lines.each do |_, rule|
           next unless too_modern?(rule)
 
           raise FilterError.new(
@@ -585,15 +599,7 @@ module OpenRsyncCrystalCore
       end
 
       wire.coalesced_writes do
-        @rules.each do |rule|
-          next unless transferable?(rule, side, delta_excluded)
-          # A clear rule has no spelling an older peer can read: it takes the
-          # whole line to say "forget what came before", and the only prefixes
-          # below 29 are the two old ones. Stock rsync never sends one either,
-          # since its parser clears the list it holds instead of storing a rule.
-          next if protocol < 29 && rule.type.clear?
-
-          command = rule.wire_command
+        lines.each do |command, rule|
           postfix = rule.wire_postfix
           wire.write_int(command.bytesize + rule.pattern.bytesize + postfix.bytesize)
           wire.write_bytes(command.to_slice)
@@ -603,6 +609,51 @@ module OpenRsyncCrystalCore
 
         wire.write_int(0)
       end
+    end
+
+    # The rules a list puts on the wire, each with its spelling.
+    #
+    # A receiving side sends the sender only what the sender acts on, and
+    # spells it the way a stock client does (measured at 29 and 31, with and
+    # without `--delete` and `--delete-excluded`): a rule about the receiving
+    # side alone (`P`, `R`, `-r`, `+r`, `:r`) is not sent at all, a clear rule
+    # and what it cleared are not sent, a sender-only rule is spelled `-s` or
+    # `+s`, and under `--delete-excluded` an exclude or include that names no
+    # side is spelled the same way, because this side is not to protect by it.
+    private def wire_lines(side : Side, protocol : Int32,
+                           delta_excluded : Bool) : Array({String, FilterRule})
+      lines = [] of {String, FilterRule}
+      @rules.each_with_index do |rule, index|
+        next unless transferable?(rule, side, delta_excluded)
+        # A clear rule has no spelling an older peer can read: it takes the
+        # whole line to say "forget what came before", and the only prefixes
+        # below 29 are the two old ones. Stock rsync never sends one either,
+        # since its parser clears the list it holds instead of storing a rule.
+        next if protocol < 29 && rule.type.clear?
+
+        next if index == @cvs_marker
+
+        # The perishable letter needs a protocol-30 peer (measured: a stock
+        # client leaves it off at 29).
+        command = rule.wire_command(protocol >= 30)
+        if side.receiver?
+          next if cleared?(index) || rule.type.clear? || receiver_only?(rule)
+          next if (start = @cvs_start) && index >= start
+
+          command = rule.wire_command_for_sender(protocol >= 29, delta_excluded, protocol >= 30)
+        end
+        lines << {command, rule}
+      end
+      lines
+    end
+
+    # Whether only the receiving side can act on the rule: a protect or risk
+    # rule, or a per-directory file for the receiver alone.
+    private def receiver_only?(rule : FilterRule) : Bool
+      return true if rule.type.protect? || rule.type.risk?
+
+      original = rule.original_modifiers
+      rule.type.dir_merge? && original.receiving? && !original.sending?
     end
 
     # Reads the peer's rule list, ported from `recv_rules`. A rule the parser

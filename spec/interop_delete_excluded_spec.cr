@@ -25,16 +25,15 @@ class InteropDeleteExcludedTest < Minitest::Test
 
   ROWS = [
     "-rs *.o", "-sr *.o", "+rs *.o", "-r *.o", "-s *.o", "- *.o", "+ *.o", "P *.o", "H *.o",
-    "R *.o", "S *.o", "-rs gone/", "-rs gone/***", "-rs /y.o", "-rs! keep.txt",
+    "R *.o", "+r *.o", "S *.o", "-rs gone/", "-rs gone/***", "-rs /y.o", "-rs! keep.txt",
   ]
 
   def test_a_rule_naming_both_sides_is_kept_by_a_delete_excluded_run_as_stock_keeps_it
-    # A pulling client writes a receiver-only rule to the sender as `P`, which a
-    # stock sender then applies, so such a rule stops a name from being sent;
-    # stock's receiver writes no such rule at all. That is a divergence of its
-    # own (see AGENTS.md) and not what is held here.
-    cases = ROWS.map do |rule|
-      Case.new("--filter=#{rule}", [rule], skip: rule.in?("-r *.o", "P *.o") ? [:ours_pull] : [] of Symbol)
+    cases = ROWS.map { |rule| Case.new("--filter=#{rule}", [rule]) }
+    # A rule about the receiving side alone is not sent to a sender on a pull
+    # (#52), with `--delete` or without.
+    ["P *.o", "-r *.o", "R *.o", "+r *.o", "-rs *.o", "H *.o", "-s *.o"].each do |rule|
+      cases << Case.new("--filter=#{rule} without --delete", [rule], delete: "")
     end
     cases << Case.new("-rs *.o after +rs y.o", ["+rs y.o", "-rs *.o"])
     cases << Case.new("+rs y.o after -rs *.o", ["-rs *.o", "+rs y.o"])
@@ -85,7 +84,7 @@ class InteropDeleteExcludedTest < Minitest::Test
     cases = [] of Case
     [[] of String, ["+ s.o"], ["- keep.txt"]].each do |filters|
       ["--delete", ""].each do |delete|
-        cases << Case.new("-C with #{filters} #{delete}", filters, protocols: delete.empty? ? [29, 30, 31] : [29],
+        cases << Case.new("-C with #{filters} #{delete}", filters, protocols: [29, 30, 31],
           delete: delete, cvs: true)
       end
     end
@@ -128,6 +127,54 @@ class InteropDeleteExcludedTest < Minitest::Test
         end
         assert_equal expected_wire(del_excl), sent, "protocol #{protocol} del_excl=#{del_excl}"
       end
+    end
+  end
+
+  # What a pulling client writes to the sender is what stock writes (#52): a
+  # rule about the receiving side alone is left off, a sender-only rule is
+  # spelled `-s`/`+s`, and under `--delete-excluded` so is an unsided one.
+  def test_the_rules_a_receiving_side_writes_are_the_ones_a_stock_client_writes
+    plain = {"- *.o" => "- *.o", "+ *.o" => "+ *.o", "-s *.o" => "-s *.o", "+s *.o" => "+s *.o",
+             "-r *.o" => "", "+r *.o" => "", "-rs *.o" => "-sr *.o", "H *.o" => "-s *.o",
+             "S *.o" => "+s *.o", "P *.o" => "", "R *.o" => "", "!" => "", ": .f" => ": .f",
+             ":s .f" => ":s .f", ":r .f" => "", ":- .f" => ":- .f", "- gone/" => "- gone/"}
+    [29, 30, 31].each do |protocol|
+      [true, false].each do |del_excl|
+        plain.each do |line, expected|
+          expected = expected.sub(/\A([-+])/, "\\1s") if del_excl && line.in?("- *.o", "+ *.o", "- gone/")
+          rules = Rules.new
+          rules.add(line)
+          bytes = IO::Memory.new
+          rules.write(Wire.new(bytes), Side::Receiver, protocol, del_excl)
+          sent = bytes.to_s.gsub(/[^ -~]+/, "|").strip('|')
+          assert_equal expected, sent, "#{line} protocol #{protocol} del_excl=#{del_excl}"
+        end
+      end
+    end
+    # A clear drops what came before it, and nothing of either is sent.
+    rules = Rules.new
+    ["- a", "!", "- b"].each { |line| rules.add(line) }
+    bytes = IO::Memory.new
+    rules.write(Wire.new(bytes), Side::Receiver, 31)
+    assert_equal "- b", bytes.to_s.gsub(/[^ -~]+/, "|").strip('|')
+  end
+
+  # `-C` is left to the sender on a pull, as stock leaves it, and the built-in
+  # names are perishable from protocol 30 (#53) and not before.
+  def test_a_receiving_side_does_not_write_the_cvs_rules_and_a_sender_writes_the_names
+    [29, 30, 31].each do |protocol|
+      rules = Rules.new
+      rules.add_cvs_exclude(protocol)
+      bytes = IO::Memory.new
+      rules.write(Wire.new(bytes), Side::Receiver, protocol)
+      assert_equal "", bytes.to_s.gsub(/[^ -~]+/, "|").strip('|')
+
+      bytes = IO::Memory.new
+      rules.write(Wire.new(bytes), Side::Sender, protocol)
+      sent = bytes.to_s.gsub(/[^ -~]+/, "|").strip('|').split('|')
+      assert_equal ":C .cvsignore", sent.first
+      assert_equal protocol >= 30 ? "-p RCS" : "- RCS", sent[1]
+      refute_includes sent, "-C "
     end
   end
 
@@ -201,7 +248,7 @@ class InteropDeleteExcludedTest < Minitest::Test
   private def client(role : Symbol, item : Case, del_excl : Bool, words : Array(String),
                      source : String, dest : String, protocol : Int32) : Nil
     options = Options.new(recursive: true, preserve_times: true, preserve_perms: true,
-      del: words.includes?("--delete") ? DeleteMode::Unspecified : DeleteMode::None,
+      del: delete_mode(words.first?),
       del_excl: del_excl, cvs_exclude: item.cvs)
     rules = Rules.new
     rules.base = source
@@ -225,6 +272,15 @@ class InteropDeleteExcludedTest < Minitest::Test
     ensure
       child.close_write rescue nil
       child.wait(DEADLINE) rescue nil
+    end
+  end
+
+  private def delete_mode(flag : String?) : DeleteMode
+    case flag
+    when "--delete-before" then DeleteMode::Before
+    when "--delete-after"  then DeleteMode::After
+    when "--delete"        then DeleteMode::Unspecified
+    else                        DeleteMode::None
     end
   end
 

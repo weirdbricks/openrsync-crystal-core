@@ -264,7 +264,7 @@ module OpenRsyncCrystalCore
       # Both halves are added at every protocol: nothing a server sender adds
       # goes on the wire, and stock's own sending server applies the per-
       # directory `.cvsignore` files at 27 too (measured).
-      @rules.add_cvs_exclude if @options.cvs_exclude
+      @rules.add_cvs_exclude(@session.protocol, true) if @options.cvs_exclude
       send_rules unless @server
       # A push that only records has to keep its bytes off the wire, and the
       # receiving peer is the side that holds them back (stock rsync tells it
