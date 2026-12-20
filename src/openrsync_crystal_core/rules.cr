@@ -56,6 +56,11 @@ module OpenRsyncCrystalCore
     # the order the directories were walked.
     @chains : Hash(Int32, Array(MergeRule))
 
+    # Whether this list is the contents of a per-directory rule file, which is
+    # read with bounds: a regular file of a sane size and nothing else (see
+    # #read_rule_file).
+    protected property? bounded : Bool = false
+
     # Depth shared by every list this one merges in, openrsync's
     # `rule_dir_depth`.
     @state : RulesState
@@ -128,6 +133,10 @@ module OpenRsyncCrystalCore
       contents =
         if file == "-"
           STDIN.gets_to_end
+        elsif bounded?
+          return unless must_exist || File.exists?(file)
+
+          read_rule_file(file)
         else
           begin
             File.read(file)
@@ -140,6 +149,28 @@ module OpenRsyncCrystalCore
       contents.split(delimiter).each do |line|
         add(line, default_type, inherited, delimiter)
       end
+    end
+
+    # Largest per-directory rule file read: bigger is refused rather than read
+    # whole, since the file lives in a tree a peer may have written.
+    MAX_RULE_FILE = 8 << 20
+
+    # The text of a per-directory rule file. Only a regular file is opened (a
+    # FIFO would hang the open and a device never ends), at most MAX_RULE_FILE
+    # bytes of it, and whatever else goes wrong is a FilterError that does not
+    # carry the file's contents.
+    private def read_rule_file(file : String) : String
+      # Looked at before it is opened, because opening a FIFO waits for a
+      # writer. The window between the two is the one `confined_rule_file`
+      # already documents.
+      info = File.info(file)
+      unless info.file? && info.size <= MAX_RULE_FILE
+        raise FilterError.new("rule file #{file} is not a regular file of a usable size")
+      end
+
+      File.open(file, &.gets_to_end)
+    rescue error : File::Error
+      raise FilterError.new("cannot read rules from #{file}: #{error.message}")
     end
 
     # The ignore list CVS users expect, which the `C` modifier turns on.
@@ -479,12 +510,25 @@ module OpenRsyncCrystalCore
                  delimiter : Char = '\n') : Nil
       @state.depth += 1
 
-      walk(RuleType::DirMerge, post_order: false) do |ruleset, rule, index|
-        next Iteration::Skip if ruleset.cleared?(index)
+      begin
+        walk(RuleType::DirMerge, post_order: false) do |ruleset, rule, index|
+          next Iteration::Skip if ruleset.cleared?(index)
 
-        ruleset.dir_push_rule(rule, index, path, strip_dir, delimiter)
-        Iteration::Continue
+          ruleset.dir_push_rule(rule, index, path, strip_dir, delimiter)
+          Iteration::Continue
+        end
+      rescue error
+        # A push that fails part way leaves nothing behind: the caller never
+        # gets to pop a directory it was not let into.
+        dir_pop(path, strip_dir)
+        raise error
       end
+    end
+
+    # Whether any dir-merge directive is in the list, which is whether
+    # #dir_push can ever load anything.
+    def per_directory? : Bool
+      @rules.any?(&.type.dir_merge?)
     end
 
     # Drops the rule files `path` contributed, ported from `rules_dir_pop`.
@@ -799,6 +843,7 @@ module OpenRsyncCrystalCore
       end
 
       merged = Rules.new(@state)
+      merged.bounded = true
       chain = MergeRule.new(merged, path.byte_slice(strip_dir), @state.depth,
         !rule.modifiers.merge_no_inherit?)
       chains = @chains[index] ||= [] of MergeRule

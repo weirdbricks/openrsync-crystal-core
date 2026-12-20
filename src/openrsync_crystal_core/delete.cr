@@ -30,6 +30,13 @@ module OpenRsyncCrystalCore
     # deeper than it raises instead of exhausting the fiber stack.
     MAX_DEPTH = LocalTree::MAX_DEPTH
 
+    # Told the transfer-relative name of a directory whose per-directory rule
+    # file could not be used (unreadable, malformed, too big, not a regular
+    # file, or outside the directory): the directory is then kept whole, and
+    # the caller counts the failure. The name is all it is told, never what the
+    # file held.
+    alias Unusable = Proc(String, Nil)
+
     # One path set for deletion: its transfer-relative name, where it lives
     # in the sink, and whether it is a directory.
     struct Candidate
@@ -96,7 +103,8 @@ module OpenRsyncCrystalCore
     # rule, and the caller passes nil for them.
     def scan(root : String, list : FileList, rules : Rules,
              options : Options, walk_device : Int64? = nil,
-             max_depth : Int32 = MAX_DEPTH, backup : Backup? = nil) : Array(Candidate)
+             max_depth : Int32 = MAX_DEPTH, backup : Backup? = nil,
+             unusable : Unusable? = nil) : Array(Candidate)
       candidates = [] of Candidate
       return candidates unless options.deletes_directories?
 
@@ -143,7 +151,7 @@ module OpenRsyncCrystalCore
         scan_directory(candidates, path, top == "." ? "" : top,
           wanted, rules, options, perishing: false, device: device,
           depth: 0, max_depth: max_depth, one_level: !options.recursive,
-          backup: backup)
+          backup: backup, unusable: unusable)
       end
 
       candidates
@@ -161,8 +169,8 @@ module OpenRsyncCrystalCore
     # every name a *later* chunk describes as extraneous and delete it.
     def scan_one(root : String, directory : String, list : FileList,
                  rules : Rules, options : Options, walk_device : Int64? = nil,
-                 max_depth : Int32 = MAX_DEPTH,
-                 backup : Backup? = nil) : Array(Candidate)
+                 max_depth : Int32 = MAX_DEPTH, backup : Backup? = nil,
+                 known : FileList? = nil, unusable : Unusable? = nil) : Array(Candidate)
       candidates = [] of Candidate
       return candidates unless options.recursive
 
@@ -179,10 +187,67 @@ module OpenRsyncCrystalCore
       path = walk_root(root, normalise(directory), device)
       return candidates unless path
 
-      scan_directory(candidates, path, directory == "." ? "" : normalise(directory),
-        wanted, rules, options, perishing: false, device: device,
-        depth: 0, max_depth: max_depth, one_level: true, backup: backup)
+      # This directory starts deep in the tree, and what its parents' rule
+      # files say still applies to it, so they are in force for the scan as they
+      # are for the sender's walk of the same chunk.
+      name = normalise(directory)
+      ancestors = rule_ancestors(rules, name, known)
+      pushed = [] of {String, Int32}
+      begin
+        ancestors.each do |ancestor|
+          return candidates unless push_rules(rules, root, ancestor, pushed, unusable)
+        end
+
+        scan_directory(candidates, path, name == "." ? "" : name,
+          wanted, rules, options, perishing: false, device: device,
+          depth: 0, max_depth: max_depth, one_level: true, backup: backup,
+          unusable: unusable)
+      ensure
+        pushed.reverse_each { |frame| rules.dir_pop(frame[0], frame[1]) }
+      end
       candidates
+    end
+
+    # The directories above `name` whose rule files apply to it, outermost
+    # first: from the transfer's own top directory down, as the walk that built
+    # the list entered them. Nothing but a list with a per-directory rule has
+    # any.
+    private def rule_ancestors(rules : Rules, name : String,
+                               known : FileList?) : Array(String)
+      return [] of String unless rules.per_directory? && name != "."
+
+      parts = name.split('/')
+      chain = ["."] + (1...parts.size).map { |count| parts.first(count).join('/') }
+      return chain unless known
+
+      tops = known.entries.select { |entry| entry.directory? && entry.top_level? }
+        .map { |entry| normalise(entry.name) }
+      start = chain.index { |ancestor| tops.includes?(ancestor) }
+      start ? chain[start..] : chain
+    end
+
+    # Loads the rule file of the directory `name` (the transfer-relative name)
+    # for the length of a scan, remembering what to pop. False when the file
+    # cannot be used, which keeps the directory.
+    private def push_rules(rules : Rules, root : String, name : String,
+                           pushed : Array({String, Int32}), unusable : Unusable?) : Bool
+      path = name == "." ? root : File.join(root, name)
+      strip = rule_strip(path, name == "." ? "" : name)
+      begin
+        rules.dir_push(path, strip)
+      rescue Error | File::Error
+        unusable.try(&.call(name))
+        return false
+      end
+      pushed << {path, strip}
+      true
+    end
+
+    # How much of a path is the sink's own, the way the walks that load rule
+    # files measure it.
+    private def rule_strip(path : String, prefix : String) : Int32
+      base = prefix.empty? ? path : path.chomp('/')
+      base.bytesize - prefix.bytesize
     end
 
     # The path a top directory is walked from, or nil when it is not one this
@@ -227,7 +292,7 @@ module OpenRsyncCrystalCore
                                options : Options, perishing : Bool,
                                device : Int64?, depth : Int32,
                                max_depth : Int32, one_level : Bool,
-                               backup : Backup?) : Bool
+                               backup : Backup?, unusable : Unusable?) : Bool
       check_depth!(path, depth, max_depth)
 
       survivors = false
@@ -238,10 +303,25 @@ module OpenRsyncCrystalCore
       # on with the directories it can see.
       return true unless children
 
-      children.each do |child|
-        survivors = true if scan_child(candidates, child, path, prefix, wanted,
-                              rules, options, perishing, device, depth, max_depth,
-                              one_level, backup) || survivors
+      # The directory's own rule file is in force for what it holds, and for
+      # what is below it unless the directive says `n`. One that cannot be used
+      # may protect anything here, so the directory stays as it is.
+      strip = rule_strip(path, prefix)
+      begin
+        rules.dir_push(path, strip)
+      rescue Error | File::Error
+        unusable.try(&.call(prefix.empty? ? "." : prefix))
+        return true
+      end
+
+      begin
+        children.each do |child|
+          survivors = true if scan_child(candidates, child, path, prefix, wanted,
+                                rules, options, perishing, device, depth, max_depth,
+                                one_level, backup, unusable) || survivors
+        end
+      ensure
+        rules.dir_pop(path, strip)
       end
 
       survivors
@@ -254,7 +334,8 @@ module OpenRsyncCrystalCore
                            prefix : String, wanted : Set(String), rules : Rules,
                            options : Options, perishing : Bool, device : Int64?,
                            depth : Int32, max_depth : Int32,
-                           one_level : Bool, backup : Backup?) : Bool
+                           one_level : Bool, backup : Backup?,
+                           unusable : Unusable?) : Bool
       name = prefix.empty? ? child : "#{prefix}/#{child}"
       child_path = File.join(path, child)
       info = child_info(child_path)
@@ -272,7 +353,7 @@ module OpenRsyncCrystalCore
         # directory and says nothing about the ones below it.
         if info.directory? && !one_level && same_device?(device, child_path)
           scan_directory(candidates, child_path, name, wanted, rules, options,
-            perishing, device, depth + 1, max_depth, one_level, backup)
+            perishing, device, depth + 1, max_depth, one_level, backup, unusable)
         end
         return true
       end
@@ -292,7 +373,8 @@ module OpenRsyncCrystalCore
       # removed, and its parent must not be scheduled either.
       return true if scan_directory(candidates, child_path, name, wanted, rules,
                        options, perishing: true, device: device, depth: depth + 1,
-                       max_depth: max_depth, one_level: false, backup: backup)
+                       max_depth: max_depth, one_level: false, backup: backup,
+                       unusable: unusable)
 
       candidates << Candidate.new(name, child_path, true)
       false

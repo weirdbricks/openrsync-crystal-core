@@ -20,7 +20,8 @@ class InteropDeleteExcludedTest < Minitest::Test
   # The sink holds `y.o`, `a/x.o`, `gone/z.o`, `gone/w.txt` and `old.txt`, none
   # of which the source has; the source holds `keep.txt`, `a/m.txt` and `s.o`.
   record Case, label : String, filters : Array(String), file : String? = nil,
-    protocols : Array(Int32) = [29, 31], skip : Array(Symbol) = [] of Symbol
+    protocols : Array(Int32) = [29, 31], skip : Array(Symbol) = [] of Symbol,
+    delete : String = "--delete"
 
   ROWS = [
     "-rs *.o", "-sr *.o", "+rs *.o", "-r *.o", "-s *.o", "- *.o", "+ *.o", "P *.o", "H *.o",
@@ -43,6 +44,21 @@ class InteropDeleteExcludedTest < Minitest::Test
     cases << Case.new("plain include and exclude at protocol 27", ["+ y.o", "- *.o"],
       protocols: [27, 29, 31])
     compare(cases, [true, false])
+  end
+
+  # A rule file the sink holds protects what it names from `--delete` (#49): the
+  # delete scan used to load none, so a receiving server and a pulling client
+  # took `y.o`, `a/x.o` and `gone/z.o`, and `gone/` with them. Every timing but
+  # `--delete-delay`, where stock itself removes a directory the list does not
+  # name without the files of the directories above it.
+  def test_a_rule_file_in_the_sink_protects_what_it_names_under_every_delete_timing
+    cases = [] of Case
+    %w[--delete --delete-before --delete-after].each do |flag|
+      [": .f", ":r .f", ":rs .f", ":e .f"].each do |directive|
+        cases << Case.new("#{directive} .f holding '- *.o' with #{flag}", [directive], "- *.o\n", delete: flag)
+      end
+    end
+    compare(cases, [false])
   end
 
   # What a merge directive's own letters do to the rules its file holds, and a
@@ -93,7 +109,7 @@ class InteropDeleteExcludedTest < Minitest::Test
     cases.each do |item|
       item.protocols.each do |protocol|
         del_excl_modes.each do |del_excl|
-          words = del_excl ? %w[--delete --delete-excluded] : %w[--delete]
+          words = del_excl ? [item.delete, "--delete-excluded"] : [item.delete]
           control = run(:control, item, words, del_excl, protocol)
           roles.each do |role|
             next if item.skip.includes?(role)

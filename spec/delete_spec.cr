@@ -481,6 +481,116 @@ class DeleteTest < Minitest::Test
     assert File.exists?(File.join(@sink, "stale.txt"))
   end
 
+  # --- per-directory rule files in the sink (#49) --------------------------------
+
+  def test_a_rule_file_in_the_sink_protects_what_it_names_and_what_is_below
+    put("keep.txt", "k\n")
+    put(".f", "- *.o\n")
+    put("y.o", "x\n")
+    put("a/x.o", "x\n")
+    put("a/b/c.o", "x\n")
+    put("a/b/d.txt", "x\n")
+    put("gone/z.o", "x\n")
+    put("gone/w.txt", "x\n")
+
+    candidates = Delete.scan(@sink, list("keep.txt", "a", "a/b"), dir_rules(": .f"), scan_options)
+
+    # Only the root's file exists, and it reaches every level, `gone/` included
+    # (which stays because something inside it is protected).
+    assert_equal ["a/b/d.txt", "gone/w.txt", ".f"].sort!, candidates.map(&.name).sort!
+  end
+
+  def test_a_no_inherit_rule_file_reaches_its_own_directory_only
+    put(".f", "- *.o\n")
+    put("y.o", "x\n")
+    put("a/x.o", "x\n")
+
+    candidates = Delete.scan(@sink, list("a"), dir_rules(":n .f"), scan_options)
+
+    assert_equal ["a/x.o", ".f"].sort!, candidates.map(&.name).sort!
+  end
+
+  def test_a_rule_file_of_an_extraneous_directory_protects_inside_it
+    put("gone/.f", "- keep.me\n")
+    put("gone/keep.me", "x\n")
+    put("gone/other", "x\n")
+
+    candidates = Delete.scan(@sink, list("keep.txt"), dir_rules(": .f"), scan_options)
+
+    assert_equal ["gone/.f", "gone/other"], candidates.map(&.name).sort!
+  end
+
+  def test_the_rules_are_popped_again_when_the_scan_raises
+    put("gone/z.o", "x\n")
+    rules = dir_rules(": .f")
+    put(".f", "- *.o\n")
+
+    assert_raises(Error) do
+      Delete.scan(@sink, list("keep.txt"), rules, scan_options, max_depth: 0)
+    end
+    # Nothing is left in force: a second walk sees only the file it loads.
+    rules.dir_push(@sink)
+    rules.dir_pop(@sink)
+    assert_equal 0, rules.match("z.o", false, Side::Receiver)
+  end
+
+  def test_a_rule_file_that_cannot_be_used_keeps_its_directory_whole
+    ["- *.o\nbogus line\n", nil].each do |text|
+      reset_sink
+      put("gone/z.o", "x\n")
+      put("gone/w.txt", "x\n")
+      if text
+        put("gone/.f", text)
+      else
+        Process.run("mkfifo", [File.join(@sink, "gone", ".f")])
+      end
+      told = [] of String
+
+      candidates = Delete.scan(@sink, list("keep.txt"), dir_rules(": .f"), scan_options,
+        unusable: ->(name : String) { told << name; nil })
+
+      assert_empty candidates
+      assert_equal ["gone"], told
+    end
+  end
+
+  def test_an_unreadable_or_oversized_rule_file_keeps_its_directory
+    skip "root reads any file" if LibC.getuid == 0
+    put("gone/z.o", "x\n")
+    put("gone/.f", "- *.o\n")
+    File.chmod(File.join(@sink, "gone", ".f"), 0o000)
+    told = [] of String
+
+    candidates = Delete.scan(@sink, list("keep.txt"), dir_rules(": .f"), scan_options,
+      unusable: ->(name : String) { told << name; nil })
+
+    assert_empty candidates
+    assert_equal ["gone"], told
+  end
+
+  def test_scan_one_loads_the_rule_files_of_the_parents_up_to_the_root
+    put(".f", "- *.o\n")
+    put("a/b/x.o", "x\n")
+    put("a/b/y.txt", "x\n")
+    view = FileList.new([FileEntry.new("a/b/keep", mode: FileEntry::FORMAT_FILE)])
+
+    candidates = Delete.scan_one(@sink, "a/b", view, dir_rules(": .f"), scan_options)
+
+    assert_equal ["a/b/y.txt"], candidates.map(&.name)
+  end
+
+  private def put(name : String, text : String) : Nil
+    path = File.join(@sink, name)
+    Dir.mkdir_p(File.dirname(path))
+    File.write(path, text)
+  end
+
+  private def dir_rules(line : String) : Rules
+    rules = Rules.new
+    rules.add(line)
+    rules
+  end
+
   private def list(*names : String) : FileList
     entries = [FileEntry.new(".", mode: FileEntry::FORMAT_DIR, top_level: true)]
     names.each { |name| entries << FileEntry.new(name) }

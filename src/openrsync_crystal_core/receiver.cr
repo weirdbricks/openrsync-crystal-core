@@ -874,7 +874,7 @@ module OpenRsyncCrystalCore
       # late enough to see what the transfer just made, and its own auto-added
       # protect rule covers the ordinary `--delete` case there.
       timing = delete_timing
-      deletions = deleting? ? Delete.scan(@sink, list, @rules, @options, backup: backup_protect) : nil
+      deletions = deleting? ? Delete.scan(@sink, list, @rules, @options, backup: backup_protect, unusable: rule_file_unusable) : nil
       # Whether the list already carries the error bit. Only `--delete-after`
       # looks again later (a `MSG_IO_ERROR` for a file that failed to send
       # keeps it from deleting; measured at 30 and 31, while before, during and
@@ -967,8 +967,24 @@ module OpenRsyncCrystalCore
     # its directories are still open, and closes them after, so the stamps the
     # removals just moved are the sender's again.
     private def delete_then_close(deletions : Array(Delete::Candidate)?, list : FileList) : Nil
+      deletions = settled_by_rule_files(deletions, list) if deletions
       apply_deletions(deletions, late: true) if deletions
       close_directories(list)
+    end
+
+    # A `--delete-after` run judges the sink by the rule files it holds at the
+    # end (measured: a `.f` the transfer delivered protects what it names, where
+    # before, during and delay read the copy the sink had before). The scan ran
+    # at the start, so with per-directory rules it is run again now and a name
+    # goes only when both scans agree: a file the transfer replaced can only
+    # protect more than stock does, never less.
+    private def settled_by_rule_files(deletions : Array(Delete::Candidate),
+                                      list : FileList) : Array(Delete::Candidate)
+      return deletions unless @rules.per_directory?
+
+      again = Delete.scan(@sink, list, @rules, @options, backup: backup_protect)
+        .map(&.path).to_set
+      deletions.select { |candidate| again.includes?(candidate.path) }
     end
 
     # Runs the deletions at the moment the timing names: before the transfer
@@ -1068,7 +1084,7 @@ module OpenRsyncCrystalCore
       # reached and the tree left behind are the ones the reference's own
       # during-run reaches.
       apply_delayed_updates
-      deletions = deleting? && !deletes_per_chunk? ? Delete.scan(@sink, chunks.list, @rules, @options, backup: backup_protect) : nil
+      deletions = deleting? && !deletes_per_chunk? ? Delete.scan(@sink, chunks.list, @rules, @options, backup: backup_protect, unusable: rule_file_unusable) : nil
       # Only `--delete-after` looks again after the transfer (see #run_single).
       timing = delete_timing
       blocked_at_scan = deletions_blocked?
@@ -1293,7 +1309,7 @@ module OpenRsyncCrystalCore
 
       view = FileList.new(entries)
       deletions = Delete.scan_one(@sink, directory.name, view, @rules, @options,
-        backup: backup_protect)
+        backup: backup_protect, known: chunks.list, unusable: rule_file_unusable)
       apply_deletions(deletions)
     end
 
@@ -1325,6 +1341,16 @@ module OpenRsyncCrystalCore
     # as a whole list's, without stopping the transfer on it.
     private def refuse_io_errors(chunks : FileChunks) : Nil
       record_io_error(chunks.list.io_error)
+    end
+
+    # What the delete scan does with a directory whose rule file it could not
+    # use: the directory is kept, and the run counts one error and names the
+    # directory (never what the file held).
+    private def rule_file_unusable : Delete::Unusable
+      ->(name : String) do
+        entry_failed("could not use the filter file of", name,
+          Error.new("kept as it is, nothing in it is deleted"))
+      end
     end
 
     # Removes what a scan found, unless an I/O error on the sending side says
