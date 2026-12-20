@@ -18,7 +18,7 @@ class InteropLinkRootTest < Minitest::Test
   # The options this port runs with are read from the words stock is given, as
   # a receiving server would read them.
   private def parsed(words : Array(String), aux : String) : Options
-    expanded = words.map do |word|
+    expanded = words.reject(&.starts_with?("--filter")).map do |word|
       word.starts_with?("--") ? word.gsub("@AUX@", aux) : word.sub(/\A-a/, "-rlptgoD")
     end
     ServerArgv.parse(["--server", *expanded, ".", "dest"]).options
@@ -37,6 +37,8 @@ class InteropLinkRootTest < Minitest::Test
       put(File.join(real, "sub", "old"), "old\n")
       Dir.delete(d)
       case kind
+      when :plain
+        File.rename(real, d)
       when :abs
         File.symlink(real, d)
       when :relative
@@ -68,6 +70,20 @@ class InteropLinkRootTest < Minitest::Test
     end
     list << shape("--delete into a directory named dest/ behind a link", ["-a", "--delete"], :abs,
       bare: false)
+    # The rule file in the sink is read through the link too, so what it
+    # protects stays (a pulling client, a receiving server, one list and chunks).
+    ruled = ->(_s : String, d : String, _x : String) {
+      real = File.realpath(d)
+      put(File.join(real, ".f"), "- keepme\n")
+      put(File.join(real, "keepme"), "mine\n")
+    }
+    ["--delete", "--delete-after", "--delete-delay"].each do |timing|
+      {:abs, :plain}.each do |kind|
+        list << shape("#{timing} with a rule file, #{kind} destination",
+          ["-a", timing, "--filter=: .f"], kind, ruled, filters: [": .f"],
+          protocols: [29, 30, 31])
+      end
+    end
     # A link inside the destination is still not followed.
     inner = ->(_s : String, d : String, _x : String) {
       File.symlink(File.join(File.dirname(d), "outside"), File.join(File.dirname(d), "real", "lnk"))

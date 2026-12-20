@@ -104,7 +104,7 @@ module OpenRsyncCrystalCore
     def scan(root : String, list : FileList, rules : Rules,
              options : Options, walk_device : Int64? = nil,
              max_depth : Int32 = MAX_DEPTH, backup : Backup? = nil,
-             unusable : Unusable? = nil) : Array(Candidate)
+             unusable : Unusable? = nil, protocol : Int32 = 31) : Array(Candidate)
       candidates = [] of Candidate
       return candidates unless options.deletes_directories?
 
@@ -153,7 +153,7 @@ module OpenRsyncCrystalCore
         scan_directory(candidates, path, top == "." ? "" : top,
           wanted, rules, options, perishing: false, device: device,
           depth: 0, max_depth: max_depth, one_level: !options.recursive,
-          backup: backup, unusable: unusable)
+          backup: backup, unusable: unusable, protocol: protocol)
       end
 
       candidates
@@ -172,7 +172,8 @@ module OpenRsyncCrystalCore
     def scan_one(root : String, directory : String, list : FileList,
                  rules : Rules, options : Options, walk_device : Int64? = nil,
                  max_depth : Int32 = MAX_DEPTH, backup : Backup? = nil,
-                 known : FileList? = nil, unusable : Unusable? = nil) : Array(Candidate)
+                 known : FileList? = nil, unusable : Unusable? = nil,
+                 protocol : Int32 = 31) : Array(Candidate)
       candidates = [] of Candidate
       return candidates unless options.recursive
 
@@ -204,7 +205,7 @@ module OpenRsyncCrystalCore
         scan_directory(candidates, path, name == "." ? "" : name,
           wanted, rules, options, perishing: false, device: device,
           depth: 0, max_depth: max_depth, one_level: true, backup: backup,
-          unusable: unusable)
+          unusable: unusable, protocol: protocol)
       ensure
         pushed.reverse_each { |frame| rules.dir_pop(frame[0], frame[1]) }
       end
@@ -325,7 +326,8 @@ module OpenRsyncCrystalCore
                                options : Options, perishing : Bool,
                                device : Int64?, depth : Int32,
                                max_depth : Int32, one_level : Bool,
-                               backup : Backup?, unusable : Unusable?) : Bool
+                               backup : Backup?, unusable : Unusable?,
+                               protocol : Int32) : Bool
       check_depth!(path, depth, max_depth)
 
       survivors = false
@@ -348,10 +350,19 @@ module OpenRsyncCrystalCore
       end
 
       begin
-        children.each do |child|
-          survivors = true if scan_child(candidates, child, path, prefix, wanted,
+        # Names go in reverse sorted order, which decides what `--max-delete`
+        # keeps and the order of the lines `-i` prints (measured). A directory
+        # the sender offered is searched after the names of this one, in sorted
+        # order.
+        later = [] of Tuple(String, String)
+        sorted_children(path, children, protocol).reverse_each do |child, info|
+          survivors = true if scan_child(candidates, child, info, path, prefix, wanted,
                                 rules, options, perishing, device, depth, max_depth,
-                                one_level, backup, unusable) || survivors
+                                one_level, backup, unusable, protocol, later) || survivors
+        end
+        later.reverse_each do |child_path, name|
+          scan_directory(candidates, child_path, name, wanted, rules, options,
+            perishing, device, depth + 1, max_depth, one_level, backup, unusable, protocol)
         end
       ensure
         rules.dir_pop(path, strip)
@@ -362,16 +373,17 @@ module OpenRsyncCrystalCore
 
     # One child of the directory being scanned, and whether it stays: what is
     # kept, what is scheduled, and what survives because a rule protects it or
-    # because it cannot be examined at all.
-    private def scan_child(candidates : Array(Candidate), child : String, path : String,
-                           prefix : String, wanted : Set(String), rules : Rules,
+    # because it cannot be examined at all. A directory the sender offered is
+    # not entered here but added to `later`.
+    private def scan_child(candidates : Array(Candidate), child : String, info : File::Info?,
+                           path : String, prefix : String, wanted : Set(String), rules : Rules,
                            options : Options, perishing : Bool, device : Int64?,
                            depth : Int32, max_depth : Int32,
                            one_level : Bool, backup : Backup?,
-                           unusable : Unusable?) : Bool
+                           unusable : Unusable?, protocol : Int32,
+                           later : Array(Tuple(String, String))) : Bool
       name = prefix.empty? ? child : "#{prefix}/#{child}"
       child_path = File.join(path, child)
-      info = child_info(child_path)
       # What cannot be stat'ed is kept rather than guessed at, and its parent
       # stays alive because something is still there.
       return true unless info
@@ -385,8 +397,7 @@ module OpenRsyncCrystalCore
         # per-directory cleanup stops here as well: a chunk describes one
         # directory and says nothing about the ones below it.
         if info.directory? && !one_level && same_device?(device, child_path)
-          scan_directory(candidates, child_path, name, wanted, rules, options,
-            perishing, device, depth + 1, max_depth, one_level, backup, unusable)
+          later << {child_path, name}
         end
         return true
       end
@@ -407,10 +418,25 @@ module OpenRsyncCrystalCore
       return true if scan_directory(candidates, child_path, name, wanted, rules,
                        options, perishing: true, device: device, depth: depth + 1,
                        max_depth: max_depth, one_level: false, backup: backup,
-                       unusable: unusable)
+                       unusable: unusable, protocol: protocol)
 
       candidates << Candidate.new(name, child_path, true)
       false
+    end
+
+    # The children of a directory with what is known about each, in the order
+    # the file list sorts them: below protocol 29 by name, from 29 a file before
+    # a directory and a directory's name compared with its slash.
+    private def sorted_children(path : String, children : Array(String),
+                                protocol : Int32) : Array(Tuple(String, File::Info?))
+      pairs = children.map { |child| {child, child_info(File.join(path, child))} }
+      pairs.sort_by! do |child, info|
+        key = child.to_slice
+        next {0, key} if protocol < 29
+        directory = !!info.try(&.directory?)
+        {directory ? 1 : 0, directory ? "#{child}/".to_slice : key}
+      end
+      pairs
     end
 
     # Whether a name the sender did not offer stays where it is. Two things

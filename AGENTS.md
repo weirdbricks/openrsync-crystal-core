@@ -1155,6 +1155,16 @@ a local run, a pull and a push.
   settles 23 over 24 over 25 (measured: an error and the cap exit 23, vanished
   and the cap exit 24; at 27 stock lets 25 win in a local run).
 
+- **The order of the removals is stock's** (issue 59, measured at 27, 29, 30 and
+  31 in every timing, one list and chunked). A directory's names go in reverse
+  sorted order, which decides what `--max-delete` keeps and the order of the
+  `*deleting` lines: below 29 by name, from 29 a file before a directory (so
+  directories first when reversed) and a directory's name compared with its
+  slash. A directory that is removed goes with its contents at its place; a
+  directory the sender offered is searched after the names of its parent, in
+  sorted order, depth first. `Delete.scan` and `scan_one` take the protocol
+  (`protocol:`, 31 when a library caller leaves it out).
+
 ### Removing source files (`--remove-source-files`)
 
 The only wire element here that travels *backwards*: a sending side removes a

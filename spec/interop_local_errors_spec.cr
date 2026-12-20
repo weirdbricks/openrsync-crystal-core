@@ -47,7 +47,8 @@ module ShapeRunner
     status : Int32 = PARTIAL, single : Bool = true, protocols : Array(Int32) = PROTOCOLS,
     itemized : Bool = false, times : Bool = false, umask : Int32 = -1,
     groups : Bool = false, root : Bool = false, bare : Bool = false,
-    tail : String = ""
+    tail : String = "", ordered : Bool = false,
+    filters : Array(String) = [] of String
 
   # A fixture file with an old stamp, so a rewrite shows in the tree.
   private def put(path : String, text : String = "x\n", old : Bool = false) : Nil
@@ -433,6 +434,11 @@ module ShapeRunner
   # shape that does not look at them. The messages stock prints about errors
   # are its own words.
   private def report_lines(shape : Shape) : Array(String)
+    # A shape about the order of the deletions reads the `*deleting` lines in
+    # the order they came.
+    if shape.ordered
+      return @report.to_s.lines.map(&.chomp).select(&.includes?("*deleting"))
+    end
     return [] of String unless shape.itemized
 
     @report.to_s.lines.map(&.chomp)
@@ -467,7 +473,8 @@ module ShapeRunner
       stock(["--protocol=#{protocol}", *words, *(chunked ? [] of String : ["--no-inc-recursive"]),
              "-e", program, "--rsync-path=#{server_binary}", *sources, "host:#{target}"])
     else
-      pull(shape.options.call(aux), sources, shape.bare ? dest : target, protocol, chunked)
+      pull(shape.options.call(aux), sources, shape.bare ? dest : target, protocol, chunked,
+        shape.filters)
     end
   end
 
@@ -481,7 +488,7 @@ module ShapeRunner
 
   # This port's client: the exit status its caller would map the run to.
   private def pull(options : Options, sources : Array(String), dest : String,
-                   protocol : Int32, chunked : Bool) : Int32
+                   protocol : Int32, chunked : Bool, filters : Array(String) = [] of String) : Int32
     asks = chunked && ServerArgs.asks_for_inc_recurse?(options, protocol, TransferRole::Receiver)
     options = options.copy_with(ssh_prog: stand_in)
     argv = ServerArgs.build(options, :receiver, sources: sources, protocol: protocol,
@@ -492,7 +499,9 @@ module ShapeRunner
         inc_recurse_requested: asks)
       session.wire.timeout = 60.seconds
       Handshake.client(session)
-      receiver = Receiver.new(session, options, dest, Rules.new, nil, sources: sources)
+      rules = Rules.new
+      filters.each { |line| rules.add(line) }
+      receiver = Receiver.new(session, options, dest, rules, nil, sources: sources)
       receiver.itemize_io = @report
       receiver.run
       receiver.errors.zero? ? 0 : PARTIAL

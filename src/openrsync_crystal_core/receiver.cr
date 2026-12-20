@@ -880,7 +880,8 @@ module OpenRsyncCrystalCore
       # protect rule covers the ordinary `--delete` case there.
       timing = delete_timing
       @rules.snapshot! if deleting? && @rules.per_directory?
-      deletions = deleting? ? Delete.scan(@sink, list, @rules, @options, backup: backup_protect, unusable: rule_file_unusable) : nil
+      deletions = deleting? ? Delete.scan(@sink, list, @rules, @options, backup: backup_protect, unusable: rule_file_unusable,
+        protocol: @session.protocol) : nil
       # Whether the list already carries the error bit. Only `--delete-after`
       # looks again later (a `MSG_IO_ERROR` for a file that failed to send
       # keeps it from deleting; measured at 30 and 31, while before, during and
@@ -988,8 +989,11 @@ module OpenRsyncCrystalCore
                                       list : FileList) : Array(Delete::Candidate)
       return deletions unless @rules.per_directory?
 
-      again = @rules.fresh { Delete.scan(@sink, list, @rules, @options, backup: backup_protect) }
-        .map(&.path).to_set
+      scanned = @rules.fresh do
+        Delete.scan(@sink, list, @rules, @options, backup: backup_protect,
+          protocol: @session.protocol)
+      end
+      again = scanned.map(&.path).to_set
       deletions.select { |candidate| again.includes?(candidate.path) }
     end
 
@@ -1090,7 +1094,8 @@ module OpenRsyncCrystalCore
       # reached and the tree left behind are the ones the reference's own
       # during-run reaches.
       apply_delayed_updates
-      deletions = deleting? && !deletes_per_chunk? ? Delete.scan(@sink, chunks.list, @rules, @options, backup: backup_protect, unusable: rule_file_unusable) : nil
+      deletions = deleting? && !deletes_per_chunk? ? Delete.scan(@sink, chunks.list, @rules, @options, backup: backup_protect, unusable: rule_file_unusable,
+        protocol: @session.protocol) : nil
       # Only `--delete-after` looks again after the transfer (see #run_single).
       timing = delete_timing
       blocked_at_scan = deletions_blocked?
@@ -1333,7 +1338,8 @@ module OpenRsyncCrystalCore
 
       view = FileList.new(entries)
       deletions = Delete.scan_one(@sink, directory.name, view, @rules, @options,
-        backup: backup_protect, known: chunks.list, unusable: rule_file_unusable)
+        backup: backup_protect, known: chunks.list, unusable: rule_file_unusable,
+        protocol: @session.protocol)
       apply_deletions(deletions)
     end
 
