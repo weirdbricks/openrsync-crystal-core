@@ -61,6 +61,24 @@ class InteropDeleteExcludedTest < Minitest::Test
     compare(cases, [false])
   end
 
+  # The letters of a `-`/`+` directive reach the lines of the file when the rule
+  # arrives over the wire (#50): a sending server read `:- .f` as `: .f`, so a
+  # bare `*.o` ended the run and `- *.o` was taken as a rule where stock reads a
+  # pattern. `:n` was lost the same way, and so was `:e`.
+  def test_a_directive_keeps_its_letters_for_the_file_it_reads
+    cases = [] of Case
+    {"*.o\n" => 0, "- *.o\n" => 1, "+ s.o\n- *.o\n" => 2}.each_key do |text|
+      [":- .f", ":+ .f", ":-n .f", ":-w .f", ":-e .f", ":-s .f", ":-r .f", ":-rs .f",
+       ":+r .f"].each do |directive|
+        cases << Case.new("#{directive} holding #{text.inspect}", [directive], text)
+      end
+    end
+    [":n .f", ":e .f", ":nr .f"].each do |directive|
+      cases << Case.new("#{directive} holding a prefixed line", [directive], "- *.o\n")
+    end
+    compare(cases, [false])
+  end
+
   # What a merge directive's own letters do to the rules its file holds, and a
   # rule that names both sides inside the file.
   def test_a_merge_file_hands_its_side_letters_to_the_rules_it_holds

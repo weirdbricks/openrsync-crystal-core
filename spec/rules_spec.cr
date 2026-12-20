@@ -402,6 +402,34 @@ class RulesTest < Minitest::Test
     assert_equal "/***", leading.wire_postfix
   end
 
+  # The letters a directive arrives with are the ones its file is read by (#50).
+  def test_a_received_directive_keeps_its_letters
+    {":- .f"  => {RuleModifier::MergeExclude, "- *.o\n"},
+     ":-n .f" => {RuleModifier::MergeExclude | RuleModifier::MergeNoInherit, "x"},
+     ":+w .f" => {RuleModifier::MergeInclude | RuleModifier::MergeWordSplit, "x"},
+     ":e .f"  => {RuleModifier::MergeExcludeFile, "x"}}.each do |line, (letters, _)|
+      received = read_rule(line, 31).rules.first
+      assert received.type.dir_merge?, line
+      assert_equal letters, received.modifiers & FilterRule::MERGE_MASK, line
+    end
+  end
+
+  def test_a_file_a_dash_directive_reads_holds_patterns_only
+    Dir.mkdir_p(File.join(Dir.tempdir, "openrsync-rules-patterns"))
+    dir = File.join(Dir.tempdir, "openrsync-rules-patterns", Random::Secure.hex(4))
+    Dir.mkdir_p(dir)
+    File.write(File.join(dir, ".f"), "- *.o\n*.a\n")
+    rules = read_rule(":- .f", 31)
+    rules.dir_push(dir)
+    # `- *.o` is a pattern spelled with a dash and a space, and `*.a` a pattern.
+    assert_equal 0, rules.match("x.o", false, Side::Receiver)
+    assert_equal -1, rules.match("x.a", false, Side::Receiver)
+    assert_equal -1, rules.match("- x.o", false, Side::Receiver)
+    rules.dir_pop(dir)
+  ensure
+    FileUtils.rm_rf(File.join(Dir.tempdir, "openrsync-rules-patterns"))
+  end
+
   private def round_trip(rules : Rules, side : Side, protocol : Int32,
                          delta_excluded : Bool = false) : Rules
     io = IO::Memory.new

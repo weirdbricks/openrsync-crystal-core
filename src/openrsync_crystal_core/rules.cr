@@ -105,6 +105,10 @@ module OpenRsyncCrystalCore
             inherited : RuleModifier = RuleModifier::None,
             delimiter : Char = '\n') : Nil
       word_split = inherited.merge_word_split?
+      # A file a `-` or `+` directive reads holds patterns and nothing else
+      # (measured: with `:- .f`, a line `- *.o` is the pattern "- *.o", where
+      # an `--exclude-from` file would read it as an exclude of `*.o`).
+      patterns_only = inherited.merge_exclude? || inherited.merge_include?
       inherited &= ~FilterRule::MERGE_MASK
 
       pos = 0
@@ -113,7 +117,7 @@ module OpenRsyncCrystalCore
         return if pos >= line.bytesize
         return if !word_split && comment?(line.byte_at(pos))
 
-        rule, pos = parse_one(line, pos, default_type, inherited, word_split)
+        rule, pos = parse_one(line, pos, default_type, inherited, word_split, patterns_only)
         @clear_index = @rules.size if rule.type.clear?
         @state.saw_xattr_filter = true if rule.original_modifiers.xattr?
         @rules << rule
@@ -286,11 +290,11 @@ module OpenRsyncCrystalCore
     # Parses the rule that starts at `pos`, returning it and where the next
     # one begins.
     private def parse_one(line : String, pos : Int32, default_type : RuleType,
-                          inherited : RuleModifier,
-                          word_split : Bool) : Tuple(FilterRule, Int32)
+                          inherited : RuleModifier, word_split : Bool,
+                          patterns_only : Bool = false) : Tuple(FilterRule, Int32)
       field = field_end(line, pos)
       type, modifiers, pattern_start =
-        parse_prefix(line, pos, field, default_type)
+        parse_prefix(line, pos, field, default_type, patterns_only)
 
       # 'C' sets both spellings of the CVS modifier; the kind of rule decides
       # which one stays, ported from the untangling in `parse_rule_impl`.
@@ -395,12 +399,13 @@ module OpenRsyncCrystalCore
     # Splits the command off the rule at `pos`, falling back to the default
     # type when the line carries none.
     private def parse_prefix(line : String, pos : Int32, field : Int32,
-                             default_type : RuleType) : Tuple(RuleType, RuleModifier, Int32)
+                             default_type : RuleType,
+                             patterns_only : Bool = false) : Tuple(RuleType, RuleModifier, Int32)
       type = RuleType::None
       modifiers = RuleModifier::None
       tail = line.byte_slice(pos)
-      if default_type.none? || tail.starts_with?("- ") ||
-         tail.starts_with?("+ ") || tail == "!"
+      if !patterns_only && (default_type.none? || tail.starts_with?("- ") ||
+         tail.starts_with?("+ ") || tail == "!")
         type, modifiers = FilterRule.parse_command(line.to_slice[pos, field - pos])
       end
 
@@ -647,7 +652,14 @@ module OpenRsyncCrystalCore
         refuse_peer_read(type, pattern)
 
         begin
-          add(pattern, type, modifiers, delimiter: '\0')
+          # A directive keeps its own letters (`n`, `-`, `+`, `e`, `w`), which
+          # the rules its file holds inherit; `add` would drop them as a
+          # directive's modifiers, so the frame is parsed as a rule of its own.
+          if type.dir_merge? && protocol >= 29
+            add(received, delimiter: '\0')
+          else
+            add(pattern, type, modifiers, delimiter: '\0')
+          end
         rescue FilterError
           raise ProtocolError.new("peer sent a rule this side cannot parse")
         rescue File::Error
