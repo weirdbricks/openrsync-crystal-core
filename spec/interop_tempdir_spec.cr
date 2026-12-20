@@ -84,8 +84,8 @@ class InteropTempDirTest < Minitest::Test
       build_fixture(source)
       Dir.mkdir_p(dest)
 
-      if OpenRsyncCrystalCore::FileIdentity.of(other) ==
-           OpenRsyncCrystalCore::FileIdentity.of(dest)
+      if OpenRsyncCrystalCore::FileIdentity.of(other).first ==
+           OpenRsyncCrystalCore::FileIdentity.of(dest).first
         skip "/dev/shm and #{Dir.tempdir} are the same filesystem here"
       end
 

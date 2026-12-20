@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The specs compare this port with a stock rsync, so its version is pinned:
+  # what they expect was measured against this one.
+  RSYNC_VERSION: 3.5.0
+  RSYNC_SHA256: c7ffd1ef653e99540f661e47cb00b7f9cad1ee6b972399b16f93d672656e0d33
+
+jobs:
+  specs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: 1.22.3
+
+      - name: Install libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y acl attr libacl1-dev libattr1-dev liblz4-dev \
+            libssl-dev libxxhash-dev libzstd-dev zlib1g-dev
+
+      - name: Cache stock rsync
+        id: rsync
+        uses: actions/cache@v4
+        with:
+          path: ~/rsync
+          key: rsync-${{ runner.os }}-24.04-${{ env.RSYNC_SHA256 }}
+
+      - name: Build stock rsync
+        if: steps.rsync.outputs.cache-hit != 'true'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://download.samba.org/pub/rsync/src/rsync-$RSYNC_VERSION.tar.gz"
+          echo "$RSYNC_SHA256  rsync-$RSYNC_VERSION.tar.gz" | sha256sum -c
+          tar xf "rsync-$RSYNC_VERSION.tar.gz"
+          cd "rsync-$RSYNC_VERSION"
+          ./configure --disable-md2man --prefix="$HOME/rsync"
+          make -j"$(nproc)"
+          make install
+
+      # Some specs call rsync by name and some peers are started with the
+      # default path, so it takes the place of the runner's own.
+      - name: Use stock rsync
+        run: |
+          sudo install -m 755 "$HOME/rsync/bin/rsync" /usr/bin/rsync
+          rsync --version | head -1 | grep -F "$RSYNC_VERSION"
+
+      - name: Install shards
+        run: shards install
+
+      - name: Format
+        run: crystal tool format --check src spec
+
+      - name: Lint
+        run: lib/ameba/bin/ameba --no-color
+
+      # A tmpfs keeps any 64-bit time; ext4 clamps them and those specs skip. It
+      # is a mount of its own because some specs need a second filesystem beside
+      # /dev/shm.
+      - name: Specs
+        run: |
+          sudo mkdir /specs
+          sudo mount -t tmpfs -o mode=1777 tmpfs /specs
+          TMPDIR=/specs crystal run spec/all_spec.cr

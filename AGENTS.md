@@ -1895,6 +1895,10 @@ with krikri), **not** std `Spec`. minitest registers tests in-process and runs
 them from an `at_exit` hook, so a new spec file has to be required from
 `spec/all_spec.cr`.
 
+`.github/workflows/ci.yml` runs all three on every push to `main` and on pull
+requests, against a stock rsync built from a pinned release. When the reference
+version moves, change the version and checksum there.
+
 ## Gates
 
 `git config core.hooksPath .githooks` enables the pre-commit hook: a
