@@ -90,8 +90,23 @@ module OpenRsyncCrystalCore
     end
 
     # The sink a dry run's bytes go to: they are counted and thrown away.
+    #
+    # A *limit* says how many bytes the entry may carry: an answer longer than
+    # that is a peer that would be read for ever, and is refused. A dry run has
+    # no limit of its own to give.
     private class Discard
+      def initialize(@limit : Int64? = nil)
+        @seen = 0_i64
+      end
+
       def write(chunk : Bytes) : Nil
+        limit = @limit
+        return unless limit
+
+        @seen += chunk.size
+        if @seen > limit
+          raise ProtocolError.new("the answer carries more than the #{limit} bytes the list gave the file")
+        end
       end
 
       def finish(size : Int64) : Nil

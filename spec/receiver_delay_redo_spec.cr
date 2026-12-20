@@ -21,6 +21,9 @@ class ReceiverDelayRedoTest < Minitest::Test
 
     # A wrong first answer and a wrong second one.
     RedoFailsAgain
+
+    # Both files answer wrongly, twice.
+    EveryFileFailsAgain
   end
 
   OLD = "old content of a"
@@ -83,7 +86,8 @@ class ReceiverDelayRedoTest < Minitest::Test
       return if name == "a" && attempt == 2 && @behaviour.redo_skipped?
 
       wrong = name == "a" && (attempt == 1 || @behaviour.redo_fails_again?)
-      data = wrong ? "badd!" : right
+      wrong ||= @behaviour.every_file_fails_again?
+      data = wrong ? (name == "a" ? "badd!" : "bad") : right
 
       @wire.write_ndx(index, @protocol)
       @wire.write_short(Receiver::ITEM_TRANSFER) if @protocol >= 29
@@ -123,13 +127,28 @@ class ReceiverDelayRedoTest < Minitest::Test
       end
     end
 
-    def test_a_redo_that_fails_again_leaves_the_old_file_at_protocol_{{ protocol }}
+    def test_a_redo_that_fails_again_is_counted_and_leaves_the_old_file_at_protocol_{{ protocol }}
       with_dest do |dest|
         receiver, peer = setup(dest, {{ protocol }}, Behaviour::RedoFailsAgain)
-        spawn_watching { peer.run }
+        run_pair(receiver, peer)
 
-        assert_raises(ProtocolError) { receiver.run }
         assert_equal OLD, File.read(File.join(dest, "a"))
+        assert_equal "bee", File.read(File.join(dest, "b"))
+        assert_equal [0, 1, 0], peer.requests
+        assert_equal 1, receiver.errors
+        assert_equal %w[a b], Dir.children(dest).sort
+      end
+    end
+
+    def test_every_file_that_fails_again_is_counted_at_protocol_{{ protocol }}
+      with_dest do |dest|
+        receiver, peer = setup(dest, {{ protocol }}, Behaviour::EveryFileFailsAgain)
+        run_pair(receiver, peer)
+
+        assert_equal OLD, File.read(File.join(dest, "a"))
+        assert_equal "old b", File.read(File.join(dest, "b"))
+        assert_equal [0, 1, 0, 1], peer.requests
+        assert_equal 2, receiver.errors
         assert_equal %w[a b], Dir.children(dest).sort
       end
     end

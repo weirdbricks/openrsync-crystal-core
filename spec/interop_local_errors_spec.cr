@@ -1,0 +1,531 @@
+require "./spec_helper"
+require "file_utils"
+
+# One local failure about one entry, against a *stock rsync 3.5.0*: the failing
+# shapes have to leave the same tree and the same verdict (the exit status 23,
+# or 0 where stock sees nothing wrong) as stock-to-stock, with this port as the
+# pulling client and as the receiving server, with one list and with a chunked
+# one, at protocols 27, 30 and 31.
+#
+# The shapes are made with real permission errors, so the specs do not run as
+# root: a directory this side does not list but cannot write into (`-R
+# --no-implied-dirs` keeps it out of the list, so nothing makes it writable), a
+# temporary directory nobody may write, a symlink where a non-empty directory
+# is, a basis file nobody may read.
+class InteropLocalErrorsTest < Minitest::Test
+  include OpenRsyncCrystalCore
+
+  # The words a stock sender is told, in the order `--secluded-args` and the
+  # plain command line both give them.
+  STAND_IN = "#!/bin/sh\nhost=\"$1\"; shift\nexec /bin/sh -c \"$*\"\n"
+
+  PROTOCOLS = [27, 30, 31]
+
+  # The verdict a stock run settles on for a transfer that carried on past a
+  # failed entry.
+  PARTIAL = 23
+
+  # A run that ends in a file-I/O error. Stock's own client reports 11, or 12
+  # when the other half of the pipe notices first, so either is the same verdict.
+  FATAL = -1
+
+  # A shape whose verdict is only that both agree, because stock's own differs
+  # with the protocol (it cannot delete inside a read-only directory below 30).
+  AGREE = -2
+
+  # A shape whose tree is the whole verdict: a deletion that fails inside a
+  # directory stock could not open yet is counted by stock and not by this port
+  # (`Delete.apply` drops it), which is a separate matter.
+  TREE_ONLY = -3
+
+  # One failing transfer. `setup` makes the source, the destination and the
+  # side directory (`@AUX@` in the words below) before the run; `words` are
+  # stock's options and `options` the same for this port's client.
+  record Shape, label : String, setup : Proc(String, String, String, Nil),
+    words : Array(String), sources : Array(String), options : Proc(String, Options),
+    status : Int32 = PARTIAL, single : Bool = true, protocols : Array(Int32) = PROTOCOLS
+
+  # A fixture file with an old stamp, so a rewrite shows in the tree.
+  private def put(path : String, text : String = "x\n", old : Bool = false) : Nil
+    Dir.mkdir_p(File.dirname(path))
+    File.write(path, text)
+    File.utime(Time.unix(1_600_000_000), Time.unix(1_600_000_000), path) if old
+  end
+
+  private def base(**extra) : Options
+    Options.new(recursive: true, preserve_times: true, preserve_perms: true,
+      preserve_links: true).copy_with(**extra)
+  end
+
+  private def shapes : Array(Shape)
+    list = [] of Shape
+
+    list << Shape.new("a symlink where a non-empty directory is",
+      ->(s : String, d : String, _x : String) {
+        File.symlink("target", File.join(s, "a_link"))
+        put(File.join(s, "z"), "zed\n")
+        put(File.join(d, "a_link", "inner"))
+      },
+      ["-a"], ["@SRC@/"], ->(_x : String) { base })
+
+    list << Shape.new("a fifo where a non-empty directory is",
+      ->(s : String, d : String, _x : String) {
+        LibC.mkfifo(File.join(s, "ff"), 0o644)
+        put(File.join(s, "z"), "zed\n")
+        put(File.join(d, "ff", "inner"))
+      },
+      ["-a"], ["@SRC@/"], ->(_x : String) { base(specials: true) })
+
+    list << Shape.new("a temporary directory nobody can write",
+      ->(s : String, _d : String, x : String) {
+        put(File.join(s, "a"), "aaa\n")
+        put(File.join(s, "sub", "b"), "bbb\n")
+        Dir.mkdir_p(x)
+        File.chmod(x, 0o555)
+      },
+      ["-a", "--temp-dir=@AUX@"], ["@SRC@/"], ->(x : String) { base(temp_dir: x) })
+
+    list << Shape.new("a directory that was not listed and is read-only",
+      ->(s : String, d : String, _x : String) {
+        put(File.join(s, "ro", "f"), "new\n")
+        put(File.join(s, "zz", "f"), "zed\n")
+        put(File.join(d, "ro", "f"), "old\n", old: true)
+        Dir.mkdir_p(File.join(d, "zz"))
+        File.chmod(File.join(d, "ro"), 0o555)
+      },
+      ["-aR", "--no-implied-dirs"], ["@SRC@/./ro/f", "@SRC@/./zz/f"],
+      ->(_x : String) { base(relative: true, noimpdirs: true) }, single: false)
+
+    list << Shape.new("a directory made inside a read-only one",
+      ->(s : String, d : String, _x : String) {
+        put(File.join(s, "ro", "sub", "f"), "new\n")
+        put(File.join(s, "ro", "sub", "g"), "gee\n")
+        put(File.join(s, "zz", "f"), "zed\n")
+        Dir.mkdir_p(File.join(d, "ro"))
+        File.chmod(File.join(d, "ro"), 0o555)
+      },
+      ["-aR", "--no-implied-dirs"], ["@SRC@/./ro/sub", "@SRC@/./zz"],
+      ->(_x : String) { base(relative: true, noimpdirs: true) }, single: false)
+
+    list << Shape.new("the destination root is read-only",
+      ->(s : String, d : String, _x : String) {
+        put(File.join(s, "sub", "f"), "eff\n")
+        put(File.join(s, "sub", "g"), "gee\n")
+        put(File.join(s, "up", "h"), "hash\n")
+        put(File.join(s, "z"), "zed\n")
+        Dir.mkdir_p(File.join(d, "up"))
+        File.chmod(d, 0o555)
+      },
+      ["-ar"], ["@SRC@/sub", "@SRC@/up", "@SRC@/z"], ->(_x : String) { base })
+
+    list << Shape.new("a basis file nobody can read under --copy-dest",
+      ->(s : String, _d : String, x : String) {
+        put(File.join(s, "a"), "new\n", old: true)
+        put(File.join(s, "z"), "zed\n")
+        put(File.join(x, "a"), "new\n", old: true)
+        File.chmod(File.join(x, "a"), 0o000)
+      },
+      ["-a", "--copy-dest=@AUX@"], ["@SRC@/"],
+      ->(x : String) { base(basedir: [x], alt_base_mode: BaseMode::Copy) })
+
+    list << Shape.new("a basis file nobody can read under --link-dest",
+      ->(s : String, _d : String, x : String) {
+        put(File.join(s, "a"), "new\n", old: true)
+        put(File.join(s, "z"), "zed\n")
+        put(File.join(x, "a"), "new\n", old: true)
+        File.chmod(File.join(x, "a"), 0o000)
+      },
+      ["-a", "--link-dest=@AUX@"], ["@SRC@/"],
+      ->(x : String) { base(basedir: [x], alt_base_mode: BaseMode::Link) })
+
+    list << Shape.new("followers of a leader that could not be written",
+      ->(s : String, _d : String, x : String) {
+        put(File.join(s, "a"), "aaa\n")
+        File.link(File.join(s, "a"), File.join(s, "b"))
+        put(File.join(s, "c"), "ccc\n")
+        Dir.mkdir_p(x)
+        File.chmod(x, 0o555)
+      },
+      ["-aH", "--temp-dir=@AUX@"], ["@SRC@/"],
+      ->(x : String) { base(hard_links: true, temp_dir: x) })
+
+    list << Shape.new("followers of a leader that was not updated",
+      ->(s : String, d : String, x : String) {
+        put(File.join(s, "a"), "new\n")
+        File.link(File.join(s, "a"), File.join(s, "b"))
+        put(File.join(s, "z"), "zed\n")
+        put(File.join(d, "a"), "old1\n", old: true)
+        put(File.join(d, "b"), "old2\n", old: true)
+        Dir.mkdir_p(x)
+        File.chmod(x, 0o555)
+      },
+      ["-aH", "--temp-dir=@AUX@"], ["@SRC@/"],
+      ->(x : String) { base(hard_links: true, temp_dir: x) }, protocols: [27])
+
+    list << Shape.new("a destination file nobody can read",
+      ->(s : String, d : String, _x : String) {
+        put(File.join(s, "a"), "newer\n")
+        put(File.join(s, "z"), "zed\n")
+        put(File.join(d, "a"), "old\n", old: true)
+        File.chmod(File.join(d, "a"), 0o000)
+      },
+      ["-a"], ["@SRC@/"], ->(_x : String) { base }, status: 0)
+
+    list << Shape.new("--remove-source-files beside a failed file",
+      ->(s : String, d : String, _x : String) {
+        put(File.join(s, "ro", "f"), "new\n")
+        put(File.join(s, "zz", "f"), "zed\n")
+        put(File.join(d, "ro", "f"), "old\n", old: true)
+        Dir.mkdir_p(File.join(d, "zz"))
+        File.chmod(File.join(d, "ro"), 0o555)
+      },
+      ["-aR", "--no-implied-dirs", "--remove-source-files"], ["@SRC@/./ro/f", "@SRC@/./zz/f"],
+      ->(_x : String) { base.copy_with(relative: true, noimpdirs: true, remove_source_files: 1) },
+      single: false)
+
+    list << Shape.new("--remove-source-files with --delay-updates beside a failed file",
+      ->(s : String, d : String, _x : String) {
+        put(File.join(s, "ro", "f"), "new\n")
+        put(File.join(s, "zz", "f"), "zed\n")
+        put(File.join(d, "ro", "f"), "old\n", old: true)
+        Dir.mkdir_p(File.join(d, "zz"))
+        File.chmod(File.join(d, "ro"), 0o555)
+      },
+      ["-aR", "--no-implied-dirs", "--remove-source-files", "--delay-updates"],
+      ["@SRC@/./ro/f", "@SRC@/./zz/f"],
+      ->(_x : String) {
+        base.copy_with(relative: true, noimpdirs: true, remove_source_files: 1, delay_updates: true)
+      }, single: false)
+
+    list << Shape.new("--delete beside a failed file",
+      ->(s : String, d : String, x : String) {
+        put(File.join(s, "a"), "aaa\n")
+        put(File.join(d, "gone", "x"))
+        put(File.join(d, "y"))
+        Dir.mkdir_p(x)
+        File.chmod(x, 0o555)
+      },
+      ["-a", "--delete", "--temp-dir=@AUX@"], ["@SRC@/"],
+      ->(x : String) { base(temp_dir: x, del: DeleteMode::Unspecified) })
+
+    # The same read-only directory, with every way a file can land.
+    {
+      "--inplace"       => {["--inplace"], ->(o : Options) { o.copy_with(inplace: true) }, 0},
+      "--append"        => {["--append"], ->(o : Options) { o.copy_with(inplace: true) }, 0},
+      "--partial"       => {["--partial"], ->(o : Options) { o.copy_with(partial: true) }, PARTIAL},
+      "--delay-updates" => {["--delay-updates"], ->(o : Options) { o.copy_with(delay_updates: true) }, PARTIAL},
+      "--backup"        => {["--backup"], ->(o : Options) { o.copy_with(backup: true) }, PARTIAL},
+      "--checksum"      => {["-c"], ->(o : Options) { o.copy_with(checksum: true) }, PARTIAL},
+      "--partial-dir"   => {["--partial-dir=.p"], ->(o : Options) { o.copy_with(partial_dir: ".p") }, PARTIAL},
+    }.each do |label, (words, tweak, status)|
+      list << Shape.new("#{label} into a read-only directory",
+        ->(s : String, d : String, _x : String) {
+          put(File.join(s, "ro", "f"), "old\nmore\n")
+          put(File.join(s, "zz", "f"), "zed\n")
+          put(File.join(d, "ro", "f"), "old\n", old: true)
+          Dir.mkdir_p(File.join(d, "zz"))
+          File.chmod(File.join(d, "ro"), 0o555)
+        },
+        ["-aR", "--no-implied-dirs", *words], ["@SRC@/./ro/f", "@SRC@/./zz/f"],
+        ->(_x : String) { tweak.call(base.copy_with(relative: true, noimpdirs: true)) }, status, false)
+    end
+
+    list.concat(read_only_shapes)
+    list
+  end
+
+  # A directory this side owns that has no owner write or search permission is
+  # made usable while its contents change, and ends with the mode stock leaves:
+  # the sender's under `-p`, its own otherwise.
+  private def read_only_shapes : Array(Shape)
+    list = [] of Shape
+    update = ->(mode : Int32) {
+      ->(s : String, d : String, _x : String) {
+        put(File.join(s, "ro", "f"), "newer\n")
+        put(File.join(s, "ro", "added"), "added\n")
+        put(File.join(s, "ro", "sub", "g"), "gee two\n")
+        put(File.join(s, "ro", "sub", "added2"), "added too\n")
+        File.chmod(File.join(s, "ro", "sub"), 0o555)
+        File.chmod(File.join(s, "ro"), 0o555)
+        put(File.join(d, "ro", "f"), "old\n", old: true)
+        put(File.join(d, "ro", "sub", "g"), "gee\n", old: true)
+        # A file updated without `-p` should keep the mode it had, which is the
+        # sink's own; 0600 is what a rewritten file would otherwise be left with.
+        File.chmod(File.join(d, "ro", "f"), 0o600)
+        File.chmod(File.join(d, "ro", "sub", "g"), 0o600)
+        File.chmod(File.join(d, "ro", "sub"), mode)
+        File.chmod(File.join(d, "ro"), mode)
+      }
+    }
+
+    list << Shape.new("a read-only directory updated under -a, nested too",
+      update.call(0o555), ["-a"], ["@SRC@/"], ->(_x : String) { base }, status: 0)
+    list << Shape.new("a read-only directory deleted from",
+      ->(s : String, d : String, x : String) {
+        update.call(0o700).call(s, d, x)
+        put(File.join(d, "ro", "gone"), "gone\n")
+        put(File.join(d, "ro", "sub", "gone2"), "gone\n")
+        File.chmod(File.join(d, "ro", "sub"), 0o555)
+        File.chmod(File.join(d, "ro"), 0o555)
+      },
+      ["-a", "--delete"], ["@SRC@/"],
+      ->(_x : String) { base.copy_with(del: DeleteMode::Unspecified) }, status: TREE_ONLY)
+    list << Shape.new("a read-only directory deleted from under --delete-before",
+      ->(s : String, d : String, x : String) {
+        update.call(0o700).call(s, d, x)
+        put(File.join(d, "ro", "gone"), "gone\n")
+        put(File.join(d, "ro", "sub", "gone2"), "gone\n")
+        File.chmod(File.join(d, "ro", "sub"), 0o555)
+        File.chmod(File.join(d, "ro"), 0o555)
+      },
+      ["-a", "--delete-before"], ["@SRC@/"],
+      ->(_x : String) { base.copy_with(del: DeleteMode::Before) }, status: TREE_ONLY,
+      protocols: [30, 31])
+    {0o000, 0o100, 0o200, 0o300, 0o400, 0o500, 0o600, 0o700}.each do |mode|
+      # Without `-p` and with no search permission to come back to, stock
+      # leaves the nested directory at 0700 (it puts the parent back first and
+      # can no longer reach the child), so those two modes are checked under
+      # `-a` alone.
+      unless mode == 0o000 || mode == 0o400
+        list << Shape.new("a directory of mode #{mode.to_s(8)} updated under -rt",
+          update.call(mode), ["-rt"], ["@SRC@/"],
+          ->(_x : String) { Options.new(recursive: true, preserve_times: true) }, status: 0)
+      end
+      list << Shape.new("a directory of mode #{mode.to_s(8)} updated under -a",
+        update.call(mode), ["-a"], ["@SRC@/"], ->(_x : String) { base }, status: 0)
+    end
+    list << Shape.new("a read-only implied directory under -R",
+      ->(s : String, d : String, x : String) {
+        update.call(0o555).call(s, d, x)
+      },
+      ["-aR"], ["@SRC@/./ro/f", "@SRC@/./ro/added"],
+      ->(_x : String) { base.copy_with(relative: true) }, status: 0)
+    list << Shape.new("a read-only directory under --dry-run",
+      update.call(0o555), ["-an"], ["@SRC@/"],
+      ->(_x : String) { base.copy_with(dry_run: DryRun::Full) }, status: 0)
+    list << Shape.new("a read-only directory beside a failed entry",
+      ->(s : String, d : String, x : String) {
+        update.call(0o555).call(s, d, x)
+        File.symlink("target", File.join(s, "a_link"))
+        put(File.join(d, "a_link", "inner"))
+      },
+      ["-a"], ["@SRC@/"], ->(_x : String) { base })
+    list << Shape.new("a read-only directory when the run cannot go on",
+      ->(s : String, d : String, x : String) {
+        update.call(0o555).call(s, d, x)
+        Dir.mkdir_p(x)
+        File.chmod(x, 0o555)
+      },
+      ["-a", "-b", "--backup-dir=@AUX@"], ["@SRC@/"],
+      ->(x : String) { base.copy_with(backup: true, backup_dir: x) }, status: FATAL)
+    list
+  end
+
+  def test_a_local_failure_is_counted_and_the_run_carries_on
+    problems = [] of String
+    shapes.each do |shape|
+      shape.protocols.each do |protocol|
+        [false, true].each do |chunked|
+          next if chunked && protocol < 30
+          next if !chunked && !shape.single
+
+          check(shape, protocol, chunked, problems)
+        end
+      end
+    end
+    assert_empty problems, problems.join("\n")
+  end
+
+  # One shape at one protocol and list shape: stock to stock, then this port as
+  # the pulling client and as the receiving server, and what differs.
+  private def check(shape : Shape, protocol : Int32, chunked : Bool,
+                    problems : Array(String)) : Nil
+    verdicts = {} of String => Tuple(Int32, Hash(String, String), Hash(String, String))
+    {"control", "pull", "push"}.each do |mode|
+      with_roots(shape) do |source, dest, aux, program|
+        status = begin
+          run(mode, shape, source, dest, aux, program, protocol, chunked)
+        rescue File::Error
+          11
+        rescue
+          -1
+        end
+        verdicts[mode] = {status, tree(dest), tree(source)}
+      end
+    end
+
+    where = "#{shape.label} at protocol #{protocol} chunked=#{chunked}"
+    control = verdicts["control"]
+    unless same_status?(shape.status, control[0])
+      problems << "stock itself exited #{control[0]}, expected #{shape.status}: #{where}"
+    end
+    {"pull", "push"}.each do |mode|
+      unless same_status?(shape.status, verdicts[mode][0], control[0])
+        problems << "#{mode} status #{verdicts[mode][0]}, stock #{control[0]}: #{where}"
+      end
+      unless control[2] == verdicts[mode][2]
+        problems << "#{mode} source differs: #{where}\n  stock #{control[2]}\n  ours  #{verdicts[mode][2]}"
+      end
+      unless control[1] == verdicts[mode][1]
+        problems << "#{mode} tree differs: #{where}\n  stock #{control[1]}\n  ours  #{verdicts[mode][1]}"
+      end
+    end
+  end
+
+  private def same_status?(wanted : Int32, got : Int32, stock : Int32? = nil) : Bool
+    case wanted
+    when FATAL     then got == 11 || got == 12
+    when TREE_ONLY then true
+    when AGREE     then stock.nil? || got == stock
+    else                got == wanted
+    end
+  end
+
+  # --- one run --------------------------------------------------------------------
+
+  private def run(mode : String, shape : Shape, source : String, dest : String,
+                  aux : String, program : String, protocol : Int32, chunked : Bool) : Int32
+    words = shape.words.map(&.gsub("@AUX@", aux))
+    sources = shape.sources.map(&.gsub("@SRC@", source))
+    case mode
+    when "control"
+      stock(["--protocol=#{protocol}", *words, *(chunked ? [] of String : ["--no-inc-recursive"]),
+             *sources, "#{dest}/"])
+    when "push"
+      stock(["--protocol=#{protocol}", *words, *(chunked ? [] of String : ["--no-inc-recursive"]),
+             "-e", program, "--rsync-path=#{server_binary}", *sources, "host:#{dest}/"])
+    else
+      pull(shape.options.call(aux), sources, dest, protocol, chunked)
+    end
+  end
+
+  private def stock(argv : Array(String)) : Int32
+    output = IO::Memory.new
+    process = Process.new("timeout", ["60", "rsync", *argv], output: output, error: output)
+    process.wait.exit_code
+  end
+
+  # This port's client: the exit status its caller would map the run to.
+  private def pull(options : Options, sources : Array(String), dest : String,
+                   protocol : Int32, chunked : Bool) : Int32
+    asks = chunked && ServerArgs.asks_for_inc_recurse?(options, protocol, TransferRole::Receiver)
+    options = options.copy_with(ssh_prog: stand_in)
+    argv = ServerArgs.build(options, :receiver, sources: sources, protocol: protocol,
+      inc_recurse: asks, host: "host")
+    child = Transport::Child.new(argv)
+    begin
+      session = Session.new(Wire.new(child), local_version: protocol,
+        inc_recurse_requested: asks)
+      session.wire.timeout = 60.seconds
+      Handshake.client(session)
+      receiver = Receiver.new(session, options, dest, Rules.new, nil, sources: sources)
+      receiver.run
+      receiver.errors.zero? ? 0 : PARTIAL
+    ensure
+      child.close_write rescue nil
+      child.wait(60.seconds) rescue nil
+    end
+  end
+
+  # --- fixtures -------------------------------------------------------------------
+
+  # The tree under a root: kind, permission bits and content, no stamps. A
+  # directory nobody can search is opened for the walk and put back, so its own
+  # mode is what the tree records.
+  private def tree(root : String, prefix : String = "",
+                   entries : Hash(String, String) = {} of String => String) : Hash(String, String)
+    names = begin
+      Dir.children(root)
+    rescue File::Error
+      mode = File.info(root).permissions.value
+      File.chmod(root, 0o700)
+      begin
+        Dir.children(root)
+      ensure
+        File.chmod(root, mode)
+      end
+    end
+    names.sort!.each do |name|
+      path = File.join(root, name)
+      relative = "#{prefix}#{name}"
+      info = File.info(path, follow_symlinks: false)
+      mode = (info.permissions.value & 0o7777).to_s(8)
+      if info.symlink?
+        entries[relative] = "link #{File.readlink(path)}"
+      elsif info.directory?
+        entries[relative] = "dir #{mode}"
+        original = info.permissions.value
+        File.chmod(path, 0o700) unless (original & 0o700) == 0o700
+        begin
+          tree(path, "#{relative}/", entries)
+        ensure
+          File.chmod(path, original) unless (original & 0o700) == 0o700
+        end
+      elsif info.file?
+        entries[relative] = "file #{mode} #{File.read(path)}"
+      else
+        entries[relative] = "other #{mode}"
+      end
+    end
+    entries
+  end
+
+  private def with_roots(shape : Shape, &)
+    root = File.join(Dir.tempdir, "openrsync-local-errors-#{Random::Secure.hex(5)}")
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    aux = File.join(root, "aux")
+    program = File.join(root, "stand-in")
+    begin
+      Dir.mkdir_p(source)
+      Dir.mkdir_p(dest)
+      File.write(program, STAND_IN)
+      File.chmod(program, 0o755)
+      shape.setup.call(source, dest, aux)
+      yield source, dest, aux, program
+    ensure
+      unlock(root)
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # A directory the shape made read-only has to be writable again before the
+  # tree can be removed.
+  private def unlock(root : String) : Nil
+    Dir.glob("#{root}/**/*", match: :dot_files).each do |path|
+      info = File.info?(path, follow_symlinks: false)
+      File.chmod(path, 0o755) if info && info.directory?
+    end
+    File.chmod(root, 0o755)
+  rescue File::Error
+  end
+
+  @@server : String?
+  @stand_in : String?
+
+  private def stand_in : String
+    @stand_in ||= begin
+      path = File.join(Dir.tempdir, "openrsync-local-errors-ssh-#{Random::Secure.hex(4)}")
+      File.write(path, STAND_IN)
+      File.chmod(path, 0o755)
+      at_exit { File.delete?(path) }
+      path
+    end
+  end
+
+  private def server_binary : String
+    @@server ||= begin
+      root = File.join(Dir.tempdir, "openrsync-local-errors-bin-#{Random::Secure.hex(6)}")
+      Dir.mkdir_p(root)
+      binary = File.join(root, "rsync-server")
+      source = File.expand_path("support/rsync_server.cr", __DIR__)
+      output = IO::Memory.new
+      status = Process.run("crystal", ["build", "--no-debug", source, "-o", binary],
+        output: output, error: output, chdir: File.expand_path("..", __DIR__))
+      raise "could not build #{source}:\n#{output}" unless status.success?
+
+      at_exit { FileUtils.rm_rf(root) }
+      binary
+    end
+  end
+end

@@ -25,6 +25,14 @@ module OpenRsyncCrystalCore
   class SourceShrank < Error
   end
 
+  # Raised when the file system refuses the bytes of a received file (a full
+  # disk, a quota, a device error). It is a `File::Error` so the server role
+  # answers it with rsync's exit 11, and a class of its own so the receiver's
+  # handlers for "this one entry could not be written" can tell it from those:
+  # a write that failed ends the run, as in rsync ("write failed on ...").
+  class WriteFailure < File::Error
+  end
+
   # Raised when a streaming digest is used after it has been finalized.
   class FinalizedError < Error
   end

@@ -43,10 +43,12 @@ module OpenRsyncCrystalCore
     @file : IO::FileDescriptor
 
     @hole_size : Int64
+    @name : String
     @zeros : Int64
     @written : Int64
 
-    def initialize(@file : IO::FileDescriptor, @hole_size : Int64 = 0_i64)
+    def initialize(@file : IO::FileDescriptor, @hole_size : Int64 = 0_i64,
+                   @name : String = "a received file")
       @zeros = 0_i64
       @written = 0_i64
     end
@@ -79,6 +81,8 @@ module OpenRsyncCrystalCore
         @written += stop - index
         index = stop
       end
+    rescue error : IO::Error
+      raise write_failure(error)
     end
 
     # Ends the file at `size` bytes: the bytes still held back are either a
@@ -107,6 +111,19 @@ module OpenRsyncCrystalCore
 
       release_zeros
       check_length(size, exact: true)
+    rescue error : IO::Error
+      raise write_failure(error)
+    end
+
+    # A write the file system refused: a full disk, a quota, a device error.
+    # It is the transfer's own end and not one entry's failure (rsync: "write
+    # failed on", exit 11), and it is a `File::Error` so the server role maps
+    # it to that status instead of reporting a lost connection. The type is
+    # what tells the receiver's per-entry handlers to leave it alone.
+    private def write_failure(error : IO::Error) : WriteFailure
+      return error if error.is_a?(WriteFailure)
+
+      WriteFailure.new("write failed: #{error.message}", file: @name)
     end
 
     # Refuses a stream that does not add up to the file the sender described.

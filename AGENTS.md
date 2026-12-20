@@ -1877,6 +1877,61 @@ at all. What the server does that the client does not:
   code also travels as `MSG_ERROR_EXIT`, which is what settles the client's own
   exit status instead of leaving it to read a truncated stream.
 
+### A local failure of one entry, and read-only directories
+
+The receiver separates "this one entry could not be made or written" from "the
+run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
+27, 30 and 31, one list and chunked, a pull and a receiving server).
+
+- **One entry fails, the run goes on and ends in 23.** `Receiver#entry_failed`
+  counts it in `#errors`, keeps a line in `#problems` (capped at
+  `MAX_PROBLEMS`; names are escaped as `\#ooo` and cut at
+  `MAX_PROBLEM_TEXT`) and writes it to `#diagnostics` (the server role hands
+  over its own stream). The sites: a directory (`make_directory`; its name goes
+  into `@failed_dirs` and everything below it is skipped with rsync's one
+  "Skipping any contents from this failed directory" line), implied
+  directories, symlinks, specials, a basis copy (`settle_from_basis`: the file
+  is then asked for as if no basis held it), a file's temporary copy, the
+  rename, the staging of a delayed update, the `chmod` of a landed name, and a
+  hard-link follower. A follower of a leader in `@failed_files` is left as it
+  was.
+- **The wire stays in step.** A file whose copy cannot be opened has its answer
+  read to the end and dropped (`refuse_answer`), held to the entry's own length
+  (`Discard` with a limit; more is a `ProtocolError`) and with the block tokens
+  still read out of the basis, because a compressed stream needs them. The file
+  is not asked for again (`Landing::Failed`, as against `Landing::Redo`), is not
+  reported to `--remove-source-files`, and nothing is kept as a partial. A
+  destination that cannot be read is no basis: the file is asked for whole and
+  nothing is counted (stock exits 0). `--delete` is not gated by these errors.
+- **A file whose redo fails its checksum again** is counted, its old
+  destination is kept, and the run goes on; each such file is counted.
+- **Still ends the run** (stock agrees where it was measured): every
+  `ProtocolError` and refusal (`guard_parents!`, `RequestedNames`, a block
+  outside the basis, a stream longer than the entry), a dead connection, a
+  failed write of the file's own bytes (`WriteFailure`, a `File::Error` so the
+  server answers 11; ENOSPC while writing is 11 in stock, while *creating* a
+  temp file, directory or open is a counted entry, as here), `fsync`, a failed
+  backup (`keep_backup` marks it so no per-entry rescue takes it), a
+  `--temp-dir` on another filesystem, and the destination root itself
+  (missing parent: 11; not a directory: 3, both unchanged).
+- **Read-only directories.** A directory this process owns whose mode lacks
+  `rwx` for the owner is given `rwx` before anything inside it is read
+  (`open_directories`, via `fchmodat(AT_SYMLINK_NOFOLLOW)`; never for a
+  dry run, a symlink, a `--no-implied-dirs` parent, or as root) and put back in
+  the closing pass, children before parents. Under `-p` that is the sender's
+  mode; without it the old mode comes back if the owner could not write it, and
+  a directory that could write but lacked `r`/`x` stays at its mode `| 0700`
+  (measured: `0300` ends `0700`). The chunked pull holds every opened directory
+  to the closing pass (later chunks reach through it, and deletions, delayed
+  renames and links come last). A run that raises leaves them open, as stock
+  does after exit 11. Deletions at protocol 27 and `--delete-before` run before
+  the directories are opened, as stock's do, and fail there.
+- **Not matched.** Stock leaves a nested directory at `0700` when its parent was
+  put back without search permission and `-p` is off; this port puts both back.
+  `Delete.apply` does not count a failed removal (stock exits 23). A file
+  rewritten without `-p` lands `0600` instead of keeping its old mode, and a
+  failed `utimensat` is not counted.
+
 ## Commands
 
 The suite spawns stock `rsync` as the reference peer, so it must be on

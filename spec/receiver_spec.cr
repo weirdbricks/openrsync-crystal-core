@@ -355,13 +355,14 @@ class ReceiverTest < Minitest::Test
     end
   end
 
-  def test_a_file_that_fails_twice_ends_the_transfer
+  def test_a_file_that_fails_twice_is_counted_and_the_transfer_goes_on
     with_dest do |dest|
       owner, peer = pair(Behaviour::CorruptAlways, dest)
       spawn_peer(peer)
 
-      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
-      assert_match(/does not match the sender's checksum/, error.message)
+      owner.run
+      assert_equal 1, owner.errors
+      assert_match(/failed verification/, owner.problems.join)
       refute File.exists?(File.join(dest, "hello.txt"))
     end
   end

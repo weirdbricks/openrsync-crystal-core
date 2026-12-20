@@ -2,6 +2,11 @@
 # the one that decides whether a device node may be made here.
 lib LibC
   fun geteuid : UidT
+
+  # Changes a mode without following a symlink at the last component. glibc
+  # answers `AT_SYMLINK_NOFOLLOW` by opening the name with `O_PATH` and
+  # refusing a link, which is the whole point of using it here.
+  fun fchmodat(dirfd : Int, path : Char*, mode : ModeT, flags : Int) : Int
 end
 
 module OpenRsyncCrystalCore
@@ -104,6 +109,17 @@ module OpenRsyncCrystalCore
     # and ends with exit 25 when nothing worse went wrong; a caller reads
     # #delete_limit_reached? the way it reads #errors.
     getter deletions_skipped : Int64 = 0_i64
+
+    # Where a line about an entry this side could not write goes, or nil to
+    # say nothing. The count in #errors is kept either way; this is only the
+    # words, which stock rsync prints on its error stream. A server role hands
+    # over its own diagnostics stream.
+    property diagnostics : IO?
+
+    # The first lines #report_problem produced, so a caller that has no stream
+    # for them can still show what went wrong. Capped (MAX_PROBLEMS): a peer
+    # that lists a million names this side cannot write must not grow it.
+    getter problems : Array(String)
 
     # Whether the sending peer reported vanished files (`IOERR_VANISHED` in
     # the word that closed its list): a name the walk found gone below a
@@ -255,6 +271,52 @@ module OpenRsyncCrystalCore
     SLASH_BYTE = '/'.ord.to_u8
     DOT_BYTE   = '.'.ord.to_u8
 
+    # How many lines about failed entries are kept in #problems and written to
+    # #diagnostics; the failures after that are still counted, and one line
+    # says so. Stock rsync prints every one, but a hostile peer chooses how
+    # many entries there are.
+    MAX_PROBLEMS = 1000
+
+    # The longest name or system message a line carries. A name is at most a
+    # path long; a line is not made longer by a peer that picks long ones.
+    MAX_PROBLEM_TEXT = 1024
+
+    # What became of one received file. A file that failed its digest is asked
+    # for again, which is not the case for one this side could not write: that
+    # is counted and left, and asking again would fail the same way.
+    private enum Landing
+      Landed
+      Redo
+      Failed
+    end
+
+    # The directories this side could not make, by name. Everything below one
+    # is skipped (stock rsync says "Skipping any contents from this failed
+    # directory" and goes on), and so is the metadata of the directory itself.
+    @failed_dirs : Set(String)
+
+    # The regular files whose transfer failed here, by name, which is what a
+    # hard-link follower looks at before it links itself to a leader that was
+    # never put in place.
+    @failed_files : Set(String)
+
+    # How many failed entries have been put into words so far, past which only
+    # the count moves (see MAX_PROBLEMS).
+    @problem_lines : Int32
+
+    # The one backup failure that has been raised, so a rescue meant for "this
+    # entry could not be written" can tell it from a failure that is the run's
+    # (#keep_backup).
+    @backup_failure : Exception?
+
+    # The directories this side made usable for the length of the transfer,
+    # with the mode each one had: a directory it owns that lacks owner write or
+    # search permission (a Go module cache is the usual one) cannot have
+    # anything made or removed inside it, which rsync gets round by giving the
+    # owner `rwx` for as long as the directory's contents are being written and
+    # putting the mode back afterwards (#open_directory, #close_directory).
+    @opened_dirs : Hash(String, UInt32)
+
     # The one remembered join of the sink and a name, kept whole in one object
     # (see #path_for_name).
     @path_memo : PathMemo?
@@ -298,6 +360,13 @@ module OpenRsyncCrystalCore
       # sink did not hold is given when `-p` is off (`Permissions.dest_mode`).
       @default_perms = Permissions.default_perms
       @errors = 0_i64
+      @problems = [] of String
+      @diagnostics = nil
+      @failed_dirs = Set(String).new
+      @failed_files = Set(String).new
+      @problem_lines = 0
+      @backup_failure = nil
+      @opened_dirs = {} of String => UInt32
       @vanished = false
       @peer_io_error = 0
       @file_not_sent = false
@@ -800,6 +869,7 @@ module OpenRsyncCrystalCore
       blocked_at_scan = deletions_blocked?
       apply_timed(deletions, timing, blocked_at_scan, first: true)
 
+      open_directories(list)
       create_implied_dirs(list)
       report_items(list, links)
       prepare_directories(list)
@@ -842,8 +912,10 @@ module OpenRsyncCrystalCore
       apply_delayed_updates
       # The hard links are made once nothing else is going to rewrite a leader.
       link_followers(links) if links
-      apply_directory_metadata(list)
+      # The links' own stamps go first: a directory this side closes again may
+      # no longer be searchable, and a link inside it could not be reached.
       apply_symlink_times(list)
+      apply_directory_metadata(list)
       expect_marker("the second phase")
       # `--delete-after` waits for the second marker: a sender's `MSG_IO_ERROR`
       # for a file it could not open comes after the first phase's marker and
@@ -966,8 +1038,8 @@ module OpenRsyncCrystalCore
       # rounds also end the first phase, so there is no marker left to read
       # here.
       link_followers(links) if links
-      apply_directory_metadata(chunks.list)
       apply_symlink_times(chunks.list)
+      apply_directory_metadata(chunks.list)
       @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
       expect_marker("the second phase")
       apply_deletions(deletions, late: true) if deletions && timing.after?
@@ -1026,6 +1098,7 @@ module OpenRsyncCrystalCore
     private def process_chunk(chunks : FileChunks, chunk : FileChunks::Chunk,
                               failed : Array(Int32)) : Nil
       entries = chunk_entries(chunks, chunk)
+      open_directories(entries)
       delete_chunk_directory(chunks, chunk, entries)
       return if entries.empty?
 
@@ -1119,7 +1192,7 @@ module OpenRsyncCrystalCore
         raise ProtocolError.new("peer answered #{entry.name} twice")
       end
 
-      failed << index unless receive_file(entry, index)
+      failed << index if receive_file(entry, index).redo?
     end
 
     # The delete timing this run performs, which is the peer's command line's
@@ -1194,6 +1267,10 @@ module OpenRsyncCrystalCore
       # only `--no-implied-dirs` leaves a marked directory's attributes to the
       # sink, so an ordinary implied parent is stamped here as anywhere else.
       return if entry.implied_dir? && @options.noimpdirs
+      # A directory made usable stays so until the closing pass: what is below
+      # it is reached through it in later chunks, and a deletion pass, the
+      # renames of a delayed update and the hard links come after the last one.
+      return if @opened_dirs.has_key?(entry.name)
 
       apply_one_directory(entry)
     end
@@ -1958,10 +2035,10 @@ module OpenRsyncCrystalCore
           raise ProtocolError.new("peer answered #{entry.name}, which was not asked for")
         end
 
-        if receive_file(entry, index)
-          report_success(index, entry)
-        else
-          failed << index
+        case receive_file(entry, index)
+        in .landed? then report_success(index, entry)
+        in .redo?   then failed << index
+        in .failed? then nil
         end
       end
     end
@@ -2205,9 +2282,17 @@ module OpenRsyncCrystalCore
           @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
         },
         ->(requests : Requests) { collect_redo_answers(requests, asked, marker) })
-      unless failed_redo.empty?
-        name = entry_at(failed_redo.first).try(&.name) || failed_redo.first.to_s
-        raise ProtocolError.new("#{name}: received data does not match the sender's checksum")
+      # A file whose second copy fails its digest too is not the run's end: the
+      # copy is thrown away (the destination keeps the bytes it had), the file
+      # is counted, and the others go on. rsync says "failed verification --
+      # update discarded" and ends in 23. Each one is counted once, however many
+      # of them there are, and there can be no more of them than files asked
+      # for.
+      failed_redo.each do |index|
+        name = entry_at(index).try(&.name) || index.to_s
+        @failed_files << name
+        @errors += 1
+        report_problem("#{problem_text(name)} failed verification -- update discarded")
       end
 
       held_reports_flush
@@ -2414,10 +2499,10 @@ module OpenRsyncCrystalCore
             "peer answered #{answer} where the redo of #{answer} was asked for")
         end
       end
-      if receive_file(entry, answer)
-        report_success(answer, entry)
-      else
-        failed << answer
+      case receive_file(entry, answer)
+      in .landed? then report_success(answer, entry)
+      in .redo?   then failed << answer
+      in .failed? then nil
       end
     end
 
@@ -2503,6 +2588,7 @@ module OpenRsyncCrystalCore
       list.entries.each do |entry|
         next unless entry.directory?
         next if undescribed?(entry)
+        next if under_failed_dir?(entry.name)
 
         path = path_for(entry)
         # The sink itself is the caller's, not something a list creates, but
@@ -2510,21 +2596,127 @@ module OpenRsyncCrystalCore
         # below it that inherit it.
         unless entry.name == "."
           next if keep_dirlink?(path)
-          guard_parents!(entry.name)
-
-          info = File.info?(path, follow_symlinks: false)
-          if info && !info.directory?
-            # Whatever the directory replaces is kept when a backup scheme is
-            # on, so a file becoming a directory leaves its old bytes beside it
-            # rather than losing them; rsync does the same.
-            File.delete(path) unless @backup.try(&.keep(entry.name, path))
-          end
-          Dir.mkdir_p(path)
+          next unless make_directory(entry, path)
         end
 
         # Before any child is created, because a child inherits it.
         apply_dir_default_acl(entry, path)
       end
+    end
+
+    # Makes one directory the list describes, and reports whether it is there.
+    # A directory that cannot be made is one failure, and nothing below it is
+    # tried (#under_failed_dir?): rsync says so once, "Skipping any contents
+    # from this failed directory", and the run ends in 23 with the rest done.
+    private def make_directory(entry : FileEntry, path : String) : Bool
+      guard_parents!(entry.name)
+      info = File.info?(path, follow_symlinks: false)
+      # Whatever the directory replaces is kept when a backup scheme is on, so
+      # a file becoming a directory leaves its old bytes beside it rather than
+      # losing them; rsync does the same.
+      kept = info && !info.directory? && keep_backup(entry.name, path)
+      File.delete(path) if info && !info.directory? && !kept
+      Dir.mkdir_p(path)
+      true
+    rescue error : File::Error
+      entry_failed("mkdir failed:", entry.name, error)
+      @failed_dirs << entry.name
+      report_problem("*** Skipping any contents from this failed directory ***")
+      false
+    end
+
+    # Makes every directory of a list that the sink already holds usable (see
+    # #open_directory). It runs before anything else looks inside the sink for
+    # this list: the report of what would change, the deletions of a chunk and
+    # the requests all read the directories they name.
+    private def open_directories(list : FileList | Array(FileEntry)) : Nil
+      return unless @options.dry_run.disabled?
+
+      entries = list.is_a?(FileList) ? list.entries : list
+      entries.each do |entry|
+        next unless entry.directory?
+        next if undescribed?(entry)
+        next if under_failed_dir?(entry.name)
+
+        open_directory(entry, path_for(entry))
+      end
+    end
+
+    # Makes a directory the sink already holds usable for the transfer, and
+    # remembers the mode it had so #close_directory can put it back.
+    #
+    # Only a directory this process owns and that is not the superuser's to
+    # begin with: the owner gets `rwx` on top of the mode it has, special bits
+    # kept (rsync does the same, and leaves a directory that was merely
+    # missing `r` or `x` in that state; see #close_directory). A name that is a
+    # symlink is not touched, and the change itself refuses to follow one, so a
+    # link the peer planted at a directory's name cannot send a `chmod` outside
+    # the sink. A dry run never gets here: it makes no directory at all.
+    private def open_directory(entry : FileEntry, path : String) : Nil
+      # `--no-implied-dirs` leaves a parent the list only names for the sink's
+      # own use: its mode is the sink's business, and rsync never touches it.
+      return if entry.implied_dir? && @options.noimpdirs
+
+      # A parent that is not a plain directory is the ordinary pass's to refuse
+      # or replace (a link at the name of a directory it is about to swap out);
+      # opening only skips it, so no `chmod` goes near it.
+      begin
+        guard_parents!(entry.name)
+      rescue ProtocolError
+        return
+      end
+      return if keep_dirlink?(path)
+
+      info = File.info?(path, follow_symlinks: false)
+      return unless info && info.directory?
+
+      held = Permissions.mode_of(info) & 0o7777_u32
+      # What the sink held is also what `-p`-less runs keep (`apply_mode`).
+      entry.sink_mode = Permissions.mode_of(info)
+      return if (held & 0o700_u32) == 0o700_u32
+      return if LibC.geteuid.zero?
+      return unless FileStat.of(path).uid == LibC.geteuid
+
+      chmod_directory(path, held | 0o700_u32)
+      @opened_dirs[entry.name] = held
+    rescue error : File::Error
+      entry_failed("failed to set permissions on", entry.name, error)
+    end
+
+    # One `chmod` of a directory, never through a symlink. A system whose
+    # `fchmodat` cannot refuse a link (no `/proc` for glibc to go through)
+    # falls back to a plain `chmod` of a name just seen to be a real directory.
+    private def chmod_directory(path : String, mode : UInt32) : Nil
+      return if LibC.fchmodat(LibC::AT_FDCWD, path, mode, LibC::AT_SYMLINK_NOFOLLOW).zero?
+
+      unsupported = Errno.value.in?(Errno::EOPNOTSUPP, Errno::ENOSYS)
+      error = File::Error.from_errno("Unable to change permissions", file: path)
+      raise error unless unsupported
+
+      info = File.info?(path, follow_symlinks: false)
+      raise error unless info && info.directory?
+
+      File.chmod(path, mode.to_i)
+    end
+
+    # Puts a directory back as the transfer leaves it, once nothing is left to
+    # write inside it. Under `-p` the sender's mode is what it ends with (the
+    # ordinary pass has just set it; the transfer root is the one directory
+    # that pass leaves alone, so it is set here). Without `-p` the mode it had
+    # comes back if the owner could not write it; one that could write and was
+    # only missing `r` or `x` keeps the `rwx` it was given, which is where
+    # rsync leaves it (measured: `0300` ends as `0700` under `-rt`).
+    private def close_directory(entry : FileEntry, path : String) : Nil
+      original = @opened_dirs.delete(entry.name)
+      return unless original
+
+      if @options.preserve_perms?
+        apply_mode(entry, path) if entry.name == "."
+      elsif (original & 0o200_u32).zero?
+        chmod_directory(path, original)
+      end
+    rescue error : File::Error
+      entry_failed("failed to set permissions on", entry.name, error)
     end
 
     # `--relative --no-implied-dirs` leaves the directories a name hangs off
@@ -2537,6 +2729,7 @@ module OpenRsyncCrystalCore
 
       list.entries.each do |entry|
         next if entry.name == "."
+        next if under_failed_dir?(entry.name)
 
         guard_parents!(entry.name)
         parent = File.dirname(path_for(entry))
@@ -2544,7 +2737,13 @@ module OpenRsyncCrystalCore
         # Nothing outside the sink is ours to create.
         next unless parent.starts_with?("#{@sink}/")
 
-        Dir.mkdir_p(parent, 0o755)
+        begin
+          Dir.mkdir_p(parent, 0o755)
+        rescue error : File::Error
+          # The name below it is then refused for want of a directory, and
+          # counted again on its own, which is what rsync's receiver does.
+          entry_failed("mkdir failed:", File.dirname(entry.name), error)
+        end
       end
     end
 
@@ -2678,6 +2877,7 @@ module OpenRsyncCrystalCore
       list.entries.each do |entry|
         next unless entry.symlink?
         next if undescribed?(entry)
+        next if under_failed_dir?(entry.name)
         target = entry.link
         raise ProtocolError.new("#{entry.name}: symlink without a target") unless target
 
@@ -2686,42 +2886,53 @@ module OpenRsyncCrystalCore
         # nothing, since the peer is the one that offered the target.
         next if @options.safe_links && LinkTarget.unsafe?(target, entry.name)
 
-        path = path_for(entry)
-        # An alternate basis directory may hold this very link, which settles it
-        # without either side making anything.
-        next if settle_basis_link(entry, path, target)
-
-        # A link is made before any data arrives, so a link below a link the
-        # peer already made is the first half of an escape on its own.
-        guard_parents!(entry.name)
-        if @options.fake_super
-          # A link cannot carry the attribute that says what it really was: an
-          # unprivileged process may not set `user.*` on a symlink at all. So a
-          # fake-super sink keeps the target as the *content* of a regular file
-          # and the link's own stat in `rsync.%stat`, which is exactly what
-          # stock rsync 3.5.0 leaves behind, and what its sender reads back
-          # into a link (`Sender#fill_fake_super`).
-          #
-          # A placeholder that already holds this target is not written again:
-          # stock rsync 3.5.0 keeps the name's inode on a second run of the same
-          # transfer (measured: a rewritten one changes it, and `-i` reports
-          # `cL` for a link nothing happened to). Its metadata still goes on,
-          # because the stored stat and the stamp are what make it a link.
-          unless placeholder_settled?(path, target)
-            clear_for_link(entry, path)
-            write_placeholder(path, target)
-          end
-          apply_metadata(entry, path)
-        else
-          unless link_settled?(path, target)
-            clear_for_link(entry, path)
-            File.symlink(target, path)
-          end
-        end
-        # Its attribute set goes on later, in `apply_reported_xattrs()`: a value
-        # the list could only describe by digest only arrives with the round
-        # that follows every link this list makes.
+        make_link(entry, target)
       end
+    end
+
+    # One symlink of the list. A link that cannot be made (a non-empty
+    # directory in its way, a directory this side may not write to) is one
+    # failed entry and the rest carry on, as in rsync.
+    private def make_link(entry : FileEntry, target : String) : Nil
+      path = path_for(entry)
+      # An alternate basis directory may hold this very link, which settles it
+      # without either side making anything.
+      return if settle_basis_link(entry, path, target)
+
+      # A link is made before any data arrives, so a link below a link the
+      # peer already made is the first half of an escape on its own.
+      guard_parents!(entry.name)
+      if @options.fake_super
+        # A link cannot carry the attribute that says what it really was: an
+        # unprivileged process may not set `user.*` on a symlink at all. So a
+        # fake-super sink keeps the target as the *content* of a regular file
+        # and the link's own stat in `rsync.%stat`, which is exactly what
+        # stock rsync 3.5.0 leaves behind, and what its sender reads back
+        # into a link (`Sender#fill_fake_super`).
+        #
+        # A placeholder that already holds this target is not written again:
+        # stock rsync 3.5.0 keeps the name's inode on a second run of the same
+        # transfer (measured: a rewritten one changes it, and `-i` reports
+        # `cL` for a link nothing happened to). Its metadata still goes on,
+        # because the stored stat and the stamp are what make it a link.
+        unless placeholder_settled?(path, target)
+          clear_for_link(entry, path)
+          write_placeholder(path, target)
+        end
+        apply_metadata(entry, path)
+      else
+        unless link_settled?(path, target)
+          clear_for_link(entry, path)
+          File.symlink(target, path)
+        end
+      end
+      # Its attribute set goes on later, in `apply_reported_xattrs()`: a value
+      # the list could only describe by digest only arrives with the round
+      # that follows every link this list makes.
+
+
+    rescue error : File::Error
+      entry_failed("symlink failed:", entry.name, error)
     end
 
     # Whether the name already holds the link the entry describes, which is what
@@ -2758,7 +2969,7 @@ module OpenRsyncCrystalCore
     private def clear_for_link(entry : FileEntry, path : String) : Nil
       return unless File.symlink?(path) || File.file?(path)
 
-      File.delete(path) unless @backup.try(&.keep(entry.name, path))
+      File.delete(path) unless keep_backup(entry.name, path)
     end
 
     # What the alternate basis directories make of one symlink, and whether
@@ -2823,6 +3034,7 @@ module OpenRsyncCrystalCore
       list.entries.each do |entry|
         next unless special?(entry)
         next if undescribed?(entry)
+        next if under_failed_dir?(entry.name)
 
         # The reference warns "skipping non-regular file" and goes on when the
         # transfer does not carry the kind, or when a node needs a privilege
@@ -2830,6 +3042,7 @@ module OpenRsyncCrystalCore
         # shows, and nothing claimed it in the itemized report either.
         if skipped_special?(entry)
           @errors += 1
+          report_problem("skipping non-regular file #{problem_text(entry.name)}")
           next
         end
 
@@ -2875,6 +3088,7 @@ module OpenRsyncCrystalCore
       if info && !same_special?(entry, info)
         unless clear_for_special(entry, path, info)
           @errors += 1
+          report_problem("could not make way for new special file: #{problem_text(entry.name)}")
           return
         end
         info = nil
@@ -2882,12 +3096,13 @@ module OpenRsyncCrystalCore
 
       unless info || create_special(entry, path)
         @errors += 1
+        report_problem("mknod failed: #{problem_text(entry.name)}")
         return
       end
 
       apply_metadata(entry, path)
-    rescue File::Error
-      @errors += 1
+    rescue error : File::Error
+      entry_failed("special file failed:", entry.name, error)
     end
 
     # Whether what is already at the path is the thing the list describes. The
@@ -2924,7 +3139,7 @@ module OpenRsyncCrystalCore
 
         Dir.delete(path)
       else
-        return true if @backup.try(&.keep(entry.name, path))
+        return true if keep_backup(entry.name, path)
 
         File.delete(path)
       end
@@ -3001,6 +3216,7 @@ module OpenRsyncCrystalCore
                               requests : Requests) : Nil
       return if links.try(&.follows?(entry.name))
       return if undescribed?(entry)
+      return if under_failed_dir?(entry.name)
       guard_parents!(entry.name)
 
       if entry.regular?
@@ -3009,6 +3225,10 @@ module OpenRsyncCrystalCore
         report_placed(index, entry)
         request_entry_xattrs(index, entry, requests)
       end
+    rescue error : File::Error
+      # Whatever failed here happened before this entry's request began to be
+      # written (see #request), so the stream is still in step.
+      entry_failed("failed to examine", entry.name, error)
     end
 
     # Whether the list carries this entry without describing a name to write:
@@ -3049,13 +3269,14 @@ module OpenRsyncCrystalCore
 
       unless @options.force_delete
         @errors += 1
+        report_problem("could not make way for new regular file: #{problem_text(entry.name)}")
         return false
       end
 
       remove_tree(entry.name, path)
       true
-    rescue File::Error
-      @errors += 1
+    rescue error : File::Error
+      entry_failed("could not make way for new regular file:", entry.name, error)
       false
     end
 
@@ -3242,6 +3463,10 @@ module OpenRsyncCrystalCore
     private def request(index : Int32, entry : FileEntry, csum : Int32 = PHASE_CSUM_SIZE,
                         xattr_positions : Array(Int32) = EMPTY_POSITIONS,
                         transfer : Bool = true) : Nil
+      # The offer is worked out before the first byte of the request is
+      # written: a copy that cannot be read must not leave a request half on
+      # the wire (see #offer_for).
+      offer = transfer ? offer_for(index, entry, csum) : nil
       @session.wire.coalesced_writes do
         @session.wire.write_ndx(index, @session.protocol)
         # A protocol-29 generator says what it wants in a change-flag word after
@@ -3259,9 +3484,9 @@ module OpenRsyncCrystalCore
           @share_lock.synchronize { @xattr_reported << index }
           Xattrs.write_request(@session.wire, xattr_positions)
         end
-        next unless transfer
+        next unless offer
 
-        basis = append_request?(index) ? append_head(entry, path_for(entry)) : basis_blocks(entry, csum)
+        basis = offer
         @session.wire.write_bytes(basis.ack_bytes)
         row = 4 + basis.csum
         buffer = Bytes.new(Math.min(basis.blks.size, 4096) * row)
@@ -3278,6 +3503,18 @@ module OpenRsyncCrystalCore
           end
         end
       end
+    end
+
+    # The block sums a request offers. A destination this side cannot read is
+    # no basis: the file is asked for whole, and nothing is counted, which is
+    # what rsync does (measured: a mode-000 destination file is replaced by the
+    # sender's copy and the run exits 0). The offer has to be settled before any
+    # of the request is written, or the failure would leave half of it on the
+    # wire.
+    private def offer_for(index : Int32, entry : FileEntry, csum : Int32) : BlkSet
+      append_request?(index) ? append_head(entry, path_for(entry)) : basis_blocks(entry, csum)
+    rescue File::Error
+      empty_blocks
     end
 
     # One request is complete on the wire. It is pushed out here rather than
@@ -3541,21 +3778,30 @@ module OpenRsyncCrystalCore
       matched = dirs.match(entry.name) { |candidate| basis_agrees?(entry, candidate) }
       return false unless matched
 
-      dry = !@options.dry_run.disabled?
-      case dirs.mode
+      settle_by_mode(dirs.mode, entry, path, matched) if @options.dry_run.disabled?
+      true
+    rescue error : File::Error
+      # A copy that could not be made (an unreadable basis file, no room for a
+      # temporary one) is counted, and the sender is asked for the file as if
+      # no basis had held it: that is what rsync's generator falls back to.
+      entry_failed("failed to copy", entry.name, error)
+      false
+    end
+
+    # What a basis directory's agreeing copy does to the sink, by family.
+    private def settle_by_mode(mode : BaseMode, entry : FileEntry, path : String,
+                               matched : String) : Nil
+      case mode
       when BaseMode::Compare
-        remove_stale(entry, path) unless dry
+        remove_stale(entry, path)
       when BaseMode::Copy
-        copy_from_basis(entry, path, matched) unless dry
+        copy_from_basis(entry, path, matched)
       when BaseMode::Link
-        unless dry
-          unless link_agrees?(entry, matched) && link_from_basis(entry, path, matched)
-            copy_from_basis(entry, path, matched)
-          end
+        unless link_agrees?(entry, matched) && link_from_basis(entry, path, matched)
+          copy_from_basis(entry, path, matched)
         end
       when BaseMode::Off
       end
-      true
     end
 
     # Whether an alternate basis directory already holds the file the sender
@@ -3595,12 +3841,12 @@ module OpenRsyncCrystalCore
       guard_parents!(entry.name)
       temp, file = open_temp(entry, path)
       begin
-        writer = SparseWriter.new(file, @options.sparse ? hole_size(file) : 0_i64)
+        writer = SparseWriter.new(file, @options.sparse ? hole_size(file) : 0_i64, entry.name)
         Chunks.each(from, noatime: @options.open_noatime) { |piece| writer.write(piece) }
         writer.finish(entry.size)
         apply_temp_xattrs(entry, file, from)
         apply_temp_acls(entry, file)
-        @backup.try(&.keep(entry.name, path))
+        keep_backup(entry.name, path)
         File.delete(path) if File.symlink?(path)
         rename_into_place(temp, path, entry)
         file.close
@@ -3766,8 +4012,7 @@ module OpenRsyncCrystalCore
         if fd < 0
           next if Errno.value == Errno::EEXIST
 
-          raise File::Error.new("Cannot create #{name} (errno #{Errno.value})",
-            file: name)
+          raise File::Error.from_errno("Cannot create the temporary file", file: name)
         end
 
         return {name, IO::FileDescriptor.new(fd)}
@@ -3908,7 +4153,7 @@ module OpenRsyncCrystalCore
     # is given. Everything else — the delta, the digest, the attributes and what
     # the numbers say afterwards — is the same on both paths, which is why the
     # second half of this method is shared.
-    private def receive_file(entry : FileEntry, index : Int32) : Bool
+    private def receive_file(entry : FileEntry, index : Int32) : Landing
       # The temporary file, the destination and the rename into place all open
       # the name again, so the parent path is checked once more here rather than
       # trusted from the request that asked for the file.
@@ -3927,7 +4172,7 @@ module OpenRsyncCrystalCore
         basis = Basis.new(source, blocks, @options.open_noatime, vetted)
         begin
           write_tokens(Discard.new, blocks, basis, digest, entry.name)
-          return matches_digest?(finished_digest(digest))
+          return matches_digest?(finished_digest(digest)) ? Landing::Landed : Landing::Redo
         ensure
           basis.close
         end
@@ -3935,7 +4180,7 @@ module OpenRsyncCrystalCore
 
       @staged_path = nil
       @receiving_index = index
-      intact =
+      landing =
         if append_request?(index)
           receive_appending(entry, path, blocks, digest)
         elsif @options.inplace || @options.appending?
@@ -3947,7 +4192,7 @@ module OpenRsyncCrystalCore
         else
           receive_by_rename(entry, path, blocks, digest)
         end
-      return false unless intact
+      return landing unless landing.landed?
 
       @stats.files_transferred += 1
       @stats.add_transferred(entry.size)
@@ -3966,7 +4211,27 @@ module OpenRsyncCrystalCore
       clear_partial(entry, path) unless @staged_path
       left = @stats.total_files - @stats.files_transferred
       @progress.try(&.update(entry.size, entry.size, true, left))
-      true
+      Landing::Landed
+    end
+
+    # Reads and drops one answer this side cannot write, so the stream stays in
+    # step, and counts the entry as failed. rsync does the same for a file whose
+    # temporary copy it could not make: it reads the data to its end and goes on
+    # to the next answer.
+    #
+    # Nothing is kept: the bytes are thrown away as they arrive and the total is
+    # held to the length the list gave the file, so a peer cannot make this side
+    # read for ever by answering with more than the entry allows. The blocks are
+    # still read out of the basis when the answer points at one, because a
+    # compressed stream is only readable when the history is rebuilt from them.
+    private def refuse_answer(entry : FileEntry, blocks : BlkSet, basis : Basis,
+                              digest : Checksum::Stream, what : String,
+                              error : Exception) : Landing
+      entry_failed(what, entry.name, error)
+      @failed_files << entry.name
+      write_tokens(Discard.new(entry.size), blocks, basis, digest, entry.name)
+      @session.wire.read_bytes(@session.checksum_length)
+      Landing::Failed
     end
 
     # Rebuilds one file in a temporary copy beside its target (or inside
@@ -3975,7 +4240,7 @@ module OpenRsyncCrystalCore
     # intact.
     private def receive_by_rename(entry : FileEntry, path : String,
                                   blocks : BlkSet,
-                                  digest : Checksum::Stream) : Bool
+                                  digest : Checksum::Stream) : Landing
       # The copy the tokens copy from is read a block at a time and closed with
       # the answer, however the answer ends. It is the same file the checksums
       # went out for: the destination's own copy when there is one, and a
@@ -3983,19 +4248,26 @@ module OpenRsyncCrystalCore
       source, vetted = basis_path(entry, path)
       basis = Basis.new(source, blocks, @options.open_noatime, vetted)
       begin
-        temp, file = open_temp(entry, path)
+        begin
+          temp, file = open_temp(entry, path)
+        rescue error : File::Error
+          # No temporary copy, so nowhere to put the bytes: they are read and
+          # dropped, and this file is the one that failed.
+          return refuse_answer(entry, blocks, basis, digest, "mkstemp failed:", error)
+        end
         # What became of the temp file, for the settling below: `landed` says
         # the rename already put it in place, and `redo` that its bytes were
         # judged and found wanting, which is a file the redo phase asks for
         # again rather than a transfer that was cut short.
         landed = false
         redo = false
+        failure = nil.as(File::Error?)
 
         begin
           # The file is empty, so the reservation is for its full length and
           # the trim the fallback would make is a no-op.
           reserve_length(file, entry)
-          writer = SparseWriter.new(file, @options.sparse ? hole_size(file) : 0_i64)
+          writer = SparseWriter.new(file, @options.sparse ? hole_size(file) : 0_i64, entry.name)
           write_tokens(writer, blocks, basis, digest, entry.name)
           writer.finish(entry.size)
           # Flushed here rather than after the attributes go on, which is where
@@ -4009,34 +4281,41 @@ module OpenRsyncCrystalCore
           redo = true unless intact
 
           if intact
-            # The attributes go on the descriptor the bytes were written
-            # through, before the rename: the file that lands in place is the
-            # one this side just made, so setting them afterwards would leave a
-            # window in which the destination exists without them, and a name
-            # the peer planted there could be followed instead.
-            apply_temp_xattrs(entry, file, path)
-            apply_temp_acls(entry, file)
-            if @options.delay_updates
-              # The copy goes to the holding directory and waits there: the
-              # destination keeps its old bytes until every file this run owes
-              # has arrived, which is the whole point of the option. The backup
-              # of what is being replaced is taken at the rename instead, so a
-              # transfer that fails to land leaves the destination untouched.
-              staged = staged_name(entry, path)
-              stage_file(staged, temp, entry)
-              @staged_path = staged
-              @delayed << {entry, path, staged, @receiving_index}
-              @delayed_indexes << @receiving_index
-            else
-              # A copy of what is being replaced is taken last, once the new
-              # bytes are known to be good: the destination was this file's
-              # delta basis while the tokens were read, and a transfer that
-              # failed must not have moved aside the copy it failed to replace.
-              @backup.try(&.keep(entry.name, path))
-              File.delete(path) if File.symlink?(path)
-              rename_into_place(temp, path, entry)
+            # The bytes are in and the answer is read, so a failure from here on
+            # is this file's alone: the temp copy is dropped and the file is
+            # counted, and the next answer is read as usual.
+            begin
+              # The attributes go on the descriptor the bytes were written
+              # through, before the rename: the file that lands in place is the
+              # one this side just made, so setting them afterwards would leave a
+              # window in which the destination exists without them, and a name
+              # the peer planted there could be followed instead.
+              apply_temp_xattrs(entry, file, path)
+              apply_temp_acls(entry, file)
+              if @options.delay_updates
+                # The copy goes to the holding directory and waits there: the
+                # destination keeps its old bytes until every file this run owes
+                # has arrived, which is the whole point of the option. The backup
+                # of what is being replaced is taken at the rename instead, so a
+                # transfer that fails to land leaves the destination untouched.
+                staged = staged_name(entry, path)
+                stage_file(staged, temp, entry)
+                @staged_path = staged
+                @delayed << {entry, path, staged, @receiving_index}
+                @delayed_indexes << @receiving_index
+              else
+                # A copy of what is being replaced is taken last, once the new
+                # bytes are known to be good: the destination was this file's
+                # delta basis while the tokens were read, and a transfer that
+                # failed must not have moved aside the copy it failed to replace.
+                keep_backup(entry.name, path)
+                File.delete(path) if File.symlink?(path)
+                rename_into_place(temp, path, entry)
+              end
+              landed = true
+            rescue error : File::Error
+              failure = error
             end
-            landed = true
           end
           file.close
         ensure
@@ -4044,7 +4323,13 @@ module OpenRsyncCrystalCore
           settle_temp(temp, entry, path, landed: landed, discard: redo)
         end
 
-        intact
+        if failure
+          @failed_files << entry.name
+          entry_failed("rename failed:", entry.name, failure)
+          return Landing::Failed
+        end
+
+        intact ? Landing::Landed : Landing::Redo
       ensure
         basis.close
       end
@@ -4073,7 +4358,7 @@ module OpenRsyncCrystalCore
     # adds the rule the basis below follows: it is not a mode to use on a file
     # other things are reading.
     private def receive_in_place(entry : FileEntry, path : String, blocks : BlkSet,
-                                 digest : Checksum::Stream) : Bool
+                                 digest : Checksum::Stream) : Landing
       # What the destination held is copied aside before the first byte, and
       # with a backup scheme that copy is what the matched blocks are read back
       # out of. Both are measured from stock rsync 3.5.0: `-b --inplace` leaves
@@ -4084,7 +4369,7 @@ module OpenRsyncCrystalCore
       backup = @backup
       source, vetted = basis_path(entry, path)
       if backup && !@in_place_backups.includes?(entry.name)
-        if backup.keep(entry.name, path, in_place: true)
+        if keep_backup(entry.name, path, in_place: true)
           @in_place_backups << entry.name
           source = backup.path_for(entry.name)
           vetted = nil
@@ -4094,11 +4379,16 @@ module OpenRsyncCrystalCore
       # A link at the name is replaced rather than written through, and it goes
       # before the basis is opened: a link is never a copy to describe, and the
       # write below would otherwise follow it out of the sink.
-      File.delete(path) if File.symlink?(path)
+      cleared = clear_link(path)
 
       basis = Basis.new(source, blocks, @options.open_noatime, vetted)
       begin
-        file = open_in_place(entry, path)
+        return refuse_answer(entry, blocks, basis, digest, "open failed:", cleared) if cleared
+        begin
+          file = open_in_place(entry, path)
+        rescue error : File::Error
+          return refuse_answer(entry, blocks, basis, digest, "open failed:", error)
+        end
         begin
           # A zero run is written out rather than seeked over: the destination
           # already holds bytes where the hole would go, and a seek would leave
@@ -4109,7 +4399,7 @@ module OpenRsyncCrystalCore
           # reserve, which is rsync's own condition (`(!inplace_sizing ||
           # total_size > size_r)`).
           reserve_length(file, entry, current: in_place_length(file))
-          writer = SparseWriter.new(file, 0_i64)
+          writer = SparseWriter.new(file, 0_i64, entry.name)
           write_tokens(writer, blocks, basis, digest, entry.name)
           writer.finish(entry.size)
           intact = matches_digest?(finished_digest(digest))
@@ -4133,7 +4423,7 @@ module OpenRsyncCrystalCore
             # file's length unrecorded.
             sync_written(file, entry)
           end
-          intact
+          intact ? Landing::Landed : Landing::Redo
         ensure
           file.close unless file.closed?
         end
@@ -4168,7 +4458,7 @@ module OpenRsyncCrystalCore
     # modes differ by exactly the bytes an interrupted transfer would leave
     # behind.
     private def receive_appending(entry : FileEntry, path : String, blocks : BlkSet,
-                                  digest : Checksum::Stream) : Bool
+                                  digest : Checksum::Stream) : Landing
       prefix = Math.min(BlkSet.prefix_length(blocks.blksz, blocks.len, blocks.rem),
         File.info?(path, follow_symlinks: false).try(&.size) || 0_i64)
       hash_prefix(digest, path, prefix) if append_verifies?
@@ -4176,25 +4466,30 @@ module OpenRsyncCrystalCore
       # A copy of what is being grown is taken before the first byte, the way an
       # in-place update takes one: there is no second copy to rename over it, so
       # the caller's `--backup` is the only record of what was there.
-      if backup = @backup
+      if @backup
         if !@in_place_backups.includes?(entry.name) &&
-           backup.keep(entry.name, path, in_place: true)
+           keep_backup(entry.name, path, in_place: true)
           @in_place_backups << entry.name
         end
       end
 
       # A link at the name is replaced rather than written through: an append
       # must not follow it out of the sink.
-      File.delete(path) if File.symlink?(path)
+      cleared = clear_link(path)
 
       # No block of the set can be asked for — an append sends nothing but
       # literals — so the basis is opened for its guard alone.
       basis = Basis.new(path, blocks)
       begin
-        file = open_in_place(entry, path)
+        return refuse_answer(entry, blocks, basis, digest, "open failed:", cleared) if cleared
+        begin
+          file = open_in_place(entry, path)
+        rescue error : File::Error
+          return refuse_answer(entry, blocks, basis, digest, "open failed:", error)
+        end
         begin
           file.seek(prefix)
-          writer = SparseWriter.new(file, 0_i64)
+          writer = SparseWriter.new(file, 0_i64, entry.name)
           write_tokens(writer, blocks, basis, digest, entry.name)
           # The tokens describe the part that was appended, so that is the
           # length the stream has to add up to; the file's own length is set
@@ -4206,13 +4501,22 @@ module OpenRsyncCrystalCore
             apply_temp_acls(entry, file)
             set_length(file, entry.size, entry)
           end
-          intact
+          intact ? Landing::Landed : Landing::Redo
         ensure
           file.close unless file.closed?
         end
       ensure
         basis.close
       end
+    end
+
+    # Removes a symlink standing at an in-place write's name, and returns the
+    # failure when it cannot be removed.
+    private def clear_link(path : String) : File::Error?
+      File.delete(path) if File.symlink?(path)
+      nil
+    rescue error : File::Error
+      error
     end
 
     # Whether the destination's own prefix joins the digest. Below protocol 30
@@ -4300,7 +4604,7 @@ module OpenRsyncCrystalCore
           # The name changed under the check: the next round clears it.
           next
         else
-          raise File::Error.new("Cannot open #{path} (errno #{Errno.value})", file: path)
+          raise File::Error.from_errno("Cannot open the destination", file: path)
         end
       end
 
@@ -4321,8 +4625,9 @@ module OpenRsyncCrystalCore
         begin
           Dir.delete(path)
         rescue File::Error
-          raise Error.new("#{entry.name}: cannot make way for the new regular file: " \
-                          "the destination is a directory holding something else")
+          raise File::Error.new("cannot make way for the new regular file: " \
+                                "the destination is a directory holding something else",
+            file: path)
         end
       else
         File.delete?(path)
@@ -4492,13 +4797,15 @@ module OpenRsyncCrystalCore
       @delayed = [] of Tuple(FileEntry, String, String, Int32)
       staged.each do |entry, path, copy, index|
         guard_parents!(entry.name)
-        @backup.try(&.keep(entry.name, path))
+        keep_backup(entry.name, path)
         File.delete(path) if File.symlink?(path)
         File.rename(copy, path)
         remove_holding_dir(copy)
         @delayed_indexes.delete(index)
         report_success(index, entry)
       rescue error : File::Error | Error
+        raise error if error.same?(@backup_failure)
+
         @errors += 1
         warn_delayed(entry.name, error)
       end
@@ -4522,9 +4829,83 @@ module OpenRsyncCrystalCore
     # land rather than a transfer that stopped: rsync's `handle_delayed_updates`
     # prints it and carries on (`"rename failed for %s (from %s)"`).
     private def warn_delayed(name : String, error : Exception) : Nil
-      return unless io = @itemize_io
+      report_problem("rename failed for #{name}: #{error.message}")
+    end
 
-      io.puts "rename failed for #{name}: #{error.message}"
+    # One entry this side could not make or write: counted, put in words, and
+    # left behind while the run goes on. This is rsync's `FERROR_XFER` class
+    # ("mkdir failed", "mkstemp failed", "symlink failed"): it ends in exit 23
+    # and not in the exit 11 of a file-I/O abort.
+    #
+    # What does not belong here is the caller's to keep raising: a refusal of
+    # the peer's names, a protocol error, a connection that is gone, a write of
+    # the file's own bytes that failed (a full disk among them), and a backup
+    # that could not be kept. The last of those travels as a `File::Error` like
+    # the entry failures do, so #keep_backup marks the one it raised and this
+    # puts it back.
+    private def entry_failed(what : String, name : String, error : Exception) : Nil
+      raise error if error.same?(@backup_failure) || error.is_a?(WriteFailure)
+
+      @errors += 1
+      report_problem("#{what} #{problem_text(name)}: #{error.message.try { |text| problem_text(text) }}")
+    end
+
+    # Keeps one line about a failed entry, until MAX_PROBLEMS of them have been
+    # kept; the one after the last says the rest are only counted.
+    private def report_problem(line : String) : Nil
+      return if @problem_lines > MAX_PROBLEMS
+
+      @problem_lines += 1
+      line = "further failures are counted but not described" if @problem_lines > MAX_PROBLEMS
+      @problems << line
+      @diagnostics.try(&.puts("rsync: #{line}"))
+    rescue IO::Error
+      # A stream nobody reads is not a reason to stop the transfer.
+    end
+
+    # A name or a system message as it goes into a line: control bytes are
+    # written out in rsync's `\#ooo` form, so a peer's name cannot move the
+    # cursor or forge a second line, and the text is cut at MAX_PROBLEM_TEXT.
+    private def problem_text(text : String) : String
+      String.build do |io|
+        text.to_slice.each_with_index do |byte, index|
+          if index >= MAX_PROBLEM_TEXT
+            io << "..."
+            break
+          end
+
+          if byte < 0x20 || byte == 0x7f
+            io << "\\#" << byte.to_s(8).rjust(3, '0')
+          else
+            io.write_byte(byte)
+          end
+        end
+      end.scrub
+    end
+
+    # Whether a name lies below a directory this side failed to make.
+    private def under_failed_dir?(name : String) : Bool
+      return false if @failed_dirs.empty?
+
+      start = 0
+      while at = name.byte_index(SLASH_BYTE, start)
+        return true if @failed_dirs.includes?(name.byte_slice(0, at))
+        start = at + 1
+      end
+      false
+    end
+
+    # The backup scheme's `keep`, with its failure marked as the run's: stock
+    # rsync ends the transfer when it cannot keep a copy ("keep_backup failed",
+    # exit 11), so no per-entry rescue may take it for one failed name.
+    private def keep_backup(name : String, path : String, in_place : Bool = false) : Bool
+      backup = @backup
+      return false unless backup
+
+      backup.keep(name, path, in_place: in_place)
+    rescue error : File::Error
+      @backup_failure = error
+      raise error
     end
 
     # Removes the partial copy of a file that has arrived, and the directory
@@ -4679,7 +5060,7 @@ module OpenRsyncCrystalCore
         # not the one the rename or the sink started with.
         return if current_mode(path).try { |held| (held & mask) == mode }
 
-        File.chmod(path, mode.to_i)
+        change_mode(entry, path, mode)
         return
       end
 
@@ -4701,7 +5082,15 @@ module OpenRsyncCrystalCore
       # special file holds the target bits under a regular kind.
       return if current_mode(path).try { |held| (held & Permissions::CHMOD_BITS) == (mode & Permissions::CHMOD_BITS) }
 
+      change_mode(entry, path, mode)
+    end
+
+    # One `chmod` of a landed name. A refusal is that entry's failure and the
+    # run goes on (rsync: "failed to set permissions on", exit 23).
+    private def change_mode(entry : FileEntry, path : String, mode : UInt32) : Nil
       File.chmod(path, mode.to_i)
+    rescue error : File::Error
+      entry_failed("failed to set permissions on", entry.name, error)
     end
 
     # A landed name's own mode, in the four-digit form, or nil when it is not
@@ -4801,6 +5190,8 @@ module OpenRsyncCrystalCore
         # but a chunked one starts at 1 and leaves a gap between chunks, so its
         # entries carry the index they were asked for under.
         index = @chunks ? entry.wire_index : position
+        next if @failed_dirs.includes?(entry.name) || under_failed_dir?(entry.name)
+
         path = path_for(entry)
         if entry.symlink?
           # A link this run dropped (`--safe-links`) or never made is not one
@@ -4968,7 +5359,9 @@ module OpenRsyncCrystalCore
     private def apply_directory_metadata(list : FileList) : Nil
       return unless @options.dry_run.disabled?
 
-      list.entries.each do |entry|
+      # Children before their parents: a directory this side made usable is put
+      # back last, and one that is not searchable again hides what is below it.
+      list.entries.reverse_each do |entry|
         next unless entry.directory?
         next if entry.pruned? || entry.folded?
         # From protocol 30 a sender marks the directories it carries no content
@@ -4982,6 +5375,9 @@ module OpenRsyncCrystalCore
         # source's 0775 and 2020-01-02 stamp too, where `-Rpt --no-implied-dirs`
         # leaves it at the sink's own 0755 and its 1999 stamp.
         next if entry.implied_dir? && @options.noimpdirs
+        # A directory that was never made has nothing to dress, and what is
+        # below it was skipped with it.
+        next if @failed_dirs.includes?(entry.name) || under_failed_dir?(entry.name)
 
         apply_one_directory(entry)
       end
@@ -5010,12 +5406,14 @@ module OpenRsyncCrystalCore
       # nobody described. An ACL with entries of its own still lands, and an
       # empty one still clears whatever the sink held.
       if entry.name == "."
-        apply_acls(entry, path, sink_mode(path))
+        apply_acls(entry, path, @opened_dirs[entry.name]? || sink_mode(path))
+        close_directory(entry, path)
         return
       end
 
       apply_acls(entry, path)
       apply_mode(entry, path)
+      close_directory(entry, path)
       apply_fake_stat(entry, path)
       return unless @options.preserve_times
       return if omit_dir_times?
@@ -5063,6 +5461,7 @@ module OpenRsyncCrystalCore
       list.entries.each do |entry|
         next unless entry.symlink?
         next if entry.folded?
+        next if under_failed_dir?(entry.name)
 
         path = path_for(entry)
         next unless File.symlink?(path)
@@ -5098,6 +5497,11 @@ module OpenRsyncCrystalCore
         # A name cannot lead a group and follow it at once: linking it would
         # clear the leader's own path first and then fail on the link.
         next if follower == leader
+        # A leader that could not be written is not a file to link to, even when
+        # the name still holds what an earlier run left there: rsync leaves the
+        # follower as it was and counts the leader's failure alone.
+        next if @failed_files.includes?(leader)
+        next if under_failed_dir?(follower) || under_failed_dir?(leader)
 
         guard_parents!(follower)
         guard_parents!(leader)
@@ -5113,19 +5517,16 @@ module OpenRsyncCrystalCore
         follower_info = File.info?(follower_path, follow_symlinks: false)
         next if follower_info && follower_info.same_file?(leader_info)
 
-        clear_for_link(follower_path)
-        link_to_leader(leader_path, follower_path, follower, leader)
+        begin
+          clear_for_link(follower_path)
+          File.link(leader_path, follower_path)
+        rescue error : File::Error
+          # A follower that cannot be linked (a non-empty directory in its way,
+          # a directory this side may not write to) is one failed entry, not a
+          # reason to end the transfer.
+          entry_failed("hard link failed:", follower, error)
+        end
       end
-    end
-
-    # Links a follower to its leader, reporting a link that cannot be made as
-    # the protocol error it is rather than letting a file error out of a
-    # transfer the peer steered.
-    private def link_to_leader(leader_path : String, follower_path : String,
-                               follower : String, leader : String) : Nil
-      File.link(leader_path, follower_path)
-    rescue error : File::Error
-      raise ProtocolError.new("#{follower}: cannot be linked to #{leader} (#{error.message})")
     end
 
     # Empties the follower's name so the link can take it: openrsync unlinks

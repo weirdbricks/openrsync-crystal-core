@@ -292,6 +292,7 @@ module OpenRsyncCrystalCore
         receiver = Receiver.new(session, options, dest, rules, names,
           sources: nil, server: true, dest: dest)
         @receiver = receiver
+        receiver.diagnostics = @diagnostics
         receiver.run
         # Stock settles 23 over 24 over 25 when more than one applies (measured).
         @status = if !receiver.errors.zero?
