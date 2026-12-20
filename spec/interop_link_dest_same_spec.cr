@@ -128,11 +128,71 @@ class InteropLinkDestSameTest < Minitest::Test
     end
   end
 
+  # Stock removes the file when `--compare-dest` names the destination itself,
+  # and with it the only copy there is. This port keeps it, however the
+  # directory is spelled; a copy that is another name is still taken away.
+  def test_a_compare_dest_that_is_the_destination_loses_nothing
+    root = File.join(Dir.tempdir, "openrsync-compare-self-#{Random::Secure.hex(6)}")
+    begin
+      source = File.join(root, "source")
+      dest = File.join(root, "dest")
+      basis = File.join(root, "basis")
+      [source, dest, basis].each do |dir|
+        Dir.mkdir_p(dir)
+        File.write(File.join(dir, "a"), "one\n")
+        File.utime(Time.unix(STAMP), Time.unix(STAMP), File.join(dir, "a"))
+      end
+      File.symlink("dest", File.join(root, "alias"))
+
+      [dest, "../dest", File.join(root, "alias")].each do |same|
+        pull_link(source, dest, same, BaseMode::Compare)
+        assert File.exists?(File.join(dest, "a")), "lost with #{same}"
+      end
+      pull_link(source, dest, basis, BaseMode::Compare)
+      refute File.exists?(File.join(dest, "a"))
+      assert File.exists?(File.join(basis, "a"))
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # A hard-link group whose last name, the one that would lead it, is held by
+  # the `--compare-dest` directory: the other has to arrive all the same (issue
+  # 64; stock loses it). With every name held there, none is in the destination.
+  def test_a_group_led_by_a_name_compare_dest_holds_is_not_lost
+    root = File.join(Dir.tempdir, "openrsync-compare-group-#{Random::Secure.hex(6)}")
+    source = File.join(root, "source")
+    Dir.mkdir_p(source)
+    File.write(File.join(source, "a"), "one\n")
+    File.link(File.join(source, "a"), File.join(source, "b"))
+    File.utime(Time.unix(STAMP), Time.unix(STAMP), File.join(source, "a"))
+    {["a"] => ["a", "b"], ["b"] => ["a", "b"], ["a", "b"] => NONE}.each do |held, wanted|
+      ALL.each do |protocol|
+        [false, true].each do |checksum|
+          dest = File.join(root, "dest")
+          basis = File.join(root, "basis")
+          [dest, basis].each { |dir| FileUtils.rm_rf(dir); Dir.mkdir_p(dir) }
+          held.each do |name|
+            File.write(File.join(basis, name), "one\n")
+            File.utime(Time.unix(STAMP), Time.unix(STAMP), File.join(basis, name))
+          end
+          options = Options.new(recursive: true, preserve_times: true, preserve_perms: true,
+            hard_links: true, checksum: checksum, basedir: [basis], alt_base_mode: BaseMode::Compare)
+          assert_equal 0, pull(options, ["#{source}/"], dest, protocol, false)
+          assert_equal wanted, Dir.children(dest).sort!, "held #{held} at #{protocol}, -c #{checksum}"
+        end
+      end
+    end
+  ensure
+    FileUtils.rm_rf(root) if root
+  end
+
   NONE = [] of String
 
-  private def pull_link(source : String, dest : String, basis : String) : Nil
+  private def pull_link(source : String, dest : String, basis : String,
+                        mode : BaseMode = BaseMode::Link) : Nil
     options = Options.new(recursive: true, preserve_times: true, preserve_perms: true,
-      preserve_links: true, basedir: [basis], alt_base_mode: BaseMode::Link)
+      preserve_links: true, basedir: [basis], alt_base_mode: mode)
     status = pull(options, ["#{source}/"], dest, 31, false)
     assert_equal 0, status
   end

@@ -3540,27 +3540,27 @@ module OpenRsyncCrystalCore
     # that a `--copy-dest` or `--link-dest` directory settles; a group that
     # holds none transfers its last member. A member an option leaves alone
     # (`--update` keeps it, `--existing`, `--ignore-existing`, a size limit) is
-    # nobody's leader and is not linked. A chunked list only knows the members
-    # that have arrived, so a name held in a later chunk cannot be the leader.
+    # nobody's leader and is not linked; one a `--compare-dest` directory holds
+    # does not lead either (#kept_elsewhere?). A chunked list only knows the
+    # members that have arrived, so a name held in a later chunk cannot be the
+    # leader.
     private def elect_leaders(links : HardLinks) : HardLinks
-      elected = links.elect(@group_leaders) do |members|
-        candidates = members.reject { |entry| left_alone?(entry) }
+      share_digests(links)
+      links.elect(@group_leaders) do |members|
+        candidates = members.reject { |entry| left_alone?(entry) || kept_elsewhere?(entry) }
         (candidates.find { |entry| holds_for_link?(entry) } || candidates.last?).try(&.name)
       end
-      share_digests(elected)
-      elected
     end
 
-    # The list carries a group's one digest on its wire leader alone, and
-    # `--checksum` compares a name the sink holds against it, so a leader the
-    # receiver chose in its place takes it over.
+    # The list carries a group's one digest on one of its names, zeros on the
+    # others, and
+    # `--checksum` compares any name of the group the sink or a basis directory
+    # holds against it, so the others take it over before one is chosen.
     private def share_digests(links : HardLinks) : Nil
-      links.members.each do |key, entries|
-        chosen = @group_leaders[key]?
-        next if chosen.nil? || chosen == key
+      links.members.each_value do |entries|
+        next unless digest = entries.find { |entry| !entry.digest.all?(&.zero?) }.try(&.digest)
 
-        source = entries.find { |entry| entry.name == key }
-        entries.find { |entry| entry.name == chosen }.try { |entry| source.try { |from| entry.digest = from.digest } }
+        entries.each { |entry| entry.digest = digest if entry.digest.all?(&.zero?) }
       end
     end
 
@@ -3570,6 +3570,15 @@ module OpenRsyncCrystalCore
     # anything there: a file this run lands would answer differently afterwards.
     private def left_alone?(entry : FileEntry) : Bool
       @left_alone.fetch(entry.name) { |name| @left_alone[name] = leaves_alone?(entry) }
+    end
+
+    # Whether a `--compare-dest` directory holds this file, so the sink is not to
+    # have it on its own account. Such a name cannot lead its group: the others
+    # would be linked to a file that is not there, and be missing from both
+    # places. It is still linked to a leader that is.
+    private def kept_elsewhere?(entry : FileEntry) : Bool
+      dirs = @basis
+      !dirs.nil? && dirs.mode.compare? && basis_settles?(entry)
     end
 
     private def leaves_alone?(entry : FileEntry) : Bool
@@ -4225,17 +4234,30 @@ module OpenRsyncCrystalCore
       matched = dirs.match(entry.name) { |candidate| linkable?(dirs, entry, candidate) }
       return false unless matched
 
-      if dirs.mode.compare?
-        remove_stale(entry, path)
-        return true
-      end
-
       held = File.info?(path, follow_symlinks: false)
       copy = File.info?(matched, follow_symlinks: false)
       return false unless held && copy
+
+      if dirs.mode.compare?
+        return false if same_name?(path, matched)
+
+        remove_stale(entry, path)
+        return true
+      end
       return false if held.same_file?(copy)
 
       link_from_basis(entry, path, matched)
+    end
+
+    # Whether the sink's copy and the basis directory's are one name, which is
+    # what a `--compare-dest` that names the destination itself comes to. Stock
+    # rsync 3.5.0 removes the file there too (measured), and with it the only
+    # copy; this port keeps it.
+    private def same_name?(path : String, copy : String) : Bool
+      File.realpath(path) == File.realpath(copy)
+    rescue File::Error
+      # Not known to be two names, so nothing is removed.
+      true
     end
 
     # What a basis directory's agreeing copy does to the sink, by family.

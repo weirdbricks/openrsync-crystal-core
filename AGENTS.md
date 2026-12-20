@@ -2969,7 +2969,11 @@ used for everything else.
   is never missing and a link that cannot be made (another file system) leaves it
   untouched; a symlink standing at the name is replaced, never followed. Stock
   refuses a second `--link-dest`, and `--link-dest` with `--inplace`, below
-  protocol 29. Stock hangs on a chunked `--compare-dest -H`.
+  protocol 29. Stock hangs on a chunked `--compare-dest -H`. Not
+  matched: when `--compare-dest` names the destination itself, stock removes the
+  only copy and this port keeps it (`same_name?`). With `-H` a name the
+  compare directory holds never leads its group (`kept_elsewhere?`); stock lets it,
+  and then a name the directory does not hold is in neither place.
   (`spec/interop_link_dest_same_spec.cr`.)
 
 - **Device and inode travel for every regular file.** At protocol 27 the
