@@ -2993,6 +2993,22 @@ used for everything else.
   moves nothing; and a backup that straddles filesystems is copied for a file
   and recreated for a link rather than refused. `RSYNC_BACKUP_SUFFIX` is not
   read, because rsync 3.5.0 ignores it too.
+  **The directories `--backup-dir` makes (issue 70).** A copy at `dir/a/b/f`
+  needs `dir/a` and `dir/a/b`, and stock dresses each one it makes like the
+  directory it stands for: the mode, exactly (not the umask's), with `rwx` for
+  the owner added (`0555` is made `0755`, `0300` `0700`; measured); the mode
+  the *list* holds under `-p` and the mode the sink holds now otherwise (one
+  opened up for the run counts as opened); the group under `-g` and the owner
+  under `-o` as root, from the list when the directory is in it and from the
+  sink's copy when it is not (a directory under `--delete`). The stamp is not
+  copied (it is the time the copy was made), a directory the backup directory
+  already holds is left alone, and a `chown` that is refused is not reported.
+  `Backup#dress` asks the receiver (`Receiver#backup_dress`, from the
+  directories `open_directories` met); the backup directory itself and what is
+  above it are made with `mkdir -p` as before. Not measured: the owner (root
+  only) and a name under `--fake-super`, which gets the mode alone here. Not
+  changed and seen on the way: `--delete` with `--backup-dir` inside the
+  destination, chunked, can move the backup directory into itself (`bk/bk`).
 
 - **An alternate basis directory is read, never written.** `BasisDirs` searches
   the caller's `--compare-dest`/`--copy-dest`/`--link-dest` directories in the

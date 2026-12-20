@@ -355,6 +355,10 @@ module OpenRsyncCrystalCore
     # putting the mode back afterwards (#open_directory, #close_directory).
     @opened_dirs : Hash(String, UInt32)
 
+    # The directories of the list by name, kept only for a run that makes
+    # backups: the directories a backup directory makes are dressed from them.
+    @backup_dirs : Hash(String, FileEntry)
+
     # The one remembered join of the sink and a name, kept whole in one object
     # (see #path_for_name).
     @path_memo : PathMemo?
@@ -410,6 +414,7 @@ module OpenRsyncCrystalCore
       @problem_lines = 0
       @backup_failure = nil
       @opened_dirs = {} of String => UInt32
+      @backup_dirs = {} of String => FileEntry
       @vanished = false
       @peer_io_error = 0
       @not_sent = 0_i64
@@ -1780,7 +1785,44 @@ module OpenRsyncCrystalCore
     # The sink has to be settled first, because a `--backup-dir` that is not
     # absolute hangs off it.
     private def build_backup : Backup?
-      Backup.for(@options, @sink)
+      backup = Backup.for(@options, @sink)
+      backup.try { |scheme| scheme.dress = ->(name : String) { backup_dress(name) } }
+      backup
+    end
+
+    # How a directory the backup directory has to make is dressed (issue 70):
+    # like the directory it stands for, which stock reads from the list when the
+    # directory is in it and from the sink's own copy when it is not (a
+    # directory being deleted, say). The mode is the sender's under `-p` and
+    # what the sink holds now otherwise, the sink's being the one that was opened
+    # up for the run when it lacked `rwx`, and the owner and group follow `-o` and
+    # `-g` by the same rules as a landed name (#apply_owner).
+    private def backup_dress(name : String) : Backup::Dress?
+      held = FileStat.of?(path_for_name(name))
+      return unless held && held.directory?
+
+      entry = @backup_dirs[fold_name(name)]?
+      mode = entry && @options.preserve_perms? ? entry.mode : held.permissions
+      uid, gid = backup_ids(entry, held)
+      {mode, uid, gid}
+    end
+
+    # The owner and group a backup directory is given: those of the list's
+    # directory or, without one, of the sink's, by `-o` and `-g` and the rules
+    # of #apply_owner.
+    private def backup_ids(entry : FileEntry?, held : FileStat::Info) : {UInt32, UInt32}
+      return {NO_ID, NO_ID} if @options.fake_super
+
+      privileged = @options.super_work?
+      uid = entry ? entry.uid : held.uid
+      gid = entry ? entry.gid : held.gid
+      {@options.preserve_uids? && privileged ? uid : NO_ID,
+       @options.preserve_gids? && (privileged || Permissions.in_group?(gid)) ? gid : NO_ID}
+    end
+
+    # A name as the backup scheme folds it: no empty or `.` component.
+    private def fold_name(name : String) : String
+      name.split('/').reject { |part| part.empty? || part == "." }.join('/')
     end
 
     # The scheme a delete scan has to keep copies out of, or nil when this run
@@ -2889,6 +2931,7 @@ module OpenRsyncCrystalCore
         next if undescribed?(entry)
         next if under_failed_dir?(entry.name)
 
+        @backup_dirs[fold_name(entry.name)] = entry if @backup
         open_directory(entry, path_for(entry))
       end
     end

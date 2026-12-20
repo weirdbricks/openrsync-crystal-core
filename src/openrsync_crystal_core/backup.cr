@@ -18,6 +18,12 @@ module OpenRsyncCrystalCore
   #   are made;
   # * a directory is never copied: rsync removes an empty one outright and
   #   leaves a directory that still holds something where it is;
+  # * the directories a backup directory has to make for a copy are made like the
+  #   ones they stand for, not with the umask's mode: the mode the original
+  #   holds (or will hold, under `-p`) with `rwx` for the owner added, and its
+  #   group and owner where this side may set them. Nothing else is copied (not
+  #   the stamp), and a directory the backup directory already holds is left as
+  #   it is (measured against stock rsync 3.5.0, issue 70);
   # * an in-place scheme never copies a copy. A removed name that already ends
   #   in the suffix is simply removed, and under `--delete` such a name is
   #   protected from the scan before that. Both answers apply only to the
@@ -53,6 +59,18 @@ module OpenRsyncCrystalCore
     # The suffix every copy carries, empty when a backup directory was given
     # and no suffix was.
     getter suffix : String
+
+    # What a directory made for a copy is dressed with: its mode, and the owner
+    # and group to give it (`NO_ID` for one that is not to be set).
+    alias Dress = Tuple(UInt32, UInt32, UInt32)
+
+    # Not an id to set.
+    NO_ID = UInt32::MAX
+
+    # Says how the directory a copy needs, named relative to the backup
+    # directory, is dressed, or nil for the umask's own mode. The receiver knows
+    # what the directory is in the list and in the sink; this class does not.
+    property dress : Proc(String, Dress?)?
 
     # The scheme `options` describes for a transfer whose destination is
     # `sink`, or nil when the caller asked for no copies. `--backup-dir` alone
@@ -140,13 +158,50 @@ module OpenRsyncCrystalCore
       # are directories belongs before the move too.
       parent = File.dirname(target)
       guard_directories(parent)
-      Dir.mkdir_p(parent)
+      make_directories(parent)
       if in_place
         duplicate(path, target, info)
       else
         move(path, target, info)
       end
       true
+    end
+
+    # Makes the directories a copy lands in. The ones below the backup directory
+    # are dressed like the directories they stand for (see #dress); the backup
+    # directory itself, and what lies above it, are the caller's own.
+    private def make_directories(parent : String) : Nil
+      root = @dir
+      return Dir.mkdir_p(parent) unless root && parent.starts_with?("#{root.rstrip('/')}/")
+
+      base = root.rstrip('/')
+      Dir.mkdir_p(base)
+      current = base
+      names = [] of String
+      parent[(base.size + 1)..].split('/').each do |component|
+        next if component.empty?
+
+        current = File.join(current, component)
+        names << component
+        next if File.info?(current, follow_symlinks: false)
+
+        Dir.mkdir(current, 0o700)
+        dress_directory(current, names.join('/'))
+      end
+    end
+
+    # Gives a directory this side just made the mode, group and owner of the one
+    # it stands for. The mode goes on exactly, which the umask would have
+    # narrowed, with `rwx` for the owner added so the copy can be put in it. The
+    # ids are only tried: stock leaves a refusal unreported, since a copy is this
+    # side's bookkeeping.
+    private def dress_directory(path : String, name : String) : Nil
+      dress = @dress.try(&.call(name))
+      return unless dress
+
+      mode, uid, gid = dress
+      LibC.fchmodat(LibC::AT_FDCWD, path, (mode & 0o7777_u32) | 0o700_u32, LibC::AT_SYMLINK_NOFOLLOW)
+      LibC.lchown(path, uid, gid) unless uid == NO_ID && gid == NO_ID
     end
 
     # The directory copies are moved under. A name that is not absolute hangs

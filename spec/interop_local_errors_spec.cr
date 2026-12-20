@@ -241,6 +241,65 @@ module ShapeRunner
     list.concat(kept_mode_shapes)
     list.concat(replaced_mode_shapes)
     list.concat(unwritable_file_shapes)
+    list.concat(backup_directory_shapes)
+    list
+  end
+
+  private def supplementary_group : UInt32?
+    count = LibC.getgroups(0, nil)
+    return if count <= 0
+
+    groups = Array(UInt32).new(count, 0_u32)
+    LibC.getgroups(count, groups.to_unsafe)
+    primary = File.info("/proc/self").group_id.to_u32
+    groups.find { |gid| gid != primary }
+  end
+
+  # The directories a `--backup-dir` has to make for its copies stand for the
+  # directories of the sink: the mode the sink holds (the sender's under `-p`)
+  # with `rwx` for the owner, and the group under `-g` (the sink's own for a
+  # directory the list does not hold), nothing else. A directory the backup
+  # directory already holds is left as it is, and the umask is not what decides.
+  # The backup directory sits inside the sink so the tree comparison sees it.
+  private def backup_directory_shapes : Array(Shape)
+    list = [] of Shape
+    other = supplementary_group
+    setup = ->(s : String, d : String, _x : String) {
+      {"d/x" => "d", "d/e/x" => "e", "d/e2/z" => "z", "d/e3/q/w" => "w"}.each do |name, text|
+        put(File.join(s, name), "new #{text}\nmore\n")
+        put(File.join(d, name), "old #{text}\n", old: true)
+      end
+      {"d" => {0o751, 0o700}, "d/e" => {0o705, 0o750}, "d/e2" => {0o777, 0o711},
+       "d/e3" => {0o750, 0o555}, "d/e3/q" => {0o755, 0o500}}.each do |name, (source_mode, dest_mode)|
+        File.chmod(File.join(s, name), source_mode)
+        File.chmod(File.join(d, name), dest_mode)
+        if other
+          LibC.lchown(File.join(s, name), UInt32::MAX, other)
+        end
+      end
+      # A directory that is not in the list at all, and goes under --delete.
+      put(File.join(d, "gone", "sub", "f"), "gone\n")
+      File.chmod(File.join(d, "gone", "sub"), 0o750)
+      File.chmod(File.join(d, "gone"), 0o711)
+      LibC.lchown(File.join(d, "gone"), UInt32::MAX, other) if other
+    }
+    base = Options.new(recursive: true, backup: true, backup_dir: "bk")
+    {
+      "-r"            => {["-r"], base, -1},
+      "-rp"           => {["-rp"], base.copy_with(preserve_perms: true), -1},
+      "-rg"           => {["-rg"], base.copy_with(preserve_gids: true), -1},
+      "-rpg"          => {["-rpg"], base.copy_with(preserve_perms: true, preserve_gids: true), -1},
+      "-rp umask 077" => {["-rp"], base.copy_with(preserve_perms: true), 0o077},
+      "-r umask 077"  => {["-r"], base, 0o077},
+      "-r umask 002"  => {["-r"], base, 0o002},
+      "-rg --delete"  => {["-rg", "--delete"], base.copy_with(preserve_gids: true, del: DeleteMode::Unspecified), -1},
+      "-r --delete"   => {["-r", "--delete"], base.copy_with(del: DeleteMode::Unspecified), -1},
+    }.each do |label, (words, options, umask)|
+      list << Shape.new("directories made in --backup-dir under #{label}",
+        setup, [*words, "--backup-dir=bk"], ["@SRC@/"], ->(_x : String) { options },
+        status: AGREE, umask: umask, groups: true, protocols: [31],
+        chunked: !words.includes?("--delete"))
+    end
     list
   end
 
