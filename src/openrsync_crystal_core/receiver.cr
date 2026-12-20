@@ -274,6 +274,11 @@ module OpenRsyncCrystalCore
     SLASH_BYTE = '/'.ord.to_u8
     DOT_BYTE   = '.'.ord.to_u8
 
+    # The mode of the directories that hold a partial file or a delayed update:
+    # stock makes them 0700 whatever the umask, since what they hold is not yet
+    # the file anyone asked for.
+    HOLDING_DIR_MODE = 0o700
+
     # How many lines about failed entries are kept in #problems and written to
     # #diagnostics; the failures after that are still counted, and one line
     # says so. Stock rsync prints every one, but a hostile peer chooses how
@@ -2877,7 +2882,7 @@ module OpenRsyncCrystalCore
         next unless parent.starts_with?("#{@sink}/")
 
         begin
-          Dir.mkdir_p(parent, 0o755)
+          Dir.mkdir_p(parent)
         rescue error : File::Error
           # The name below it is then refused for want of a directory, and
           # counted again on its own, which is what rsync's receiver does.
@@ -4942,7 +4947,7 @@ module OpenRsyncCrystalCore
         if discard
           File.delete?(temp)
         elsif @options.keeps_partial? && (partial = partial_path(entry, path))
-          Dir.mkdir_p(File.dirname(partial))
+          Dir.mkdir_p(File.dirname(partial), HOLDING_DIR_MODE)
           File.delete?(partial) if File.symlink?(partial)
           File.rename(temp, partial)
         elsif @options.keeps_partial?
@@ -4971,7 +4976,7 @@ module OpenRsyncCrystalCore
     # lands there is a complete, verified, attribute-bearing file: only the
     # rename is left.
     private def stage_file(staged : String, temp : String, entry : FileEntry) : Nil
-      Dir.mkdir_p(File.dirname(staged))
+      Dir.mkdir_p(File.dirname(staged), HOLDING_DIR_MODE)
       File.delete?(staged) if File.symlink?(staged)
       rename_into_place(temp, staged, entry)
     end

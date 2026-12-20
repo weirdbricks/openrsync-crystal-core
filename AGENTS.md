@@ -2056,6 +2056,17 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   put back without search permission and `-p` is off; this port puts both back.
   `--chmod` is not implemented at all.
 
+### Modes of the directories this side makes (issue 57)
+
+Measured against stock 3.5.0 under umasks 0, 002, 022 and 077, a pull and a
+receiving server, one list and chunked. The parents `--relative --no-implied-dirs`
+leaves to the receiver, the `--mkpath` path and the `--backup-dir` tree are
+`0777` less the umask (`Dir.mkdir_p`'s default; `create_implied_dirs` used to
+say `0755`). The holding directories of `--partial-dir` and `--delay-updates`
+are `0700` whatever the umask (`Receiver::HOLDING_DIR_MODE`; they used to take
+the umask). Not matched: stock does not make a nested `--partial-dir=a/b` (it
+keeps no partial there), this port makes the whole path.
+
 ### A source that changes while it is sent (issues 43 and 44)
 
 Measured against stock rsync 3.5.0 (`-a --delete-after --bwlimit`, one file

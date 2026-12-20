@@ -46,7 +46,8 @@ module ShapeRunner
     words : Array(String), sources : Array(String), options : Proc(String, Options),
     status : Int32 = PARTIAL, single : Bool = true, protocols : Array(Int32) = PROTOCOLS,
     itemized : Bool = false, times : Bool = false, umask : Int32 = -1,
-    groups : Bool = false, root : Bool = false, bare : Bool = false
+    groups : Bool = false, root : Bool = false, bare : Bool = false,
+    tail : String = ""
 
   # A fixture file with an old stamp, so a rewrite shows in the tree.
   private def put(path : String, text : String = "x\n", old : Bool = false) : Nil
@@ -455,8 +456,9 @@ module ShapeRunner
     sources = shape.sources.map(&.gsub("@SRC@", source))
     # A shape that names the destination without its slash is about the name
     # itself (a link to a directory), so the pulling client gets that spelling
-    # too, which the others never needed.
-    target = shape.bare ? dest : "#{dest}/"
+    # too, which the others never needed; `tail` is a path below it that
+    # `--mkpath` has to make.
+    target = shape.bare ? dest : "#{dest}/#{shape.tail}"
     case mode
     when "control"
       stock(["--protocol=#{protocol}", *words, *(chunked ? [] of String : ["--no-inc-recursive"]),
