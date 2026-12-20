@@ -36,8 +36,19 @@ module OpenRsyncCrystalCore
       @reader : Chunks::Reader?
       @buffer : Bytes
 
+      # Whether the copy stopped being the file the sums were built from: a
+      # block the answer names lies inside what this side announced, but not
+      # inside what can be read now. Nothing more is read from it, and the
+      # file's answer is only consumed (see `Receiver#write_tokens`).
+      getter? stale = false
+
+      # *offered* is the length of the copy the block sums described, which
+      # this side measured when it asked: a block the copy cannot serve is the
+      # peer's claim and a protocol error, unless the copy is now shorter than
+      # that and the block was inside it, which is a copy that changed under
+      # the run. Without it every block outside the copy is the peer's.
       def initialize(path : String, blocks : BlkSet, noatime : Bool = false,
-                     vetted : Bool? = nil)
+                     vetted : Bool? = nil, @offered : Int64? = nil)
         # A set whose blocks claim no length can be parsed off the wire (the
         # C's ack reader accepts it), but no block of it can be served: the
         # remainder would read past a buffer sized to zero. Refuse it here,
@@ -56,7 +67,7 @@ module OpenRsyncCrystalCore
         reader = if blocks.blksz.zero? || !copy
                    nil
                  else
-                   Chunks::Reader.new(path, noatime)
+                   open_reader(path, noatime)
                  end
 
         @reader = reader
@@ -64,24 +75,42 @@ module OpenRsyncCrystalCore
         @buffer = Bytes.new(Math.max(blocks.len, 1))
       end
 
-      # Block `index` of the set, read out of the basis. A block that reaches
-      # past the end of the file - or a file that shrank under the transfer -
-      # is a protocol error, exactly as it was when the basis was one image.
-      def block(blocks : BlkSet, index : Int32, name : String) : Bytes
+      # The copy, or nothing when it is gone: a name that vanished between the
+      # request and its answer is a copy that changed, not a failed run.
+      private def open_reader(path : String, noatime : Bool) : Chunks::Reader?
+        Chunks::Reader.new(path, noatime)
+      rescue File::Error
+        nil
+      end
+
+      # Block `index` of the set, read out of the basis, or nil once the copy
+      # has changed under the answer. A block the copy cannot fill is the peer's
+      # claim and a protocol error, exactly as it was when the basis was one
+      # image, unless the copy is now shorter than what this side offered and
+      # the block lies inside that offer: that copy shrank, vanished or was
+      # replaced by a link since the sums were built, and the basis is `stale?`,
+      # which the caller turns into a file to ask for again.
+      def block(blocks : BlkSet, index : Int32, name : String) : Bytes?
         length = index == blocks.blksz - 1 && blocks.rem > 0 ? blocks.rem : blocks.len
         offset = index.to_i64 * blocks.len
+        return if @stale
 
         reader = @reader
-        if reader.nil? || offset + length > @size
+        cut = false
+        if reader && offset + length <= @size
+          read = reader.read(offset, @buffer[0, length])
+          return @buffer[0, length] if read >= length
+
+          cut = true
+        end
+
+        offered = @offered
+        unless offered && (cut || @size < offered) && offset + length <= offered
           raise ProtocolError.new("#{name}: block #{index} lies outside the local copy")
         end
 
-        read = reader.read(offset, @buffer[0, length])
-        if read < length
-          raise ProtocolError.new("#{name}: block #{index} lies outside the local copy")
-        end
-
-        @buffer[0, length]
+        @stale = true
+        nil
       end
 
       def close : Nil
@@ -148,6 +177,17 @@ module OpenRsyncCrystalCore
             end
 
             block = basis.block(blocks, index, name)
+            if block.nil?
+              # The copy changed under the answer. The tokens are still read
+              # to their end, so the stream stays in step, but nothing is
+              # written and the file is asked for again. The legacy `zlib`
+              # stream cannot be read past the block it needs, which is all
+              # that stays an error.
+              if tokens.rebuilds_history?
+                raise ProtocolError.new("#{name}: block #{index} lies outside the local copy")
+              end
+              next
+            end
             # The legacy `zlib` stream compressed this block into its own
             # dictionary without sending it, so the history this side
             # inflates against has to be rebuilt from the copy it is about to
@@ -156,6 +196,8 @@ module OpenRsyncCrystalCore
             @stats.matched += block.size
             block
           end
+
+        next if basis.stale?
 
         digest.update(chunk)
         Chunks.each_piece(chunk) { |piece| writer.write(piece) }

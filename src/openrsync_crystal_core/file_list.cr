@@ -196,6 +196,10 @@ module OpenRsyncCrystalCore
     # (`Permissions.dest_mode`). A sending side never sets it.
     property sink_mode : UInt32? = nil
 
+    # The length of the copy the last request's block sums described, which is
+    # what the answer's block tokens are held to (see `Receiver::Basis`).
+    property offered_size : Int64 = 0_i64
+
     # The index this entry holds in the *peer's* index space, or -1 when the
     # list it came from has no index of its own yet.
     #

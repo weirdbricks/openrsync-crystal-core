@@ -3846,6 +3846,7 @@ module OpenRsyncCrystalCore
         end
         # `-X`: the values this side could only name by digest, after the flags
         # and before the block prologue, which the sender answers in the same
+      entry.offered_size = offer ? BlkSet.prefix_length(offer.blksz, offer.len, offer.rem) : 0_i64
         # message as its own flags (`send_xattr_request()`).
         unless xattr_positions.empty?
           @share_lock.synchronize { @xattr_reported << index }
@@ -3897,7 +3898,7 @@ module OpenRsyncCrystalCore
     # wire.
     private def offer_for(index : Int32, entry : FileEntry, csum : Int32) : BlkSet
       append_request?(index) ? append_head(entry, path_for(entry)) : basis_blocks(entry, csum)
-    rescue File::Error
+    rescue File::Error | BasisShrank
       empty_blocks
     end
 
@@ -4564,10 +4565,11 @@ module OpenRsyncCrystalCore
       # nothing on disk changes, and neither writer below runs.
       unless @options.dry_run.disabled?
         source, vetted = basis_path(entry, path)
-        basis = Basis.new(source, blocks, @options.open_noatime, vetted)
+        basis = Basis.new(source, blocks, @options.open_noatime, vetted, entry.offered_size)
         begin
           write_tokens(Discard.new, blocks, basis, digest, entry.name)
-          return matches_digest?(finished_digest(digest)) ? Landing::Landed : Landing::Redo
+          intact = matches_digest?(finished_digest(digest))
+          return intact || basis.stale? ? Landing::Landed : Landing::Redo
         ensure
           basis.close
         end
@@ -4642,7 +4644,7 @@ module OpenRsyncCrystalCore
       # went out for: the destination's own copy when there is one, and a
       # partial copy a previous run kept otherwise.
       source, vetted = basis_path(entry, path)
-      basis = Basis.new(source, blocks, @options.open_noatime, vetted)
+      basis = Basis.new(source, blocks, @options.open_noatime, vetted, entry.offered_size)
       begin
         begin
           temp, file = open_temp(entry, path)
@@ -4673,7 +4675,7 @@ module OpenRsyncCrystalCore
           # covered — measured with `strace` on `rsync -a --fsync`, which shows
           # one `fsync(3)` immediately before each `renameat()`.
           sync_written(file, entry)
-          intact = matches_digest?(finished_digest(digest))
+          intact = matches_digest?(finished_digest(digest)) && !basis.stale?
           redo = true unless intact
 
           if intact
@@ -4777,7 +4779,7 @@ module OpenRsyncCrystalCore
       # write below would otherwise follow it out of the sink.
       cleared = clear_link(path)
 
-      basis = Basis.new(source, blocks, @options.open_noatime, vetted)
+      basis = Basis.new(source, blocks, @options.open_noatime, vetted, entry.offered_size)
       begin
         return refuse_answer(entry, blocks, basis, digest, "open failed:", cleared) if cleared
         begin
@@ -4798,7 +4800,7 @@ module OpenRsyncCrystalCore
           writer = SparseWriter.new(file, 0_i64, entry.name)
           write_tokens(writer, blocks, basis, digest, entry.name)
           writer.finish
-          intact = matches_digest?(finished_digest(digest))
+          intact = matches_digest?(finished_digest(digest)) && !basis.stale?
           if intact
             # The attributes and the length go on only once the bytes are known
             # to be the sender's, which is what keeps a half-written destination
@@ -4876,7 +4878,7 @@ module OpenRsyncCrystalCore
 
       # No block of the set can be asked for — an append sends nothing but
       # literals — so the basis is opened for its guard alone.
-      basis = Basis.new(path, blocks)
+      basis = Basis.new(path, blocks, offered: entry.offered_size)
       begin
         return refuse_answer(entry, blocks, basis, digest, "open failed:", cleared) if cleared
         begin
@@ -4891,7 +4893,7 @@ module OpenRsyncCrystalCore
           # The file's own length is set below, once the bytes are known to be
           # the sender's: the prefix plus whatever the tokens carried.
           writer.finish
-          intact = matches_digest?(finished_digest(digest))
+          intact = matches_digest?(finished_digest(digest)) && !basis.stale?
           if intact
             apply_temp_xattrs(entry, file, path)
             apply_temp_acls(entry, file)

@@ -3134,6 +3134,27 @@ it did when every answer took the second pass.
   as rsync refuses it, `--partial` and `--temp-dir` are accepted and inert, and
   `--backup` copies the old bytes aside first, which makes that copy the basis.
 
+  **A basis that changed under its own answer fails that file, not the run.**
+  Two names of one inode in the destination do it: updating the first rewrites
+  (and may shrink) the second between its block sums going out and its answer
+  being applied. Stock rsync 3.5.0 finds the copied blocks wrong, prints
+  "failed verification -- update retained (will try again)", asks for the file
+  again and exits 0, whatever the protocol, with or without `-H`. `Receiver`
+  records the length the sums described (`FileEntry#offered_size`, set in
+  `#request`) and `Basis#block` tells the two cases apart by it: a block the
+  copy cannot fill is still a `ProtocolError` (the peer's claim), except when
+  the copy is now shorter than what was offered, or ended inside a read, and
+  the block lay inside the offer; then the basis is `stale?` (a vanished or
+  link-replaced copy counts, a copy that merely grew does not: the digest
+  judges it). The rest of the file's tokens are read and dropped, nothing more
+  is written, and the landing is a redo like a digest failure. The legacy
+  `zlib` stream cannot be read past a block it never saw (`see_token` rebuilds
+  its dictionary from the basis), so there the old error stands. A basis that
+  shrinks *while its sums are built* (`BasisShrank`) offers nothing instead,
+  which used to kill the generator fiber and hang the run. A stock `--backup
+  --inplace` over such a pair leaves NUL-padded bytes, which this port does not
+  copy (spec/interop_basis_changed_spec.cr leaves that shape out).
+
   The sender cooperates (`BlkMatcher`'s `inplace`, `Sender#overwritten_basis`):
   a block whose old offset is below the walk's offset has been written over by
   the time it would be copied, so it is not offered; one at or past that offset

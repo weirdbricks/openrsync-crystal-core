@@ -1019,6 +1019,12 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # Whether a block token has to be seen to keep reading: the legacy `zlib`
+    # stream only.
+    def rebuilds_history? : Bool
+      @encoding.zlib?
+    end
+
     # Rebuilds the decompressor's history from a block the file took out of its
     # basis, which is what the legacy `zlib` stream needs: the sender
     # compressed that data into its dictionary without ever sending it, so the

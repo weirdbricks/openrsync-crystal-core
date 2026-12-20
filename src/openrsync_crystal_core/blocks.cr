@@ -337,7 +337,7 @@ module OpenRsyncCrystalCore
         BlockCutter.each_block(reader.size, length) do |offset, index, size|
           read = reader.read(offset, buffer[0, size])
           if read < size
-            raise Error.new("#{path}: file ended while its blocks were being built")
+            raise BasisShrank.new("#{path}: file ended while its blocks were being built")
           end
 
           piece = buffer[0, size]

@@ -25,6 +25,12 @@ module OpenRsyncCrystalCore
   class SourceShrank < Error
   end
 
+  # Raised when a copy this side holds ended before the length it measured: it
+  # shrank while its block sums were being built. The copy is no basis, and
+  # the file is asked for without one.
+  class BasisShrank < Error
+  end
+
   # Raised when the file system refuses the bytes of a received file (a full
   # disk, a quota, a device error). It is a `File::Error` so the server role
   # answers it with rsync's exit 11, and a class of its own so the receiver's

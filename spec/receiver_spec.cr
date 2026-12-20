@@ -333,6 +333,70 @@ class ReceiverTest < Minitest::Test
     end
   end
 
+  # A sender that answers a first request with a block token and a second with
+  # the whole file as a literal run, after the sink's own copy was changed by
+  # `change` once the sums describing it had been read. A copy that shrank,
+  # vanished or became a link is the case a hard-linked `--inplace` run meets:
+  # the name's sums go out, another name's update rewrites the inode, and the
+  # answer arrives for a copy that is not the one described.
+  class ChangingBasisSender
+    getter requests : Array(Int32)
+
+    def initialize(@wire : OpenRsyncCrystalCore::Wire,
+                   @entry : OpenRsyncCrystalCore::FileEntry,
+                   @options : OpenRsyncCrystalCore::FileList::Options,
+                   @seed : Int32, @content : Bytes, @change : Proc(Nil))
+      @requests = [] of Int32
+    end
+
+    def run : Nil
+      raise "expected an empty rule list" unless @wire.read_int.zero?
+
+      OpenRsyncCrystalCore::FileList.new([@entry]).write(@wire, @options)
+      @wire.write_int(0)
+
+      markers = 0
+      while markers < 2
+        index = @wire.read_int
+        if index == -1
+          markers += 1
+          @wire.write_int(-1)
+          next
+        end
+
+        @requests << index
+        answer(index)
+      end
+
+      3.times { @wire.write_long(0_i64) }
+      raise "expected the end of the transfer" unless @wire.read_int == -1
+    end
+
+    private def answer(index : Int32) : Nil
+      ack = OpenRsyncCrystalCore::BlkSet.from_ack(
+        @wire.read_bytes(OpenRsyncCrystalCore::BlkSet::ACK_SIZE))
+      @wire.read_bytes(ack.blksz * (4 + ack.csum)) if ack.blksz.positive?
+
+      @wire.write_int(index)
+      if @requests.size == 1
+        @change.call
+        @wire.write_bytes(ack.ack_bytes)
+        @wire.write_int(OpenRsyncCrystalCore::BlkMatcher::Step.token_for(0))
+        # More tokens follow the one the copy cannot serve, and all of them have
+        # to be read for the stream to stay in step.
+        @wire.write_int(@content.size)
+        @wire.write_bytes(@content)
+      else
+        @wire.write_bytes(OpenRsyncCrystalCore::BlkSet.new(0, 0, 0, 0).ack_bytes)
+        @wire.write_int(@content.size)
+        @wire.write_bytes(@content)
+      end
+      @wire.write_int(0)
+      @wire.write_bytes(OpenRsyncCrystalCore::Checksum.file(
+        @requests.size == 1 ? @content + @content : @content, @seed))
+    end
+  end
+
   def test_a_file_the_peer_sends_intact_lands
     with_dest do |dest|
       owner, peer = pair(Behaviour::Honest, dest)
@@ -563,6 +627,51 @@ class ReceiverTest < Minitest::Test
       error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
       assert_match(/block 1 lies outside the local copy/, error.message)
       assert_equal "short", File.read(target)
+    end
+  end
+
+  # A basis that changed between its sums and the answer is no protocol error:
+  # the file fails once, the rest of its tokens are read, and it is asked for
+  # again without the basis. Run with and without `--inplace`.
+  def test_a_basis_that_shrank_vanished_or_became_a_link_is_redone
+    changes = {
+      "shrank"   => ->(path : String, _outside : String) { File.write(path, "abc") },
+      "emptied"  => ->(path : String, _outside : String) { File.write(path, "") },
+      "vanished" => ->(path : String, _outside : String) { File.delete(path) },
+      "a link"   => ->(path : String, outside : String) {
+        File.delete(path)
+        File.symlink(outside, path)
+      },
+    }
+    changes.each do |label, change|
+      [false, true].each do |inplace|
+        with_dest do |dest|
+          with_outside do |outside|
+            target = File.join(dest, "data.bin")
+            File.write(target, "ABCDEFGH")
+            secret = File.join(outside, "secret")
+            File.write(secret, "keep")
+            seed = 0x1234_5678
+            options = receiver_options.copy_with(inplace: inplace)
+            owner, peer_wire, _ = ends_of(options, dest, seed)
+            content = "ABCDEFGH".to_slice
+            peer = ChangingBasisSender.new(peer_wire, file_entry("data.bin", size: 8_i64),
+              options.flist_options, seed, content, -> { change.call(target, secret) })
+            done = spawn_watching { peer.run }
+            owner.run
+            if error = done.receive
+              raise error
+            end
+
+            name = "#{label}, inplace=#{inplace}"
+            assert_equal 0, owner.errors, name
+            assert_equal [0, 0], peer.requests, name
+            assert_equal "ABCDEFGH", File.read(target), name
+            assert_equal "keep", File.read(secret), name
+            refute File.symlink?(target), name
+          end
+        end
+      end
     end
   end
 
