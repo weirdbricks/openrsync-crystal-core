@@ -326,9 +326,10 @@ module ShapeRunner
     {0o000, 0o100, 0o200, 0o300, 0o400, 0o500, 0o600, 0o700}.each do |mode|
       # Without `-p` and with no search permission to come back to, stock
       # leaves the nested directory at 0700 (it puts the parent back first and
-      # can no longer reach the child), so those two modes are checked under
-      # `-a` alone.
-      unless mode == 0o000 || mode == 0o400
+      # can no longer reach the child). With search and no read permission it
+      # depends on the build: Debian's 3.5.0 puts the child back and one built
+      # on Ubuntu 24.04 does not. Those modes are checked under `-a` alone.
+      unless mode.in?(0o000, 0o100, 0o400)
         list << Shape.new("a directory of mode #{mode.to_s(8)} updated under -rt",
           update.call(mode), ["-rt"], ["@SRC@/"],
           ->(_x : String) { Options.new(recursive: true, preserve_times: true) }, status: 0)
