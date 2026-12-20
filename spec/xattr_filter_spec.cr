@@ -99,7 +99,9 @@ class XattrFilterGrammarTest < Minitest::Test
   end
 
   def test_an_x_rule_survives_a_protocol_30_round_trip
-    sent = rules("-x system.*", "-x! user.*", "-xr *", "-xs user.tag", "-x user.test*")
+    # No `-xr *` here: a rule about the receiving side alone is not sent by a
+    # receiving side (#52); the sending side's round trip is the next test's.
+    sent = rules("-x system.*", "-x! user.*", "-xs user.tag", "-x user.test*")
     received = round_trip(sent)
 
     assert_equal sent.rules.map(&.pattern), received.rules.map(&.pattern)
@@ -234,7 +236,7 @@ class XattrFilterGrammarTest < Minitest::Test
   # holds `user.b` filters the *file* of that name and leaves the attribute
   # alone.
   def test_a_merge_directive_can_carry_x
-    with_rule_file("- user.b\n") do |path|
+    with_rule_file("user.b\n") do |path|
       list = rules(".x- #{path}")
 
       assert list.saw_xattr_filter?
