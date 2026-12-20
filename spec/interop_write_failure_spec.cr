@@ -67,10 +67,6 @@ class InteropWriteFailureTest < Minitest::Test
     found = {} of String => String
     Dir.glob("#{root}/**/*", match: File::MatchOptions.glob_default | File::MatchOptions::DotFiles).sort!.each do |path|
       name = path[root.size + 1..]
-      # Stock keeps the unfinished copy of a delayed update for the next run and
-      # this port drops it; the file itself is what must agree.
-      next if name.starts_with?(".~tmp~")
-
       found[name] = File.directory?(path) ? "dir" : "#{File.size(path)} #{File.read(path)[0, 1]}"
     end
     found

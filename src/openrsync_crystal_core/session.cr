@@ -271,6 +271,14 @@ module OpenRsyncCrystalCore
       @zstd_decoder ||= ZstdDecoder.new
     end
 
+    # Asks the run on this session to end now: `Wire#stop`, which see. A
+    # program that drives a `Receiver` or a `Sender` itself (a pulling or
+    # pushing client) calls this from its own signal trap; the role's `run`
+    # then raises `Stopped` after cleaning up as it does for a closed connection.
+    def stop : Nil
+      @wire.stop
+    end
+
     # Releases the zstd codec state. A caller that owns the session has to call
     # this once the transfer is over.
     def close : Nil

@@ -10,6 +10,14 @@
 require "../../src/openrsync_crystal_core"
 
 server = OpenRsyncCrystalCore::Server.new(ARGV, STDIN, STDOUT, STDERR)
+
+# The library installs no signal handlers of its own, so the program does, the
+# way stock rsync's server does: a hang-up, a termination request and an
+# interrupt end the run, which cleans up and settles on exit status 20.
+{Signal::HUP, Signal::TERM, Signal::INT}.each do |signal|
+  signal.trap { server.stop }
+end
+
 status = server.run
 
 # A spec that wants to see *how* the list crossed — a chunked transfer and a

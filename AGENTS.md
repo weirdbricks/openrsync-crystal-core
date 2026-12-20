@@ -1894,6 +1894,46 @@ batch stock writes and this side replays (both protocols), the round trip throug
 this side alone, `--only-write-batch` on a pull, the header and flag decoding, the
 refusals, and the layouts a recorded flag word selects.
 
+### Stopping a run (`Server#stop`; issue 62)
+
+The library installs no signal handlers. A program calls `Server#stop` (or
+`Session#stop`, `Receiver#stop`, `Sender#stop` for a client it drives itself)
+from its own `Signal` traps; `spec/support/rsync_server.cr` is the model, with
+`HUP`, `TERM` and `INT`. It is idempotent, safe from any fiber or thread, before
+`run` (which then returns 20 at once) and after it; it never waits.
+
+Mechanism: `Wire#stop` sets an atomic flag, and every wire read and write then
+raises `Stopped` (a `StreamError`, so a stopped run takes the error path a closed
+connection takes and a temporary file is settled by `settle_temp` exactly as
+then). `Wire#stop` closes the stream to wake a fiber blocked in a read or a
+write; `Server#stop` instead closes only the input (and the output when a write
+is in progress, through `Streams#stop`) so that the exit-status message of
+protocol 31 still reaches the client. Loops that do local work without touching
+the wire call `Wire#check_stopped!` (`Delete.apply`'s `interrupt`, the
+delayed-update renames). `rescue ... Error` clauses that count a failed entry and
+carry on must re-raise `Stopped` (`apply_delayed_updates` does).
+
+Measured on stock rsync 3.5.0 (an 8 MB push, signal to the server a megabyte
+in): all of HUP, TERM and INT give server status 20 and client status 20
+(`received SIGINT, SIGTERM, or SIGHUP (code 20)`); files that were finished stay;
+no option or `--temp-dir`: the temporary file is removed; `--partial`: `big`
+stays at the destination (also with `--temp-dir`); `--partial-dir=D`: `D/big`
+stays and `D` is left; `--inplace`: `big` is the partial file; `--delay-updates`:
+the finished files and the cut `big` stay in `.~tmp~`, which is left, and
+nothing is renamed into place. `--delay-updates` keeps its cut file in the holding
+directory for a closed connection too (the port used to drop it).
+
+`Server.new` turns off `exit_on_broken_pipe` on the output and the diagnostics:
+Crystal sets it on `STDOUT` and `STDERR`, and a write to a client that is gone
+then ends the process with 141 and cleans nothing up.
+
+Left different: a deletion scan of a huge sink is not interrupted until it
+ends (only the removals are); below protocol 31 there is no exit message, so the
+client sees the stream end; a stop that finds a write in progress closes the
+output and the status message is not delivered; when input and output are one
+object it is closed whole. The specs are `spec/interop_stop_spec.cr`; they wait
+for the file to reach a size, never for a clock.
+
 ### The server role
 
 `Server` runs the half a stock client expects on the far side, over any IO

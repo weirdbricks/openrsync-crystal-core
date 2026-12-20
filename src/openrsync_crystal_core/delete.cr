@@ -511,7 +511,8 @@ module OpenRsyncCrystalCore
     def apply(candidates : Array(Candidate), options : Options,
               report : IO? = nil, backup : Backup? = nil,
               warn : Proc(Candidate, File::Error, Nil)? = nil,
-              announce : Proc(Candidate, Nil)? = nil) : Counts
+              announce : Proc(Candidate, Nil)? = nil,
+              interrupt : Proc(Nil)? = nil) : Counts
       limit = options.max_delete
       format = LogFile::Format.parse(options.out_format || LogFile::DEFAULT_FORMAT, "--out-format") if report
       counts = Counts.new
@@ -521,6 +522,9 @@ module OpenRsyncCrystalCore
       # Directories that still hold a name the cap kept.
       blocked = Set(String).new
       candidates.each do |candidate|
+        # Called before each name, so a run that was asked to stop does not
+        # take the rest of a long list of removals with it.
+        interrupt.try(&.call)
         if limit && count.to_i64 >= limit
           skipped += 1 unless candidate.directory? && blocked.includes?(candidate.path)
           blocked << File.dirname(candidate.path)

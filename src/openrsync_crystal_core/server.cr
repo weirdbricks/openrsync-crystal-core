@@ -46,6 +46,7 @@ module OpenRsyncCrystalCore
     EXIT_PARTIAL   = 23 # RERR_PARTIAL: some entries did not transfer
     EXIT_VANISHED  = 24 # RERR_VANISHED: files vanished before transfer
     EXIT_DEL_LIMIT = 25 # RERR_DEL_LIMIT: --max-delete stopped the deletions
+    EXIT_SIGNAL    = 20 # RERR_SIGNAL: the run was stopped (`#stop`)
 
     # The protocol this side announces unless a caller says otherwise. The
     # peer answers with its own and both settle on the lower one, so this is
@@ -95,10 +96,46 @@ module OpenRsyncCrystalCore
     def initialize(@words : Array(String), input : IO, output : IO,
                    @diagnostics : IO, @protocol : Int32 = DEFAULT_PROTOCOL)
       @streams = Streams.new(input, output)
+      # Crystal's `STDOUT` and `STDERR` end the process at the first write to a
+      # pipe nobody reads, so a client that went away could end a run before it
+      # cleaned up. Here such a write fails like any other.
+      {output, @diagnostics}.each do |stream|
+        stream.exit_on_broken_pipe = false if stream.is_a?(IO::FileDescriptor)
+      end
       @session = nil
       @sender = nil
       @receiver = nil
       @status = EXIT_OK
+      @stop_lock = Mutex.new
+      @stop_requested = false
+    end
+
+    # Asks this run to end now, which is what a server program calls from its
+    # own `Signal::HUP`, `TERM` and `INT` traps (the library installs none):
+    #
+    #     server = OpenRsyncCrystalCore::Server.new(ARGV, STDIN, STDOUT, STDERR)
+    #     {Signal::HUP, Signal::TERM, Signal::INT}.each { |s| s.trap { server.stop } }
+    #     exit server.run
+    #
+    # It may be called from any fiber or thread, at any time: before `#run`
+    # (which then returns at once), while the run is blocked on the peer or in
+    # the middle of a file, and after it ended (where it does nothing). A second
+    # call does nothing either, and it never waits: `#run` is what returns.
+    #
+    # The run ends through the error path a closed connection takes, so a file
+    # that was being received is kept or removed as it is then (stock rsync
+    # 3.5.0 does the same on SIGHUP, SIGTERM and SIGINT), and the status is
+    # `EXIT_SIGNAL`, 20, which the peer is told of from protocol 31 as stock
+    # does. Below protocol 31 there is no message for it, so the peer only sees
+    # the stream end. A read or write that is blocked is woken by closing the
+    # input, and the output as well when a write is in progress; the status
+    # message is then not delivered.
+    def stop : Nil
+      @stop_lock.synchronize do
+        @stop_requested = true
+        @session.try(&.wire.stop(close_io: false))
+        @streams.stop
+      end
     end
 
     # Drives one connection from the command line to the closing goodbye.
@@ -113,6 +150,8 @@ module OpenRsyncCrystalCore
       @status
     rescue error : ProtocolError
       fail(error.message, EXIT_PROTOCOL)
+    rescue error : Stopped
+      fail(error.message, EXIT_SIGNAL)
     rescue error : StreamError
       fail(error.message, EXIT_STREAMIO)
     rescue error : Error
@@ -149,7 +188,10 @@ module OpenRsyncCrystalCore
       session = Session.new(Wire.new(@streams), local_version: @protocol,
         inc_recurse_requested: announces_inc_recurse?(invocation),
         generator_messages: reports_per_file?(invocation))
-      @session = session
+      @stop_lock.synchronize do
+        @session = session
+        session.wire.stop(close_io: false) if @stop_requested
+      end
       session.wire.timeout = invocation.timeout
       Handshake.server(session, invocation.seed || Server.pick_seed,
         invocation.capabilities)
@@ -375,8 +417,10 @@ module OpenRsyncCrystalCore
       return unless session.protocol >= 31
       return unless session.wire.multiplex_writes?
 
-      session.wire.write_int(status, IOTag::ErrorExit)
-      session.wire.flush
+      session.wire.reporting_stop do
+        session.wire.write_int(status, IOTag::ErrorExit)
+        session.wire.flush
+      end
     rescue IO::Error
       # The peer is gone; there is nobody left to tell.
     end
@@ -387,14 +431,43 @@ module OpenRsyncCrystalCore
       include TimedRead
 
       def initialize(@input : IO, @output : IO)
+        @stopped = Atomic(Int32).new(0)
+        @writing = Atomic(Int32).new(0)
       end
 
       def read(slice : Bytes) : Int32
+        raise Stopped.new("the run was asked to stop") if @stopped.get == 1
+
         @input.read(slice)
+      rescue error : IO::Error
+        raise Stopped.new("the run was asked to stop", cause: error) if @stopped.get == 1
+
+        raise error
       end
 
       def write(slice : Bytes) : Nil
-        @output.write(slice)
+        @writing.add(1)
+        begin
+          @output.write(slice)
+        ensure
+          @writing.sub(1)
+        end
+      end
+
+      # Wakes whatever is blocked on either stream: the input is closed so a
+      # read fails, and the output is closed too when a write is in progress,
+      # because a peer that stopped reading would hold it forever. With no write
+      # in progress the output stays open for the status message a stopping
+      # server owes its peer.
+      def stop : Nil
+        @stopped.set(1)
+        close_quietly(@input)
+        close_quietly(@output) if @writing.get > 0
+      end
+
+      private def close_quietly(io : IO) : Nil
+        io.close unless io.closed?
+      rescue IO::Error
       end
 
       # Forwards the deadline to the pipe the peer's bytes come from, so

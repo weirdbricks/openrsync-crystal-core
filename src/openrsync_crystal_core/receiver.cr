@@ -503,6 +503,12 @@ module OpenRsyncCrystalCore
       list.entries.each { |entry| requested.check!(entry) }
     end
 
+    # Asks this role's run to end now (`Session#stop`): safe from any fiber or
+    # thread, before `run`, during it and after it. `run` raises `Stopped`.
+    def stop : Nil
+      @session.stop
+    end
+
     # Reads the file list and writes everything the sender offers.
     def run : Nil
       @session.wire.bwlimit = @options.bwlimit
@@ -1434,7 +1440,7 @@ module OpenRsyncCrystalCore
         options = options.copy_with(out_format: options.out_format || "%n")
       end
       counts = Delete.apply(deletions, options, report, backup: @backup, warn: refused,
-        announce: deletion_announcer)
+        announce: deletion_announcer, interrupt: -> { @session.wire.check_stopped! })
       @deleted_total += counts.total
       @stats.count_deletions(counts)
       @deletions_skipped += counts.skipped
@@ -5242,7 +5248,9 @@ module OpenRsyncCrystalCore
     # What becomes of a temp file whose file did not arrive in place.
     #
     # `--partial-dir` moves it into that directory, where the next run looks for
-    # it as a basis; `--partial` leaves it at the destination's own name, so the
+    # it as a basis, and so does `--delay-updates` (it implies a partial
+    # directory, `.~tmp~`, which is where stock keeps a cut file: measured on a
+    # stopped server); `--partial` leaves it at the destination's own name, so the
     # copy that is there is the part this run got through; and with neither it
     # is thrown away, which is rsync's default. A file whose bytes failed their
     # checksum is not an abort - the redo phase asks for it again from nothing -
@@ -5261,7 +5269,7 @@ module OpenRsyncCrystalCore
       begin
         if discard
           File.delete?(temp)
-        elsif @options.keeps_partial? && (partial = partial_path(entry, path))
+        elsif (@options.keeps_partial? || @options.delay_updates) && (partial = partial_path(entry, path))
           Dir.mkdir_p(File.dirname(partial), HOLDING_DIR_MODE)
           File.delete?(partial) if File.symlink?(partial)
           File.rename(temp, partial)
@@ -5315,6 +5323,9 @@ module OpenRsyncCrystalCore
       staged = @delayed
       @delayed = [] of Tuple(FileEntry, String, String, Int32)
       staged.each do |entry, path, copy, index|
+        # A stop leaves the rest in the holding directory, as a killed stock
+        # receiver does.
+        @session.wire.check_stopped!
         guard_parents!(entry.name)
         keep_backup(entry.name, path)
         File.delete(path) if File.symlink?(path)
@@ -5323,7 +5334,7 @@ module OpenRsyncCrystalCore
         @delayed_indexes.delete(index)
         report_success(index, entry)
       rescue error : File::Error | Error
-        raise error if error.same?(@backup_failure)
+        raise error if error.same?(@backup_failure) || error.is_a?(Stopped)
 
         @errors += 1
         warn_delayed(entry.name, error)

@@ -236,6 +236,12 @@ module OpenRsyncCrystalCore
       @token_sink = nil
     end
 
+    # Asks this role's run to end now (`Session#stop`): safe from any fiber or
+    # thread, before `run`, during it and after it. `run` raises `Stopped`.
+    def stop : Nil
+      @session.stop
+    end
+
     # Sends the file list and serves requests until the peer is done.
     #
     # Which of the two shapes the list has is what the handshake settled on:

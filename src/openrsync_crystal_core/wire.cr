@@ -230,6 +230,8 @@ module OpenRsyncCrystalCore
     @paced_from : Int64
     @reader : Channel(Mplex::Frame?)?
     @reader_error : Exception?
+    @stopped : Atomic(Int32)
+    @reporting : Atomic(Int32)
     @write_pending : Bool
     @peer_bytes : Int32
     @ndx_read : NdxState
@@ -274,6 +276,8 @@ module OpenRsyncCrystalCore
       @write_started = nil
       @reader = nil
       @reader_error = nil
+      @stopped = Atomic(Int32).new(0)
+      @reporting = Atomic(Int32).new(0)
       @write_pending = false
       @peer_bytes = 0
       @timeout = nil
@@ -281,6 +285,64 @@ module OpenRsyncCrystalCore
       @ndx_write = NdxState.new
       @batch_sink = nil
       @batch_record = nil
+    end
+
+    # Asks the run that uses this wire to end now, from another fiber or thread
+    # (a program's own `Signal` trap is the intended caller).
+    #
+    # The library installs no signal handlers, so this is the whole contract:
+    # after the call every read and write on the wire raises `Stopped`
+    # instead of touching the stream, and a read or write that is blocked at
+    # that moment is woken, because the stream is closed under it (pass
+    # `close_io: false` to leave it open, which only a caller that wakes the
+    # blocked reader and writer itself may do; `Server#stop` does). The run then
+    # ends through its error path, which is the one a closed connection takes,
+    # so a file in progress is kept or removed as it is then. Calling it twice,
+    # before the run starts, or after it ended is harmless. It does not wait
+    # for the run to finish.
+    def stop(close_io : Bool = true) : Nil
+      @stopped.set(1)
+      return unless close_io
+
+      @io.close unless @io.closed?
+    rescue IO::Error
+      # Already closed from the other side, which is what was asked for.
+    end
+
+    # Whether #stop was called.
+    def stopped? : Bool
+      @stopped.get == 1
+    end
+
+    # Raises `Stopped` when #stop was called. A loop that does local work for a
+    # long time without touching the wire (a deletion scan, a round of
+    # renames) calls it once per entry, so a stop is noticed there too.
+    def check_stopped! : Nil
+      raise Stopped.new("the run was asked to stop") if stopped?
+    end
+
+    # Runs the block with writes allowed after #stop: the one message a
+    # stopping side owes its peer, the exit status, which a client reads to
+    # settle its own. Whatever the block writes goes through the same
+    # stream, so it fails the usual way when the stream is already closed.
+    def reporting_stop(&)
+      @reporting.set(1)
+      yield
+    ensure
+      @reporting.set(0)
+    end
+
+    # The stream operations below run through this: a stopped wire raises
+    # `Stopped` before touching the stream, and a failure that the stop itself
+    # caused (the stream closed under a blocked call) is reported as `Stopped`
+    # too, not as a broken connection.
+    private def guard(writing : Bool = false, &)
+      check_stopped! unless writing && @reporting.get == 1
+      yield
+    rescue error : IO::Error
+      raise Stopped.new("the run was asked to stop", cause: error) if stopped? && @reporting.get == 0
+
+      raise error
     end
 
     # Applies #timeout to the underlying stream now, if it understands one.
@@ -343,10 +405,17 @@ module OpenRsyncCrystalCore
     # behind the sentinel, so every later receive fails the same way instead
     # of waiting forever on a second frame that will never come either.
     private def read_frames(io : IO, channel : Channel(Mplex::Frame?)) : Nil
-      loop { channel.send(channel_frame(Mplex.read(io, @max_alloc, @pool))) }
+      loop do
+        check_stopped!
+        channel.send(channel_frame(Mplex.read(io, @max_alloc, @pool)))
+      end
+    rescue ex : Stopped
+      @reader_error = ex
+      send_sentinel(channel)
     rescue IO::EOFError
       # A break in the stream is a sentinel, not a lost frame: a waiting
       # reader fails the way a raw read would instead of hanging.
+      @reader_error = Stopped.new("the run was asked to stop") if stopped?
       send_sentinel(channel)
     rescue ex : IO::TimeoutError
       # A timeout is the caller's deadline, not the peer's goodbye, so make
@@ -356,8 +425,9 @@ module OpenRsyncCrystalCore
       send_sentinel(channel)
     rescue ex : IO::Error
       # Any other stream failure is not a goodbye either: name it, or the
-      # caller would read a broken descriptor as a clean end of stream.
-      @reader_error = StreamError.new("failed reading from the peer: #{ex.message}", cause: ex)
+      # caller would read a broken descriptor as a clean end of stream. One
+      # the stop caused is the stop.
+      @reader_error = stopped? ? Stopped.new("the run was asked to stop", cause: ex) : StreamError.new("failed reading from the peer: #{ex.message}", cause: ex)
       send_sentinel(channel)
     rescue ex
       @reader_error = ex
@@ -486,10 +556,12 @@ module OpenRsyncCrystalCore
 
     # One write of gathered bytes, framed or raw as the stream currently is.
     private def emit(data : Bytes, tag : IOTag) : Nil
-      if @multiplex_writes
-        Mplex.write(@io, tag, data)
-      else
-        @io.write(data)
+      guard(writing: true) do
+        if @multiplex_writes
+          Mplex.write(@io, tag, data)
+        else
+          @io.write(data)
+        end
       end
     end
 
@@ -499,7 +571,7 @@ module OpenRsyncCrystalCore
     # wants the bytes on the wire sooner can ask for it.
     def flush : Nil
       stage_out
-      @io.flush
+      guard(writing: true) { @io.flush }
       @write_pending = false
     end
 
@@ -812,7 +884,7 @@ module OpenRsyncCrystalCore
     # so buffered writes go out first (see #flush_before_wait).
     private def read_fully(slice : Bytes) : Nil
       flush_before_wait
-      @io.read_fully(slice)
+      guard { @io.read_fully(slice) }
     rescue ex : IO::TimeoutError
       raise StreamError.new("timed out reading #{slice.size} bytes from the peer", cause: ex)
     end
@@ -971,7 +1043,7 @@ module OpenRsyncCrystalCore
     private def next_frame : Mplex::Frame
       flush_before_wait
       unless reader = @reader
-        return Mplex.read(@io, @max_alloc, @pool)
+        return guard { Mplex.read(@io, @max_alloc, @pool) }
       end
 
       frame = begin
@@ -988,6 +1060,7 @@ module OpenRsyncCrystalCore
         error = @reader_error
         raise error if error
 
+        check_stopped!
         raise IO::EOFError.new("peer closed the stream")
       end
 

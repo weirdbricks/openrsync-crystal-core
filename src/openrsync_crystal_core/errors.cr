@@ -14,6 +14,15 @@ module OpenRsyncCrystalCore
   class StreamError < Error
   end
 
+  # Raised from the wire once a run was asked to stop (`Wire#stop`,
+  # `Session#stop`, `Server#stop`), in place of whatever the stream would have
+  # said. It is a `StreamError`: a stopped run ends the way one whose
+  # connection closed does, through the same error path, so a temporary file
+  # is kept or removed exactly as it is then. A caller that wants to tell the
+  # two apart rescues this class first.
+  class Stopped < StreamError
+  end
+
   # Raised when a filter rule cannot be understood.
   class FilterError < Error
   end
