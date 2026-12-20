@@ -243,17 +243,17 @@ class InteropDelayUpdatesTest < Minitest::Test
     refute_empty staged, "no file was ever seen waiting in a holding directory " \
                          "at protocol #{protocol} among #{sweeps.size} sweeps"
 
-    in_flight = sweeps.select { |sweep| sweep.any?(&.includes?(TEMP_MARK)) }
-    refute_empty in_flight, "the transfer was never caught with a file in flight " \
-                            "at protocol #{protocol}"
+    last = sweeps.rindex(&.any?(&.includes?(TEMP_MARK)))
+    refute_nil last, "the transfer was never caught with a file in flight " \
+                     "at protocol #{protocol}"
+    return unless last
 
-    in_flight.each do |sweep|
-      fresh = swept_names(sweep, sink).select { |name, size| size == new_content[name]?.try(&.bytesize) }
-      # A sweep is one walk of the tree, so it can catch the rename pass in the
-      # middle: what it must never show is a *partly* updated sink, one name
-      # already carrying the sender's bytes while another is still in flight.
+    # A sweep is a walk and not a snapshot: it can meet the last file in flight
+    # and reach another name after the rename pass has put that one in place. So
+    # new bytes are only early when a *later* sweep still meets a file in flight.
+    sweeps[0...last].each do |sweep|
+      fresh = swept_names(sweep, sink).select { |name, size| new_content.has_key?(name) && size != old_content[name].bytesize }
       next if fresh.empty?
-      next if fresh.size == new_content.size
 
       flunk "a file had its new bytes in place while the rest of the sink was " \
             "still in flight at protocol #{protocol}: #{fresh.keys}"
