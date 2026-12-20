@@ -12,6 +12,39 @@ require "file_utils"
 # through `sh -c`, so the words the real argument builder writes (and how it
 # quotes them) are the words the far end reads.
 class InteropRequestedNamesTest < Minitest::Test
+  # A buffered stream whose push lets other fibers run before the buffer is
+  # marked empty, as a write to a full pipe does.
+  private class GivingWay < IO
+    def initialize(@child : OpenRsyncCrystalCore::Transport::Child)
+      @held = IO::Memory.new
+    end
+
+    def read(slice : Bytes) : Int32
+      @child.read(slice)
+    end
+
+    def write(slice : Bytes) : Nil
+      @held.write(slice)
+    end
+
+    def flush : Nil
+      return if @held.empty?
+
+      @child.write(@held.to_slice)
+      @child.flush
+      5.times { Fiber.yield }
+      @held.clear
+    end
+
+    def read_timeout=(value : Time::Span?) : Time::Span?
+      @child.read_timeout = value
+    end
+
+    def close : Nil
+      @child.close
+    end
+  end
+
   include OpenRsyncCrystalCore
 
   FAKE_HOST = "requested-names-host"
@@ -168,6 +201,33 @@ class InteropRequestedNamesTest < Minitest::Test
       files_from: true, listed: root)
     verify("the source directory itself without -R", ["SRC/"], recursive: true,
       files_from: true, listed: root)
+  end
+
+  # The names are written by one fiber while another reads the list, and a read
+  # pushes buffered writes out. A stream that gives way in the middle of a push
+  # is what a loaded machine does to a pipe: the filter list then went out twice
+  # and the peer, which read it as the end of the names, sent nothing.
+  def test_names_survive_a_push_that_gives_way
+    names = FilesFrom.parse_all("a/b/x\ndir/f\n")
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, _|
+        options = options_for(files_from: true, relative: true)
+        argv = ServerArgs.build(options, :receiver, sources: ["#{source}/"], protocol: protocol)
+        child = Transport::Child.new(argv)
+        begin
+          session = Session.new(Wire.new(GivingWay.new(child)), local_version: protocol)
+          session.wire.timeout = 60.seconds
+          Handshake.client(session)
+          Receiver.new(session, options, dest, Rules.new, names, sources: ["#{source}/"]).run
+        ensure
+          child.close_write rescue nil
+          child.wait(60.seconds) rescue nil
+        end
+
+        assert_equal "x\n", File.read(File.join(dest, "a/b/x")), "at protocol #{protocol}"
+        assert_equal "f\n", File.read(File.join(dest, "dir/f")), "at protocol #{protocol}"
+      end
+    end
   end
 
   def test_a_list_on_the_far_host

@@ -2440,12 +2440,21 @@ module OpenRsyncCrystalCore
       written = Channel(Exception?).new(1)
       @forwarded_framed = @session.wire.multiplex_writes?
       @session.wire.multiplex_writes = false if forwarded_raw?
+      # What this side wrote so far goes out first, and then the stream's buffer
+      # is the fiber's until the names are through. This fiber goes on to read
+      # the file list, and a read pushes buffered writes out: two fibers pushing
+      # one buffer sent the filter list twice, the peer took the second copy for
+      # the end of the names, and the run succeeded without moving anything.
+      @session.wire.flush
+      @session.wire.writes_owned = true
       spawn do
         exception = nil
         begin
           FilesFrom.write_connection(@session.wire, names)
         rescue error
           exception = error
+        ensure
+          @session.wire.writes_owned = false
         end
         written.send(exception)
       end
