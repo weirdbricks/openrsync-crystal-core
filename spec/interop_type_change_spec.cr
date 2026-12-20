@@ -68,6 +68,18 @@ class InteropTypeChangeTest < Minitest::Test
     run_shapes(list)
   end
 
+  # `--update` keeps a newer regular file and nothing else (issue 69).
+  def test_update_keeps_only_a_newer_regular_file
+    list = [] of Shape
+    {"a newer file" => NEWER, "an older file" => OLDER, "a newer link" => SYMLNK,
+     "a newer fifo" => DFIFO, "a newer empty directory" => EMPTY}.each do |held, dest|
+      [["-u"], ["-u", "-n"], ["-u", "--inplace"]].each do |words|
+        list << shape("a file over #{held}", FILE, dest, words, protocols: ALL)
+      end
+    end
+    run_shapes(list)
+  end
+
   def test_the_options_that_leave_a_name_alone_leave_its_directory
     list = [] of Shape
     [["--existing", "--force"], ["--ignore-existing", "--force"], ["--max-size=0", "--force"]].each do |words|

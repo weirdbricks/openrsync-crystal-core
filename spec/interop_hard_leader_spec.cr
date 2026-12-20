@@ -29,6 +29,24 @@ class InteropHardLeaderTest < Minitest::Test
     ])
   end
 
+  # An append leaves a file that is long enough as it is, and such a file is no
+  # copy of its group: nothing is linked to it and it is linked to nothing
+  # (issue 75).
+  def test_a_file_an_append_leaves_alone_is_not_in_its_group
+    list = [] of Shape
+    [["--append"], ["--append-verify"], ["--append", "-c"]].each do |words|
+      {"h0", "h2", "z/h3"}.each do |name|
+        {"longer" => "other text\n", "as long" => "other\n"}.each do |what, text|
+          list << shape("#{words.join(' ')} with #{name} held, #{what}", words, NONE,
+            ->(_s : String, d : String, _x : String) { put(File.join(d, name), text) },
+            lines_chunked: false)
+        end
+      end
+      list << shape("#{words.join(' ')} with h1 held as it is", words, ["h1"])
+    end
+    run_shapes(list)
+  end
+
   # One file as `c`, `d/a` and `d/x`: `c` alone is in the first chunk.
   private def apart(label : String, words : Array(String), held : String?, stamp : Int32) : Shape
     shape(label, words, NONE, ->(s : String, d : String, _x : String) {

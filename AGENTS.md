@@ -1212,6 +1212,13 @@ report is `MSG_SUCCESS` (tag 100). Measured off stock rsync 3.5.0 at protocols
   its receiver reports a received file whatever `remove_source_files` is, while
   its generator's "no need to send" reports are guarded by
   `remove_source_files == 1`.
+- **Every name of a hard-link group is reported** under the modern spelling
+  (issue 74), once it is a link to its leader, and only when the leader itself
+  was reported (`Receiver#report_linked`): the sender deletes what is named.
+  A chunked run links and reports a chunk's names before the marker that retires
+  the chunk (`#link_chunk_followers`), because stock ends the run over a report
+  for a chunk it has freed. A name whose leader went to a redo is linked at the
+  end and not reported, so its source stays.
 - **The two spellings are different values, not a repeat.**
   `--remove-source-files` is 1 and `--remove-sent-files` is 2
   (`Options#remove_source_files`), which is how rsync's own table encodes them,
@@ -1283,7 +1290,9 @@ is how a file system with sub-second stamps is compared at that accuracy.
   than the sender's and equal ones, replaces at exactly 5; none or 0 keeps only
   strictly newer copies; `-3` keeps a copy only when it is more than 3 seconds
   newer. The nanoseconds are never looked at here, even for a negative window.
-  Symlinks are not subject to `--update` at all, in stock or here.
+  Symlinks are not subject to `--update` at all, in stock or here, and what it
+  keeps is a regular file only: a newer link, fifo or directory at the name of a
+  listed file is replaced (issue 69).
 
 ### Executability (`-E`)
 
@@ -2269,7 +2278,9 @@ chunked, all four roles; `spec/interop_changing_source_spec.cr`).
   kept, which is stock's output under a UTF-8 locale). A hard-link group is led, as in stock, by the first name the sink already holds
   as a regular file (or that a `--copy-dest`/`--link-dest` settles), else by the
   last name of the group; names an option leaves alone (`-u`, `--existing`,
-  `--ignore-existing`, size limits) never lead (`HardLinks#elect`, issue 58).
+  `--ignore-existing`, size limits) never lead (`HardLinks#elect`, issue 58),
+  nor does a file an append leaves alone for being long enough: it is out of its
+  group altogether (`Receiver#kept_by_append?`, issue 75).
   A receiving server tells its client what it would print (issue 56): from
   protocol 29 the change flags ride after each request (`TRANSFER|IS_NEW` for a
   new file, `LOCAL_CHANGE|IS_NEW` for a directory, `...|0x2` for a link or

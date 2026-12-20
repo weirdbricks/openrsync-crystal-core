@@ -122,6 +122,77 @@ class InteropRemoveSourceFilesTest < Minitest::Test
     end
   end
 
+  # With `-H` every name of a hard-linked file is reported once it is linked,
+  # not only the one that travelled (issue 74), and a name that did not land is
+  # not: what is left at the source and what the sink holds are a stock run's.
+  def test_every_name_of_a_hard_linked_file_is_removed
+    {"nothing held"           => NO_SETUP,
+     "a name held"            => ->(d : String) { held_name(d, "d/y", "hello\n") },
+     "a newer name, -u"       => ->(d : String) { held_name(d, "d/y", "newer\n", 1_900_000_000) },
+     "a long file, --append"  => ->(d : String) { held_name(d, "e/z", "a longer text\n") },
+     "an early long file, -a" => ->(d : String) { held_name(d, "a", "a longer text\n") },
+    }.each do |label, setup|
+      words = label.includes?("-u") ? ["-u"] : label.includes?("long") ? ["--append"] : [] of String
+      [27, 29, 30, 31].each do |protocol|
+        [[] of String, ["--no-inc-recursive"], ["--delay-updates"]].each do |more|
+          next if words == ["--append"] && more == ["--delay-updates"]
+
+          expected = moved(words + more, protocol, setup, pull: false, port: false)
+          name = "#{label} #{more.join(' ')} at protocol #{protocol}"
+          assert_equal expected, moved(words + more, protocol, setup, pull: false, port: true), "push, #{name}"
+          assert_equal expected, moved(words + more, protocol, setup, pull: true, port: true), "pull from here, #{name}"
+        end
+      end
+    end
+  end
+
+  NO_SETUP = ->(_d : String) { }
+
+  private def held_name(dest : String, name : String, text : String, stamp = 1_600_000_000) : Nil
+    path = File.join(dest, name)
+    Dir.mkdir_p(File.dirname(path))
+    File.write(path, text)
+    File.utime(Time.unix(stamp), Time.unix(stamp), path)
+  end
+
+  # One file as `a`, `d/y`, `d/z` and `e/z`, moved by a stock client to or from
+  # this side's server or stock's: the contents by name on both sides, and which
+  # names of the sink are one file.
+  private def moved(words : Array(String), protocol : Int32, setup : Proc(String, Nil),
+                    pull : Bool, port : Bool) : {Array(String), Array(Array(String))}
+    root = File.join(Dir.tempdir, "openrsync-move-#{Random::Secure.hex(6)}")
+    source = File.join(root, "s")
+    dest = File.join(root, "t")
+    begin
+      held_name(source, "a", "hello\n")
+      {"d/y", "d/z", "e/z"}.each do |name|
+        Dir.mkdir_p(File.dirname(File.join(source, name)))
+        File.link(File.join(source, "a"), File.join(source, name))
+      end
+      Dir.mkdir_p(dest)
+      setup.call(dest)
+      remote = port ? ["--rsync-path=#{server_binary}"] : [] of String
+      ends = pull ? ["host:#{source}/", "#{dest}/"] : ["#{source}/", "host:#{dest}/"]
+      run_rsync(["-aH", "--remove-source-files", "--protocol=#{protocol}", "-e", stand_in] +
+                remote + words + ends)
+      {contents(source) + ["--"] + contents(dest), linked(dest)}
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  private def files(root : String) : Array(String)
+    Dir.glob("#{root}/**/*").select { |path| File.file?(path) }.sort!
+  end
+
+  private def contents(root : String) : Array(String)
+    files(root).map { |path| "#{path.lchop(root)}: #{File.read(path)}" }
+  end
+
+  private def linked(root : String) : Array(Array(String))
+    files(root).group_by { |path| FileIdentity.of(path) }.values.map(&.map(&.lchop(root))).sort!
+  end
+
   # A dry run confirms nothing and removes nothing.
   def test_a_dry_run_removes_nothing
     with_pair do |source, dest, _reference|

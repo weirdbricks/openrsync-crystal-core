@@ -249,6 +249,10 @@ module OpenRsyncCrystalCore
     # file still in the holding directory is not yet the sink's copy.
     @delayed_indexes : Set(Int32)
 
+    # The names reported to a `--remove-source-files` sender as landed, which is
+    # what a hard link to one of them rests on (#report_linked).
+    @reported_names : Set(String)
+
     # The index #receive_file is working on, for the staging below it to record.
     @receiving_index : Int32
 
@@ -440,6 +444,7 @@ module OpenRsyncCrystalCore
       @requested = nil
       @delayed = [] of Tuple(FileEntry, String, String, Int32)
       @delayed_indexes = Set(Int32).new
+      @reported_names = Set(String).new
       @receiving_index = -1
       @staged_path = nil
       @batch = nil
@@ -1235,6 +1240,22 @@ module OpenRsyncCrystalCore
       entries.each_slice(WINDOW) do |window|
         request_window(window.to_a, links, failed)
       end
+      link_chunk_followers(entries, links) if links && @options.modern_removal?
+    end
+
+    # A run that reports what landed links a chunk's names before the marker that
+    # retires the chunk: stock forgets the chunk there, and a report of one of its
+    # names afterwards ends the run. A name whose leader is still waiting for its
+    # redo is linked at the end of the run like any other and is not reported, so
+    # its source stays.
+    private def link_chunk_followers(entries : Array(FileEntry), links : HardLinks) : Nil
+      indexes = {} of String => Int32
+      entries.each do |entry|
+        leader = links.followers[entry.name]?
+        indexes[entry.name] = entry.wire_index if leader && @reported_names.includes?(leader)
+      end
+      links.followers.select! { |name, _| indexes.has_key?(name) }
+      link_followers(links, indexes)
     end
 
     # The entries of one chunk, as its own slice of the accumulated list.
@@ -3887,8 +3908,23 @@ module OpenRsyncCrystalCore
       return true unless wanted?(entry)
       return true if outside_size_limits?(entry)
 
-      @options.update && !File.info?(path_for(entry), follow_symlinks: false).nil? &&
-        newer?(path_for(entry), entry)
+      return true if kept_by_append?(entry)
+
+      @options.update && newer?(path_for(entry), entry)
+    end
+
+    # Whether an append leaves the sink's copy as it is though it is not the
+    # sender's file: it is at least as long, so there is nothing to add. It is
+    # then no copy of its group (measured, issue 75): linking the other names to
+    # it would give them its content, and linking it would lose that content.
+    private def kept_by_append?(entry : FileEntry) : Bool
+      return false unless @options.appending? && entry.regular?
+
+      path = path_for(entry)
+      info = File.info?(path, follow_symlinks: false)
+      return false unless info && info.file? && info.size >= entry.size
+
+      !quick_check(entry, info, path, true)
     end
 
     # Whether the sink holds this name as a regular file, or a basis directory
@@ -4012,6 +4048,7 @@ module OpenRsyncCrystalCore
       # A staged file is reported when it has been renamed into place.
       return if !confirmed && @delayed_indexes.includes?(index)
 
+      @share_lock.synchronize { @reported_names << entry.name }
       # While a round's requests are written from a fiber, the wire is that
       # fiber's: the report waits its turn. The sender drains these wherever it
       # next reads, and the goodbye is the one point where every report is
@@ -4043,6 +4080,35 @@ module OpenRsyncCrystalCore
       elsif special?(entry)
         report_confirmed(index, entry) if same_special?(entry, info)
       end
+    end
+
+    # The report for a name that is now a hard link to its group's leader, which
+    # stock makes for every name of the group (issue 74). The sender deletes what
+    # is reported, so it is made only when the leader itself was reported: a
+    # leader that stands at the sink without being the sender's file (one an
+    # append left alone, say) speaks for no other name.
+    private def report_linked(follower : String, leader : String,
+                              indexes : Hash(String, Int32)) : Nil
+      return unless @reported_names.includes?(leader)
+      return if @reported_names.includes?(follower)
+      return unless index = indexes[follower]?
+      return unless entry = entry_at(index)
+
+      report_confirmed(index, entry)
+    end
+
+    # Where a list that came whole holds each follower, for a run that reports
+    # them. A chunked one reports them as each chunk ends
+    # (#link_chunk_followers).
+    private def follower_indexes(links : HardLinks) : Hash(String, Int32)
+      indexes = {} of String => Int32
+      return indexes unless @options.modern_removal? && @chunks.nil?
+
+      entry_limit.times do |index|
+        name = entry_at(index).try(&.name)
+        indexes[name] = index if name && links.followers.has_key?(name)
+      end
+      indexes
     end
 
     # The wider report: this file is in place without a byte having crossed.
@@ -4976,9 +5042,13 @@ module OpenRsyncCrystalCore
     # sender's and, with the same stamp, even a copy that differs in size; a
     # window of 0 or none keeps only a copy that is strictly newer; and a
     # negative window of -3 keeps one only when it is more than 3 seconds newer.
+    # Only a regular file is kept: a link, a special or a directory at the name
+    # is replaced however new it is (measured, issue 69).
     private def newer?(path : String, entry : FileEntry) : Bool
       held = FileStat.of?(path)
-      !held.nil? && (entry.mtime.to_i128 - held.mtime_sec.to_i128) < @options.stamp_window
+      return false unless held && held.type.file?
+
+      (entry.mtime.to_i128 - held.mtime_sec.to_i128) < @options.stamp_window
     end
 
     # Whether the copy at the destination holds the digest the sender listed.
@@ -6524,7 +6594,8 @@ module OpenRsyncCrystalCore
     # skips one, and a group whose leader was skipped needs no link) would
     # otherwise leave the follower's own path unlinked and the link failing,
     # which lets a peer with `-H` erase any name it cares to call a follower.
-    private def link_followers(links : HardLinks) : Nil
+    private def link_followers(links : HardLinks,
+                               indexes : Hash(String, Int32) = follower_indexes(links)) : Nil
       return unless @options.dry_run.disabled?
 
       links.followers.each do |follower, leader|
@@ -6548,7 +6619,10 @@ module OpenRsyncCrystalCore
         next unless leader_info && leader_info.file?
 
         follower_info = File.info?(follower_path, follow_symlinks: false)
-        next if follower_info && follower_info.same_file?(leader_info)
+        if follower_info && follower_info.same_file?(leader_info)
+          report_linked(follower, leader, indexes)
+          next
+        end
 
         # What the link replaces is kept when a backup scheme is on, as stock
         # does for a name it links over.
@@ -6556,6 +6630,7 @@ module OpenRsyncCrystalCore
         begin
           clear_for_link(follower_path)
           File.link(leader_path, follower_path)
+          report_linked(follower, leader, indexes)
         rescue error : File::Error
           # A follower that cannot be linked (a non-empty directory in its way,
           # a directory this side may not write to) is one failed entry, not a
