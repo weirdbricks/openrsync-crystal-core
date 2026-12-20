@@ -98,6 +98,10 @@ module OpenRsyncCrystalCore
     # not an identity check on it (stock rsync takes a body longer or shorter
     # than the list said), and the digest over the bytes is what says whether
     # they are the sender's.
+    #
+    # Nothing is left in the file's buffer: the caller renames the file into
+    # place next, and a last write that failed after the rename (a full disk)
+    # would have replaced the good copy with a truncated one.
     def finish : Nil
       if @zeros >= @hole_size && @hole_size > 0
         @written += @zeros
@@ -111,6 +115,7 @@ module OpenRsyncCrystalCore
       end
 
       release_zeros
+      @file.flush
     rescue error : IO::Error
       raise write_failure(error)
     end

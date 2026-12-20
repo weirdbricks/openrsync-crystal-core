@@ -4244,7 +4244,7 @@ module OpenRsyncCrystalCore
         # that was cut short is - a `--partial` copy at the destination's own
         # name, a `--partial-dir` one in that directory, and nothing at all
         # otherwise - and the reason it stopped goes to the caller.
-        file.close unless file.closed?
+        close_spent(file)
         settle_temp(temp, entry, path, landed: false, discard: false)
         raise error
       end
@@ -4715,7 +4715,7 @@ module OpenRsyncCrystalCore
           end
           file.close
         ensure
-          file.close unless file.closed?
+          close_spent(file)
           settle_temp(temp, entry, path, landed: landed, discard: redo)
         end
 
@@ -4819,9 +4819,10 @@ module OpenRsyncCrystalCore
             # file's length unrecorded.
             sync_written(file, entry)
           end
+          file.close
           intact ? Landing::Landed : Landing::Redo
         ensure
-          file.close unless file.closed?
+          close_spent(file)
         end
       ensure
         basis.close
@@ -4896,9 +4897,10 @@ module OpenRsyncCrystalCore
             apply_temp_acls(entry, file)
             set_length(file, prefix + writer.written, entry)
           end
+          file.close
           intact ? Landing::Landed : Landing::Redo
         ensure
-          file.close unless file.closed?
+          close_spent(file)
         end
       ensure
         basis.close
@@ -5113,6 +5115,15 @@ module OpenRsyncCrystalCore
       raise Error.new("#{entry.name}: cannot move the temporary file into place " \
                       "across filesystems (#{temp} -> #{path}); --temp-dir has to be " \
                       "on the destination's own filesystem")
+    end
+
+    # Closes a file on the way out of a failure. A write the file system refused
+    # left its bytes in the buffer and the close tries them again: that second
+    # failure says nothing new, and raised from here it would hide the first one
+    # and leave the temporary copy behind.
+    private def close_spent(file : IO::FileDescriptor) : Nil
+      file.close unless file.closed?
+    rescue IO::Error
     end
 
     # What becomes of a temp file whose file did not arrive in place.

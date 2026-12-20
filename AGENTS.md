@@ -2001,7 +2001,9 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
 - **Still ends the run** (stock agrees where it was measured): every
   `ProtocolError` and refusal (`guard_parents!`, `RequestedNames`, a block
   outside the basis), a dead connection, a
-  failed write of the file's own bytes (`WriteFailure`, a `File::Error` so the
+  failed write of the file's own bytes (all of them are written before the
+  rename, `SparseWriter#finish`, so the old copy survives a full disk;
+  `WriteFailure`, a `File::Error` so the
   server answers 11; ENOSPC while writing is 11 in stock, while *creating* a
   temp file, directory or open is a counted entry, as here), `fsync`, a failed
   backup (`keep_backup` marks it so no per-entry rescue takes it), a
