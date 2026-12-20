@@ -220,6 +220,9 @@ class InteropLinkDestSameTest < Minitest::Test
         assert Process.run("sh", ["-c", command], output: Process::Redirect::Close,
           error: Process::Redirect::Close).success?, "#{label}: #{command}"
       end
+      # The two roots get one stamp, so whether the root has a line does not
+      # depend on the setup crossing a second.
+      [s, d].each { |root| File.utime(stamp, stamp, root) }
     }
     chosen = ->(x : String) {
       options = Options.new(recursive: true, preserve_times: true, preserve_perms: true,
