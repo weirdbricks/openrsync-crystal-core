@@ -3,6 +3,11 @@
 lib LibC
   fun getgroups(size : Int, list : GidT*) : Int
   fun getegid : GidT
+
+  # Changes a mode without following a symlink at the last component. glibc
+  # answers `AT_SYMLINK_NOFOLLOW` by opening the name with `O_PATH` and
+  # refusing a link, which is the whole point of using it here.
+  fun fchmodat(dirfd : Int, path : Char*, mode : ModeT, flags : Int) : Int
 end
 
 module OpenRsyncCrystalCore
@@ -26,6 +31,22 @@ module OpenRsyncCrystalCore
     # reference's `CHMOD_BITS`. The four-digit form, so the setuid, setgid and
     # sticky bits are part of it.
     CHMOD_BITS = 0o7777_u32
+
+    # One `chmod` of a directory, never through a symlink. A system whose
+    # `fchmodat` cannot refuse a link (no `/proc` for glibc to go through)
+    # falls back to a plain `chmod` of a name just seen to be a real directory.
+    def chmod_directory(path : String, mode : UInt32) : Nil
+      return if LibC.fchmodat(LibC::AT_FDCWD, path, mode, LibC::AT_SYMLINK_NOFOLLOW).zero?
+
+      unsupported = Errno.value.in?(Errno::EOPNOTSUPP, Errno::ENOSYS)
+      error = File::Error.from_errno("Unable to change permissions", file: path)
+      raise error unless unsupported
+
+      info = File.info?(path, follow_symlinks: false)
+      raise error unless info && info.directory?
+
+      File.chmod(path, mode.to_i)
+    end
 
     # The three execute bits.
     EXECUTE_BITS = 0o111_u32

@@ -1192,6 +1192,18 @@ a local run, a pull and a push.
   `Receiver#names_left_alone` gives `Delete.scan` those names (`kept:`) and the
   scan does not search them. A non-directory that *will* replace the directory is
   not in the set and its content is deleted as before.
+- **A read-only directory the removals empty (issue 173).** Before the scan reads
+  an extraneous directory without owner write, stock adds that bit and nothing
+  else (measured at 31: `0555` becomes `0755`, `0100` `0300`, `0000` `0200`). The
+  mode is not put back when the directory is kept (a protected name, `--max-delete`,
+  a backup suffix). It happens even under `--max-delete=0`, not in a dry run, and
+  not for the superuser (stock's `am_root`, measured in `unshare -r`).
+  `Delete.make_writable` does it in `scan_child`, and in `clear_replaced_directory`
+  for a directory a file replaces. A directory it cannot read, or an entry in one
+  it cannot search, is one failure (exit 23) and is kept. A directory another user
+  owns keeps its mode (not measured: it needs a second user). A listed directory
+  is opened before the scan of every timing but `--delete-before`, which removes
+  first and keeps a read-only listed directory's contents, as stock does.
 
 ### Removing source files (`--remove-source-files`)
 

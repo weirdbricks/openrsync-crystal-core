@@ -30,12 +30,15 @@ module OpenRsyncCrystalCore
     # deeper than it raises instead of exhausting the fiber stack.
     MAX_DEPTH = LocalTree::MAX_DEPTH
 
-    # Told the transfer-relative name of a directory whose per-directory rule
-    # file could not be used (unreadable, malformed, too big, not a regular
-    # file, or outside the directory): the directory is then kept whole, and
-    # the caller counts the failure. The name is all it is told, never what the
-    # file held.
-    alias Unusable = Proc(String, Nil)
+    # Told of a name the scan could not use: what it was doing (the words the
+    # failure report starts with), the transfer-relative name it was doing it
+    # to, and the error. The failures are a per-directory rule file that could
+    # not be used (unreadable, malformed, too big, not a regular file, or
+    # outside the directory), which keeps that directory whole; a directory the
+    # scan could not read; and an entry it could not look at. The caller counts
+    # the failure. The name and the error are all it is told, never what a file
+    # held.
+    alias Trouble = Proc(String, String, Exception, Nil)
 
     # One path set for deletion: its transfer-relative name, where it lives
     # in the sink, and whether it is a directory.
@@ -104,7 +107,7 @@ module OpenRsyncCrystalCore
     def scan(root : String, list : FileList, rules : Rules,
              options : Options, walk_device : Int64? = nil,
              max_depth : Int32 = MAX_DEPTH, backup : Backup? = nil,
-             unusable : Unusable? = nil, protocol : Int32 = 31,
+             trouble : Trouble? = nil, protocol : Int32 = 31,
              kept : Set(String) = Set(String).new) : Array(Candidate)
       candidates = [] of Candidate
       return candidates unless options.deletes_directories?
@@ -164,7 +167,7 @@ module OpenRsyncCrystalCore
         scan_directory(candidates, path, top == "." ? "" : top,
           wanted, kept, rules, options, perishing: false, device: device,
           depth: 0, max_depth: max_depth, one_level: !options.recursive,
-          backup: backup, unusable: unusable, protocol: protocol)
+          backup: backup, trouble: trouble, protocol: protocol)
       end
 
       candidates
@@ -183,12 +186,12 @@ module OpenRsyncCrystalCore
     # and no protection, which is what makes every name below it go.
     def scan_replaced(path : String, name : String, rules : Rules,
                       options : Options, backup : Backup? = nil,
-                      unusable : Unusable? = nil, protocol : Int32 = 31,
+                      trouble : Trouble? = nil, protocol : Int32 = 31,
                       max_depth : Int32 = MAX_DEPTH) : {Array(Candidate), Bool}
       candidates = [] of Candidate
       kept = scan_directory(candidates, path, normalise(name), Set(String).new,
         Set(String).new, rules, options, perishing: true, device: nil, depth: 0, max_depth: max_depth,
-        one_level: false, backup: backup, unusable: unusable, protocol: protocol)
+        one_level: false, backup: backup, trouble: trouble, protocol: protocol)
       {candidates, kept}
     end
 
@@ -205,7 +208,7 @@ module OpenRsyncCrystalCore
     def scan_one(root : String, directory : String, list : FileList,
                  rules : Rules, options : Options, walk_device : Int64? = nil,
                  max_depth : Int32 = MAX_DEPTH, backup : Backup? = nil,
-                 known : FileList? = nil, unusable : Unusable? = nil,
+                 known : FileList? = nil, trouble : Trouble? = nil,
                  protocol : Int32 = 31) : Array(Candidate)
       candidates = [] of Candidate
       return candidates unless options.recursive
@@ -232,13 +235,13 @@ module OpenRsyncCrystalCore
       pushed = [] of {String, Int32}
       begin
         ancestors.each do |ancestor|
-          return candidates unless push_rules(rules, root, ancestor, pushed, unusable)
+          return candidates unless push_rules(rules, root, ancestor, pushed, trouble)
         end
 
         scan_directory(candidates, path, name == "." ? "" : name,
           wanted, Set(String).new, rules, options, perishing: false, device: device,
           depth: 0, max_depth: max_depth, one_level: true, backup: backup,
-          unusable: unusable, protocol: protocol)
+          trouble: trouble, protocol: protocol)
       ensure
         pushed.reverse_each { |frame| rules.dir_pop(frame[0], frame[1]) }
       end
@@ -288,13 +291,13 @@ module OpenRsyncCrystalCore
     # for the length of a scan, remembering what to pop. False when the file
     # cannot be used, which keeps the directory.
     private def push_rules(rules : Rules, root : String, name : String,
-                           pushed : Array({String, Int32}), unusable : Unusable?) : Bool
+                           pushed : Array({String, Int32}), trouble : Trouble?) : Bool
       path = name == "." ? root : File.join(root, name)
       strip = rule_strip(path, name == "." ? "" : name)
       begin
         rules.dir_push(path, strip)
       rescue Error | File::Error
-        unusable.try(&.call(name))
+        rule_file_trouble(trouble, name)
         return false
       end
       pushed << {path, strip}
@@ -365,16 +368,17 @@ module OpenRsyncCrystalCore
                                rules : Rules, options : Options, perishing : Bool,
                                device : Int64?, depth : Int32,
                                max_depth : Int32, one_level : Bool,
-                               backup : Backup?, unusable : Unusable?,
+                               backup : Backup?, trouble : Trouble?,
                                protocol : Int32) : Bool
       check_depth!(path, depth, max_depth)
 
       survivors = false
 
-      children = readable_children(path)
+      children = readable_children(path, prefix.empty? ? "." : prefix, trouble)
       # A directory this side cannot read may hold something a rule protects,
       # so it is left whole instead of being scheduled, and the scan carries
-      # on with the directories it can see.
+      # on with the directories it can see. It is also a failure of the run
+      # (stock's "opendir failed"), counted by the caller.
       return true unless children
 
       # The directory's own rule file is in force for what it holds, and for
@@ -384,7 +388,7 @@ module OpenRsyncCrystalCore
       begin
         rules.dir_push(path, strip)
       rescue Error | File::Error
-        unusable.try(&.call(prefix.empty? ? "." : prefix))
+        rule_file_trouble(trouble, prefix.empty? ? "." : prefix)
         return true
       end
 
@@ -394,14 +398,14 @@ module OpenRsyncCrystalCore
         # the sender offered is searched after the names of this one, in sorted
         # order.
         later = [] of Tuple(String, String)
-        sorted_children(path, children, protocol).reverse_each do |child, info|
+        sorted_children(path, children, protocol, prefix, trouble).reverse_each do |child, info|
           survivors = true if scan_child(candidates, child, info, path, prefix, wanted, kept,
                                 rules, options, perishing, device, depth, max_depth,
-                                one_level, backup, unusable, protocol, later) || survivors
+                                one_level, backup, trouble, protocol, later) || survivors
         end
         later.reverse_each do |child_path, name|
           scan_directory(candidates, child_path, name, wanted, kept, rules, options,
-            perishing, device, depth + 1, max_depth, one_level, backup, unusable, protocol)
+            perishing, device, depth + 1, max_depth, one_level, backup, trouble, protocol)
         end
       ensure
         rules.dir_pop(path, strip)
@@ -420,7 +424,7 @@ module OpenRsyncCrystalCore
                            options : Options, perishing : Bool, device : Int64?,
                            depth : Int32, max_depth : Int32,
                            one_level : Bool, backup : Backup?,
-                           unusable : Unusable?, protocol : Int32,
+                           trouble : Trouble?, protocol : Int32,
                            later : Array(Tuple(String, String))) : Bool
       name = prefix.empty? ? child : "#{prefix}/#{child}"
       child_path = File.join(path, child)
@@ -457,12 +461,16 @@ module OpenRsyncCrystalCore
       # holds belongs to a tree this transfer does not own.
       return true unless same_device?(device, child_path)
 
+      # Stock gives such a directory its owner write before it reads it (see
+      # #make_writable), so the scan below can reach what is inside it.
+      make_writable(child_path, options)
+
       # Something inside survives, so this directory stays too: it could not be
       # removed, and its parent must not be scheduled either.
       return true if scan_directory(candidates, child_path, name, wanted, kept, rules,
                        options, perishing: true, device: device, depth: depth + 1,
                        max_depth: max_depth, one_level: false, backup: backup,
-                       unusable: unusable, protocol: protocol)
+                       trouble: trouble, protocol: protocol)
 
       candidates << Candidate.new(name, child_path, true)
       false
@@ -471,9 +479,12 @@ module OpenRsyncCrystalCore
     # The children of a directory with what is known about each, in the order
     # the file list sorts them: below protocol 29 by name, from 29 a file before
     # a directory and a directory's name compared with its slash.
-    private def sorted_children(path : String, children : Array(String),
-                                protocol : Int32) : Array(Tuple(String, File::Info?))
-      pairs = children.map { |child| {child, child_info(File.join(path, child))} }
+    private def sorted_children(path : String, children : Array(String), protocol : Int32,
+                                prefix : String, trouble : Trouble?) : Array(Tuple(String, File::Info?))
+      pairs = children.map do |child|
+        name = prefix.empty? ? child : "#{prefix}/#{child}"
+        {child, child_info(File.join(path, child), name, trouble)}
+      end
       pairs.sort_by! do |child, info|
         key = child.to_slice
         next {0, key} if protocol < 29
@@ -518,17 +529,62 @@ module OpenRsyncCrystalCore
                       "#{max_depth} levels a scan descends")
     end
 
-    # The children of `path`, or nil when the directory cannot be read.
-    private def readable_children(path : String) : Array(String)?
+    # The children of `path`, or nil when the directory cannot be read (which
+    # is reported as a failure of the name *name*).
+    private def readable_children(path : String, name : String, trouble : Trouble?) : Array(String)?
       Dir.children(path)
-    rescue File::Error
+    rescue error : File::Error
+      report_trouble(trouble, "could not read", name, error)
       nil
     end
 
-    # The lstat of one child, or nil when it cannot be examined; a link is
-    # never followed, so a kept dirlink is a leaf of the scan.
-    private def child_info(path : String) : File::Info?
+    # The lstat of one child, or nil when it cannot be examined (reported as a
+    # failure of *name*); a link is never followed, so a kept dirlink is a leaf
+    # of the scan.
+    private def child_info(path : String, name : String, trouble : Trouble?) : File::Info?
       File.info(path, follow_symlinks: false)
+    rescue error : File::Error
+      report_trouble(trouble, "could not look at", name, error)
+      nil
+    end
+
+    # Reports what the scan could not do with the name *name*, unless the name
+    # is simply gone (ENOENT, ENOTDIR), which no report holds.
+    private def report_trouble(trouble : Trouble?, what : String, name : String,
+                               error : File::Error) : Nil
+      return if error.os_error.in?(Errno::ENOENT, Errno::ENOTDIR)
+
+      trouble.try(&.call(what, name, error))
+    end
+
+    # A directory whose rule file could not be used is kept whole, and the
+    # report says nothing of what the file held.
+    private def rule_file_trouble(trouble : Trouble?, name : String) : Nil
+      trouble.try(&.call("could not use the filter file of", name,
+        Error.new("kept as it is, nothing in it is deleted")))
+    end
+
+    # Gives a directory the owner's write bit when its mode lacks it, before the
+    # delete pass reads it, which is what stock does: nothing else of the mode
+    # changes, and nothing is put back if the directory is then kept (measured
+    # with a read-only directory a protected name keeps: it stays `0755`). A
+    # dry run changes nothing, and neither does the superuser (stock's
+    # `am_root`: it can write what its mode says it cannot, measured in a user
+    # namespace), a name that is not a directory (a link is never followed) or
+    # one whose mode already has the bit. A directory this run may not change
+    # (one another user owns) keeps its mode: the read and the removals inside
+    # it report what that costs.
+    def make_writable(path : String, options : Options) : Nil
+      return unless options.dry_run.disabled?
+      return if Permissions.root?
+
+      info = File.info?(path, follow_symlinks: false)
+      return unless info && info.directory?
+
+      mode = Permissions.mode_of(info) & 0o7777_u32
+      return if (mode & 0o200_u32) != 0
+
+      Permissions.chmod_directory(path, mode | 0o200_u32)
     rescue File::Error
       nil
     end

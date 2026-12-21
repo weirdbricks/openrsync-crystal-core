@@ -2,11 +2,6 @@
 # the one that decides whether a device node may be made here.
 lib LibC
   fun geteuid : UidT
-
-  # Changes a mode without following a symlink at the last component. glibc
-  # answers `AT_SYMLINK_NOFOLLOW` by opening the name with `O_PATH` and
-  # refusing a link, which is the whole point of using it here.
-  fun fchmodat(dirfd : Int, path : Char*, mode : ModeT, flags : Int) : Int
   fun fchmod(fd : Int, mode : ModeT) : Int
 end
 
@@ -1027,9 +1022,12 @@ module OpenRsyncCrystalCore
       # late enough to see what the transfer just made, and its own auto-added
       # protect rule covers the ordinary `--delete` case there.
       timing = delete_timing
-      @rules.snapshot! if deleting? && @rules.per_directory?
-      deletions = deleting? ? Delete.scan(@sink, list, @rules, @options, backup: backup_protect, unusable: rule_file_unusable,
-        protocol: @session.protocol, kept: names_left_alone(list)) : nil
+      # Every timing but `--delete-before` opens the directories the list names
+      # before the scan, because stock opens them before its during, delay and
+      # after removals: a read-only one the list keeps is then readable, and
+      # what it holds is scanned (issue 173). A before-run removes first, before
+      # stock has opened anything (measured: a read-only one keeps its contents).
+      deletions = scan_for_removals(list, timing)
       # Whether the list already carries the error bit. Only `--delete-after`
       # looks again later (a `MSG_IO_ERROR` for a file that failed to send
       # keeps it from deleting; measured at 30 and 31, while before, during and
@@ -1037,7 +1035,7 @@ module OpenRsyncCrystalCore
       blocked_at_scan = deletions_blocked?
       apply_timed(deletions, timing, blocked_at_scan, first: true)
 
-      open_directories(list)
+      open_directories(list) if timing.deletes_first?
       create_implied_dirs(list)
       report_items(list, links)
       prepare_directories(list)
@@ -1147,6 +1145,21 @@ module OpenRsyncCrystalCore
       deletions.select { |candidate| again.includes?(candidate.path) }
     end
 
+    # The candidates a run's delete timing removes, or nil when it removes
+    # nothing. Every timing but `--delete-before` opens the directories the list
+    # names before the scan, because stock opens them before its during, delay
+    # and after removals: a read-only one the list keeps is then readable, and
+    # what it holds is scanned (issue 173). A before-run removes first, before
+    # stock has opened anything (measured: a read-only one keeps its contents).
+    private def scan_for_removals(list : FileList, timing : DeleteMode) : Array(Delete::Candidate)?
+      open_directories(list) unless timing.deletes_first?
+      return unless deleting?
+
+      @rules.snapshot! if @rules.per_directory?
+      Delete.scan(@sink, list, @rules, @options, backup: backup_protect,
+        trouble: delete_trouble, protocol: @session.protocol, kept: names_left_alone(list))
+    end
+
     # Runs the deletions at the moment the timing names: before the transfer
     # for a before-run, after its requests for a during- or delay-run. A
     # `--delete-after` run waits for the end (#run_single).
@@ -1246,7 +1259,7 @@ module OpenRsyncCrystalCore
       # reached and the tree left behind are the ones the reference's own
       # during-run reaches.
       apply_delayed_updates
-      deletions = deleting? && !deletes_per_chunk? ? Delete.scan(@sink, chunks.list, @rules, @options, backup: backup_protect, unusable: rule_file_unusable,
+      deletions = deleting? && !deletes_per_chunk? ? Delete.scan(@sink, chunks.list, @rules, @options, backup: backup_protect, trouble: delete_trouble,
         protocol: @session.protocol, kept: names_left_alone(chunks.list)) : nil
       # Only `--delete-after` looks again after the transfer (see #run_single).
       timing = delete_timing
@@ -1518,7 +1531,7 @@ module OpenRsyncCrystalCore
 
       view = FileList.new(entries)
       deletions = Delete.scan_one(@sink, directory.name, view, @rules, @options,
-        backup: backup_protect, known: chunks.list, unusable: rule_file_unusable,
+        backup: backup_protect, known: chunks.list, trouble: delete_trouble,
         protocol: @session.protocol)
       apply_deletions(deletions)
     end
@@ -1631,13 +1644,13 @@ module OpenRsyncCrystalCore
       record_io_error(chunks.list.io_error)
     end
 
-    # What the delete scan does with a directory whose rule file it could not
-    # use: the directory is kept, and the run counts one error and names the
-    # directory (never what the file held).
-    private def rule_file_unusable : Delete::Unusable
-      ->(name : String) do
-        entry_failed("could not use the filter file of", name,
-          Error.new("kept as it is, nothing in it is deleted"))
+    # What the delete scan reports when it cannot use a name: a directory whose
+    # rule file it could not use, a directory it could not read, or an entry it
+    # could not look at. Each is kept, and the run counts one error and names
+    # the name (never what a rule file held).
+    private def delete_trouble : Delete::Trouble
+      ->(what : String, name : String, error : Exception) do
+        entry_failed(what, name, error)
       end
     end
 
@@ -3360,28 +3373,12 @@ module OpenRsyncCrystalCore
       return unless FileStat.of(path).uid == LibC.geteuid
 
       begin
-        chmod_directory(path, held | 0o700_u32)
+        Permissions.chmod_directory(path, held | 0o700_u32)
       rescue error : File::Error
         entry_failed("failed to set permissions on", entry.name, error)
         return
       end
       @opened_dirs[entry.name] = held
-    end
-
-    # One `chmod` of a directory, never through a symlink. A system whose
-    # `fchmodat` cannot refuse a link (no `/proc` for glibc to go through)
-    # falls back to a plain `chmod` of a name just seen to be a real directory.
-    private def chmod_directory(path : String, mode : UInt32) : Nil
-      return if LibC.fchmodat(LibC::AT_FDCWD, path, mode, LibC::AT_SYMLINK_NOFOLLOW).zero?
-
-      unsupported = Errno.value.in?(Errno::EOPNOTSUPP, Errno::ENOSYS)
-      error = File::Error.from_errno("Unable to change permissions", file: path)
-      raise error unless unsupported
-
-      info = File.info?(path, follow_symlinks: false)
-      raise error unless info && info.directory?
-
-      File.chmod(path, mode.to_i)
     end
 
     # Puts a directory back as the transfer leaves it, once nothing is left to
@@ -3399,11 +3396,11 @@ module OpenRsyncCrystalCore
       if restore
         # A failed owner leaves the directory as the run found it, including
         # the mode #open_directory widened to make it usable.
-        chmod_directory(path, original)
+        Permissions.chmod_directory(path, original)
       elsif @options.preserve_perms?
         apply_mode(entry, path) if entry.name == "."
       elsif (original & 0o200_u32).zero?
-        chmod_directory(path, original)
+        Permissions.chmod_directory(path, original)
       end
     rescue error : File::Error
       entry_failed("failed to set permissions on", entry.name, error)
@@ -4424,13 +4421,16 @@ module OpenRsyncCrystalCore
     # directory. No link is followed, so a link in the tree is removed, not
     # entered.
     private def clear_replaced_directory(name : String, path : String) : Bool
+      # Stock gives the directory its owner write before it reads it, which
+      # only a run that may empty it does (see Delete.make_writable).
+      Delete.make_writable(path, @options) if @options.force_delete || deleting?
       empty = Dir.empty?(path)
       unless empty
         return false unless @options.force_delete || deleting?
 
         guard_parents!(name)
         candidates, kept = Delete.scan_replaced(path, name, @rules, @options,
-          backup: backup_protect, unusable: rule_file_unusable, protocol: @session.protocol)
+          backup: backup_protect, trouble: delete_trouble, protocol: @session.protocol)
         counts = perform_deletions(candidates)
         return false if !@options.dry_run.disabled? && (kept || counts.skipped > 0 || counts.failed > 0)
       end

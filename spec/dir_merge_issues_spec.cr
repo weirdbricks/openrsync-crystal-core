@@ -100,7 +100,7 @@ class DirMergeIssuesTest < Minitest::Test
                FileEntry.new("keep.txt")]
     told = [] of String
     candidates = Delete.scan(sink, FileList.new(entries), rules, options,
-      unusable: ->(name : String) { told << name; nil })
+      trouble: ->(_what : String, name : String, _error : Exception) { told << name; nil })
     assert_empty candidates
     assert_equal ["gone"], told
     assert File.file?(File.join(sink, "gone", "z.o"))

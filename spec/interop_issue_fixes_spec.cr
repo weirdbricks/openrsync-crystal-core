@@ -1,8 +1,8 @@
 require "./spec_helper"
 require "file_utils"
 
-# Focused regressions for issues 151, 153, 154, 162, 164 and 172 against stock rsync
-# 3.5.0, in both roles this port plays: the sending/receiving client and the
+# Focused regressions for issues 151, 153, 154, 162, 164, 172 and 173 against stock
+# rsync 3.5.0, in both roles this port plays: the sending/receiving client and the
 # sending/receiving server.
 class InteropIssueFixesTest < Minitest::Test
   include OpenRsyncCrystalCore
@@ -181,6 +181,171 @@ class InteropIssueFixesTest < Minitest::Test
       File.chmod(File.join(source, "ro"), 0o555)
       put(File.join(dest, "ro", "x"))
       File.chmod(File.join(dest, "ro"), 0o775)
+      yield source, dest
+    end
+  end
+
+  # --- issue 173 ---------------------------------------------------------------
+
+  # The destination holds `ro/k/x`, with `ro` and `ro/k` read-only, and the
+  # source is empty, so both directories are extraneous. Stock gives each owner
+  # write before it empties it and removes the lot (issue 173).
+  def test_extraneous_read_only_directories_are_emptied_and_removed
+    [27, 29, 30, 31].each do |protocol|
+      with_extraneous_tree do |source, dest|
+        receiver, _status, stderr = port_pull(base_options(del: DeleteMode::During),
+          ["#{source}/"], dest, protocol, chunked: true)
+        assert_equal 0, receiver.errors, "pull at #{protocol}: #{stderr}"
+        assert_empty files_under(dest), "pull at #{protocol}"
+        assert_nil File.info?(File.join(dest, "ro"), follow_symlinks: false)
+      end
+
+      with_extraneous_tree do |source, dest|
+        outcome = stock_push(source, dest, ["-a", "--delete", "--rsync-path=#{server_binary}"],
+          protocol)
+        assert_equal 0, outcome.status.exit_code,
+          "stock push to our server at #{protocol}: #{outcome.stderr}"
+        assert_empty files_under(dest), "push at #{protocol}"
+        assert_nil File.info?(File.join(dest, "ro"), follow_symlinks: false)
+      end
+    end
+  end
+
+  # A read-only directory the destination holds without owner write or search,
+  # with an entry in it. Stock gives it the owner write bit it lacks (`0100`
+  # becomes `0300`, `0000` becomes `0200`), cannot read or search it, keeps it
+  # and exits 23. This port does the same and counts the failure (issue 173).
+  def test_unreadable_extraneous_directory_is_kept_and_counted
+    return if root?
+
+    {0o100 => 0o300, 0o000 => 0o200}.each do |held, left|
+      [30, 31].each do |protocol|
+        with_extra_entry_tree(held) do |source, dest|
+          receiver, _status, stderr = port_pull(base_options(del: DeleteMode::During),
+            ["#{source}/"], dest, protocol, chunked: true)
+          assert receiver.errors > 0, "pull at #{protocol} from #{held.to_s(8)}: #{stderr}"
+          assert_equal left, File.info(File.join(dest, "ro")).permissions.value & 0o777,
+            "pull at #{protocol} from #{held.to_s(8)}"
+        end
+
+        with_extra_entry_tree(held) do |source, dest|
+          outcome = stock_push(source, dest, ["-a", "--delete", "--rsync-path=#{server_binary}"],
+            protocol)
+          assert_equal 23, outcome.status.exit_code,
+            "stock push to our server at #{protocol}: #{outcome.stderr}"
+          assert_equal left, File.info(File.join(dest, "ro")).permissions.value & 0o777,
+            "push at #{protocol} from #{held.to_s(8)}"
+        end
+      end
+    end
+  end
+
+  # The source holds a file where the destination holds the read-only directory
+  # `ro`, with an entry in it. Stock gives the directory owner write, empties it
+  # and puts the file in its place (issue 173).
+  def test_a_read_only_directory_is_emptied_to_make_way_for_a_file
+    [30, 31].each do |protocol|
+      with_root("replaced read-only directory") do |root|
+        source = File.join(root, "source")
+        dest = File.join(root, "dest")
+        put(File.join(source, "ro"))
+        put(File.join(dest, "ro", "x"))
+        File.chmod(File.join(dest, "ro"), 0o555)
+        receiver, _status, stderr = port_pull(base_options(del: DeleteMode::During),
+          ["#{source}/"], dest, protocol, chunked: true)
+        assert_equal 0, receiver.errors, "pull at #{protocol}: #{stderr}"
+        assert_equal ["ro"], files_under(dest), "pull at #{protocol}"
+        assert File.file?(File.join(dest, "ro")), "pull at #{protocol}"
+      end
+    end
+  end
+
+  # A dry run names what it would remove and changes nothing, the mode of a
+  # read-only directory included (stock does the same).
+  def test_a_dry_run_leaves_an_extraneous_read_only_directory_alone
+    with_extra_entry_tree(0o555) do |source, dest|
+      receiver, _status, stderr = port_pull(
+        base_options(del: DeleteMode::During, dry_run: DryRun::Full),
+        ["#{source}/"], dest, 31, chunked: true)
+      assert_equal 0, receiver.errors, stderr
+      assert_equal ["ro/x"], files_under(dest)
+      assert_equal 0o555, File.info(File.join(dest, "ro")).permissions.value & 0o777
+    end
+  end
+
+  # `--delete-before` removes before the directories the list names are opened,
+  # so a read-only one keeps what it holds and the run exits 23 (stock does the
+  # same at 30 and 31).
+  def test_delete_before_keeps_the_contents_of_a_listed_read_only_directory
+    [30, 31].each do |protocol|
+      with_listed_extra_tree do |source, dest|
+        receiver, _status, stderr = port_pull(base_options(del: DeleteMode::Before),
+          ["#{source}/"], dest, protocol, chunked: true)
+        assert receiver.errors > 0, "pull at #{protocol}: #{stderr}"
+        assert_equal ["ro/a", "ro/x"], files_under(dest), "pull at #{protocol}"
+        assert_equal 0o555, File.info(File.join(dest, "ro")).permissions.value & 0o777
+      end
+    end
+  end
+
+  # The destination root is named by the list, read-only and unreadable, and
+  # holds an extraneous `x`. The run opens the root before its removals, so the
+  # scan reads it and `x` goes, as stock's does (issue 173).
+  def test_a_listed_unreadable_root_is_opened_before_its_removals
+    return if root?
+
+    [27, 29, 30, 31].each do |protocol|
+      with_root("unreadable listed root") do |root|
+        source = File.join(root, "source")
+        dest = File.join(root, "dest")
+        put(File.join(source, "a"))
+        put(File.join(dest, "x"))
+        File.chmod(dest, 0o100)
+        receiver, _status, stderr = port_pull(base_options(del: DeleteMode::During),
+          ["#{source}/"], dest, protocol, chunked: true)
+        assert_equal 0, receiver.errors, "pull at #{protocol}: #{stderr}"
+        assert_equal ["a"], files_under(dest), "pull at #{protocol}"
+      end
+    end
+  end
+
+  # The destination holds `ro/x` with `ro` at *mode*, and the source is empty.
+  private def with_extra_entry_tree(mode : Int32, &)
+    with_root("extra entry in a read-only directory") do |root|
+      source = File.join(root, "source")
+      dest = File.join(root, "dest")
+      Dir.mkdir_p(source)
+      put(File.join(dest, "ro", "x"))
+      File.chmod(File.join(dest, "ro"), mode)
+      yield source, dest
+    end
+  end
+
+  # The destination holds `ro/k/x`, with `ro` and `ro/k` at 0555, and the source
+  # is empty.
+  private def with_extraneous_tree(&)
+    with_root("extraneous read-only directories") do |root|
+      source = File.join(root, "source")
+      dest = File.join(root, "dest")
+      Dir.mkdir_p(source)
+      put(File.join(dest, "ro", "k", "x"))
+      File.chmod(File.join(dest, "ro", "k"), 0o555)
+      File.chmod(File.join(dest, "ro"), 0o555)
+      yield source, dest
+    end
+  end
+
+  # The source and the destination both hold `ro/a` with `ro` read-only, and the
+  # destination's `ro` also holds `x`, which the source does not have.
+  private def with_listed_extra_tree(&)
+    with_root("removal in a listed read-only directory") do |root|
+      source = File.join(root, "source")
+      dest = File.join(root, "dest")
+      put(File.join(source, "ro", "a"))
+      File.chmod(File.join(source, "ro"), 0o555)
+      put(File.join(dest, "ro", "a"))
+      put(File.join(dest, "ro", "x"))
+      File.chmod(File.join(dest, "ro"), 0o555)
       yield source, dest
     end
   end

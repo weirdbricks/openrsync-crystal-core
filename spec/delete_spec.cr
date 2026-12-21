@@ -584,7 +584,7 @@ class DeleteTest < Minitest::Test
       told = [] of String
 
       candidates = Delete.scan(@sink, list("keep.txt"), dir_rules(": .f"), scan_options,
-        unusable: ->(name : String) { told << name; nil })
+        trouble: ->(_what : String, name : String, _error : Exception) { told << name; nil })
 
       assert_empty candidates
       assert_equal ["gone"], told
@@ -599,7 +599,7 @@ class DeleteTest < Minitest::Test
     told = [] of String
 
     candidates = Delete.scan(@sink, list("keep.txt"), dir_rules(": .f"), scan_options,
-      unusable: ->(name : String) { told << name; nil })
+      trouble: ->(_what : String, name : String, _error : Exception) { told << name; nil })
 
     assert_empty candidates
     assert_equal ["gone"], told
