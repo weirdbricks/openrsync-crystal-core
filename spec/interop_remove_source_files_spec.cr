@@ -93,6 +93,27 @@ class InteropRemoveSourceFilesTest < Minitest::Test
     end
   end
 
+  # Stock reports every file that is already up to date before it asks for any
+  # of them, so a pull from this side's server can carry more reports ahead of
+  # the first request than the wire once held (issue 170). Source and sink hold
+  # the same 1100 files, and every one of them is a source that must go.
+  def test_a_pull_from_this_sides_server_with_many_files_already_in_place
+    PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, reference|
+        [source, File.join(File.dirname(source), "twin"), dest, reference].each do |root|
+          write_bulk(root)
+        end
+
+        pull_from_server(source, dest, protocol)
+        stock(source, reference)
+
+        assert_equal %w[. bulk sub sub/deep], source_shape(source),
+          "a source was left behind at protocol #{protocol}"
+        assert_equal tree(reference), tree(dest), "at protocol #{protocol}"
+      end
+    end
+  end
+
   # The modern spelling is also told about a file the sink already held, so a
   # source whose copy never had to travel is removed too; the deprecated
   # `--remove-sent-files` only hears about files that really crossed. Measured
@@ -390,6 +411,18 @@ class InteropRemoveSourceFilesTest < Minitest::Test
       yield source, dest, reference
     ensure
       FileUtils.rm_rf(root)
+    end
+  end
+
+  # The files a source and a sink hold in common: the same bytes and the same
+  # stamp, so each is up to date on the receiving side.
+  private def write_bulk(root : String) : Nil
+    dir = File.join(root, "bulk")
+    Dir.mkdir_p(dir)
+    1100.times do |index|
+      path = File.join(dir, "f#{index}.txt")
+      File.write(path, "bulk #{index}\n")
+      File.utime(Time.unix(1_600_000_000), Time.unix(1_600_000_000), path)
     end
   end
 

@@ -1251,16 +1251,21 @@ report is `MSG_SUCCESS` (tag 100). Measured off stock rsync 3.5.0 at protocols
 - **What a sending side does with a report** (`Sender#remove_confirmed_sources`,
   the port of `successful_send()`): it is drained wherever the sender next reads
   from the wire — after each round's marker and once the goodbye has gone by,
-  which is the one point every report is certainly in hand. An index the list
-  never held is refused rather than looked up, so a hostile peer cannot name a
-  path of its choosing and Crystal cannot read a negative index from the end of
-  the array. A removal is skipped — and counted as an error, which is what makes
-  the run end at rsync's 23 — when the source no longer matches what the list
-  described (its size or its stamp moved under the transfer), when a local peer
-  reported the source's own device and inode, or when the unlink itself fails. A
-  path a followed link describes (`-L`) is compared through the link, as the
-  reference does. Because nothing in this shard prints, a refusal leaves a line
-  in `Sender#removal_diagnostics` and one more in `Sender#errors`.
+  which is the one point every report is certainly in hand. The queue is bounded
+  by `Wire#confirmable`, the entries this side has put on the wire: a stock
+  receiver reports every up-to-date file as its list arrives, before any
+  request, so 1025 reports can be owed ahead of the first request (measured). A
+  second report for an index is refused, since stock reports each file once,
+  with `-H` too. An index the list never held is refused rather than looked up,
+  so a hostile peer cannot name a path of its choosing and Crystal cannot read a
+  negative index from the end of the array. A removal is skipped — and counted
+  as an error, which is what makes the run end at rsync's 23 — when the source
+  no longer matches what the list described (its size or its stamp moved under
+  the transfer), when a local peer reported the source's own device and inode,
+  or when the unlink itself fails. A path a followed link describes (`-L`) is
+  compared through the link, as the reference does. Because nothing in this
+  shard prints, a refusal leaves a line in `Sender#removal_diagnostics` and one
+  more in `Sender#errors`.
 
 ### The modification-time window (`--modify-window` / `-@`)
 
@@ -2481,8 +2486,12 @@ used for everything else.
   what it bounds is how far the walk runs ahead of the receiver. `FlistWriter`
   keeps one watermark instead — the entries of the chunks the receiver has
   reached, retired or asked about, whichever is further — so `#ahead` is exactly
-  the entries in chunks the receiver has not started. The number it is compared
-  against is the reference's own 1000.
+  the entries in chunks the receiver has not started. Retiring a chunk also
+  reaches the next one, since the receiver starts that one straight away: stock
+  sends the next directory's list right after the marker, even while a
+  1100-entry directory it has only begun is still unretired (measured; without
+  this the list stalled at a directory of about 1000 up-to-date files, issue
+  170's family). The number it is compared against is the reference's own 1000.
 
 - **No `iobuf`.** openrsync fills `struct iobuf` with non-blocking reads and
   re-enters its parsers until enough bytes arrive. Crystal blocks a fiber

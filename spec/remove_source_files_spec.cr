@@ -20,13 +20,19 @@ class RemoveSourceFilesTest < Minitest::Test
                    @confirm : Array(Int32),
                    @local_pair : {Int64, Int64}? = nil,
                    @bad_length : Bool = false, @unknown : Int32? = nil,
-                   @mutate : (-> Nil)? = nil, @dry_run : Bool = false)
+                   @mutate : (-> Nil)? = nil, @dry_run : Bool = false,
+                   @early : Array(Int32) = [] of Int32)
       @wire.multiplex_writes = true
     end
 
     def run : Nil
       FileList.read(@wire, Options.new.flist_options(Session::DEFAULT_PROTOCOL))
       @wire.read_int # the io-error count below protocol 30
+
+      # A receiving side that already holds a file reports it before it asks for
+      # anything, as stock's generator does for an up-to-date file, so these
+      # arrive ahead of the first request.
+      @early.each { |index| @wire.write_int(index, IOTag::Success) }
 
       # A peer told `-n` names the files it would have taken and writes no
       # block prologue behind the names, and the answer it reads back is the
@@ -206,6 +212,37 @@ class RemoveSourceFilesTest < Minitest::Test
     end
   end
 
+  # A peer that holds 1025 files reports them all before its first request, the
+  # way stock does for files that are already up to date. Those reports are
+  # owed (the list carried 1025 files), so none is refused and every source goes.
+  def test_reports_ahead_of_the_first_request_are_kept
+    with_tree do |root|
+      names = (1..1025).map { |i| "f#{i}" }
+      names.each { |name| File.write(File.join(root, name), "x\n") }
+
+      sender = run_sender(root, [] of Int32, [] of Int32,
+        early: (1..1025).to_a)
+
+      assert_empty Dir.glob(File.join(root, "*"))
+      assert_equal 0, sender.errors
+    end
+  end
+
+  # A peer reports a file once. A second report for an index is refused, not
+  # acted on again: the file it names may have been replaced since.
+  def test_a_repeated_report_is_refused
+    with_tree do |root|
+      file = File.join(root, "a.txt")
+      File.write(file, "a\n")
+
+      error = assert_raises(ProtocolError) do
+        run_sender(root, [1], [1, 1])
+      end
+      assert_match(/confirmed file index 1 twice/, error.message)
+      refute File.exists?(file), "the first report was not acted on"
+    end
+  end
+
   # Nothing is removed in a dry run: the peer landed nothing to confirm, and a
   # report that arrives anyway is not a reason to delete a file.
   def test_a_dry_run_removes_nothing
@@ -236,6 +273,7 @@ class RemoveSourceFilesTest < Minitest::Test
     writer.write_int(1)
 
     wire = Wire.new(IO::Memory.new(io.to_slice), true)
+    wire.confirmable = 1
     wire.start_reader
     wire.read_int
     wire.confirmed
@@ -269,7 +307,8 @@ class RemoveSourceFilesTest < Minitest::Test
                          confirm : Array(Int32),
                          local_pair : {Int64, Int64}? = nil,
                          unknown : Int32? = nil, dry_run : Bool = false,
-                         mutate : (-> Nil)? = nil) : Sender
+                         mutate : (-> Nil)? = nil,
+                         early : Array(Int32) = [] of Int32) : Sender
     ours_in, peer_out = IO.pipe
     peer_in, ours_out = IO.pipe
     wire = Wire.new(SpecDuplex.new(ours_in, ours_out), true)
@@ -285,7 +324,7 @@ class RemoveSourceFilesTest < Minitest::Test
     sender = Sender.new(session, options, ["#{root}/"])
     peer = FakePeer.new(Wire.new(SpecDuplex.new(peer_in, peer_out), true),
       requests, confirm, local_pair: local_pair, unknown: unknown, mutate: mutate,
-      dry_run: dry_run)
+      dry_run: dry_run, early: early)
 
     # The peer is not waited for: everything this spec asserts happens inside
     # `run`, which is also where the last report is read — the sending side

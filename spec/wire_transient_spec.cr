@@ -35,6 +35,7 @@ class WireTransientTest < Minitest::Test
       {OpenRsyncCrystalCore::IOTag::Success, success_payload(7)},
       {OpenRsyncCrystalCore::IOTag::Data, "payload".to_slice},
     )
+    reader.confirmable = 1
 
     assert_nil reader.read_transient(7)
     assert_equal 1, reader.confirmed.size

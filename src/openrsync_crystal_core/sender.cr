@@ -185,6 +185,12 @@ module OpenRsyncCrystalCore
     # has gone by, so there is no round to ask about.
     @sent : Set(Int32)
 
+    # The indexes whose report has already been acted on, so a second report
+    # for one is refused rather than acted on again. Only indexes the list holds
+    # get in here (#remove_source looks each one up first), so it cannot grow
+    # past the list.
+    @confirmed_indexes : Set(Int32)
+
     # The basis type the last request named, or nil when it named none (below
     # protocol 29, or the flag was clear, which means the destination itself).
     @basis_type : UInt8?
@@ -229,6 +235,7 @@ module OpenRsyncCrystalCore
       @plan = [] of Planned
       @plan_index = 0
       @sent = Set(Int32).new
+      @confirmed_indexes = Set(Int32).new
       @batch = nil
       @listing_frames = [] of {FlistWriter::Chunk, Int32}
       @listing_next = 0
@@ -365,6 +372,7 @@ module OpenRsyncCrystalCore
       end
       built = Time.instant
 
+      @session.wire.confirmable = nodes.size
       send_file_list(nodes)
       @chunks_written = 1
       record_list_times(started, built)
@@ -627,6 +635,7 @@ module OpenRsyncCrystalCore
       @errors = @skipped.size.to_i64
       @vanished = @vanished_names.size.to_i64
       before = @session.wire.total_write
+      @session.wire.confirmable = chunks.written + entries.size
       written = chunks.write(entries, parent, io_error_flag)
       @chunks_written = chunks.count
       @stats.count_list(entries.map(&.entry))
@@ -1268,9 +1277,12 @@ module OpenRsyncCrystalCore
     # Only the reports that have arrived are acted on, and the peer sends one
     # per file as it writes them, so this is called wherever the sender next
     # reads from the wire: after each answer it serves, after each round's
-    # marker, and once the goodbye has gone by. Draining between answers also
-    # keeps the wire's queue bounded on a large transfer. A file the peer is
-    # still working on is not removed until its own report arrives.
+    # marker, and once the goodbye has gone by. A peer that already holds a file
+    # reports it before it asks for anything, so a long run of reports can come
+    # in ahead of the first request; the wire does not refuse them while they
+    # are at most the entries this side has put on the wire (`Wire#confirmable`),
+    # which is what an honest peer can owe. A file the peer is still working on
+    # is not removed until its own report arrives.
     #
     # Three things stop a removal, and each is measured off the reference:
     #
@@ -1305,6 +1317,12 @@ module OpenRsyncCrystalCore
       unless node
         raise ProtocolError.new(
           "peer confirmed file index #{confirmation.index}, which was never sent")
+      end
+      # A stock peer reports each file once, so a second report for one is the
+      # peer's mistake, and acting on it again could remove a file twice.
+      unless @confirmed_indexes.add?(confirmation.index)
+        raise ProtocolError.new(
+          "peer confirmed file index #{confirmation.index} twice")
       end
       # A directory is never removed: the transfer keeps the source tree's
       # shape, and a conforming peer reports only the entries that have a

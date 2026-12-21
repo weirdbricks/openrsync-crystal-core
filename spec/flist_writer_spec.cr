@@ -324,11 +324,14 @@ class FlistWriterTest < Minitest::Test
     writer.write([node("a/3.txt")], a)
     assert_equal 3, writer.ahead
 
+    # Retiring a chunk means the receiving side has started the one after it, so
+    # that chunk is no longer ahead either: stock sends the next directory's list
+    # straight after the marker that retires the chunk it is on.
     assert writer.pending?
     assert writer.retire_oldest
-    assert_equal 3, writer.ahead, "the first chunk was already the receiver's"
+    assert_equal 1, writer.ahead, "the second chunk was started by retiring the first"
     assert writer.retire_oldest
-    assert_equal 1, writer.ahead
+    assert_equal 0, writer.ahead
     assert writer.retire_oldest
     assert_equal 0, writer.ahead
     refute writer.retire_oldest

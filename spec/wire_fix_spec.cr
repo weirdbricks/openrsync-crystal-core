@@ -270,11 +270,12 @@ class WireFixTest < Minitest::Test
   end
 
   # Every `MSG_SUCCESS` frame is decoded into #confirmed, so a peer that sends
-  # them endlessly must not be able to grow that queue without bound.
+  # more of them than this side has entries on the wire must not be able to
+  # grow that queue without bound.
   def test_success_confirmations_are_bounded
     io = IO::Memory.new
     payload = Bytes.new(OpenRsyncCrystalCore::Wire::CONFIRMATION_SIZE)
-    (OpenRsyncCrystalCore::Wire::MAX_CONFIRMATIONS + 1).times do |index|
+    (8 + 1).times do |index|
       IO::ByteFormat::LittleEndian.encode(index, payload)
       OpenRsyncCrystalCore::Mplex.write(io, OpenRsyncCrystalCore::IOTag::Success, payload)
     end
@@ -282,9 +283,30 @@ class WireFixTest < Minitest::Test
       Bytes.new(4))
     io.rewind
     wire = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
+    wire.confirmable = 8
 
     error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { wire.read_int }
     assert_includes error.message.to_s, "success reports"
+  end
+
+  # A peer that holds every file of a 1025-entry list reports them all before
+  # it asks for one, which is an honest run: the sending side has put 1025
+  # entries on the wire, so 1025 reports are owed and none is refused.
+  def test_success_confirmations_up_to_the_entries_sent_are_kept
+    io = IO::Memory.new
+    payload = Bytes.new(OpenRsyncCrystalCore::Wire::CONFIRMATION_SIZE)
+    1025.times do |index|
+      IO::ByteFormat::LittleEndian.encode(index, payload)
+      OpenRsyncCrystalCore::Mplex.write(io, OpenRsyncCrystalCore::IOTag::Success, payload)
+    end
+    OpenRsyncCrystalCore::Mplex.write(io, OpenRsyncCrystalCore::IOTag::Data,
+      Bytes.new(4))
+    io.rewind
+    wire = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
+    wire.confirmable = 1025
+
+    assert_equal 0, wire.read_int
+    assert_equal 1025, wire.confirmed.size
   end
 
   # A stop is noticed before a buffered payload is handed out, not only when

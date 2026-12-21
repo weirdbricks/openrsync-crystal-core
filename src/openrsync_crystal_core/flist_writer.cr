@@ -237,6 +237,13 @@ module OpenRsyncCrystalCore
       chunk.retired = true
       @first_unretired += 1
       consume(chunk)
+      # The receiving side starts the next chunk as soon as it retires one, so
+      # that chunk is reached too. Without this a large chunk the receiver has
+      # only begun holds the lookahead full, and the next directory's list is
+      # held back while the receiver waits for it (stock sends it straight after
+      # the marker; measured: a directory of 1100 up-to-date files, followed by
+      # two more directories).
+      consume(@chunks[@first_unretired]) if @first_unretired < @chunks.size
       true
     end
 

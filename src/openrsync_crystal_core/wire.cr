@@ -75,10 +75,18 @@ module OpenRsyncCrystalCore
     # reported them, drained by the sending side once it has written what they
     # name. This is the one per-file acknowledgement the protocol has, and the
     # only thing that ever tells a sender it may remove a source file
-    # (`--remove-source-files`). The queue is bounded at #MAX_CONFIRMATIONS:
-    # nothing but the sending side drains it, and a hostile peer can otherwise
-    # send these for as long as it likes.
+    # (`--remove-source-files`). The queue is bounded by #confirmable: an honest
+    # peer confirms each entry this side has put on the wire once, and drains
+    # nothing itself, so a report beyond that count is a peer talking without
+    # being asked.
     getter confirmed : Array(Confirmation)
+
+    # How many entries this side has put on the wire, which is the most success
+    # reports an honest peer can owe before this side drains any. The sending
+    # side raises it before it writes entries (a peer may confirm an entry while
+    # the rest of the list is still going out), and it stays 0 on every side
+    # that sends no files, so a success report reaching one is refused at once.
+    property confirmable : Int32 = 0
 
     # The file indexes the peer has said it will not send (`MSG_NO_SEND`), in
     # the order it said so, and only while a receiving side asks for them
@@ -915,12 +923,6 @@ module OpenRsyncCrystalCore
     # being asked rather than one with files to skip.
     MAX_NO_SENDS = 1024
 
-    # The most success reports kept undrained. The sending side drains the queue
-    # after each answer and each round, and a receiving side has no use for the
-    # message at all, so a queue this long is a peer that talks without being
-    # asked rather than one with files to confirm.
-    MAX_CONFIRMATIONS = 1024
-
     # A `MSG_NO_SEND` carries the index alone.
     NO_SEND_SIZE = 4
 
@@ -948,8 +950,10 @@ module OpenRsyncCrystalCore
     private def record_peer_message(frame : Mplex::Frame) : Nil
       if frame.tag.success?
         confirmation = decode_confirmation(frame.payload)
-        if @confirmed.size >= MAX_CONFIRMATIONS
-          raise ProtocolError.new("peer sent more than #{MAX_CONFIRMATIONS} success reports without this side draining them")
+        if @confirmed.size >= @confirmable
+          raise ProtocolError.new(
+            "peer sent success reports past the #{@confirmable} entries this side " \
+            "has put on the wire, without this side draining them")
         end
         @confirmed << confirmation
         return
