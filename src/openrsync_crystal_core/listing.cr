@@ -53,7 +53,9 @@ module OpenRsyncCrystalCore
     # entry once (measured: `-aR dir/ dir/file` is two lines there against a
     # "Number of files: 4").
     def write(io : IO, list : FileList, links : Bool = false) : Nil
-      list.entries.each { |entry| write(io, entry, links) unless entry.folded? }
+      list.entries.each do |entry|
+        write(io, entry, links) unless entry.folded? || entry.pruned?
+      end
     end
 
     # Prints one entry.
@@ -64,6 +66,8 @@ module OpenRsyncCrystalCore
     # own mode and size (measured at 27, 30 and 31). An entry a *followed* link
     # describes is its target's, so it has no target of its own to name.
     def write(io : IO, entry : FileEntry, links : Bool = false) : Nil
+      return if entry.folded? || entry.pruned?
+
       if entry.missing? || entry.mode_less?
         io.puts "#{MISSING_LABEL.ljust(COLUMN)} #{entry.name}"
         return

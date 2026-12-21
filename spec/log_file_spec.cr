@@ -183,6 +183,32 @@ class LogFileTest < Minitest::Test
     end
   end
 
+  # A deletion reaches the log file too, not only the caller's report: stock
+  # rsync 3.5.0 writes `*deleting   gone` into `--log-file` for a removed name.
+  def test_a_deletion_writes_a_line_to_the_log_file
+    root = File.join(Dir.tempdir, "openrsync-log-#{Random::Secure.hex(6)}")
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    log = File.join(root, "peer.log")
+    begin
+      Dir.mkdir_p(source)
+      Dir.mkdir_p(dest)
+      File.write(File.join(source, "kept.txt"), "keep\n")
+      File.write(File.join(dest, "kept.txt"), "old\n")
+      File.write(File.join(dest, "gone"), "old\n")
+
+      push(source, dest, ["--server", "-ltr", "--delete-before",
+                          "--log-file=#{log}", ".", dest])
+      lines = File.read(log).lines.map { |line| line.split("] ", 2)[1] }
+
+      assert_includes lines, "*deleting   gone"
+      assert lines.any?(&.includes?("kept.txt")),
+        "the transferred item's line is missing: #{lines.inspect}"
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
   # The named format shapes the file's lines, and a second run over a sink that
   # already agrees writes nothing at all.
   def test_the_named_format_shapes_the_lines_and_an_unchanged_run_writes_none
@@ -369,8 +395,13 @@ class LogFileTest < Minitest::Test
     # A client that asks its server for `-n` is itself a dry run, which is what
     # tells its sender that a name the server asks for carries no data.
     dry = words.any? { |word| word.starts_with?("-") && !word.starts_with?("--") && word.includes?('n') }
+    del = if words.any?(&.starts_with?("--delete"))
+            OpenRsyncCrystalCore::DeleteMode::Before
+          else
+            OpenRsyncCrystalCore::DeleteMode::None
+          end
     options = OpenRsyncCrystalCore::Options.new(recursive: true,
-      preserve_times: true, preserve_perms: true,
+      preserve_times: true, preserve_perms: true, del: del,
       dry_run: dry ? OpenRsyncCrystalCore::DryRun::Full : OpenRsyncCrystalCore::DryRun::Disabled)
     OpenRsyncCrystalCore::Sender.new(session, options, ["#{source}/"]).run
 

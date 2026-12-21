@@ -327,6 +327,51 @@ class WalkShapeInteropTest < Minitest::Test
     end
   end
 
+  # A nonrecursive listing still lists one level: `--list-only` implies `-d`
+  # for the peer and for this side's own sender, so a named directory supplies
+  # its immediate contents rather than being skipped. Measured against stock
+  # rsync 3.5.0, which prints the root's files and bare subdirectories.
+  def test_a_nonrecursive_list_only_lists_one_level
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        io = IO::Memory.new
+        transfer = Options.new(list_only: true, preserve_times: true,
+          preserve_perms: true, preserve_links: true)
+        push(transfer, ["#{source}/"], dest, protocol, io)
+
+        listed = io.to_s.lines.map(&.chomp)
+        assert_equal reference_listing(source, recursive: false).sort!, listed.sort!,
+          "a nonrecursive listing differs from the reference's at #{protocol}"
+        assert_empty io.to_s.lines.select(&.ends_with?("sub/b.txt")),
+          "a nonrecursive listing walked below the first level"
+      end
+    end
+  end
+
+  # `--list-only -m` prunes empty directories the way a transfer does, in both
+  # listing shapes. Stock rsync 3.5.0 omits the empty chains and still lists
+  # the filled ones.
+  def test_list_only_with_prune_empty_dirs_omits_empty_chains
+    PROTOCOLS.each do |protocol|
+      [false, true].each do |chunked|
+        next if chunked && protocol < 30
+
+        with_trees do |source, dest|
+          io = IO::Memory.new
+          pull(options(list_only: true, prune_empty: true), source, dest,
+            protocol, io, chunked: chunked)
+
+          names = io.to_s.lines.map(&.split(' ').last)
+          refute_includes names, "empty"
+          refute_includes names, "empty/nested"
+          refute_includes names, "gone"
+          assert_includes names, "sub/b.txt"
+          assert_includes names, "filled/keep.txt"
+        end
+      end
+    end
+  end
+
   # A link's target is part of the line only when the run preserves links:
   # stock rsync 3.5.0 prints `hello.link -> f.txt` under `-l` and the name alone
   # without it, and this side printed the name alone either way (measured at 27,
@@ -909,8 +954,12 @@ class WalkShapeInteropTest < Minitest::Test
   # What stock rsync prints for the tree when it lists it itself: the same lines
   # a pull from a stock sender produces, in the same order, because both are the
   # sending walk's order.
-  private def reference_listing(source : String) : Array(String)
-    outcome = run_rsync(["--list-only", "-r", "#{source}/"])
+  private def reference_listing(source : String,
+                                recursive : Bool = true) : Array(String)
+    argv = ["--list-only"]
+    argv << "-r" if recursive
+    argv << "#{source}/"
+    outcome = run_rsync(argv)
     raise Error.new("rsync --list-only failed: #{outcome.diagnostics}") unless outcome.status.success?
 
     outcome.stdout.lines.map(&.chomp)

@@ -366,6 +366,42 @@ class SenderTest < Minitest::Test
     assert_empty OpenRsyncCrystalCore::Sender.mismatch_digest(0)
   end
 
+  # A one-piece `--list-only` push prints a name two arguments describe once,
+  # the way the peer's own fold keeps one copy. `-rR dir/ dir/file` repeats
+  # `dir` and `dir/file` in the local list, and stock rsync prints each once.
+  def test_a_one_list_push_lists_a_folded_duplicate_only_once
+    with_tree do |root|
+      Dir.mkdir_p(File.join(root, "dir"))
+      File.write(File.join(root, "dir", "file"), "hi\n")
+      File.write(File.join(root, "dir", "other"), "other\n")
+
+      lines = Dir.cd(root) do
+        single_listing(OpenRsyncCrystalCore::Options.new(recursive: true,
+          relative: true, list_only: true), ["dir/", "dir/file"])
+      end
+
+      assert_equal ["dir", "dir/file", "dir/other"],
+        lines.map(&.split(' ').last).sort!
+    end
+  end
+
+  # Nonrecursive `--list-only` implies `-d`: a named directory supplies its
+  # immediate contents and its subdirectories as bare entries rather than
+  # being skipped, which is what stock rsync lists.
+  def test_a_nonrecursive_list_only_walks_one_level
+    with_tree do |root|
+      File.write(File.join(root, "a.txt"), "a\n")
+      Dir.mkdir_p(File.join(root, "sub"))
+      File.write(File.join(root, "sub", "inside.txt"), "inside\n")
+
+      lines = single_listing(OpenRsyncCrystalCore::Options.new(list_only: true),
+        ["#{root}/"])
+
+      assert_equal [".", "a.txt", "sub"],
+        lines.map(&.split(' ').last).sort!
+    end
+  end
+
   private def with_tree(&)
     root = File.join(Dir.tempdir, "openrsync-sender-#{Random::Secure.hex(6)}")
     Dir.mkdir_p(root)
@@ -464,5 +500,41 @@ class SenderTest < Minitest::Test
     owner = OpenRsyncCrystalCore::Sender.new(session, options,
       sources || ["#{root}/"], rules)
     {owner, OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer_in, peer_out))}
+  end
+
+  # Runs a one-piece sender against the fake receiver and returns the lines
+  # its `--list-only` listing printed.
+  private def single_listing(options : OpenRsyncCrystalCore::Options,
+                             sources : Array(String)) : Array(String)
+    listing = IO::Memory.new
+    ours_in, peer_out = IO.pipe
+    peer_in, ours_out = IO.pipe
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(ours_in, ours_out)))
+    session.negotiate(OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL, 0x1234)
+
+    owner = OpenRsyncCrystalCore::Sender.new(session, options, sources)
+    owner.listing_io = listing
+    peer = FakeReceiver.new(
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer_in, peer_out)),
+      options.flist_options, [] of Int32)
+
+    done = Channel(Exception?).new(1)
+    spawn do
+      exception = nil
+      begin
+        peer.run
+      rescue error
+        exception = error
+      end
+      done.send(exception)
+    end
+
+    owner.run
+    if error = done.receive
+      raise error
+    end
+
+    listing.to_s.lines.map(&.chomp)
   end
 end

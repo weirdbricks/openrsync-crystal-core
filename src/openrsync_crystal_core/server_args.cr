@@ -1360,8 +1360,12 @@ module OpenRsyncCrystalCore
 
     # `-d`, written only when recursion is off: rsync writes one or the other,
     # and `-r` is the stronger request ("--recursive takes precedence").
+    # `--list-only` implies `-d` when recursion is off, so a nonrecursive
+    # listing walks a named directory's immediate contents rather than
+    # skipping it, which is what stock rsync 3.5.0 writes on the peer's
+    # command line (`-de.LsfxCIvu --list-only`).
     private def append_dirs_flag(args : Array(String), options : Options) : Nil
-      args << "-d" if options.dirs && !options.recursive
+      args << "-d" if options.lists_dirs? && !options.recursive
     end
 
     # `-E`, in rsync's own place and only in its own direction.

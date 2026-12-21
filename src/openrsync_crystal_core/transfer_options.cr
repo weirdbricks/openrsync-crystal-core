@@ -100,6 +100,14 @@ module OpenRsyncCrystalCore
       xattrs || copy_all_xattrs
     end
 
+    # Whether a directory the command line names is walked one level down:
+    # `--dirs`, or `--list-only`, which implies it when recursion is off.
+    # Stock rsync's `--list-only` lists a named directory's immediate contents
+    # and writes `-d` onto the remote command line for it.
+    def lists_dirs? : Bool
+      dirs || list_only
+    end
+
     # Whether the receiving side keeps a copy of what it replaces or removes.
     #
     # `--backup-dir` implies `--backup`, which is what rsync's own parser

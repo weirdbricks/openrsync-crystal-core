@@ -254,7 +254,7 @@ class WalkShapeTest < Minitest::Test
       {Options.new(prune_empty: true), "-m", nil},
       {Options.new(cvs_exclude: true), "-C", "-C"},
       {Options.new(force_delete: true), "--force", nil},
-      {Options.new(list_only: true), "--list-only", "--list-only"},
+      {Options.new(list_only: true), "-d", "-d"},
       {Options.new(ignore_missing_args: true), nil, "--ignore-missing-args"},
       {Options.new(delete_missing_args: true), "--delete-missing-args", "--delete-missing-args"},
     ].each do |row|
@@ -264,6 +264,23 @@ class WalkShapeTest < Minitest::Test
       assert_equal pull, shape_word(ServerArgs.build(options, :receiver, sources: ["src"])),
         "a pull asked for the wrong word"
     end
+  end
+
+  # A nonrecursive `--list-only` implies `-d`, so the peer lists a named
+  # directory's immediate contents instead of skipping it. Measured on stock
+  # rsync 3.5.0: `rsync --list-only src host:dst` asks the peer for
+  # `--server -de.LsfxCIvu --list-only . dst`.
+  def test_nonrecursive_list_only_carries_dirs
+    [ServerArgs.build(Options.new(list_only: true), :sender, sink: "dest"),
+     ServerArgs.build(Options.new(list_only: true), :receiver,
+       sources: ["src/"])].each do |argv|
+      assert_includes argv, "-d"
+      assert_includes argv, "--list-only"
+    end
+
+    recursive = ServerArgs.build(Options.new(recursive: true, list_only: true),
+      :sender, sink: "dest")
+    refute_includes recursive, "-d"
   end
 
   # The one word of the remote command line that belongs to this group, or nil.
