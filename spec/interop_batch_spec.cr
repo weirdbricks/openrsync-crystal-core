@@ -1,3 +1,4 @@
+require "socket"
 require "./spec_helper"
 require "file_utils"
 
@@ -268,6 +269,263 @@ class InteropBatchTest < Minitest::Test
       # The id-0 name form is a recorded stream's own, and it is read for a batch
       # because a stock recorder always asks for it.
       assert_equal 0x1ff_u32 & ~Batch::IGNORED_FLAGS, reader.session_flags
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # A stock recording may leave a report-only answer before a phase marker that
+  # this replay never asked for. `-d` does, and the replay has to consume it
+  # instead of treating it as an answer out of order.
+  def test_a_stock_minus_d_batch_replays_its_report_only_answer
+    PROTOCOLS.each do |protocol|
+      root = File.join(Dir.tempdir, "openrsync-batch-dirs-#{Random::Secure.hex(6)}")
+      Dir.mkdir_p(root)
+      begin
+        source = File.join(root, "source")
+        dest = File.join(root, "dest")
+        batch = File.join(root, "dirs")
+        replay = File.join(root, "replayed")
+        Dir.mkdir_p(File.join(source, "sub"))
+        Dir.mkdir_p(dest)
+        File.write(File.join(source, "a.txt"), "a\n")
+        File.write(File.join(source, "sub", "b.txt"), "b\n")
+
+        output = IO::Memory.new
+        status = Process.run("rsync", ["-d", "--write-batch=#{batch}",
+                                       "--protocol=#{protocol}", "#{source}/", "#{dest}/"],
+          output: output, error: output)
+        assert status.success?, "stock rsync exited #{status.exit_code}: #{output}"
+
+        reader = Batch::Reader.open(batch)
+        assert reader.flag?(Batch::StreamFlag::Dirs), "at protocol #{protocol}"
+        refute reader.flag?(Batch::StreamFlag::Recurse), "at protocol #{protocol}"
+        restored = reader.options(Options.new)
+        assert restored.dirs, "the replay did not restore -d at protocol #{protocol}"
+        refute restored.recursive, "the replay invented -r at protocol #{protocol}"
+
+        Dir.mkdir_p(replay)
+        receiver = Batch.replay(batch, Options.new, "#{replay}/")
+        assert_equal 0, receiver.errors, "the -d replay counted an error at protocol #{protocol}"
+        assert_equal "a\n", File.read(File.join(replay, "a.txt"))
+        assert File.directory?(File.join(replay, "sub")),
+          "the -d replay did not make the listed directory at protocol #{protocol}"
+        refute File.exists?(File.join(replay, "sub", "b.txt")),
+          "the -d replay walked into a subdirectory at protocol #{protocol}"
+      ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+  end
+
+  # `-d` travels in the flag word as its own bit even when `-r` is off, and a
+  # replay reads it back into `dirs` rather than `recursive`.
+  def test_the_dirs_flag_is_written_and_read_independently_of_recursion
+    root = File.join(Dir.tempdir, "openrsync-batch-dirsflag-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    begin
+      path = File.join(root, "dirs")
+      recording = Options.new(dirs: true, write_batch: path)
+      session = Session.new(Wire.new(IO::Memory.new), local_version: 30)
+      writer = Batch::Writer.for(recording, session, sender: true) ||
+               raise "the writer was not built"
+      writer.close(nil, nil)
+
+      reader = Batch::Reader.open(path)
+      assert reader.flag?(Batch::StreamFlag::Dirs)
+      refute reader.flag?(Batch::StreamFlag::Recurse)
+      restored = reader.options(Options.new)
+      assert restored.dirs
+      refute restored.recursive
+
+      recursive_path = File.join(root, "recursive")
+      recursive = Options.new(recursive: true, write_batch: recursive_path)
+      recursive_writer = Batch::Writer.for(recursive, session, sender: true) ||
+                         raise "the recursive writer was not built"
+      recursive_writer.close(nil, nil)
+      recursive_reader = Batch::Reader.open(recursive_path)
+      assert recursive_reader.flag?(Batch::StreamFlag::Recurse)
+      assert recursive_reader.flag?(Batch::StreamFlag::Dirs)
+
+      only_recurse = File.join(root, "only-recurse")
+      write_batch_header(only_recurse, flags: Batch.bit(Batch::StreamFlag::Recurse),
+        protocol: 30, seed: 0, compat: 0_u32)
+      replayed = Batch::Reader.open(only_recurse).options(Options.new)
+      assert replayed.recursive
+      refute replayed.dirs
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # A nested tree recorded with stock `-r` is chunked: the later chunks' file
+  # answers can sit before the chunk that owns their parent directory, and the
+  # replay has to prepare that directory and keep every file.
+  def test_a_nested_chunked_stock_batch_replays_every_file
+    [30, 31, 32].each do |protocol|
+      root = File.join(Dir.tempdir, "openrsync-batch-nested-#{Random::Secure.hex(6)}")
+      Dir.mkdir_p(root)
+      begin
+        source = File.join(root, "source")
+        dest = File.join(root, "dest")
+        replay = File.join(root, "replayed")
+        batch = File.join(root, "nested")
+        Dir.mkdir_p(File.join(source, "d", "e"))
+        Dir.mkdir_p(dest)
+        Dir.mkdir_p(replay)
+        {"f" => "f\n", "d/g" => "g\n", "d/e/h" => "h\n"}.each do |name, content|
+          File.write(File.join(source, name), content)
+        end
+
+        output = IO::Memory.new
+        status = Process.run("rsync", ["-r", "--write-batch=#{batch}",
+                                       "--protocol=#{protocol}", "#{source}/", "#{dest}/"],
+          output: output, error: output)
+        assert status.success?, "stock rsync exited #{status.exit_code}: #{output}"
+
+        reader = Batch::Reader.open(batch)
+        assert reader.chunked?, "stock did not record a chunked list at protocol #{protocol}"
+        receiver = Batch.replay(batch, options, "#{replay}/")
+        assert_equal 0, receiver.errors,
+          "the nested replay counted an error at protocol #{protocol}: #{receiver.problems}"
+        assert receiver.chunks_received >= 3, "at protocol #{protocol}"
+        assert_equal tree(source), tree(replay), "at protocol #{protocol}"
+      ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+  end
+
+  # A stock archive-mode recording carries `-D`, which in rsync means both
+  # devices and specials. Below protocol 31 a fifo or socket carries a
+  # historical device field only when specials are enabled, so the replay has
+  # to restore both and make the nodes.
+  def test_a_stock_archive_batch_restores_fifos_and_sockets_below_protocol_31
+    root = File.join(Dir.tempdir, "openrsync-batch-specials-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    begin
+      source = File.join(root, "source")
+      dest = File.join(root, "dest")
+      replay = File.join(root, "replayed")
+      batch = File.join(root, "archive")
+      Dir.mkdir_p(source)
+      Dir.mkdir_p(dest)
+      Dir.mkdir_p(replay)
+      File.write(File.join(source, "a.txt"), "a\n")
+      assert_equal 0, LibC.mkfifo(File.join(source, "pipe"), 0o644)
+      UNIXServer.new(File.join(source, "sock")).close(delete: false)
+
+      output = IO::Memory.new
+      status = Process.run("rsync", ["-a", "--write-batch=#{batch}",
+                                     "--protocol=30", "#{source}/", "#{dest}/"],
+        output: output, error: output)
+      assert status.success?, "stock rsync exited #{status.exit_code}: #{output}"
+
+      reader = Batch::Reader.open(batch)
+      assert reader.flag?(Batch::StreamFlag::Devices)
+      restored = reader.options(Options.new)
+      assert restored.devices
+      assert restored.specials
+
+      receiver = Batch.replay(batch, options, "#{replay}/")
+      assert_equal 0, receiver.errors, "the replay counted an error: #{receiver.problems}"
+      assert_equal "a\n", File.read(File.join(replay, "a.txt"))
+      assert_equal File::Type::Pipe, File.info(File.join(replay, "pipe")).type
+      assert_equal File::Type::Socket, File.info(File.join(replay, "sock")).type
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # A header that ends inside its protocol-30 varint or seed is a malformed
+  # batch, not an IO::EOFError leaking out of the reader.
+  def test_a_truncated_protocol_30_header_is_a_library_error
+    root = File.join(Dir.tempdir, "openrsync-batch-trunc-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    begin
+      full = File.join(root, "full")
+      write_batch_header(full, flags: 0, protocol: 30, seed: 0, compat: 0x1ff_u32)
+      bytes = File.read(full).to_slice
+      assert bytes.size > Batch::MIN_HEADER
+
+      (Batch::MIN_HEADER...bytes.size).each do |size|
+        path = File.join(root, "trunc-#{size}")
+        File.write(path, bytes[0, size])
+        error = assert_raises(Error) { Batch::Reader.open(path) }
+        assert_includes error.message.to_s, "header", "at #{size} bytes"
+      end
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # A recording made with --iconv cannot be replayed here, and neither can a
+  # flags word naming a layout bit this port does not know: both are refused
+  # while the header is validated, before the stream is read.
+  def test_iconv_and_unknown_stream_flags_are_refused
+    root = File.join(Dir.tempdir, "openrsync-batch-flags-bad-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    begin
+      iconv = File.join(root, "iconv")
+      write_batch_header(iconv,
+        flags: Batch.bit(Batch::StreamFlag::Recurse) | Batch.bit(Batch::StreamFlag::Iconv),
+        protocol: 31, seed: 0, compat: 0_u32)
+      error = assert_raises(Error) { Batch::Reader.open(iconv) }
+      assert_includes error.message.to_s, "--iconv"
+
+      unknown = File.join(root, "unknown")
+      write_batch_header(unknown,
+        flags: Batch.bit(Batch::StreamFlag::Recurse) | (1 << 20),
+        protocol: 31, seed: 0, compat: 0_u32)
+      error = assert_raises(Error) { Batch::Reader.open(unknown) }
+      assert_includes error.message.to_s, "stream flags"
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # A zlib level of zero settles on a plain stream, so recording it is valid
+  # and the header carries Compress=0. A caller's residual method or level
+  # cannot change how a recorded stream is read, and a recorded Compress bit
+  # selects zlib even when the caller names nothing.
+  def test_batch_compression_follows_the_settled_method_and_header_flag
+    root = File.join(Dir.tempdir, "openrsync-batch-compress-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    begin
+      path = File.join(root, "level0")
+      recording = Options.new(recursive: true, write_batch: path,
+        compress: true, compress_level: 0)
+      recording.refuse_batch_conflicts!
+
+      session = Session.new(Wire.new(IO::Memory.new), local_version: 30,
+        wants_compression: true, compression_level_request: 0, recording: true)
+      session.negotiate(30, 0)
+      session.settle_compression(Compression::Zlib, 0)
+      refute session.compress?
+      writer = Batch::Writer.for(recording, session, sender: true) ||
+               raise "the writer was not built"
+      writer.close(nil, nil)
+
+      reader = Batch::Reader.open(path)
+      refute reader.flag?(Batch::StreamFlag::Compress)
+      plain = reader.options(Options.new)
+      refute plain.compression?
+      residual = reader.options(Options.new(compress: true,
+        compress_choice: Compression::Zstd, compress_level: 6))
+      refute residual.compression?
+      replayed = Batch.session(reader, residual)
+      refute replayed.compress?
+      assert_equal Compression::None, replayed.compression
+
+      compressed_path = File.join(root, "compressed")
+      write_batch_header(compressed_path,
+        flags: Batch.bit(Batch::StreamFlag::Recurse) | Batch.bit(Batch::StreamFlag::Compress),
+        protocol: 31, seed: 0, compat: 0_u32)
+      compressed_reader = Batch::Reader.open(compressed_path)
+      compressed = Batch.session(compressed_reader,
+        compressed_reader.options(Options.new))
+      assert compressed.compress?
+      assert_equal Compression::Zlib, compressed.compression
     ensure
       FileUtils.rm_rf(root)
     end

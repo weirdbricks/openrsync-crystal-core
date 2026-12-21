@@ -101,6 +101,15 @@ module OpenRsyncCrystalCore
       1 << flag.value
     end
 
+    # Every layout bit a replay can honour. `Iconv` is the one known bit left
+    # out: it names a filename conversion no replay here performs, so accepting
+    # it would silently replay the recorded bytes as local names.
+    def self.replayable_flags : Int32
+      StreamFlag.values.reduce(0) do |word, flag|
+        flag == StreamFlag::Iconv ? word : word | bit(flag)
+      end
+    end
+
     # Refuses a batch-file name this side will not hold or open. The name is the
     # caller's, not a peer's, but it still reaches a path call and a diagnostic
     # that spells it out.
@@ -165,12 +174,18 @@ module OpenRsyncCrystalCore
                           "#{session.checksum_algorithm.name}: build the session with " \
                           "`recording: true` so both ends agree on what a replay can read")
         end
-        if options.compression? && !session.compression.zlib?
+        if session.compress? && !session.compression.zlib?
           raise Error.new("--write-batch records the legacy zlib stream, and this " \
                           "session settled on #{session.compression}: build the session " \
                           "with `recording: true`")
         end
-        new(name, session.protocol, session.compat_flags, session.seed, options, sender)
+        # The header's Compress bit describes the bytes the session actually
+        # writes, not what the caller asked for: a zlib level of zero settles
+        # on no compression at all, and its stream is plain. Clear the raw
+        # method fields too so the flag word cannot disagree with the payload.
+        recorded = options.copy_with(compress: session.compress?,
+          compress_choice: nil, compress_level: nil)
+        new(name, session.protocol, session.compat_flags, session.seed, recorded, sender)
       end
 
       # Refuses a name a hostile hand could have planted something at: a batch
@@ -188,10 +203,10 @@ module OpenRsyncCrystalCore
       # replay read a stream it was not given.
       def stream_flags : Int32
         {
-          # rsync keeps a `-d` bit beside `-r`, and a recursive walk sets both;
-          # this port always walks, so the pair is one decision here.
+          # `-d` and `-r` are separate bits: a recursive walk sets both, as
+          # stock rsync does, while `-d` alone sets only Dirs.
           StreamFlag::Recurse      => @options.recursive,
-          StreamFlag::Dirs         => @options.recursive,
+          StreamFlag::Dirs         => @options.walks_directories?,
           StreamFlag::Owner        => @options.preserve_uids,
           StreamFlag::Group        => @options.preserve_gids,
           StreamFlag::Links        => @options.preserve_links,
@@ -286,12 +301,17 @@ module OpenRsyncCrystalCore
           raise Error.new("#{path}: a batch file is at least #{MIN_HEADER} bytes") if info.size < MIN_HEADER
 
           wire = Wire.new(io)
-          flags = wire.read_int
-          protocol = wire.read_int
+          begin
+            flags = wire.read_int
+            protocol = wire.read_int
+          rescue IO::EOFError
+            raise Error.new("#{path}: the batch file is truncated inside its header")
+          end
           unless Session::SUPPORTED_MIN <= protocol <= Session::SUPPORTED_MAX
             raise Error.new("#{path}: the batch file's protocol #{protocol} is not one " \
                             "this port speaks (#{Session::SUPPORTED_MIN}..#{Session::SUPPORTED_MAX})")
           end
+          validate_stream_flags!(path, flags)
           # Below protocol 30 an answer carries no change-flag word, so a report
           # the recording's own generator asked for — a directory's metadata, say
           # — cannot be told from a file this side asked for. Measured: a batch
@@ -307,13 +327,34 @@ module OpenRsyncCrystalCore
                             "from a file this side asked for")
           end
 
-          compat = protocol >= 30 ? wire.read_varint.to_u32 : 0_u32
-          seed = wire.read_int
+          begin
+            compat = protocol >= 30 ? wire.read_varint.to_u32 : 0_u32
+            seed = wire.read_int
+          rescue IO::EOFError
+            raise Error.new("#{path}: the batch file is truncated inside its header")
+          end
           new(path, protocol, compat, seed, flags, io)
         rescue error
           io.close unless io.closed?
           raise error
         end
+      end
+
+      # Refuses a flags word naming an unsupported layout before any stream
+      # byte is consumed. In particular, a recording made with `--iconv` keeps
+      # the converted names in its bytes, which this port cannot turn back.
+      private def self.validate_stream_flags!(path : String, flags : Int32) : Nil
+        unsupported = flags & ~Batch.replayable_flags
+        return if unsupported.zero?
+
+        if !(unsupported & Batch.bit(StreamFlag::Iconv)).zero?
+          raise Error.new("#{path}: the batch file was recorded with --iconv, " \
+                          "which this port cannot replay")
+        end
+        raise Error.new("#{path}: the batch file's stream flags " \
+                        "0x#{flags.unsafe_as(UInt32).to_s(16)} name a layout this " \
+                        "port cannot replay (unsupported " \
+                        "0x#{unsupported.unsafe_as(UInt32).to_s(16)})")
       end
 
       # Whether one option shaped the recorded stream.
@@ -334,10 +375,12 @@ module OpenRsyncCrystalCore
       def options(caller : Options) : Options
         caller.copy_with(
           recursive: flag?(StreamFlag::Recurse),
+          dirs: flag?(StreamFlag::Dirs),
           preserve_uids: flag?(StreamFlag::Owner),
           preserve_gids: flag?(StreamFlag::Group),
           preserve_links: flag?(StreamFlag::Links),
           devices: flag?(StreamFlag::Devices),
+          specials: flag?(StreamFlag::Devices),
           hard_links: flag?(StreamFlag::HardLinks),
           checksum: flag?(StreamFlag::Checksum),
           acls: flag?(StreamFlag::Acls),
@@ -345,6 +388,8 @@ module OpenRsyncCrystalCore
           inplace: flag?(StreamFlag::Inplace),
           append: append_mode,
           compress: flag?(StreamFlag::Compress),
+          compress_choice: nil,
+          compress_level: nil,
           write_batch: nil,
           only_write_batch: nil,
           read_batch: caller.read_batch,
@@ -394,9 +439,10 @@ module OpenRsyncCrystalCore
       # The digest a recording carries is the protocol's own, because the file
       # has no field to record one in: a replay names it outright so that no
       # list is exchanged and nothing can settle on anything else.
+      compressed = reader.flag?(StreamFlag::Compress)
       session = Session.new(Wire.new(reader.stream), local_version: reader.protocol,
         inc_recurse_requested: reader.chunked?,
-        wants_compression: options.compression?,
+        wants_compression: compressed,
         checksum_choice: Checksum::Algorithm.for(reader.protocol),
         batch: true)
       session.negotiate(reader.protocol, reader.seed)
@@ -404,7 +450,10 @@ module OpenRsyncCrystalCore
       # A recording holds one stream and no negotiation: rsync forces its own
       # old-school choice on the writer (`compat.c`: a batch writer always
       # settles on `zlib`), so a replay knows the method without being told.
-      session.settle_compression(BATCH_COMPRESSION) if options.compression?
+      # The header's own Compress bit is what says whether the stream really
+      # carries compressed tokens; a caller's residual method or level must not
+      # override it.
+      session.settle_compression(BATCH_COMPRESSION) if compressed
       session
     end
 

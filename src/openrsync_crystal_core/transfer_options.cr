@@ -227,8 +227,8 @@ module OpenRsyncCrystalCore
                         "recording already holds the list the transfer used")
       end
       return unless recording?
-      return unless compression?
-      return if compress_choice == Compression::Zlib
+      choice = compress_choice
+      return if choice.nil? || choice.none? || choice.zlib?
 
       raise Error.new("--write-batch records the legacy zlib stream, which is the " \
                       "one method a replay can settle on without being told; a " \
