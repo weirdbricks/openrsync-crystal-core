@@ -95,9 +95,7 @@ class FlistWriterTest < Minitest::Test
     io.rewind
     wire = Wire.new(io)
     chunks = OpenRsyncCrystalCore::FileChunks.new(
-      read_options(preserve_uids, preserve_gids, hard_links, protocol),
-      OpenRsyncCrystalCore::FileChunks::MAX_ENTRIES,
-      OpenRsyncCrystalCore::FileChunks::MAX_NAME_BYTES)
+      read_options(preserve_uids, preserve_gids, hard_links, protocol))
     chunks.read_chunk(wire)
     loop do
       index = wire.read_ndx(protocol)

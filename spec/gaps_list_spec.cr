@@ -14,10 +14,7 @@ class GapsListTest < Minitest::Test
   end
 
   private def chunks_new : OpenRsyncCrystalCore::FileChunks
-    OpenRsyncCrystalCore::FileChunks.new(
-      options,
-      OpenRsyncCrystalCore::FileChunks::MAX_ENTRIES,
-      OpenRsyncCrystalCore::FileChunks::MAX_NAME_BYTES)
+    OpenRsyncCrystalCore::FileChunks.new(options)
   end
 
   private def write_file_entry(wire : OpenRsyncCrystalCore::Wire, name : String) : Nil

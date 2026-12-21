@@ -384,15 +384,98 @@ module OpenRsyncCrystalCore
     # Largest nanosecond count a stamp can carry, rsync's `MAX_WIRE_NSEC`.
     MAX_NSEC = 999_999_999
 
-    # Most entries one list may carry. A list has no length on the wire: the
-    # peer sends entries until the terminating zero byte, so nothing but a
-    # ceiling here bounds how long a hostile peer can keep a reader appending.
-    # openrsync has no such bound; this one is far above any real transfer.
-    MAX_ENTRIES = 1 << 20
+    # What one entry costs in memory, before its name: the entry object and its
+    # fields, the list's slot for it, and the repeat map. Measured on this port
+    # (AGENTS.md, "Memory of a file list"): a list of 12-byte names held about
+    # 500 bytes an entry in its sender and about 600 in its receiver at a
+    # million entries, and about 690 in a receiver of 120,000 entries, where
+    # the fixed parts weigh more. 768 keeps the charge above all of them.
+    ENTRY_BYTES = 768_i64
 
-    # Most bytes of names one list may carry altogether, which is what a peer
-    # sending a few full-length names at a time runs into.
-    MAX_NAME_BYTES = 1 << 26
+    # Bytes charged per byte of a name. A name is kept more than once while a
+    # list is read and sent (the wire copy, the sink copy and the walk's own
+    # strings): measured, resident memory grows by 2.2 to 2.7 bytes per name
+    # byte, and 3 keeps the charge above it.
+    NAME_FACTOR = 3_i64
+
+    # The ceiling when `--max-alloc=0` asks for no limit and this machine's
+    # memory cannot be read: a peer must not be able to fill memory just
+    # because the limit was turned off, so this is the fallback (4 GiB, about
+    # five million entries of 12-byte names).
+    LARGEST_CEILING = 4_i64 * 1024 * 1024 * 1024
+
+    # This machine's physical memory in bytes, or nil when `sysconf` cannot say.
+    # Read once, when the port loads. `_SC_PHYS_PAGES` is 85 in Linux's C
+    # libraries (glibc and musl) and has other numbers elsewhere, which the
+    # standard library does not carry, so another system keeps `--max-alloc`.
+    def self.physical_memory : Int64?
+      {% if flag?(:linux) %}
+        pages = LibC.sysconf(85)
+        size = LibC.sysconf(LibC::SC_PAGESIZE)
+        return if pages <= 0 || size <= 0
+
+        pages.to_i64 * size.to_i64
+      {% else %}
+        nil
+      {% end %}
+    end
+
+    PHYSICAL_MEMORY = physical_memory
+
+    # The memory a list's entries are charged, in bytes, for a name of
+    # *name_bytes* bytes.
+    def self.entry_cost(name_bytes : Int) : Int64
+      ENTRY_BYTES + NAME_FACTOR * name_bytes.to_i64
+    end
+
+    # The ceiling for one list (or for every chunk of one transfer), given the
+    # connection's `--max-alloc` and the machine's *physical* memory. The
+    # larger of `--max-alloc` and half the physical memory, so a default
+    # `--max-alloc` leaves room for honest lists on a machine with memory to
+    # spare; `--max-alloc=0` means all of the physical memory. When memory
+    # cannot be read, `--max-alloc` stands, and 0 gives LARGEST_CEILING.
+    def self.list_ceiling(max_alloc : Int64, physical : Int64? = PHYSICAL_MEMORY) : Int64
+      unless physical
+        return max_alloc > 0 ? max_alloc : LARGEST_CEILING
+      end
+      return physical if max_alloc.zero?
+
+      Math.max(max_alloc, physical // 2)
+    end
+
+    # The memory the entries of one list may take, charged as they arrive. A
+    # list has no length on the wire: the peer sends entries until the
+    # terminating zero byte, so something has to bound how long a hostile peer
+    # can keep a reader appending. The bound is memory, not a count of entries,
+    # so an honest list of a few million short names is not refused for its
+    # length, and a few long names cost as much as many short ones.
+    #
+    # A reader charges an entry with #charge! after its name has been read and
+    # before the entry object is allocated. A transfer's chunks share one
+    # budget, so the bound is the same for one list and for chunked lists.
+    class Budget
+      getter ceiling : Int64
+      getter entries : Int32 = 0
+      getter bytes : Int64 = 0_i64
+
+      def initialize(@ceiling : Int64)
+      end
+
+      # Charges one entry whose name is *name_bytes* long, or refuses it when
+      # the list would then cost more than the ceiling.
+      def charge!(name_bytes : Int32) : Nil
+        cost = FileList.entry_cost(name_bytes)
+        total = @bytes + cost
+        if total > @ceiling
+          raise ProtocolError.new(
+            "a file list of #{@entries + 1} entries needs about #{total} bytes " \
+            "of memory, more than the #{@ceiling}-byte ceiling (--max-alloc); " \
+            "--max-alloc=SIZE raises the ceiling")
+        end
+        @bytes = total
+        @entries += 1
+      end
+    end
 
     # Most identifiers one id list may carry. There is at most one per
     # distinct uid or gid, and the list ends the same unbounded way.
@@ -1024,16 +1107,18 @@ module OpenRsyncCrystalCore
     # Reads entries until the terminating zero byte, then the id lists.
     #
     # The list is bounded as it arrives: a peer that never sends its zero byte
-    # would otherwise be able to fill memory with entries. A name the peer sends
-    # twice is one entry named twice — a stock sender writes that when one
-    # `--relative` argument implies a directory another one names — and the
-    # repeat is folded into the copy that arrived first (`fold_repeat`) rather
-    # than refused.
-    def self.read(wire : Wire, options : Options = Options.new) : FileList
+    # would otherwise be able to fill memory with entries. The ceiling is the
+    # connection's `--max-alloc` unless *ceiling* says otherwise (a spec's
+    # small one). A name the peer sends twice is one entry named twice — a
+    # stock sender writes that when one `--relative` argument implies a
+    # directory another one names — and the repeat is folded into the copy that
+    # arrived first (`fold_repeat`) rather than refused.
+    def self.read(wire : Wire, options : Options = Options.new,
+                  ceiling : Int64? = nil) : FileList
       list = new
       state = ListState.new
       seen = Hash(String, FileEntry).new
-      name_bytes = 0
+      budget = Budget.new(ceiling || list_ceiling(wire.max_alloc))
       xattrs = Xattrs::Cache.new
       acls = AclCaches.new
 
@@ -1055,10 +1140,7 @@ module OpenRsyncCrystalCore
         end
         break if flag.zero?
 
-        entry = read_entry(wire, flag, state, options, list, xattrs, acls)
-        name_bytes += entry.name.bytesize
-        check_size!(list.entries.size + 1, name_bytes)
-
+        entry = read_entry(wire, flag, state, options, list, xattrs, acls, budget)
         list.entries << entry
         if survivor = seen[entry.name]?
           fold_repeat(entry, survivor)
@@ -1134,6 +1216,9 @@ module OpenRsyncCrystalCore
     # this plus the id lists, and the chunk reader of incremental recursion
     # calls it once per entry of a chunk. *list* is where a hard-link reference
     # is resolved, and *state* carries the repeats a whole list shares.
+    # *budget* is charged once the name is read and before the entry object
+    # exists; the name itself is at most MAX_PATH bytes, so a refused entry
+    # costs one such name and nothing more.
     def self.read_entry(
       wire : Wire,
       flag : UInt32,
@@ -1142,8 +1227,10 @@ module OpenRsyncCrystalCore
       list : LeaderLookup,
       xattrs : Xattrs::Cache,
       acls : AclCaches,
+      budget : Budget,
     ) : FileEntry
       wire_name, sink_name = read_name(wire, flag, state.last_name, options)
+      budget.charge!(wire_name.bytesize)
       state.last_name = wire_name
       entry = FileEntry.new(sink_name)
       if follower?(flag, options)
@@ -1692,19 +1779,6 @@ module OpenRsyncCrystalCore
       else
         wire.read_uint
       end
-    end
-
-    # Refuses a list that has grown past what a transfer could need, in either
-    # of the two ways it can grow: many short names, or a few long ones. Both
-    # counters only ever move forward by one entry, so the check can sit after
-    # the entry was read.
-    private def self.check_size!(entries : Int32, name_bytes : Int32) : Nil
-      if entries > MAX_ENTRIES
-        raise ProtocolError.new("#{entries} entries is more than the #{MAX_ENTRIES} a file list may carry")
-      end
-      return unless name_bytes > MAX_NAME_BYTES
-
-      raise ProtocolError.new("#{name_bytes} bytes of pathnames is more than the #{MAX_NAME_BYTES} a file list may carry")
     end
 
     # The flag word of one entry, and the first-entry index when the entry is a

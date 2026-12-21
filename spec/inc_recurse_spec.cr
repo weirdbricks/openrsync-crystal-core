@@ -39,9 +39,8 @@ class IncRecurseTest < Minitest::Test
 
   # A chunk reader over the bytes a fake peer wrote.
   private def reader_for(wire : Wire, protocol : Int32 = 31,
-                         max_entries : Int32 = OpenRsyncCrystalCore::FileChunks::MAX_ENTRIES,
-                         max_name_bytes : Int32 = OpenRsyncCrystalCore::FileChunks::MAX_NAME_BYTES) : OpenRsyncCrystalCore::FileChunks
-    OpenRsyncCrystalCore::FileChunks.new(options(protocol), max_entries, max_name_bytes)
+                         ceiling : Int64? = nil) : OpenRsyncCrystalCore::FileChunks
+    OpenRsyncCrystalCore::FileChunks.new(options(protocol), ceiling)
   end
 
   # One entry as a sending peer writes it at protocol 31: the long-name flag,
@@ -386,7 +385,7 @@ class IncRecurseTest < Minitest::Test
 
   # The ceilings are the whole transfer's, not one chunk's: a walk that keeps
   # sending chunks has to be bounded somewhere.
-  def test_the_entries_of_every_chunk_together_are_bounded
+  def test_the_memory_of_every_chunk_together_is_bounded
     io = IO::Memory.new
     peer = Wire.new(io)
     write_file_entry(peer, "a.txt")
@@ -394,11 +393,16 @@ class IncRecurseTest < Minitest::Test
     write_end(peer)
 
     wire = rewind(io)
-    chunks = reader_for(wire, max_entries: 1)
+    # Room for one such entry and not for the second, which is in the same
+    # transfer even though it arrives in the same chunk.
+    chunks = reader_for(wire, ceiling: OpenRsyncCrystalCore::FileList.entry_cost(5))
     error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { chunks.read_chunk(wire) }
-    assert_match(/2 entries is more than the 1/, error.message)
+    assert_match(/of 2 entries needs about/, error.message)
+    assert_match(/--max-alloc/, error.message)
   end
 
+  # The name's length counts too: one 12-byte name costs more than a ceiling
+  # that holds an entry with a 4-byte name, and the refusal says so.
   def test_the_pathnames_of_every_chunk_together_are_bounded
     io = IO::Memory.new
     peer = Wire.new(io)
@@ -406,9 +410,10 @@ class IncRecurseTest < Minitest::Test
     write_end(peer)
 
     wire = rewind(io)
-    chunks = reader_for(wire, max_name_bytes: 4)
+    chunks = reader_for(wire, ceiling: OpenRsyncCrystalCore::FileList.entry_cost(4))
     error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { chunks.read_chunk(wire) }
-    assert_match(/12 bytes of pathnames is more than the 4/, error.message)
+    assert_match(/needs about #{OpenRsyncCrystalCore::FileList.entry_cost(12)} bytes/, error.message)
+    assert_match(/--max-alloc/, error.message)
   end
 
   # One chunk is one list, and a list names a pathname once: the reference

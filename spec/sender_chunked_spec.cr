@@ -103,9 +103,7 @@ class SenderChunkedTest < Minitest::Test
   private def chunks_reader(transfer : OpenRsyncCrystalCore::Options,
                             protocol : Int32 = 31) : OpenRsyncCrystalCore::FileChunks
     OpenRsyncCrystalCore::FileChunks.new(
-      transfer.flist_options(protocol, protocol >= 31, false),
-      OpenRsyncCrystalCore::FileChunks::MAX_ENTRIES,
-      OpenRsyncCrystalCore::FileChunks::MAX_NAME_BYTES)
+      transfer.flist_options(protocol, protocol >= 31, false))
   end
 
   # One index of the stream, doing what a receiving side does with it, and

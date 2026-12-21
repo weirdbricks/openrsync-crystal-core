@@ -47,17 +47,6 @@ module OpenRsyncCrystalCore
   class FileChunks
     include LeaderLookup
 
-    # Most entries the chunks of one transfer may hold together. A chunk has no
-    # length on the wire either, so nothing but a ceiling here bounds how long
-    # a hostile peer can keep a reader appending. It is four times what a
-    # single list may carry, since a large tree is exactly the transfer that
-    # arrives in chunks.
-    MAX_ENTRIES = 1 << 22
-
-    # Most bytes of pathnames the chunks of one transfer may hold together,
-    # four times the ceiling of a single list.
-    MAX_NAME_BYTES = 1 << 28
-
     # One chunk: the entries it turned out to hold, where they sit in the one
     # list the transfer accumulates, and the directory they belong to.
     class Chunk
@@ -169,21 +158,20 @@ module OpenRsyncCrystalCore
     # a lookup beside it: the strings are shared with the entries, so this is
     # the table a membership set would need anyway.
     @names : Hash(String, FileEntry)
-    @name_bytes : Int32
     @chunked_dirs : Set(Int32)
     @next_ndx : Int32
     @last_index : Int32
     @current : Chunk?
     @options : FileList::Options
-    @max_entries : Int32
-    @max_name_bytes : Int32
+    @ceiling : Int64?
+    @budget : FileList::Budget?
 
-    # *max_entries* and *max_name_bytes* are the most the chunks of this
-    # transfer may hold together; they are the class ceilings unless a caller
-    # says otherwise, which is how a spec proves the refusal without building a
-    # tree of four million names.
-    def initialize(@options : FileList::Options, @max_entries : Int32 = MAX_ENTRIES,
-                   @max_name_bytes : Int32 = MAX_NAME_BYTES)
+    # *ceiling* is the memory the chunks of this transfer may take together, in
+    # bytes (`FileList::Budget`). Nil means the connection's `--max-alloc`, read
+    # from the wire when the first chunk arrives; a spec passes a small one to
+    # prove the refusal without building a list of millions of names.
+    def initialize(@options : FileList::Options, @ceiling : Int64? = nil)
+      @budget = nil
       @list = FileList.new
       @entries = @list.entries
       @directories = [] of FileEntry
@@ -192,7 +180,6 @@ module OpenRsyncCrystalCore
       @xattrs = Xattrs::Cache.new
       @acls = FileList::AclCaches.new
       @names = Hash(String, FileEntry).new
-      @name_bytes = 0
       @chunked_dirs = Set(Int32).new
       @next_ndx = 1
       @last_index = -1
@@ -210,13 +197,14 @@ module OpenRsyncCrystalCore
       chunk = Chunk.new(parent, @next_ndx, @entries.size)
       directory = chunk_directory(chunk)
       dirs_from = @directories.size
+      budget = @budget ||= FileList::Budget.new(@ceiling || FileList.list_ceiling(wire.max_alloc))
       @current = chunk
       begin
         loop do
           flag = FileList.read_flag(wire, @options)
           break if end_of_chunk?(wire, flag)
 
-          read_one(wire, flag, chunk, directory)
+          read_one(wire, flag, chunk, directory, budget)
         end
       ensure
         @current = nil
@@ -404,15 +392,11 @@ module OpenRsyncCrystalCore
     # Reads one entry into the list, holding it to the ceilings the whole
     # transfer shares and folding it away when the chunk already names it.
     private def read_one(wire : Wire, flag : UInt32, chunk : Chunk,
-                         directory : String) : Nil
-      entry = FileList.read_entry(wire, flag, @state, @options, self, @xattrs, @acls)
+                         directory : String, budget : FileList::Budget) : Nil
+      entry = FileList.read_entry(wire, flag, @state, @options, self, @xattrs, @acls, budget)
       @requested.try(&.check!(entry))
       check_in_chunk_directory!(entry, directory)
       entry.wire_index = chunk.ndx_start + chunk.count
-
-      @name_bytes += entry.name.bytesize
-      check_limits!
-
       @entries << entry
       chunk.arrival << entry
       chunk.count += 1
@@ -481,23 +465,6 @@ module OpenRsyncCrystalCore
     # is what rsync's `io_error |= err` collects across chunks.
     private def record_io_error(errors : Int32) : Nil
       @list.io_error |= errors
-    end
-
-    # Refuses a transfer that has grown past what a tree could need, in either
-    # of the two ways it can grow: many short names, or a few long ones. Both
-    # counters only ever move forward by one entry, so the check can sit after
-    # the entry was read.
-    private def check_limits! : Nil
-      if @entries.size + 1 > @max_entries
-        raise ProtocolError.new(
-          "#{@entries.size + 1} entries is more than the #{@max_entries} an " \
-          "incremental file list may carry")
-      end
-      return unless @name_bytes > @max_name_bytes
-
-      raise ProtocolError.new(
-        "#{@name_bytes} bytes of pathnames is more than the #{@max_name_bytes} " \
-        "an incremental file list may carry")
     end
 
     # The entry a wire index names, or nil when nothing sits there. The chunk

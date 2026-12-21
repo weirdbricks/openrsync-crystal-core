@@ -82,27 +82,73 @@ class ReceiverFixTest < Minitest::Test
   end
 
   # A list has no length field on the wire, so a peer that never sends its
-  # terminating zero byte would keep a reader appending for ever. The count is
-  # bounded, and reaching the ceiling is a refusal rather than a slow death.
-  def test_a_list_with_no_end_is_refused_at_the_entry_ceiling
+  # terminating zero byte would keep a reader appending for ever. The memory
+  # the entries may take is bounded, and reaching the ceiling is a refusal
+  # rather than a slow death. The ceiling is passed in small so that the spec
+  # does not have to fill a gigabyte to reach it.
+  def test_a_list_with_no_end_is_refused_at_the_memory_ceiling
     wire = OpenRsyncCrystalCore::Wire.new(EndlessList.new)
 
     error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
-      OpenRsyncCrystalCore::FileList.read(wire, options_numeric)
+      OpenRsyncCrystalCore::FileList.read(wire, options_numeric, 50_000_i64)
     end
-    assert error.message.to_s.includes?("entries is more than"), error.message.to_s
+    assert_refused_for_memory(error)
   end
 
-  # The other way a list grows: a few very long names at a time.
-  def test_a_list_of_long_names_is_refused_at_the_name_ceiling
+  # The other way a list grows: a few very long names at a time. Each one
+  # costs about as much as three hundred short ones, so the same ceiling holds
+  # far fewer of them.
+  def test_a_list_of_long_names_is_refused_at_the_memory_ceiling
     # Below MAX_PATH, so each name is a name and not a refusal of its own.
     wire = OpenRsyncCrystalCore::Wire.new(EndlessList.new(
       OpenRsyncCrystalCore::FileList::MAX_PATH - 1))
 
     error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
-      OpenRsyncCrystalCore::FileList.read(wire, options_numeric)
+      OpenRsyncCrystalCore::FileList.read(wire, options_numeric, 100_000_i64)
     end
-    assert error.message.to_s.includes?("bytes of pathnames"), error.message.to_s
+    assert_refused_for_memory(error)
+  end
+
+  # The ceiling is the larger of `--max-alloc` and half the physical memory, so
+  # a user who raises `--max-alloc` above that gets exactly the value they
+  # asked for. The memory is injected: the real one is this machine's.
+  def test_the_ceiling_is_the_larger_of_max_alloc_and_half_the_memory
+    gib = 1024_i64 * 1024 * 1024
+    assert_equal 4_i64 * gib, OpenRsyncCrystalCore::FileList.list_ceiling(gib, 8_i64 * gib)
+    assert_equal 16_i64 * gib, OpenRsyncCrystalCore::FileList.list_ceiling(16_i64 * gib, 8_i64 * gib)
+    assert_equal gib, OpenRsyncCrystalCore::FileList.list_ceiling(gib, 1 * gib)
+  end
+
+  # `--max-alloc=0` means all of the physical memory. When memory cannot be
+  # read, `--max-alloc` stands, and 0 falls back to the largest list the port
+  # holds.
+  def test_max_alloc_zero_is_the_physical_memory_and_unknown_memory_keeps_max_alloc
+    gib = 1024_i64 * 1024 * 1024
+    assert_equal 8_i64 * gib, OpenRsyncCrystalCore::FileList.list_ceiling(0_i64, 8_i64 * gib)
+    assert_equal gib, OpenRsyncCrystalCore::FileList.list_ceiling(gib, nil)
+    assert_equal OpenRsyncCrystalCore::FileList::LARGEST_CEILING,
+      OpenRsyncCrystalCore::FileList.list_ceiling(0_i64, nil)
+  end
+
+  # An honest list is held to what its entries cost and no more: three entries
+  # fit a ceiling of exactly three, and a fourth does not fit it.
+  def test_an_honest_list_fits_the_ceiling_it_costs
+    io = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    3.times { |index| write_plain(wire, "n#{index}.txt") }
+    wire.write_byte(0_u8)
+    io.rewind
+
+    ceiling = 3_i64 * OpenRsyncCrystalCore::FileList.entry_cost("n0.txt".bytesize)
+    list = OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io),
+      options_numeric, ceiling)
+    assert_equal 3, list.entries.size
+  end
+
+  private def assert_refused_for_memory(error : Exception) : Nil
+    message = error.message.to_s
+    assert message.includes?("needs about"), message
+    assert message.includes?("--max-alloc"), message
   end
 
   # A stock sender lists one name twice when a `--relative` argument implies a

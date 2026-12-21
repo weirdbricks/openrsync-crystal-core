@@ -71,9 +71,7 @@ class SenderNoSendTest < Minitest::Test
     begin
       indexes = Hash(String, Int32).new
       if protocol >= 30
-        chunks = OpenRsyncCrystalCore::FileChunks.new(options,
-          OpenRsyncCrystalCore::FileChunks::MAX_ENTRIES,
-          OpenRsyncCrystalCore::FileChunks::MAX_NAME_BYTES)
+        chunks = OpenRsyncCrystalCore::FileChunks.new(options)
         chunks.read_chunk(peer)
         chunks.entries.each { |entry| indexes[entry.name] = entry.wire_index }
       else

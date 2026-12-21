@@ -3133,6 +3133,50 @@ used for everything else.
   `--max-alloc=1g` off so that a peer which never heard of the option is not
   handed one.
 
+- **A file list is held to a memory budget.** A list has no length on the
+  wire, so the entries of one list (or of every chunk of one incremental
+  transfer, which share one budget) are charged as they arrive:
+  `FileList::ENTRY_BYTES` (768) plus `NAME_FACTOR` (3) times the name's bytes,
+  refused when the total would pass the ceiling. The charge is taken after the
+  name is read and before the entry object exists; a refused entry costs one
+  name of at most `MAX_PATH` bytes. The refusal names the figure exceeded and
+  says `--max-alloc=SIZE` raises it.
+- **The ceiling is the larger of `--max-alloc` and half the physical memory**
+  (`FileList.list_ceiling`). Physical memory is read once with
+  `sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE)` (glibc's 85 and 30). An
+  explicit `--max-alloc=SIZE` above half the memory raises the ceiling to
+  SIZE. `--max-alloc=0` means all of the physical memory. If the memory cannot
+  be read, `--max-alloc` stands, and 0 gives `LARGEST_CEILING` (4 GiB). The
+  bound stays: a hostile peer cannot take more than that. Before issue 176 the
+  limits were 1,048,576 entries and 64 MiB of names for one list, and 4,194,304
+  and 256 MiB for chunks; stock has no such count, it bounds each allocation by
+  `--max-alloc`.
+- **Memory of a file list, measured (issue 176).** Peak `VmHWM` of the process,
+  with about 8 MB idle subtracted for the server figures. Port, 12-byte names:
+  sender of one list 510 bytes an entry (120,005 entries: 66 MiB; 1,020,035:
+  494 MiB); receiver of chunks 594 bytes at 1,020,035 (586 MiB), 607 at
+  510,018, 690 at 120,005. Port, 197-byte names, receiver: about 1,000 to 1,110
+  bytes an entry. Port client pulling 5,010,168 names from a stock server
+  (chunked, dry run): peak 2.13 and 2.48 GiB in two runs, 455 to 530 bytes an
+  entry. Stock 3.5.0,
+  12-byte names: 49 to 58 bytes an entry (510,018 entries: 32 to 36 MiB);
+  197-byte names: about 250. The port costs about ten times what stock does
+  per entry, so its honest limit is lower than stock's. The charge (804 for
+  12-byte names, 1,359 for 197-byte names) is above the port figures.
+  Consequences on this machine (30.7 GiB physical, so a ceiling of about
+  15.3 GiB): the default allows roughly 20 million 12-byte names by the charge,
+  and 5 million pass with the defaults (verified, below). Measured with a
+  test build whose reader held 4,096 frames: a receive of 1,335,506 names of
+  11 bytes was refused with a 1 GiB ceiling, peak 839 MiB; the 16-frame build
+  gave the same figures on the lists that finished.
+  Verified end to end: `port-cli -rLn` pulling 5,010,168 names (one 30,000-file
+  directory and 167 symlinks to it) from a stock server, default options,
+  exit 0. An over-ceiling refusal cannot be run end to end on this machine
+  within the 8 GB limit (a list of about 20 million names would be needed); the
+  refusal is covered by `spec/receiver_fix_spec.cr` with an injected ceiling.
+- **A receive of a list can stall (#202).** See the issue for the repro and
+  the measurements; not fixed under issue 176.
+
 - **`--log-file` is one line per item, and the line was measured.** A
   receiving side writes `<YYYY/MM/DD HH:MM:SS> [<pid>] <format>` into the file,
   the format being `--log-file-format`'s or rsync's own default `%i %n%L`
