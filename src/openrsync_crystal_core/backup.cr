@@ -388,7 +388,7 @@ module OpenRsyncCrystalCore
             # The mode goes on with `fchmod` rather than with the open, which
             # the umask would narrow: a rename keeps the bits exactly, so a
             # copy has to as well or the two forms of one option would differ.
-            unless LibC.fchmod(fd, (info.permissions.value & 0o7777).to_i).zero?
+            unless LibC.fchmod(fd, (Permissions.mode_of(info) & 0o7777_u32).to_i).zero?
               raise File::Error.from_errno("Unable to set permissions on", file: temp)
             end
             times = uninitialized LibC::Timespec[2]

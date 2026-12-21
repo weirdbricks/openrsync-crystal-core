@@ -47,11 +47,18 @@ module OpenRsyncCrystalCore
     # describe the report, which this side computes itself.
     ITEM_TRANSFER = 0x8000_u16
 
-    # The bits that make an answer longer than its flag word. They name the
-    # basis a delta came from; this side offers its own copy and never asks
-    # for one, so they are read and dropped.
+    # The bits that make a request or answer longer than its flag word. The
+    # basis byte names the copy a delta is built from, and the name is the
+    # fuzzy match a request points at. This side sends the backup basis type
+    # for an in-place transfer that keeps a copy, so a stock sender knows the
+    # old bytes are untouched; the rest are read and dropped.
     ITEM_BASIS_TYPE_FOLLOWS = 0x0800_u16
     ITEM_XNAME_FOLLOWS      = 0x1000_u16
+
+    # The basis-type byte for an in-place backup copy (`FNAMECMP_BACKUP` in
+    # stock rsync's protocol): the destination's old bytes live in the backup
+    # file for the whole transfer, so no block is overwritten before it is read.
+    BASIS_BACKUP = 0x82_u8
 
     # `-X`: this item's attribute set differs from the sink's, so the request
     # carries one more message naming the values the list could only describe
@@ -484,6 +491,15 @@ module OpenRsyncCrystalCore
       @xattr_reported = Set(Int32).new
       @xattr_deferred = Set(Int32).new
       @xattr_answered = Set(Int32).new
+      # The positions of an abbreviated value already asked for in each shared
+      # cached set, so a second entry with the same set does not request it
+      # again: stock rsync's sender keeps one copy per set and has released the
+      # value after the first request (issue 152). Keyed by the set's object id
+      # because the file list shares one Array for every entry that names it.
+      @xattr_requested = Hash(UInt64, Set(Int32)).new
+      # The basis type a request names for an entry, when it is not the
+      # destination itself (only the in-place backup copy today).
+      @request_basis = Hash(Int32, UInt8).new
       # The bookkeeping the two fibers of a round's exchange share: the reported
       # and deferred sets and the held success reports. The first are written by
       # the fiber that writes the requests and read by the one that reads their
@@ -3195,7 +3211,9 @@ module OpenRsyncCrystalCore
 
       held = Permissions.mode_of(info) & 0o7777_u32
       # What the sink held is also what `-p`-less runs keep (`apply_mode`).
-      entry.sink_mode = Permissions.mode_of(info)
+      # A fake-super directory describes itself through its stored stat, and
+      # stock's generator takes the mode from there.
+      remember_sink_mode(entry, path, info)
       return if (held & 0o700_u32) == 0o700_u32
       return if LibC.geteuid.zero?
       return unless FileStat.of(path).uid == LibC.geteuid
@@ -3592,7 +3610,7 @@ module OpenRsyncCrystalCore
       return false unless dirs
 
       matched = dirs.match(entry.name, BasisDirs::Kind::Symlink) do |candidate|
-        link_target(candidate) == target
+        link_target(candidate) == target && link_agrees_link?(entry, candidate)
       end
       return false unless matched
 
@@ -3600,7 +3618,12 @@ module OpenRsyncCrystalCore
       when BaseMode::Compare
         !File.exists?(path) && !File.symlink?(path)
       when BaseMode::Link
-        link_agrees_link?(entry, matched) && link_from_basis(entry, path, matched)
+        # A sink name that already holds this link is settled: replacing it
+        # with another name for the same target would touch the directory's
+        # mtime and, under `-b`, copy the link aside every run (issue 158).
+        return true if link_settled?(path, target)
+
+        link_from_basis(entry, path, matched)
       else
         false
       end
@@ -4291,6 +4314,30 @@ module OpenRsyncCrystalCore
       report_success(index, entry, confirmed: true)
     end
 
+    # The mode a fake-super sink describes for *path* through its stored stat,
+    # which a run without `-p` keeps when the name already held it. Nil when
+    # `-p` preserves the sender's mode or this is not a fake-super run.
+    private def fake_stored_mode(path : String) : UInt32?
+      return unless @options.fake_super
+      return if @options.preserve_perms?
+
+      Xattrs.read_stat(path).try(&.mode)
+    end
+
+    # The mode a directory's existing name lends a `-p`-less run, from its
+    # fake-super stat when there is one and its real stat otherwise.
+    private def remember_sink_mode(entry : FileEntry, path : String,
+                                   info : File::Info) : Nil
+      entry.sink_mode = fake_stored_mode(path) || Permissions.mode_of(info)
+    end
+
+    # The attribute-only update's version: the stored description replaces
+    # the real one when fake-super holds it, since nothing is being opened as
+    # a fresh transfer basis.
+    private def adopt_stored_sink_mode(entry : FileEntry, path : String) : Nil
+      entry.sink_mode = fake_stored_mode(path) || entry.sink_mode
+    end
+
     # The mode a name lends to the file that lands on it: a regular file's own,
     # nothing for a link, a directory or a special (they are replaced), and
     # nothing for a file this process cannot read either (measured: stock ends a
@@ -4300,6 +4347,32 @@ module OpenRsyncCrystalCore
       return if !@options.preserve_perms? && !File::Info.readable?(path)
 
       Permissions.mode_of(info)
+    end
+
+    # A delta whose basis is another copy lends that copy's mode when `-p` is
+    # off, just as the destination itself does: stock opens the basis as its
+    # `fd1` and treats it as the existing file, so a file built from a
+    # `--copy-dest` or `--fuzzy` copy keeps the copy's permissions (issue 165).
+    private def lend_basis_mode(entry : FileEntry, source : String) : Nil
+      return if @options.preserve_perms? || entry.sink_mode
+
+      entry.sink_mode = lent_mode(File.info?(source, follow_symlinks: false), source)
+    end
+
+    # Records that this entry's delta is built from the backup copy an
+    # `--inplace --backup` run makes before the first byte lands: stock's
+    # receiver names that copy as the basis so the sender may offer blocks the
+    # in-place write has already passed (issue 166).
+    private def mark_inplace_backup_basis(index : Int32, path : String) : Nil
+      return unless @options.dry_run.disabled?
+      return unless @options.inplace
+      return if @options.appending?
+      return unless @backup
+
+      info = File.info?(path, follow_symlinks: false)
+      return unless info && info.file? && File::Info.readable?(path)
+
+      @request_basis[index] = BASIS_BACKUP
     end
 
     # One regular file's request: the data when the sink does not hold it, or
@@ -4320,6 +4393,10 @@ module OpenRsyncCrystalCore
       when Verdict::Skip
         nil
       when Verdict::Same
+        # An attribute-only update takes the mode the sink describes through
+        # its fake-super stat, which is what stock's generator compares and
+        # lands (measured: a re-run of a 0444 file without `-p` keeps 100444).
+        adopt_stored_sink_mode(entry, path)
         # An entry whose data is already right still carries attributes that
         # may not be: `-X` compares them here, so a name the source dropped is
         # taken off the sink without the file travelling again. A value the
@@ -4334,25 +4411,7 @@ module OpenRsyncCrystalCore
         # `--compare-dest` copy takes the sink's away.
         return if settle_held_at_request(index, entry, path)
 
-        positions = xattr_requests(entry, path)
-        # A file the sink already holds as the sender describes it has landed in
-        # every sense the sender cares about, so `--remove-source-files` is told
-        # about it too — which is what makes the option clean up a source whose
-        # copy never had to travel. The deprecated spelling hears only about
-        # files that really crossed (`Options#modern_removal?`).
-        report_confirmed(index, entry)
-        # A partial copy of a file the sink already holds in full has served
-        # its purpose without being used, and rsync drops it here too.
-        clear_partial(entry, path)
-        if positions.empty?
-          apply_metadata(entry, path)
-          apply_xattrs(entry, path)
-          request_item(index, entry, requests)
-        else
-          @share_lock.synchronize { @xattr_deferred << index }
-          request(index, entry, xattr_positions: positions, transfer: false)
-          request_sent(requests)
-        end
+        request_unchanged_file(index, entry, path, requests)
       when Verdict::Transfer
         # A directory standing where the list describes a file has to go first.
         # An empty one always goes; a non-empty one only under `--force`.
@@ -4389,7 +4448,37 @@ module OpenRsyncCrystalCore
         end
 
         requests.asked(index)
+        mark_inplace_backup_basis(index, path)
         request(index, entry, xattr_positions: xattr_requests(entry, path))
+        request_sent(requests)
+      end
+    end
+
+    # One entry whose data the sink already holds: its attributes are applied
+    # here, or – when a value longer than the list can carry is owed – it joins
+    # the attribute round as a report-only request. A second entry sharing a
+    # set whose value another entry already asked for waits for that answer
+    # instead of asking again (issue 152).
+    private def request_unchanged_file(index : Int32, entry : FileEntry,
+                                       path : String, requests : Requests) : Nil
+      positions, pending = xattr_request_plan(entry, path)
+      # A file the sink already holds as the sender describes it has landed in
+      # every sense the sender cares about, so `--remove-source-files` is told
+      # about it too — which is what makes the option clean up a source whose
+      # copy never had to travel. The deprecated spelling hears only about
+      # files that really crossed (`Options#modern_removal?`).
+      report_confirmed(index, entry)
+      # A partial copy of a file the sink already holds in full has served its
+      # purpose without being used, and rsync drops it here too.
+      clear_partial(entry, path)
+      if positions.empty? && !pending
+        apply_metadata(entry, path)
+        apply_xattrs(entry, path)
+        request_item(index, entry, requests)
+      else
+        @share_lock.synchronize { @xattr_deferred << index }
+        request(index, entry, xattr_positions: positions, transfer: false,
+          report_xattrs: pending)
         request_sent(requests)
       end
     end
@@ -4446,10 +4535,38 @@ module OpenRsyncCrystalCore
     # a value fetched for a sink nothing is putting it on would be bytes paid
     # for and thrown away.
     private def xattr_requests(entry : FileEntry, path : String) : Array(Int32)
-      return EMPTY_POSITIONS unless xattr_round?
-      return EMPTY_POSITIONS unless entry.xattrs.any? { |item| !item.inline? }
+      xattr_request_plan(entry, path)[0]
+    end
 
-      Xattrs.wanted(entry.xattrs, Xattrs.collect(path), xattr_policy)
+    # The values this entry must ask for, and whether it is waiting for a value
+    # another entry sharing the set already requested. An entry that needs a
+    # value only because the sink lacks it, while an earlier entry of the same
+    # set is already asking, gets no second request; it still waits for the
+    # round's answer so the shared set resolves before its attributes go on
+    # (issue 152).
+    private def xattr_request_plan(entry : FileEntry, path : String) : {Array(Int32), Bool}
+      return {EMPTY_POSITIONS, false} unless xattr_round?
+
+      shared = nil.as(Array(Xattr)?)
+      xattrs = @share_lock.synchronize do
+        list = entry.xattrs
+        shared = list
+        list.dup
+      end
+      return {EMPTY_POSITIONS, false} unless xattrs.any? { |item| !item.inline? }
+
+      held = Xattrs.collect(path)
+      policy = xattr_policy
+      @share_lock.synchronize do
+        positions = Xattrs.wanted(xattrs, held, policy)
+        next {EMPTY_POSITIONS, false} if positions.empty?
+
+        set = shared || entry.xattrs
+        asked = @xattr_requested[set.object_id] ||= Set(Int32).new
+        fresh = positions.reject { |position| asked.includes?(position) }
+        fresh.each { |position| asked << position }
+        fresh.empty? ? {EMPTY_POSITIONS, true} : {fresh, false}
+      end
     end
 
     # Whether this side asks the sender for attribute values at all: `-X` on
@@ -4470,27 +4587,26 @@ module OpenRsyncCrystalCore
 
     private def request(index : Int32, entry : FileEntry, csum : Int32 = PHASE_CSUM_SIZE,
                         xattr_positions : Array(Int32) = EMPTY_POSITIONS,
-                        transfer : Bool = true) : Nil
+                        transfer : Bool = true, report_xattrs : Bool = false) : Nil
       # The offer is worked out before the first byte of the request is
       # written: a copy that cannot be read must not leave a request half on
       # the wire (see #offer_for).
       offer = transfer ? offer_for(index, entry, csum) : nil
       @echoes_owed.add(1_i64) unless transfer
       entry.offered_size = offer ? BlkSet.prefix_length(offer.blksz, offer.len, offer.rem) : 0_i64
+      reports_xattrs = report_xattrs || !xattr_positions.empty?
       @session.wire.coalesced_writes do
         @session.wire.write_ndx(index, @session.protocol)
         # A protocol-29 generator says what it wants in a change-flag word after
         # every index; without it the peer reads the flags as part of the block
         # prologue below and neither side can make sense of the other.
-        if @session.protocol >= 29
-          flags, xname = request_flags(entry, transfer, xattr_positions)
-          @session.wire.write_short(flags)
-          @session.wire.write_vstring(xname) if xname
-        end
+        write_request_head(index, entry, transfer, reports_xattrs) if @session.protocol >= 29
         # `-X`: the values this side could only name by digest, after the flags
         # and before the block prologue, which the sender answers in the same
-        # message as its own flags (`send_xattr_request()`).
-        unless xattr_positions.empty?
+        # message as its own flags (`send_xattr_request()`). A second entry of
+        # a shared set asks for none but still writes the terminator, the way
+        # stock's generator does, so the report-only answer echoes its flag.
+        if reports_xattrs
           @share_lock.synchronize { @xattr_reported << index }
           Xattrs.write_request(@session.wire, xattr_positions)
         end
@@ -4515,13 +4631,26 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # The protocol-29 request's flags and the optional basis byte and name
+    # that follow them, in rsync's order: `ndx + iflags + [basis] + [xname]`.
+    private def write_request_head(index : Int32, entry : FileEntry,
+                                   transfer : Bool,
+                                   report_xattrs : Bool) : Nil
+      flags, xname = request_flags(entry, transfer, report_xattrs)
+      basis_type = @request_basis[index]?
+      flags |= ITEM_BASIS_TYPE_FOLLOWS if basis_type
+      @session.wire.write_short(flags)
+      @session.wire.write_byte(basis_type) if basis_type
+      @session.wire.write_vstring(xname) if xname
+    end
+
     # The change flags of a request, and the leader's name that follows them
     # when the entry is a hard link. A receiving server also says what changed,
     # so its client can print it (#collect_wire_items).
     private def request_flags(entry : FileEntry, transfer : Bool,
-                              xattr_positions : Array(Int32)) : {UInt16, String?}
+                              report_xattrs : Bool) : {UInt16, String?}
       flags = transfer ? ITEM_TRANSFER : 0_u16
-      flags |= ITEM_REPORT_XATTR unless xattr_positions.empty?
+      flags |= ITEM_REPORT_XATTR if report_xattrs
       return {flags, nil} unless item = @wire_items[entry.name]?
 
       # The attribute flag means a request for values follows, which only a
@@ -4570,8 +4699,13 @@ module OpenRsyncCrystalCore
           "peer answered attributes for #{entry.name}, which this side never reported")
       end
 
-      answer = Xattrs.read_answer(@session.wire, entry.xattrs)
-      entry.xattrs = answer.items
+      items = @share_lock.synchronize { entry.xattrs }
+      snapshot = @share_lock.synchronize { items.dup }
+      answer = Xattrs.read_answer(@session.wire, snapshot)
+      @share_lock.synchronize do
+        items.replace(answer.items)
+        entry.xattrs = items
+      end
       @xattr_values_received += answer.values
     end
 
@@ -4761,7 +4895,7 @@ module OpenRsyncCrystalCore
     # against the same sender is not. With neither option a copy's mode is its
     # own business, so nothing has to agree.
     private def same_manner?(entry : FileEntry, stat : File::Info) : Bool
-      held = stat.permissions.value.to_u32
+      held = Permissions.mode_of(stat)
       return (held & 0o7777) == (entry.mode & 0o7777) if @options.preserve_perms?
       return true unless @options.executability && entry.regular?
 
@@ -5534,6 +5668,7 @@ module OpenRsyncCrystalCore
       # went out for: the destination's own copy when there is one, and a
       # partial copy a previous run kept otherwise.
       source, vetted = basis_path(entry, path)
+      lend_basis_mode(entry, source)
       basis = Basis.new(source, blocks, @options.open_noatime, vetted, entry.offered_size)
       begin
         begin
@@ -5656,13 +5791,20 @@ module OpenRsyncCrystalCore
       # destination itself, which is what the block checksums already described.
       backup = @backup
       source, vetted = basis_path(entry, path)
-      if backup && !@in_place_backups.includes?(entry.name)
-        if keep_backup(entry.name, path, in_place: true)
+      if backup
+        if @in_place_backups.includes?(entry.name)
+          # The first pass already copied the old bytes aside; a redo reads
+          # its matched blocks from that pristine copy, the basis the sender
+          # was told the answer comes from.
+          source = backup.path_for(entry.name)
+          vetted = nil
+        elsif keep_backup(entry.name, path, in_place: true)
           @in_place_backups << entry.name
           source = backup.path_for(entry.name)
           vetted = nil
         end
       end
+      lend_basis_mode(entry, source)
 
       # A link at the name is replaced rather than written through, and it goes
       # before the basis is opened: a link is never a copy to describe, and the
@@ -6476,6 +6618,12 @@ module OpenRsyncCrystalCore
       # permissions, and `-E` lets a regular file's execute bits follow the
       # sender while every other bit stays what the sink had.
       prior = entry.sink_mode
+      # A symlink placeholder or special file has no request of its own to
+      # remember what the sink described; its stored stat is that description
+      # under `--fake-super`.
+      if prior.nil? && (stored = fake_stored_mode(path))
+        prior = stored
+      end
       # A directory, link or special the sink held is left as it is (a directory
       # opened for the run is put back by #close_directory).
       return if prior && !entry.regular?
@@ -6533,13 +6681,11 @@ module OpenRsyncCrystalCore
     private def apply_fake_stat(entry : FileEntry, path : String) : Nil
       return unless @options.fake_super
 
-      described = Xattrs::Stat.for_entry(entry)
-      # The transfer root without `-p` keeps the mode it had, so that is the
-      # mode it stores (measured).
-      if entry.name == "." && !@options.preserve_perms? && (held = entry.sink_mode)
-        described = Xattrs::Stat.new((entry.mode & ~0o7777_u32) | (held & 0o7777_u32),
-          described.uid, described.gid, described.major, described.minor)
-      end
+      described = described_fake_stat(entry)
+      # Stock's set_stat_xattr dumps the special permission bits and gives the
+      # owner full access before writing the attribute, so a read-only file
+      # can carry its stored stat and lands with owner write (issue 160).
+      make_fake_super_writable(path, described.mode)
       if landed = landed_stat(path)
         if landed == described
           Xattrs.clear_stat(path)
@@ -6548,6 +6694,44 @@ module OpenRsyncCrystalCore
       end
 
       @errors += 1 unless Xattrs.write_stat(path, described)
+    end
+
+    # What the stored stat describes: the sender's mode under `-p`, and
+    # otherwise the mode the run would land through `dest_mode` (the sink's own
+    # when it held the name, the sender's masked by the default permissions
+    # otherwise). A run without `-p` stores that masked mode, which is what
+    # stock rsync's receiver writes (issue 160).
+    private def described_fake_stat(entry : FileEntry) : Xattrs::Stat
+      described = Xattrs::Stat.for_entry(entry)
+      mode = if @options.preserve_perms?
+               entry.mode
+             else
+               Permissions.dest_mode(entry.mode, entry.sink_mode,
+                 @options.executability, @default_perms)
+             end
+      return described if mode == entry.mode
+
+      Xattrs::Stat.new(mode, described.uid, described.gid,
+        described.major, described.minor)
+    end
+
+    # Gives the landed name the owner access the stored attribute needs, the
+    # way stock's `set_stat_xattr` does: the described access bits with `rw`
+    # for a file or `rwx` for a directory added for the owner.
+    private def make_fake_super_writable(path : String, described_mode : UInt32) : Nil
+      info = File.info?(path, follow_symlinks: false)
+      return unless info
+
+      current = Permissions.mode_of(info)
+      extra = info.directory? ? 0o700_u32 : 0o600_u32
+      mode = (current & ~0o7777_u32) | (described_mode & 0o777_u32) | extra
+      return if current == mode
+
+      File.chmod(path, mode.to_i)
+    rescue File::Error
+      # The attribute write below reports the same refusal as the entry's
+      # failure; leave the mode as it is.
+      nil
     end
 
     # What a landed entry really holds, in the terms the stored stat speaks: the
@@ -7033,7 +7217,7 @@ module OpenRsyncCrystalCore
     # The permission bits the sink's copy of a directory carries now, which is
     # what the transfer root's ACL is completed from.
     private def sink_mode(path : String) : UInt32
-      (File.info(path).permissions.value & 0o7777).to_u32
+      Permissions.mode_of(File.info(path)) & 0o7777_u32
     end
 
     private def path_for(entry : FileEntry) : String

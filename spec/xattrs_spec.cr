@@ -764,16 +764,17 @@ class XattrRoundTest < Minitest::Test
     assert_equal "C" * 33, String.new(answer.items[2].datum)
   end
 
-  # The set this side was given is left alone: the answer is a new one, so a
-  # second entry that shares the same cached set still sees the digests the
-  # list carried.
-  def test_an_answer_leaves_the_set_it_was_given_alone
+  # The answer rewrites the set in place, as rsync's `recv_xattr_request()`
+  # does: a second entry that shares the same cached set sees the resolved
+  # value and does not ask the sender for it again (issue 152).
+  def test_an_answer_rewrites_the_shared_set_in_place
     items = mixed
     stream = wire { |block_wire| OpenRsyncCrystalCore::Xattrs.write_answer(block_wire, [{1, bytes("A" * 40)}]) }
-    OpenRsyncCrystalCore::Xattrs.read_answer(stream, items)
+    answer = OpenRsyncCrystalCore::Xattrs.read_answer(stream, items)
 
-    refute items[0].inline?, "the shared set was rewritten"
-    assert_equal Digest::MD5.digest("A" * 40), items[0].digest
+    assert items[0].inline?, "the shared set was not resolved in place"
+    assert_equal "A" * 40, String.new(items[0].datum)
+    assert_same items[0], answer.items[0]
   end
 
   # The length the answer carries is the value's real one and may differ from

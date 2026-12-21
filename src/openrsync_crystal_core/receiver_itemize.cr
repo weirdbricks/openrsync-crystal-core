@@ -252,7 +252,7 @@ module OpenRsyncCrystalCore
     # earned a `p` on every run, where stock rsync 3.5.0 prints nothing.
     private def held_mode(path : String, stat : File::Info) : Int32
       stored = stored_stat(path)
-      return stat.permissions.value.to_i unless stored
+      return (Permissions.mode_of(stat) & 0o7777_u32).to_i unless stored
 
       (stored.mode & 0o7777).to_i
     end
@@ -329,7 +329,7 @@ module OpenRsyncCrystalCore
 
       return stored_acl_moved?(entry, path) if @options.fake_super
 
-      mode = entry.name == "." ? (stat.permissions.value & 0o7777).to_u32 : entry.mode
+      mode = entry.name == "." ? (Permissions.mode_of(stat) & 0o7777_u32) : entry.mode
       return true if Acls.blob(held_acl(path), mode, false) !=
                        Acls.blob(entry.access_acl || Acl.empty, mode, false)
       return false unless entry.directory?
