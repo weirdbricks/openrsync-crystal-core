@@ -466,7 +466,7 @@ class ServerChunkedTest < Minitest::Test
   # the shape under test is a *peer's* bytes: a literal ACL whose one named
   # entry carries the name its id had on the sending host.
   private def read_chunk_of(id : UInt32, name : String) : OpenRsyncCrystalCore::FileChunks
-    options = acl_options
+    options = acl_options.with_inline_ids
     io = IO::Memory.new
     peer = OpenRsyncCrystalCore::Wire.new(io)
     write_entry(peer, OpenRsyncCrystalCore::FileEntry.new("a.txt", size: 4_i64,
