@@ -143,6 +143,24 @@ class AppendSpecTest < Minitest::Test
     refute options(AppendMode::Verify).inc_recurse?(27, TransferRole::Receiver)
   end
 
+  # A prologue with no blocks and a nonzero remainder would rebuild a
+  # negative prefix (`0 * blength - (blength - remainder)`), which used to
+  # reach `seek` as a negative offset and raise IO::Error. It is refused as a
+  # malformed prologue instead.
+  def test_an_append_prologue_with_no_blocks_and_a_remainder_is_refused
+    io = IO::Memory.new
+    {0, 4, 2, 1}.each { |value| io.write_bytes(value, IO::ByteFormat::LittleEndian) }
+    reader = BlkSetReader.new(
+      Wire.new(IO::Memory.new(io.to_slice)), "grow.txt", 16, append: true)
+
+    assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /remainder/) do
+      reader.read
+    end
+    assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /remainder/) do
+      BlkSet.prefix_length(0, 4, 1)
+    end
+  end
+
   private def options(mode : AppendMode, partial_dir : String? = nil,
                       whole_file : Bool = false, inplace : Bool = false) : Options
     Options.new(recursive: true, preserve_times: true, append: mode,

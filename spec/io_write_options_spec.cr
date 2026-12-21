@@ -122,6 +122,23 @@ class IoWriteOptionsTest < Minitest::Test
     end
   end
 
+  # The extending fallback is only safe when the trim back to the original
+  # length succeeds: leaving a file extended after a failed rollback would
+  # silently corrupt its length, so a failed trim is a write failure instead
+  # of returning false with the length changed.
+  def test_a_failed_preallocation_rollback_is_a_write_failure
+    allocate = ->(_fd : Int32, mode : Int32, _offset : Int64, _length : Int64) {
+      mode == OpenRsyncCrystalCore::Preallocation::KEEP_SIZE ? -1 : 0
+    }
+    trim = ->(_fd : Int32, _length : Int64) { -1 }
+
+    error = assert_raises(OpenRsyncCrystalCore::WriteFailure) do
+      OpenRsyncCrystalCore::Preallocation.reserve(0, 4096_i64, 0_i64,
+        name: "file", fallocate: allocate, ftruncate: trim)
+    end
+    assert_includes error.message.to_s, "cannot restore the length"
+  end
+
   # `--open-noatime` is a flag on the open, and one this process may not always
   # set: only the file's owner (or `CAP_FOWNER`) may ask for it. Stock rsync
   # 3.5.0 fails instead — measured: `rsync -a --open-noatime /etc/passwd dst/`

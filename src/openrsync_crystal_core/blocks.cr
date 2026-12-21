@@ -93,17 +93,18 @@ module OpenRsyncCrystalCore
     # The digest itself is 16 bytes, so this is also its full length.
     MAX_CSUM = 16
 
-    # Longest block a peer may describe, in bytes.
-    #
-    # `blk_recv()` reads the sender's block length straight off the wire, and
-    # both roles size something from it: the sender the window it walks the
-    # file through, the receiver the buffer a block token is copied out of. An
-    # unbounded value is therefore an allocation the peer chooses. Openrsync
-    # has no bound at all; stock rsync caps its own block length at
-    # `MAX_BLOCK_SIZE`, 1 << 17, so this leaves an order of magnitude above
-    # anything an honest run asks for and still keeps every buffer derived
-    # from a block length under a megabyte.
-    MAX_BLOCK_LEN = 1 << 20
+    # Longest block a peer below protocol 30 may describe, in bytes. Stock
+    # rsync calls this `OLD_MAX_BLOCK_SIZE` (512 MiB); protocol 30 lowered its
+    # own `MAX_BLOCK_SIZE` to #MAX_BLOCK_LEN_30. `blk_recv()` reads the block
+    # length straight off the wire, and both roles size something from it: the
+    # sender the window it walks the file through, the receiver the buffer a
+    # block token is copied out of, so an unbounded value would be an
+    # allocation the peer chooses. Openrsync has no bound at all.
+    MAX_BLOCK_LEN = 1 << 29
+
+    # Longest block a protocol-30 peer may describe, rsync's `MAX_BLOCK_SIZE`
+    # (128 KiB). It is bounded by the protocol, not this side alone.
+    MAX_BLOCK_LEN_30 = 1 << 17
 
     # Most blocks one file's block list may carry.
     #
@@ -194,7 +195,7 @@ module OpenRsyncCrystalCore
                          protocol : Int32 = Session::DEFAULT_PROTOCOL) : BlkSet
       length = BlockBuilder.block_length(size, block_size, protocol)
       total = BlockCutter.block_count(size, length)
-      check_bounds(total, length, "append: ")
+      check_bounds(total, length, "append: ", protocol)
       new(total.to_i32, length, csum, BlockCutter.remainder(size, length),
         [] of Blk, size, size)
     end
@@ -205,10 +206,20 @@ module OpenRsyncCrystalCore
     # it is a prologue the receiver computes rather than a length it writes
     # (`receive_sums()` in `sender.c` recomputes it exactly this way).
     def self.prefix_length(count : Int32, length : Int32, remainder : Int32) : Int64
+      if count.zero? && !remainder.zero?
+        raise ProtocolError.new("block remainder #{remainder} with no blocks")
+      end
+
       total = count.to_i64 * length
       return total if remainder.zero?
 
       total - (length - remainder)
+    end
+
+    # The longest block length `protocol` accepts, rsync's `read_sum_head()`
+    # rule: 128 KiB from protocol 30 and 512 MiB below it.
+    def self.max_block_len(protocol : Int32 = Session::DEFAULT_PROTOCOL) : Int32
+      protocol >= 30 ? MAX_BLOCK_LEN_30 : MAX_BLOCK_LEN
     end
 
     # Builds the 16-byte prologue the sender prefixes a file's data with:
@@ -233,14 +244,16 @@ module OpenRsyncCrystalCore
     # and validates the values through #validate_prologue, keeping that C
     # function's own acceptance of a non-zero block count with a zero block
     # length, which the goldens captured from it pin.
-    def self.read_ack(wire : Wire) : self
-      from_ack(wire.read_bytes(ACK_SIZE))
+    def self.read_ack(wire : Wire,
+                      protocol : Int32 = Session::DEFAULT_PROTOCOL) : self
+      from_ack(wire.read_bytes(ACK_SIZE), protocol)
     rescue IO::EOFError
       raise ProtocolError.new("hangup awaiting block ack")
     end
 
     # Decodes a 16-byte block ack, as #read_ack would have read it.
-    def self.from_ack(bytes : Bytes) : self
+    def self.from_ack(bytes : Bytes,
+                      protocol : Int32 = Session::DEFAULT_PROTOCOL) : self
       unless bytes.size == ACK_SIZE
         raise ProtocolError.new("block ack is #{bytes.size} bytes, expected #{ACK_SIZE}")
       end
@@ -250,7 +263,8 @@ module OpenRsyncCrystalCore
       csum = unpack_size(bytes, 8)
       rem = unpack_size(bytes, 12)
 
-      validate_prologue(blksz, len, csum, rem, zero_len_blocks: true)
+      validate_prologue(blksz, len, csum, rem, zero_len_blocks: true,
+        protocol: protocol)
 
       new(blksz, len, csum, rem)
     end
@@ -272,10 +286,9 @@ module OpenRsyncCrystalCore
     # buffers, passes false and refuses them.
     def self.validate_prologue(blksz : Int32, len : Int32, csum : Int32,
                                rem : Int32, prefix : String = "",
-                               zero_len_blocks : Bool = false) : Nil
-      if !rem.zero? && rem >= len && (len != 0 || !zero_len_blocks)
-        raise ProtocolError.new("#{prefix}block remainder #{rem} is not shorter than block size #{len}")
-      end
+                               zero_len_blocks : Bool = false,
+                               protocol : Int32 = Session::DEFAULT_PROTOCOL) : Nil
+      validate_remainder(blksz, len, rem, prefix, zero_len_blocks)
       if !zero_len_blocks && blksz > 0 && len.zero?
         raise ProtocolError.new("#{prefix}#{blksz} blocks of zero length")
       end
@@ -287,17 +300,32 @@ module OpenRsyncCrystalCore
       if blksz > 0 && csum < 2
         raise ProtocolError.new("#{prefix}checksum length #{csum} is shorter than the 2 bytes a block checksum needs")
       end
-      check_bounds(blksz, len, prefix)
+      check_bounds(blksz, len, prefix, protocol)
+    end
+
+    private def self.validate_remainder(blksz : Int32, len : Int32, rem : Int32,
+                                        prefix : String, zero_len_blocks : Bool) : Nil
+      if !rem.zero? && rem >= len && (len != 0 || !zero_len_blocks)
+        raise ProtocolError.new("#{prefix}block remainder #{rem} is not shorter than block size #{len}")
+      end
+      # A prologue with no blocks describes no partial last block: a
+      # remainder on a zero count makes the rebuilt append prefix negative
+      # (`prefix_length()` would subtract a block that does not exist).
+      if blksz.zero? && !rem.zero?
+        raise ProtocolError.new("#{prefix}block remainder #{rem} with no blocks")
+      end
     end
 
     # Refuses a count or length past the wire bounds, whether the values came
     # off the wire or were computed here. `blksz` is read as an `Int` because
     # the builders size a file's list before it is narrowed to the Int32 the
     # set stores, and refusing it there must not overflow on the way in.
-    def self.check_bounds(blksz : Int, len : Int32, prefix : String = "") : Nil
-      if len > MAX_BLOCK_LEN
+    def self.check_bounds(blksz : Int, len : Int32, prefix : String = "",
+                          protocol : Int32 = Session::DEFAULT_PROTOCOL) : Nil
+      ceiling = max_block_len(protocol)
+      if len > ceiling
         raise ProtocolError.new("#{prefix}block length #{len} is longer than the " \
-                                "#{MAX_BLOCK_LEN} bytes a block may hold")
+                                "#{ceiling} bytes a block may hold")
       end
       return unless blksz > MAX_BLOCK_COUNT
 
@@ -329,7 +357,7 @@ module OpenRsyncCrystalCore
         total = BlockCutter.block_count(reader.size, length)
         # The count is bounded before it becomes the Int32 the set stores, so
         # a huge file overflows nothing.
-        check_bounds(total, length, "#{path}: ")
+        check_bounds(total, length, "#{path}: ", protocol)
         count = total.to_i32
 
         blocks = Array(Blk).new(count)
@@ -431,7 +459,8 @@ module OpenRsyncCrystalCore
     @append : Bool
 
     def initialize(@wire : Wire, @path = "", @digest_length : Int32 = BlkSet::MAX_CSUM,
-                   @append : Bool = false)
+                   @append : Bool = false,
+                   @protocol : Int32 = Session::DEFAULT_PROTOCOL)
       @state = State::Meta
       @blksz = 0
       @len = 0
@@ -541,7 +570,8 @@ module OpenRsyncCrystalCore
         raise ProtocolError.new("negative size #{value}") if value < 0
       end
 
-      BlkSet.validate_prologue(@blksz, @len, @csum, @rem, "#{@path}: ")
+      BlkSet.validate_prologue(@blksz, @len, @csum, @rem, "#{@path}: ",
+        protocol: @protocol)
       # A block checksum longer than the digest this session settled on would
       # be compared against bytes the sender never computes: rsync caps the
       # length at `MIN(SUM_LENGTH, xfer_sum_len)` for the same reason, and a

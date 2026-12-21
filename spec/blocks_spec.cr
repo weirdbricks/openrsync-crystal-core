@@ -83,8 +83,10 @@ class BlocksTest < Minitest::Test
     BlkMatcher.new(set, data, SEED)
   end
 
-  private def read_list(stream : Bytes) : BlkSet
-    BlkSetReader.new(Wire.new(IO::Memory.new(stream)), "file").read
+  private def read_list(stream : Bytes,
+                        protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL) : BlkSet
+    BlkSetReader.new(Wire.new(IO::Memory.new(stream)), "file",
+      BlkSet::MAX_CSUM, false, protocol).read
   end
 
   # Captured from openrsync's own `blk_recv_ack()`, keyed by the four values it
@@ -150,19 +152,29 @@ class BlocksTest < Minitest::Test
 
   # The receiver sizes the buffer a block token is read into from the echoed
   # prologue, and the peer echoes what it likes, so the same bounds the block
-  # list reader applies have to hold here.
+  # list reader applies have to hold here. The block cap is the peer's: 128 KiB
+  # from protocol 30 and stock's 512 MiB below it.
   def test_a_hostile_ack_geometry_is_refused
-    # One block of 16 MiB + 1 bytes, then a list of 16 MiB + 1 blocks.
+    # One block of 128 KiB + 1 bytes at protocol 30, then a list of 16M + 1.
     assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /block length/) do
-      BlkSet.from_ack("01000000010000011000000000000000".hexbytes)
+      BlkSet.from_ack("01000000010002011000000000000000".hexbytes, protocol: 30)
     end
     assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /more than/) do
       BlkSet.from_ack("01000001080000001000000000000000".hexbytes)
     end
+    # Below 30 the cap is 512 MiB, so one over it is still refused.
+    assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /block length/) do
+      BlkSet.from_ack("01000000010000201000000000000000".hexbytes, protocol: 27)
+    end
 
-    # The bound itself is allowed: a block of exactly MAX_BLOCK_LEN bytes.
-    set = BlkSet.from_ack("01000000000010001000000000000000".hexbytes)
-    assert_equal BlkSet::MAX_BLOCK_LEN, set.len
+    # Each bound itself is allowed, and a block the protocol-30 peer refuses
+    # is fine on an older one.
+    assert_equal BlkSet::MAX_BLOCK_LEN_30,
+      BlkSet.from_ack("01000000000002001000000000000000".hexbytes, protocol: 30).len
+    assert_equal BlkSet::MAX_BLOCK_LEN,
+      BlkSet.from_ack("01000000000000201000000000000000".hexbytes, protocol: 27).len
+    assert_equal 2_097_152,
+      BlkSet.from_ack("01000000000020001000000000000000".hexbytes, protocol: 27).len
   end
 
   # Block lists as the receiver writes them, fed back through the real
@@ -340,9 +352,13 @@ class BlocksTest < Minitest::Test
     assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /hangup awaiting block information/) do
       read_list("0300000008000000100000000000000003000300".hexbytes)
     end
-    # a block length no run asks for: the sender sizes its window from it
+    # a block length no run asks for: the sender sizes its window from it.
+    # At protocol 30 the limit is 128 KiB, and at 27 it is 512 MiB.
     assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /block length/) do
-      read_list("01000000010000011000000000000000".hexbytes)
+      read_list("01000000010002011000000000000000".hexbytes, 30)
+    end
+    assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /block length/) do
+      read_list("01000000010000201000000000000000".hexbytes, 27)
     end
     # a block count no run asks for: it would size the loop over the list
     assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /more than/) do
@@ -539,16 +555,38 @@ class BlocksTest < Minitest::Test
   def test_block_length_is_capped_by_the_peers_protocol
     builder = OpenRsyncCrystalCore::BlockBuilder
 
-    assert_equal OpenRsyncCrystalCore::BlkSet::MAX_BLOCK_LEN,
-      builder.block_length(1000_i64, 5_000_000, 27)
-    assert_equal OpenRsyncCrystalCore::BlockBuilder::MAX_BLOCK_LEN_30,
+    # An explicit request below the ceiling is kept; one above it is refused
+    # rather than silently narrowed.
+    assert_equal 5_000_000, builder.block_length(1000_i64, 5_000_000, 27)
+    assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /block length/) do
       builder.block_length(1000_i64, 5_000_000, 30)
+    end
     assert_equal OpenRsyncCrystalCore::BlkSet::MAX_BLOCK_LEN,
-      builder.block_length(1_i64 << 40, 0, 29)
+      builder.block_length(1000_i64, OpenRsyncCrystalCore::BlkSet::MAX_BLOCK_LEN, 27)
+    assert_equal OpenRsyncCrystalCore::BlkSet::MAX_BLOCK_LEN_30,
+      builder.block_length(1000_i64, OpenRsyncCrystalCore::BlkSet::MAX_BLOCK_LEN_30, 30)
+    # Below 30 a file above about 1 TiB pushes the square root past 1 MiB and
+    # is allowed stock's 512 MiB ceiling; from 30 the same file is 128 KiB.
+    assert_equal 2_097_152, builder.block_length(1_i64 << 42, 0, 29)
+    assert_equal OpenRsyncCrystalCore::BlkSet::MAX_BLOCK_LEN,
+      builder.block_length(1_i64 << 60, 0, 29)
     assert_equal OpenRsyncCrystalCore::BlockBuilder::MAX_BLOCK_LEN_30,
       builder.block_length(1_i64 << 40, 0, 30)
     assert_equal 700, builder.block_length(-5_i64)
     assert_equal 1000, builder.block_length(1_000_000_i64, -1)
+  end
+
+  # The square root of a file around 2^62 and above does not fit an Int32,
+  # so the protocol ceiling has to be applied before the value is narrowed.
+  def test_block_length_applies_the_ceiling_before_narrowing_a_huge_size
+    builder = OpenRsyncCrystalCore::BlockBuilder
+
+    [1_i64 << 62, (1_i64 << 62) + 1, Int64::MAX].each do |size|
+      assert_equal OpenRsyncCrystalCore::BlkSet::MAX_BLOCK_LEN,
+        builder.block_length(size, 0, 29)
+      assert_equal OpenRsyncCrystalCore::BlockBuilder::MAX_BLOCK_LEN_30,
+        builder.block_length(size, 0, 30)
+    end
   end
 
   def test_a_built_set_caps_its_checksums_at_the_digest

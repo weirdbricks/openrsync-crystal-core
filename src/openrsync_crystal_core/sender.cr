@@ -1480,7 +1480,7 @@ module OpenRsyncCrystalCore
       # already sent is the peer asking for the whole file instead.
       appending = append_request?(index)
       blocks = BlkSetReader.new(@session.wire, node.path,
-        @session.checksum_length, appending).read
+        @session.checksum_length, appending, @session.protocol).read
 
       # Opened before the answer begins, so a source this side cannot read is
       # still a skip rather than half an answer on the wire.

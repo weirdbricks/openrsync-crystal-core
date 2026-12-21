@@ -172,7 +172,13 @@ What 30 changes, in the order a transfer meets it:
   (`FileList#write`, whose caller writes that integer only below 30).
 - **Block sizes are bounded by the peer.** rsync refuses a block longer than
   its own `MAX_BLOCK_SIZE`, which is 128 KiB from 30 and 512 MiB below, so
-  `BlockBuilder.block_length` takes the protocol and caps accordingly.
+  `BlockBuilder.block_length` takes the protocol and caps accordingly. An
+  explicit request above the ceiling is refused rather than silently narrowed,
+  and the square root is capped before it is narrowed to `Int32` so a file of
+  about 2^62 bytes and above does not overflow. Both wire parsers validate the
+  prologue against the same per-protocol cap, and a zero block count with a
+  nonzero remainder is refused because its rebuilt append prefix would be
+  negative.
 
 Incremental recursion is carried in both roles and both directions; see the two
 sections below.
@@ -2735,14 +2741,17 @@ used for everything else.
 
 - **The delta's geometry is bounded at both ends.** A block prologue sizes the
   sender's window and the receiver's block buffer, so `BlkSet::MAX_BLOCK_LEN`
-  (1 MiB, eight times rsync's own `MAX_BLOCK_SIZE`) and
+  (512 MiB below protocol 30, rsync's `OLD_MAX_BLOCK_SIZE`),
+  `BlkSet::MAX_BLOCK_LEN_30` (128 KiB, rsync's `MAX_BLOCK_SIZE`) and
   `BlkSet::MAX_BLOCK_COUNT` (16M) are checked by both wire-side parsers before
-  anything is allocated. `BlockBuilder.block_length` stays under the same
-  ceiling, so the list this side sends is one this side would accept; openrsync
-  has neither bound and `calloc`s whatever it is told. The C's ack reader
-  (`blk_send_ack()`) skips every check that involves a zero block length, and
-  the goldens captured from it pin that leniency; the shape is refused again
-  where the ack would be served, before any block is read.
+  anything is allocated. `BlockBuilder.block_length` uses the same
+  per-protocol ceiling, so the list this side sends is one this side would
+  accept; openrsync has neither bound and `calloc`s whatever it is told. The
+  C's ack reader (`blk_send_ack()`) skips every check that involves a zero
+  block length, and the goldens captured from it pin that leniency; the shape
+  is refused again where the ack would be served, before any block is read.
+  A prologue with no blocks and a nonzero remainder is refused on both wire
+  paths, since its append prefix would be negative.
 
 - **Two digests, never interchangeable.** The digest that travels in the file
   list under `--checksum` is the seedless whole-file MD4, and every entry
@@ -2931,7 +2940,10 @@ used for everything else.
   a reservation that silently did nothing would be a cost paid for nothing.
   `--preallocate` reserves nothing for an in-place write whose destination is
   already the longer of the two, which is rsync's own condition
-  (`!inplace_sizing || total_size > size_r`).
+  (`!inplace_sizing || total_size > size_r`). The append path reserves and
+  flushes like the in-place path. If the extending fallback cannot trim the
+  file back to the length it had, the failed rollback raises `WriteFailure`
+  instead of returning false with the file left extended.
 - **`--open-noatime` falls back where stock rsync gives up.** The flag only
   belongs to the file's owner or a holder of `CAP_FOWNER`: measured,
   `rsync -a --open-noatime /etc/passwd dst/` as a non-root user answers
@@ -3389,7 +3401,8 @@ it did when every answer took the second pass.
   behind it, and the length it describes is the geometry
   `count * blength - (remainder ? blength - remainder : 0)` that both ends
   rebuild from it (`BlkSet.append_head`, `BlkSet.prefix_length`,
-  `BlkSetReader` with `append: true`). The sender starts its literal run at that
+  `BlkSetReader` with `append: true`), and a prologue with no blocks and a
+  nonzero remainder is refused rather than rebuilding a negative prefix. The sender starts its literal run at that
   offset and hashes the file from there, which is where the two spellings part:
   `--append` hashes only what it sent, and `--append-verify` hashes the
   destination's prefix as well, so a destination whose leading bytes are not the

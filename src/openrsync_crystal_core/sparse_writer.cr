@@ -109,7 +109,8 @@ module OpenRsyncCrystalCore
         @zeros = 0_i64
         size = @file.pos
         if LibC.ftruncate(@file.fd, size) != 0
-          raise Error.new("cannot set the length to #{size} bytes (errno #{Errno.value})")
+          raise WriteFailure.new("cannot set the length to #{size} bytes (errno #{Errno.value})",
+            file: @name)
         end
         return
       end

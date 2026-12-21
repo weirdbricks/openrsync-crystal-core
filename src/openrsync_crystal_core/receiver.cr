@@ -5145,7 +5145,8 @@ module OpenRsyncCrystalCore
 
       # The sender echoes the 16-byte prologue it was sent; the checksums are
       # not repeated, only the geometry the tokens refer to.
-      blocks = BlkSet.from_ack(@session.wire.read_bytes(BlkSet::ACK_SIZE))
+      blocks = BlkSet.from_ack(@session.wire.read_bytes(BlkSet::ACK_SIZE),
+        @session.protocol)
       path = path_for(entry)
       digest = Checksum.file_stream(@session.checksum_seed, checksum_algorithm)
 
@@ -5475,6 +5476,7 @@ module OpenRsyncCrystalCore
           return refuse_answer(entry, blocks, basis, digest, "open failed:", error)
         end
         begin
+          reserve_length(file, entry, current: in_place_length(file))
           file.seek(prefix)
           writer = SparseWriter.new(file, 0_i64, entry.name)
           write_tokens(writer, blocks, basis, digest, entry.name)
@@ -5486,6 +5488,7 @@ module OpenRsyncCrystalCore
             apply_temp_xattrs(entry, file, path)
             apply_temp_acls(entry, file)
             set_length(file, prefix + writer.written, entry)
+            sync_written(file, entry)
           end
           file.close
           intact ? Landing::Landed : Landing::Redo
@@ -5720,7 +5723,7 @@ module OpenRsyncCrystalCore
       return unless @options.preallocate
       return if entry.size <= current
 
-      Preallocation.reserve(file.fd, entry.size, current)
+      Preallocation.reserve(file.fd, entry.size, current, name: entry.name)
     end
 
     # The length a name already has, for the only caller that asks: an in-place

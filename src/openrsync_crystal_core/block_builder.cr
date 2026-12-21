@@ -9,7 +9,7 @@ module OpenRsyncCrystalCore
     BLOCK_SIZE_MIN = 700
 
     # Longest block a protocol-30 peer accepts, rsync's `MAX_BLOCK_SIZE`.
-    MAX_BLOCK_LEN_30 = 1 << 17
+    MAX_BLOCK_LEN_30 = BlkSet::MAX_BLOCK_LEN_30
 
     # The block length rsync settles on: the configured size, else the square
     # root of the file rounded up to a multiple of eight, never below
@@ -22,12 +22,22 @@ module OpenRsyncCrystalCore
     # a protocol-30 peer for the block it cannot take.
     def block_length(size : Int64, block_size : Int32 = 0,
                      protocol : Int32 = Session::DEFAULT_PROTOCOL) : Int32
-      ceiling = Math.min(BlkSet::MAX_BLOCK_LEN,
-        protocol >= 30 ? MAX_BLOCK_LEN_30 : BlkSet::MAX_BLOCK_LEN)
-      return Math.min(block_size, ceiling) if block_size > 0
+      ceiling = BlkSet.max_block_len(protocol)
+      if block_size > 0
+        if block_size > ceiling
+          raise ProtocolError.new("block length #{block_size} is longer than the " \
+                                  "#{ceiling} bytes a block may hold")
+        end
+        return block_size
+      end
       return BLOCK_SIZE_MIN if size < BLOCK_SIZE_MIN.to_i64 * BLOCK_SIZE_MIN
 
-      length = Math.sqrt(size.to_f64).ceil.to_i32
+      # The square root can exceed Int32's range for files around 2^62 bytes
+      # and above, so the ceiling is applied before the value is narrowed.
+      root = Math.sqrt(size.to_f64).ceil
+      return ceiling if root >= ceiling.to_f64
+
+      length = root.to_i32
       remainder = length % 8
       length += 8 - remainder unless remainder.zero?
       Math.min(length, ceiling)
@@ -49,7 +59,7 @@ module OpenRsyncCrystalCore
       csum = Math.min(csum, algorithm.length)
       length = block_length(size, block_size, protocol)
       count = BlockCutter.block_count(size, length)
-      BlkSet.check_bounds(count, length)
+      BlkSet.check_bounds(count, length, protocol: protocol)
 
       blocks = Array(Blk).new(count.to_i32)
       BlockCutter.each_block(size, length) do |offset, index, room|

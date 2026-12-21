@@ -125,6 +125,40 @@ class InteropIoOptionsTest < Minitest::Test
     end
   end
 
+  # `--append` grows an in-place destination, but it is still a received file:
+  # stock traces show `fallocate`, `ftruncate` and `fsync` on the append path,
+  # so the reservation and flush must not be skipped there.
+  def test_an_append_push_with_a_flush_and_a_reservation_makes_the_calls
+    unless strace?
+      skip "strace is not installed, so the syscalls cannot be read back"
+    end
+
+    root = File.join(Dir.tempdir, "openrsync-io-append-#{Random::Secure.hex(6)}")
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    trace = File.join(root, "trace-append.txt")
+    begin
+      Dir.mkdir_p(source)
+      Dir.mkdir_p(dest)
+      content = "append line\n" * 5000
+      File.write(File.join(source, "grow.txt"), content)
+      target = File.join(dest, "grow.txt")
+      File.write(target, content[0, 100])
+      File.utime(Time.unix(1_500_000_000), Time.unix(1_500_000_000), target)
+
+      run_traced(trace, ["-a", "--protocol=31", "--append", "--fsync", "--preallocate",
+                         "--open-noatime", "-e", stand_in,
+                         "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+
+      assert_equal content, File.read(target)
+      log = File.read(trace)
+      assert_match(/fallocate\(\d+, FALLOC_FL_KEEP_SIZE, 0, \d+\)\s+=\s+0/, log)
+      assert_match(/fsync\(\d+\)\s+=\s+0/, log)
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
   # `--max-alloc` is read off the peer's command line and bounds what this side
   # allocates from the client's own numbers. A ceiling the list and the files
   # fit under therefore changes nothing a tree can see, which is the point: the

@@ -59,20 +59,38 @@ module OpenRsyncCrystalCore
     # Reserves `size` bytes of the file behind `fd`, and returns whether the
     # filesystem took the request. `current` is the file's length now, which is
     # what the extending fallback trims back to; it is only used when the
-    # `KEEP_SIZE` form is refused.
-    def reserve(fd : Int32, size : Int64, current : Int64 = 0_i64) : Bool
+    # `KEEP_SIZE` form is refused. `name` is only for the error a failed
+    # rollback raises. The two syscalls are injectable so a spec can exercise
+    # the fallback and its rollback without an OS shim.
+    def reserve(fd : Int32, size : Int64, current : Int64 = 0_i64,
+                name : String = "the destination",
+                fallocate : Proc(Int32, Int32, Int64, Int64, Int32)? = nil,
+                ftruncate : Proc(Int32, Int64, Int32)? = nil) : Bool
       length = reservation_length(size)
       return false if length <= 0
 
-      return true if LibC.fallocate(fd, KEEP_SIZE, 0_i64, length).zero?
+      allocate = fallocate || ->(target : Int32, mode : Int32, offset : Int64, span : Int64) { LibC.fallocate(target, mode, offset, span) }
+      trim = ftruncate || ->(target : Int32, target_length : Int64) {
+        LibC.ftruncate(target, target_length)
+      }
+
+      return true if allocate.call(fd, KEEP_SIZE, 0_i64, length).zero?
 
       # The filesystem will not reserve space behind the end of the file. The
       # extending form is the next best thing: the blocks are really allocated,
       # at the price of moving the end of the file, which is put back where it
       # was so nothing about the length changes before the data arrives.
-      return false unless LibC.fallocate(fd, 0, 0_i64, length).zero?
+      return false unless allocate.call(fd, 0, 0_i64, length).zero?
 
-      LibC.ftruncate(fd, current).zero?
+      loop do
+        return true if trim.call(fd, current).zero?
+        next if Errno.value == Errno::EINTR
+
+        raise WriteFailure.new(
+          "cannot restore the length to #{current} bytes after reserving space " \
+          "(errno #{Errno.value})",
+          file: name)
+      end
     end
   end
 end

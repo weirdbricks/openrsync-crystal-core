@@ -66,6 +66,30 @@ class BlocksFixTest < Minitest::Test
       OpenRsyncCrystalCore::BlkSet::MAX_BLOCK_COUNT, 700)
   end
 
+  # The wire block cap is the negotiated protocol's: a 2 MiB block that stock
+  # rsync below protocol 30 allows is accepted there, and refused at 30 where
+  # the cap is 128 KiB. The sender reads the receiver's offer through this
+  # parser, so the protocol has to reach it.
+  def test_the_wire_block_length_cap_follows_the_protocol
+    stream = IO::Memory.new
+    stream.write(prologue(1, 2_097_152, 2, 0))
+    stream.write_bytes(0_u32, IO::ByteFormat::LittleEndian)
+    stream.write(Bytes[0_u8, 0_u8])
+    bytes = stream.to_slice
+
+    set = OpenRsyncCrystalCore::BlkSetReader.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new(bytes)), "file",
+      16, false, 27).read
+    assert_equal 2_097_152, set.len
+    assert_equal 1, set.blksz
+
+    assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /block length/) do
+      OpenRsyncCrystalCore::BlkSetReader.new(
+        OpenRsyncCrystalCore::Wire.new(IO::Memory.new(bytes)), "file",
+        16, false, 30).read
+    end
+  end
+
   # A set that declares blocks of zero length cannot be matched against: the
   # matcher would read zero-length windows. The prologue-only set .from_ack
   # produces is empty by design and stays constructible.

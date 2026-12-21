@@ -210,6 +210,24 @@ class SparseWriterTest < Minitest::Test
     assert_equal 1 + hole, File.size(path)
   end
 
+  # A failed final truncate is a write failure of the file itself, not a
+  # generic error: the server role maps `WriteFailure` to rsync's file-I/O
+  # status 11 rather than the syntax code a plain `Error` gets.
+  def test_a_failed_final_truncate_is_a_write_failure
+    path = File.join(@root, "readonly.bin")
+    File.write(path, "x")
+    fd = LibC.open(path, LibC::O_RDONLY)
+    refute fd.negative?, "the read-only open failed"
+    io = IO::FileDescriptor.new(fd)
+    writer = OpenRsyncCrystalCore::SparseWriter.new(io, BLOCK)
+    writer.write(Bytes.new(BLOCK))
+
+    error = assert_raises(OpenRsyncCrystalCore::WriteFailure) { writer.finish }
+    assert_includes error.message.to_s, "cannot set the length"
+  ensure
+    io.try(&.close)
+  end
+
   # Blocks the file actually occupies, in bytes.
   private def allocated(path : String) : Int64
     stat = LibC::Stat.new
