@@ -19,6 +19,15 @@ class InteropHardLeaderTest < Minitest::Test
     run_shapes(option_shapes)
   end
 
+  # A directory standing at a follower's name is made way for as an ordinary
+  # file at that name is (issue 171): it goes with what is in it when the run
+  # deletes or forces, and the group is linked to its leader. Stock finishes
+  # these runs only when they delete, and hangs on a run that keeps the
+  # directory, so only the deleting ones are compared with it here.
+  def test_a_directory_at_a_follower_is_made_way_for
+    run_shapes(directory_shapes)
+  end
+
   # A name whose group arrives in a later chunk is no follower when it is left
   # alone, and the links made at the end must still leave it alone.
   def test_a_name_an_option_keeps_is_not_linked_over_later
@@ -145,6 +154,32 @@ class InteropHardLeaderTest < Minitest::Test
       list << shape("a group over directories, held #{held.inspect}", NONE, held, spanning,
         lines_chunked: false)
     end
+    list
+  end
+
+  private def directory_shapes : Array(Shape)
+    list = [] of Shape
+    dir_at_h1 = ->(_s : String, d : String, _x : String) { put(File.join(d, "h1", "x"), "x\n") }
+    dirs_at_h1_h2 = ->(_s : String, d : String, _x : String) {
+      put(File.join(d, "h1", "x"), "x\n")
+      put(File.join(d, "h2", "y"), "y\n")
+    }
+    {
+      ["--delete"], ["--force"], ["--delete-before"], ["--delete-during"],
+      ["--delete-delay"], ["--delete-after"],
+    }.each do |words|
+      list << shape("#{words.join(' ')} with a directory at h1", words, NONE, dir_at_h1,
+        lines_chunked: false)
+    end
+    # A dry run's lines differ from stock's in how it names the deletion and the
+    # link over the directory (stock names the deletion twice and prints `hf.stp`),
+    # so only the tree and the status of this run are compared.
+    list << shape("-n --delete with a directory at h1", ["-n", "--delete"], NONE, dir_at_h1,
+      lines_chunked: false, itemized: false)
+    list << shape("--delete with directories at h1 and h2", ["--delete"], NONE, dirs_at_h1_h2,
+      lines_chunked: false)
+    list << shape("--delete with a directory at h1 and z/h3 held", ["--delete"], ["z/h3"], dir_at_h1,
+      lines_chunked: false)
     list
   end
 

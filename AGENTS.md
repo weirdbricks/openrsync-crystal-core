@@ -1671,9 +1671,15 @@ tree its runs leave behind — and each has a spec of its own in
   every timing, `--delete-excluded` included): an *empty* one is replaced
   without being asked (measured: exit 0, no option). `Receiver#make_way!` runs
   before a regular file's request, before a link is made (`place_link`) and
-  before a special is made (`clear_for_special`); all three go through
-  `#clear_replaced_directory`, which scans the directory with
-  `Delete.scan_replaced` (children before parents, in the order `--max-delete`
+  before a special is made (`clear_for_special`), and before a hard-link
+  follower is linked (`#make_way_for_follower` in `#link_followers`, issue 171:
+  the follower's entry comes from `HardLinks#member`, since `elect` keeps the
+  members under the list's leader; a dry run asks it in `#check_follower_ways`).
+  A follower's `*deleting` lines therefore come at its link, after the
+  leader's line, where stock prints them first: the directory's contents go
+  only once the leader is known to have transferred (nothing is removed when it
+  failed). All of them go through `#clear_replaced_directory`, which scans the
+  directory with `Delete.scan_replaced` (children before parents, in the order `--max-delete`
   counts, no link followed) and applies the candidates with the run's cap, so
   the same things hold as for any deletion: under a delete timing a name a
   filter rule protects (or hides, without `--delete-excluded`) stays and keeps

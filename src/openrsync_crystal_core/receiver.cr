@@ -1037,6 +1037,7 @@ module OpenRsyncCrystalCore
       prepare_links(list)
       prepare_specials(list)
       check_ways(list)
+      check_follower_ways(links) if links
 
       failed = exchange_requests do |requests|
         request_files(list, links, requests)
@@ -1331,6 +1332,7 @@ module OpenRsyncCrystalCore
       prepare_links(view)
       prepare_specials(view)
       check_ways(view)
+      check_follower_ways(links) if links
       entries.each_slice(WINDOW) do |window|
         request_window(window.to_a, links, failed)
       end
@@ -7285,6 +7287,10 @@ module OpenRsyncCrystalCore
           next
         end
 
+        # A directory at the name goes only as an ordinary file's would (issue
+        # 171): an empty one always, a non-empty one under a delete or `--force`.
+        next unless make_way_for_follower(links, follower, follower_path, follower_info)
+
         # What the link replaces is kept when a backup scheme is on, as stock
         # does for a name it links over, whatever kind it is: a symlink kept
         # as a backup stays a symlink (issue 111). A follower this same run
@@ -7316,6 +7322,38 @@ module OpenRsyncCrystalCore
         Dir.delete(path) if Dir.empty?(path)
       else
         File.delete(path)
+      end
+    end
+
+    # Makes way for a follower that stands on a directory, as #make_way! does
+    # for an ordinary file at the same name (issue 171): an empty directory
+    # always goes, a non-empty one only when the run deletes or forces, and
+    # the same lines and exit status follow. A follower the list does not carry
+    # as a regular file (a link or a special, issue 175) keeps the old path,
+    # which removes no directory.
+    private def make_way_for_follower(links : HardLinks, follower : String,
+                                      path : String, info : File::Info?) : Bool
+      return true unless info && info.directory?
+      return true unless entry = links.member(follower)
+
+      make_way!(entry, path, info)
+    end
+
+    # A dry run's answer for the followers that stand on a directory, which a
+    # real run makes way for before it links them (see #link_followers). Asked
+    # once per list or chunk, where the other names' ways are checked; nothing
+    # is removed.
+    private def check_follower_ways(links : HardLinks) : Nil
+      return if @options.dry_run.disabled?
+
+      links.followers.each do |follower, leader|
+        next if unlinkable?(follower, leader)
+
+        path = path_for_name(follower)
+        info = File.info?(path, follow_symlinks: false)
+        make_way_for_follower(links, follower, path, info)
+      rescue error : File::Error
+        entry_failed("failed to examine", follower, error)
       end
     end
 

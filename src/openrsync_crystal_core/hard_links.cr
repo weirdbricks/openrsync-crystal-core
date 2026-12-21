@@ -18,6 +18,9 @@ module OpenRsyncCrystalCore
     getter members : Hash(String, Array(FileEntry))
     getter irregular : Set(String)
 
+    # The members by name, built by #member on the first ask.
+    @index : Hash(String, FileEntry)? = nil
+
     # Builds the groups of a list that has already been sorted, since the
     # leader is the first name of its group.
     def self.build(list : FileList) : HardLinks
@@ -92,6 +95,20 @@ module OpenRsyncCrystalCore
     def initialize(@followers : Hash(String, String),
                    @members : Hash(String, Array(FileEntry)) = {} of String => Array(FileEntry),
                    @irregular : Set(String) = Set(String).new)
+    end
+
+    # The regular list entry of a name in one of the groups, whichever leader
+    # the group has now: #elect keeps the members under the list's own leader.
+    # Built on the first ask, so a run that never asks pays nothing.
+    def member(name : String) : FileEntry?
+      index = @index ||= members_by_name
+      index[name]?
+    end
+
+    private def members_by_name : Hash(String, FileEntry)
+      index = {} of String => FileEntry
+      @members.each_value { |entries| entries.each { |entry| index[entry.name] = entry } }
+      index
     end
 
     # The same groups with the leader the receiver elects for each: stock links
