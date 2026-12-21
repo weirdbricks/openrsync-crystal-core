@@ -1765,10 +1765,15 @@ tree its runs leave behind — and each has a spec of its own in
   cannot be `stat`ed (gone, a loop, behind a directory that cannot be
   searched). The caller counts it as a failure, so exit 23 and deletions
   stop unless `--ignore-errors` (measured against stock 3.5.0, "symlink has no
-  referent" / "readlink_stat failed"); a command-line argument is only an
-  error, as any missing argument. A name the sender's rules hide is left alone
-  (exit 0), `-k` and a safe link under `--copy-unsafe-links` keep a dangling
-  link as a link, and `-n` and `--safe-links` change nothing.
+  referent" / "readlink_stat failed" / "link_stat failed"; `Problems#link_failure`
+  writes the line on `Sender#diagnostics`, which the server sets and the CLI
+  must set too). The rules are asked as stock asks them (issue 189): a walked
+  link they hide as a file *or* as a directory is left alone (exit 0), so
+  `--exclude=a/` hides it; a named argument or `--files-from` name under -L is
+  never hidden (stock's `link_stat` fails first), and under
+  `--copy-unsafe-links` alone it is hidden as a file only. `-k` and a safe link
+  under `--copy-unsafe-links` keep a dangling link as a link, and `-n` and
+  `--safe-links` change nothing.
 - **`--ignore-missing-args` and `--delete-missing-args` are the sender's, and
   only the second changes the wire.** A named source that does not exist is a
   skip with no error under the first (rsync's exit 23 becomes 0), and an entry

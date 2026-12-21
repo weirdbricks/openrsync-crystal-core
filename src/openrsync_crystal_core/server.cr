@@ -357,6 +357,7 @@ module OpenRsyncCrystalCore
         sender = Sender.new(session, options, invocation.paths, rules, names,
           server: true)
         @sender = sender
+        sender.diagnostics = @diagnostics
         sender.run
         @status = sender.errors.zero? ? (sender.vanished.zero? ? EXIT_OK : EXIT_VANISHED) : EXIT_PARTIAL
       else

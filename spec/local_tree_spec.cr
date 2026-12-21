@@ -179,6 +179,118 @@ class LocalTreeTest < Minitest::Test
     assert_empty errors
   end
 
+  # Stock asks the rules about a walked link as a directory as well as a file,
+  # so a directory-only pattern hides a followed link whose target is gone
+  # (issue 189: `-aL --exclude=a/` used to exit 23 and stop deletions).
+  def test_a_directory_only_pattern_hides_a_followed_link_with_no_referent
+    File.symlink("nowhere", File.join(@root, "dangling"))
+    errors = [] of String
+    rules = Rules.new
+    rules.add("- dangling/")
+
+    nodes = LocalTree.scan(["#{@root}/"], recursive: true, rules: rules,
+      follow: LocalTree::Follow.new(links: true), errors: errors)
+
+    assert_empty errors
+    refute_includes names(nodes), "dangling"
+  end
+
+  # Stock's link_stat() of a named argument fails under -L before the rules are
+  # asked, so an excluded one is still an error (issue 189: the port passed it
+  # over silently).
+  def test_a_named_link_with_no_referent_under_dash_l_is_an_error_even_when_excluded
+    File.symlink("nowhere", File.join(@root, "dangling"))
+    errors = [] of String
+    failures = [] of String
+    rules = Rules.new
+    rules.add("- dangling")
+
+    nodes = LocalTree.scan(["#{@root}/dangling", "#{@root}/a.txt"], recursive: false,
+      rules: rules, follow: LocalTree::Follow.new(links: true),
+      errors: errors, failures: failures)
+
+    assert_equal 1, errors.size
+    assert_equal errors, failures
+    assert_equal %(rsync: [sender] link_stat "#{@root}/dangling" failed: No such file or directory (2)),
+      errors.first
+    refute_includes names(nodes), "dangling"
+  end
+
+  # --copy-unsafe-links asks the rules about a named unsafe link as a file only:
+  # `--exclude=u` leaves it out, `--exclude=u/` does not (measured against stock
+  # rsync 3.5.0).
+  def test_a_named_unsafe_link_is_hidden_as_a_file_only
+    File.symlink("/nonexistent/abs", File.join(@root, "unsafe"))
+    hidden = Rules.new
+    hidden.add("- unsafe")
+    hidden_errors = [] of String
+    LocalTree.scan(["#{@root}/unsafe"], recursive: false, rules: hidden,
+      follow: LocalTree::Follow.new(unsafe_links: true), errors: hidden_errors)
+    assert_empty hidden_errors
+
+    dir_only = Rules.new
+    dir_only.add("- unsafe/")
+    errors = [] of String
+    LocalTree.scan(["#{@root}/unsafe"], recursive: false, rules: dir_only,
+      follow: LocalTree::Follow.new(unsafe_links: true), errors: errors)
+    assert_equal 1, errors.size
+  end
+
+  # The lines stock writes for a link it cannot follow, announced on the
+  # diagnostics stream: a walked link with no referent is named as
+  # `symlink has no referent`, and an argument under -L as `link_stat`.
+  def test_a_link_that_cannot_be_followed_is_announced_in_stock_words
+    File.symlink("nowhere", File.join(@root, "dangling"))
+    diagnostics = IO::Memory.new
+
+    LocalTree.scan(["#{@root}/"], recursive: true,
+      follow: LocalTree::Follow.new(links: true), diagnostics: diagnostics)
+    assert_equal %(symlink has no referent: "#{@root}/dangling"\n), diagnostics.to_s
+
+    named = IO::Memory.new
+    LocalTree.scan(["#{@root}/dangling"], recursive: false,
+      follow: LocalTree::Follow.new(links: true), diagnostics: named)
+    assert_equal %(rsync: [sender] link_stat "#{@root}/dangling" failed: No such file or directory (2)\n),
+      named.to_s
+  end
+
+  # `lstat` of a name in a directory that cannot be searched fails too, and that
+  # is the failure of this one argument, not the end of the walk.
+  def test_an_argument_behind_an_unsearchable_directory_is_a_counted_failure
+    barred = File.join(@root, "barred")
+    Dir.mkdir_p(File.join(barred, "in"))
+    File.chmod(barred, 0o000)
+    return if File::Info.readable?(barred) # root searches it all the same
+    failures = [] of String
+
+    LocalTree.scan([File.join(barred, "in/"), File.join(barred, "in")],
+      recursive: true, failures: failures)
+    assert_equal 2, failures.size
+  ensure
+    File.chmod(barred, 0o755) if barred
+  end
+
+  # The line reaches a terminal, so a name's control bytes are escaped in it.
+  def test_the_line_for_a_link_escapes_the_bytes_of_its_name
+    File.symlink("nowhere", File.join(@root, "e\e[31m\xe9\n"))
+    diagnostics = IO::Memory.new
+
+    LocalTree.scan(["#{@root}/"], recursive: true,
+      follow: LocalTree::Follow.new(links: true), diagnostics: diagnostics)
+    assert_equal %(symlink has no referent: "#{@root}/e\\#033[31m\\#351\\#012"\n), diagnostics.to_s
+  end
+
+  def test_a_closed_diagnostics_stream_does_not_stop_the_walk
+    File.symlink("nowhere", File.join(@root, "dangling"))
+    diagnostics = IO::Memory.new
+    diagnostics.close
+    failures = [] of String
+
+    LocalTree.scan(["#{@root}/"], recursive: true, failures: failures,
+      follow: LocalTree::Follow.new(links: true), diagnostics: diagnostics)
+    assert_equal 1, failures.size
+  end
+
   # -k follows a link only when its target is a directory, so a dangling one is
   # a link like any other; --copy-unsafe-links fails only an unsafe one.
   def test_dangling_links_under_dir_links_and_unsafe_links

@@ -21,6 +21,8 @@ class InteropNoReferentTest < Minitest::Test
       --exclude=unsafe --exclude=viaLocked --delete],
     %w[--copy-unsafe-links --delete], %w[-k --delete],
     %w[-L --files-from=LIST],
+    %w[-L --exclude=dang/ --exclude=loop/ --exclude=unsafe/ --delete],
+    %w[-L --files-from=LIST --exclude=dang --delete],
   ]
 
   def test_a_stock_client_pull_matches_stock
@@ -38,7 +40,8 @@ class InteropNoReferentTest < Minitest::Test
     skip "needs a non-root user" if root?
 
     [27, 30, 31].each do |protocol|
-      [%w[-L], %w[-L --delete], %w[--copy-unsafe-links --delete], %w[-k --delete]].each do |words|
+      [%w[-L], %w[-L --delete], %w[--copy-unsafe-links --delete], %w[-k --delete],
+       %w[-L --exclude=dang/ --exclude=loop/ --exclude=unsafe/ --exclude=viaLocked --delete]].each do |words|
         assert_matches_stock(:push, words, protocol)
       end
     end
@@ -96,7 +99,9 @@ class InteropNoReferentTest < Minitest::Test
     done = Channel(Int64 | Exception).new(1)
     spawn do
       OpenRsyncCrystalCore::Handshake.client(session)
-      sender = OpenRsyncCrystalCore::Sender.new(session, options, ["#{source}/"])
+      rules = OpenRsyncCrystalCore::Rules.new
+      words.each { |word| rules.add("- #{word.lchop("--exclude=")}") if word.starts_with?("--exclude=") }
+      sender = OpenRsyncCrystalCore::Sender.new(session, options, ["#{source}/"], rules)
       sender.run
       done.send(sender.errors)
     rescue error

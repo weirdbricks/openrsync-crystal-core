@@ -21,8 +21,12 @@ module OpenRsyncCrystalCore
     # `IOERR_VANISHED` kind, a name that was listed and gone by the time it was
     # described, which settles exit 24 and does not stop deletions.
     class Problems
+      # *follow* is the switches the walk runs with, which decide what stock
+      # says about a link it cannot follow (see #link_failure). *diagnostics*
+      # is where those lines are announced.
       def initialize(@errors : Array(String)? = nil, @failures : Array(String)? = nil,
-                     @vanished : Array(String)? = nil)
+                     @vanished : Array(String)? = nil, @follow : Follow = Follow.new,
+                     @diagnostics : IO? = nil)
       end
 
       # A path the walk met and could not read.
@@ -36,8 +40,9 @@ module OpenRsyncCrystalCore
       # One that is not there is an error without the flag (see the class); any
       # other refusal may hide names the sink has, so it keeps them (measured:
       # stock skips deletions for an argument below a directory it may not
-      # enter).
+      # enter). A link that cannot be followed is the failure of #link_failure.
       def argument(path : String, error : File::Error) : Nil
+        return link_failure(path, error, argument: true) if link?(path)
         return unreadable(path, error) unless error.os_error == Errno::ENOENT
 
         @errors.try(&.<<("#{path}: #{error.message}"))
@@ -46,11 +51,48 @@ module OpenRsyncCrystalCore
       # An entry the walk could not examine: gone since the directory was
       # listed, or unreachable for some other reason.
       def unexaminable(path : String, error : File::Error) : Nil
-        return unreadable(path, error) unless error.os_error == Errno::ENOENT
         # A link whose target is gone is not a vanished name: its own lstat works.
-        return unreadable(path, error) if File.info?(path, follow_symlinks: false)
+        return link_failure(path, error, argument: false) if link?(path)
+        return unreadable(path, error) unless error.os_error == Errno::ENOENT
 
         @vanished.try(&.<<("#{path}: #{error.message}"))
+      end
+
+      # Whether the name at *path* is a link, by its own lstat. A name behind a
+      # directory that cannot be searched is not known to be one.
+      private def link?(path : String) : Bool
+        File.info?(path, follow_symlinks: false).try(&.symlink?) || false
+      rescue File::Error
+        false
+      end
+
+      # A link the switches follow whose target cannot be read. Stock names it
+      # in its own words and counts an I/O error (exit 23, and deletions stop),
+      # whatever the reason:
+      #
+      #   walked link, no referent       symlink has no referent: "PATH"
+      #   walked link, anything else     readlink_stat("PATH") failed: REASON
+      #   argument under -L              link_stat "PATH" failed: REASON
+      #   argument, --copy-unsafe-links  as a walked link, or readlink_stat for a loop
+      #
+      # The line is announced on the diagnostics stream when there is one, with
+      # the bytes of the name escaped as stock escapes them: a terminal reads it.
+      private def link_failure(path : String, error : File::Error, argument : Bool) : Nil
+        os_error = error.os_error
+        reason = os_error ? "#{os_error.message} (#{os_error.value})" : error.message.to_s
+        line =
+          if os_error == Errno::ENOENT && !(argument && @follow.links)
+            %(symlink has no referent: "#{path}")
+          elsif argument && @follow.links
+            %(rsync: [sender] link_stat "#{path}" failed: #{reason})
+          else
+            %(rsync: [sender] readlink_stat("#{path}") failed: #{reason})
+          end
+        @errors.try(&.<<(line))
+        @failures.try(&.<<(line))
+        @diagnostics.try(&.puts(LogFile.escaped(line)))
+      rescue IO::Error
+        # A stream nobody reads is not a reason to stop the transfer.
       end
     end
 
@@ -317,25 +359,52 @@ module OpenRsyncCrystalCore
       # loop, behind a directory this user may not search) is not sent as a
       # link: stock lists nothing, says "symlink has no referent" or fails the
       # `stat`, and counts it as an I/O error, so deletions stop. It is raised
-      # here for the caller to count, unless the sender's rules hide the name
-      # (given as *rules*), which is left alone as stock leaves it. `-k` and a
-      # safe link under `--copy-unsafe-links` only follow when the target is
-      # there, so a dangling one stays a link.
+      # here for the caller to count, unless the sender's rules leave it out,
+      # which is left alone as stock leaves it. `-k` and a safe link under
+      # `--copy-unsafe-links` only follow when the target is there, so a
+      # dangling one stays a link.
+      #
+      # The rules are asked differently for the two kinds of name, as stock
+      # asks them. A walked link is left out when a rule hides it as a file or
+      # as a directory (#hidden_link). A named argument (*argument*) under -L
+      # is never left out, since stock fails its link_stat() before it asks the
+      # rules; under --copy-unsafe-links alone it is hidden as a file.
       private def resolved(path : String, name : String, follow : Follow,
-                           rules : Rules? = nil) : FileStat::Info
+                           rules : Rules? = nil, argument : Bool = false) : FileStat::Info
         stat = FileStat.of(path)
         return stat unless stat.symlink?
 
         target = FileStat.of?(path, follow: true)
         unless target
           return stat unless follow.links || (follow.unsafe_links && unsafe?(path, name))
-          return stat if hidden?(rules, name, stat)
+
+          hiding =
+            if argument
+              stat if !follow.links && hidden?(rules, name, stat)
+            else
+              hidden_link(rules, name, stat)
+            end
+          return hiding if hiding
 
           return FileStat.of(path, follow: true)
         end
         return stat unless follows?(target, path, name, follow)
 
         target
+      end
+
+      # The stat under which the rules leave out a walked link whose target is
+      # gone: the link as a file, or the link as a directory. Stock asks both,
+      # and a link either one hides is gone without an error (measured against
+      # stock rsync 3.5.0 with `--exclude=a/`, `--filter='H a/'` and a
+      # `--include=*/` before `--exclude=*`). Nil when neither hides it.
+      private def hidden_link(rules : Rules?, name : String,
+                              stat : FileStat::Info) : FileStat::Info?
+        return unless rules
+        return stat if hidden?(rules, name, stat)
+
+        as_directory = stat.copy_with(type: File::Type::Directory)
+        as_directory if hidden?(rules, name, as_directory)
       end
 
       # Whether this link is one the switches follow, ported from the entry
@@ -527,10 +596,11 @@ module OpenRsyncCrystalCore
              prune_empty : Bool = false,
              protocol : Int32 = Session::DEFAULT_PROTOCOL,
              failures : Array(String)? = nil,
-             vanished : Array(String)? = nil) : Array(Node)
+             vanished : Array(String)? = nil,
+             diagnostics : IO? = nil) : Array(Node)
       nodes = [] of Node
       contents = Set(String).new
-      problems = Problems.new(errors, failures, vanished)
+      problems = Problems.new(errors, failures, vanished, follow, diagnostics)
       settings = Settings.new(recursive, rules, follow, one_file_system,
         walk_device, relative, no_implied_dirs, max_depth, dirs, prune_empty,
         protocol, problems)
@@ -595,7 +665,7 @@ module OpenRsyncCrystalCore
                            source : String, settings : Settings) : Nil
       follow = settings.follow
       name = wire_name(source, settings.relative)
-      stat = resolved(source, name, follow, settings.rules)
+      stat = resolved(source, name, follow, settings.rules, argument: true)
       root = transfer_root?(source, name, stat)
       name = "." if root && !settings.relative
       return if skipped_directory?(stat, settings)
@@ -758,8 +828,9 @@ module OpenRsyncCrystalCore
                   max_depth : Int32 = MAX_DEPTH,
                   errors : Array(String)? = nil,
                   failures : Array(String)? = nil,
-                  vanished : Array(String)? = nil) : Array(Node)
-      problems = Problems.new(errors, failures, vanished)
+                  vanished : Array(String)? = nil,
+                  diagnostics : IO? = nil) : Array(Node)
+      problems = Problems.new(errors, failures, vanished, follow, diagnostics)
       nodes = [] of Node
       seen = Set(String).new
       walked = Set(String).new
@@ -771,7 +842,7 @@ module OpenRsyncCrystalCore
         add_listed_name(nodes, seen, walked, contents, root, name,
           recursive, rules, follow, device, max_depth, problems)
       rescue error : File::Error
-        problems.argument(name.path, error)
+        problems.argument(name.path.empty? ? root : File.join(root, name.path), error)
       end
 
       mark_top_dirs(nodes, recursive, contents)
@@ -789,7 +860,7 @@ module OpenRsyncCrystalCore
                                 max_depth : Int32, problems : Problems) : Nil
       wire = name.path.empty? ? "." : name.path
       path = name.path.empty? ? root : File.join(root, name.path)
-      stat = resolved(path, wire, follow, rules)
+      stat = resolved(path, wire, follow, rules, argument: true)
 
       contents << wire if name.contents?
       return if hidden?(rules, wire, stat)
@@ -1232,8 +1303,9 @@ module OpenRsyncCrystalCore
                      @prune_empty : Bool = false,
                      @missing : Array(String) = [] of String,
                      @vanished : Array(String)? = nil,
-                     @failures : Array(String)? = nil)
-        @problems = Problems.new(@errors, @failures, @vanished)
+                     @failures : Array(String)? = nil,
+                     @diagnostics : IO? = nil)
+        @problems = Problems.new(@errors, @failures, @vanished, @follow, @diagnostics)
         @roots = [] of Frame
         @stack = [] of Frame
         @deferred = Hash(String, Array(Node)).new
@@ -1367,7 +1439,7 @@ module OpenRsyncCrystalCore
                              source : String) : Nil
         fold(entries)
         name = wire_name(source, @relative)
-        stat = resolved(source, name, @follow, @rules)
+        stat = resolved(source, name, @follow, @rules, argument: true)
         return if stat.directory? && !@recursive && !@dirs
 
         root = stat.directory? && dot_directory?(source, name)
