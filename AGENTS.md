@@ -762,6 +762,10 @@ lists, and the block is `src/openrsync_crystal_core/xattrs.cr`.
   file holds (`dir_push_rule`), and a sender hands the receiver a per-directory
   directive (`: .f`, `:r .f`, `:sr .f`) but not a sender-only one (`:s`) or, under
   `--delete-excluded`, one of `:-`/`:+`/`:C`.
+- **A directory named like a per-directory rule file is no rules for a sender**
+  (#157): stock takes it as a directory holding none of its own, so both
+  sending roles skip it in `LocalTree`'s walk. The delete scan below keeps its
+  refusal of a rule file that is not a regular file.
 - **The delete scan reads the sink's per-directory rule files** (`Delete.scan`,
   `scan_one`; #49). Each directory's files are pushed and popped around its
   scan like the sending walk does (`n` stops inheritance, the pop is in an
@@ -2508,19 +2512,21 @@ used for everything else.
   merge itself and sends only the expanded rules (its `send_filter_list` is the
   client's, and a per-dir merge cannot travel below protocol 29 at all). A
   `dir-merge` directive is still accepted, because a per-directory rule file is
-  meaningful on both ends: its pattern is refused when absolute, carrying a
-  `..` or `-`, and the file it names has to resolve inside the directory being
-  walked, by `realpath` as well as textually. A parse failure in a received
-  rule is reported without the line, because that line is file content.
-  Locally supplied rule files (`-f`, `--exclude-from`, a rule file's own
-  directive) keep their detailed errors and their freedom to name a path. Two
-  known limits: a directive inside a per-directory rule file is followed
+  meaningful on both ends: its pattern is refused when carrying a `..` or `-`
+  (which `add_file` maps to our own standard input), and the file it names has
+  to resolve inside the directory being walked, by `realpath` as well as
+  textually. A leading `/` is the anchoring marker a stock client writes for
+  `-F` (`: /.rsync-filter`), not an absolute path; this port accepts it and
+  reads the name as an unanchored per-directory file, without stock's pre-scan
+  of the parent directories above the transfer (#155). A parse failure in a
+  received rule is reported without the line, because that line is file
+  content. Locally supplied rule files (`-f`, `--exclude-from`, a rule file's
+  own directive) keep their detailed errors and their freedom to name a path.
+  One known limit: a directive inside a per-directory rule file is followed
   without the same confinement, because the file is read where it lies — a
   server sender reads those of the tree it is sending, which its peer cannot
   write, and a server receiver's delete scan reads those of the sink, which is
-  rsync's own arrangement for the receiving side — and a protocol-29 peer
-  spells an anchored dir-merge as `: /.rsync-filter`, whose leading slash is
-  that anchoring marker rather than an absolute path.
+  rsync's own arrangement for the receiving side.
 
 - **A clear rule does not survive the wire.** A `!` rule has no pattern, and
   the receiving parser ignores an empty line, so both openrsync and this port
@@ -3186,10 +3192,12 @@ used for everything else.
   and the alternate basis directories
   (`--compare-dest`, `--copy-dest`, `--link-dest`) were on that list and are
   carried in both roles now. `-F` stays
-  refused: its `/.rsync-filter` form is an anchored dir-merge this port's
-  per-directory rule file does not model, and the option never travels to the
-  peer anyway (measured: a stock client that passed it wrote nothing extra on
-  the remote command line). What is left of that list in the metadata family is
+  refused: its `/.rsync-filter` form is an anchored dir-merge whose
+  parent-directory pre-scan this port does not model (a received anchored
+  rule is still accepted as an unanchored per-directory one, #155), and the
+  option never travels to the peer anyway (measured: a stock client that passed
+  it wrote nothing extra on the remote command line). What is left of that list
+  in the metadata family is
   `--crtimes`, which stock rsync refuses on Linux too, `--chown`, and a
   combination this side cannot read an order from (`--super` beside
   `--fake-super`).
