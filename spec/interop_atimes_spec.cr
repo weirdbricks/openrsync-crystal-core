@@ -431,7 +431,10 @@ class InteropAtimesTest < Minitest::Test
   # The access times of the regular files only, which is where the run's own
   # reads show: a name no run read keeps the value it was given.
   private def file_atimes(root : String) : Hash(String, UInt32)
-    atimes(root).select { |name, _| File.file?(File.join(root, name)) }
+    atimes(root).select do |name, _|
+      path = File.join(root, name)
+      File.file?(path) && !File.symlink?(path)
+    end
   end
 
   private def spec_atime(path : String) : UInt32

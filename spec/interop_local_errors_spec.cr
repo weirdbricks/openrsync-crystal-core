@@ -624,6 +624,7 @@ module ShapeRunner
   private def check(shape : Shape, protocol : Int32, chunked : Bool,
                     problems : Array(String)) : Nil
     verdicts = {} of String => Tuple(Int32, Hash(String, String), Hash(String, String), Array(String))
+    raised = {} of String => String
     @tree_times = shape.times
     @tree_groups = shape.groups
     @tree_root = shape.root
@@ -637,7 +638,8 @@ module ShapeRunner
           run(mode, shape, source, dest, aux, program, protocol, chunked)
         rescue File::Error
           11
-        rescue
+        rescue error
+          raised[mode] = " (raised #{error.class}: #{error.message})"
           -1
         end
         verdicts[mode] = {status, tree_of(dest), tree(source), report_lines(shape)}
@@ -652,7 +654,7 @@ module ShapeRunner
     end
     {"pull", "push"}.each do |mode|
       unless same_status?(shape.status, verdicts[mode][0], control[0])
-        problems << "#{mode} status #{verdicts[mode][0]}, stock #{control[0]}: #{where}"
+        problems << "#{mode} status #{verdicts[mode][0]}, stock #{control[0]}: #{where}#{raised[mode]?}"
       end
       unless control[2] == verdicts[mode][2]
         problems << "#{mode} source differs: #{where}\n  stock #{control[2]}\n  ours  #{verdicts[mode][2]}"

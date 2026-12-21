@@ -71,6 +71,11 @@ class InteropHardLeaderTest < Minitest::Test
       else
         put(File.join(d, "d", "a"), "stale\n", old: true)
       end
+      # The two sides are made one after the other, and stock's pair and ours at
+      # another moment, so a directory's time is only the same when it is set.
+      {s, File.join(s, "d"), d, File.join(d, "d")}.each do |dir|
+        File.utime(Time.unix(1_600_000_000), Time.unix(1_600_000_000), dir)
+      end
     })
   end
 
