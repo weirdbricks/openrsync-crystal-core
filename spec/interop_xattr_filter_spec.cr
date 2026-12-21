@@ -212,11 +212,15 @@ class InteropXattrFilterTest < Minitest::Test
       assert_equal "mine", spec_xattr_text(File.join(dest, "hello.txt"), "user.keep")
 
       # The source drops that name and gains another, and neither file's data
-      # or stamp moves, so attributes are all that can differ.
+      # or stamp moves, so attributes are all that can differ. Rewriting the
+      # file moves the directory's own time, which is put back: otherwise the
+      # root line appears whenever the clock ticked over in between.
+      root_time = File.info(source).modification_time
       File.delete(File.join(source, "hello.txt"))
       File.write(File.join(source, "hello.txt"), "hello\n")
       File.utime(Time.unix(1_600_000_000), Time.unix(1_600_000_000),
         File.join(source, "hello.txt"))
+      File.utime(root_time, root_time, source)
       spec_set_xattr(File.join(source, "empty.txt"), "user.tag", "hello")
 
       assert_equal [".f........x empty.txt"],
