@@ -149,6 +149,84 @@ class BackupTest < Minitest::Test
     refute Backup.new(@sink, "../bak", ".old").copy_of_backup?("a.txt.old")
   end
 
+  # rsync's auto-added `P *<suffix>` rule is a glob, so it protects the bare
+  # suffix as well as a longer name ending in it. A delete scan that reused the
+  # "already a copy" test moved `~` aside to `~~` where stock kept it (issue 126).
+  def test_a_suffix_only_name_is_protected_by_the_delete_scan
+    backup = Backup.new(@sink, nil, "~")
+    assert backup.delete_protected?("~")
+    assert backup.delete_protected?("sub/~")
+    # The removal path still uses the longer-than-suffix test for a copy.
+    refute backup.copy_of_backup?("~")
+
+    File.write(path("~"), "earlier copy\n")
+    File.write(path("stale.txt"), "stale\n")
+
+    found = candidates(backup: backup)
+    assert_equal ["stale.txt"], found.map(&.name)
+    Delete.apply(found, scan_options, nil, backup)
+    assert_equal "earlier copy\n", File.read(path("~"))
+    refute File.exists?(path("~~"))
+  end
+
+  # A backup leaf the sink already holds may be a symlink a peer planted. The
+  # copy replaces that name without following it, and neither item leaves the
+  # victim's bytes, mode or stamp changed (issue 84).
+  def test_an_in_place_copy_replaces_a_planted_link_without_following_it
+    victim = File.join(@root, "victim")
+    File.write(victim, "victim\n")
+    File.chmod(victim, 0o600)
+    stamp = Time.unix(1_400_000_000)
+    File.utime(stamp, stamp, victim)
+
+    source = path("a.txt")
+    File.write(source, "old bytes\n")
+    File.chmod(source, 0o640)
+    old = Time.unix(1_500_000_000)
+    File.utime(old, old, source)
+    File.symlink(victim, path("a.txt~"))
+
+    assert Backup.new(@sink, nil, "~").keep("a.txt", source, in_place: true)
+
+    copy = path("a.txt~")
+    refute File.symlink?(copy)
+    assert_equal "old bytes\n", File.read(copy)
+    assert_equal 0o640, File.info(copy).permissions.value & 0o777
+    assert_equal 1_500_000_000, File.info(copy).modification_time.to_unix
+
+    assert_equal "victim\n", File.read(victim)
+    assert_equal 0o600, File.info(victim).permissions.value & 0o777
+    assert_equal 1_400_000_000, File.info(victim).modification_time.to_unix
+  end
+
+  # The cross-filesystem form reaches the same copy through the exclusive,
+  # no-follow path, so a planted link at the backup name is replaced rather than
+  # written through.
+  def test_a_copy_across_filesystems_replaces_a_planted_link_without_following_it
+    other = other_filesystem
+    return unless other
+
+    victim = File.join(@root, "victim")
+    File.write(victim, "victim\n")
+    source = path("a.txt")
+    File.write(source, "across\n" * 100)
+    dir = File.join(other, "openrsync-backup-#{Random::Secure.hex(6)}")
+    begin
+      Dir.mkdir_p(dir)
+      File.symlink(victim, File.join(dir, "a.txt"))
+
+      assert Backup.new(@sink, dir, "").keep("a.txt", source)
+
+      copy = File.join(dir, "a.txt")
+      refute File.symlink?(copy)
+      assert_equal "across\n" * 100, File.read(copy)
+      assert_equal "victim\n", File.read(victim)
+      refute File.exists?(source)
+    ensure
+      FileUtils.rm_rf(dir)
+    end
+  end
+
   # The two shapes rsync's own server command line uses, and the letters it
   # puts in the option cluster.
   def test_the_server_command_line_is_read_back

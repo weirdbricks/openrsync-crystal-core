@@ -176,6 +176,29 @@ class WalkShapeInteropTest < Minitest::Test
     end
   end
 
+  # A pruned top-level directory earns no delete scan root either: under every
+  # delete timing that reaches the scan, nested content the sink holds below it
+  # is left alone (issue 89).
+  def test_prune_empty_dirs_with_delete_keeps_a_pruned_top_level_directory
+    timings = [DeleteMode::Before, DeleteMode::During, DeleteMode::Delay,
+               DeleteMode::After, DeleteMode::Unspecified]
+    PROTOCOLS.each do |protocol|
+      timings.each do |timing|
+        with_trees do |source, dest|
+          Dir.mkdir_p(File.join(dest, "empty", "sub"))
+          valuable = File.join(dest, "empty", "sub", "valuable")
+          File.write(valuable, "valuable\n")
+
+          pull(options(prune_empty: true, del: timing), source, dest, protocol, nil,
+            sources: ["#{source}/empty"])
+
+          assert_equal "valuable\n", File.read(valuable),
+            "timing #{timing} at #{protocol} removed content below the pruned directory"
+        end
+      end
+    end
+  end
+
   # A pruned directory earns no itemized line, which is the same decision in the
   # report the transfer prints.
   def test_prune_empty_dirs_shows_in_the_itemized_report

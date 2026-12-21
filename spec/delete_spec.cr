@@ -46,6 +46,43 @@ class DeleteTest < Minitest::Test
     assert_equal ["keep.txt"], Dir.children(File.join(@sink, "sub"))
   end
 
+  # A pruned top-level directory is not in `wanted`, and must not seed a
+  # recursive scan either: its contents are the sink's, not the transfer's, so
+  # `-m --delete` leaves them alone (issue 89).
+  def test_a_pruned_top_level_directory_is_not_scanned_for_deletion
+    Dir.mkdir_p(File.join(@sink, "empty", "nested"))
+    File.write(File.join(@sink, "empty", "nested", "valuable"), "keep\n")
+    entries = [
+      FileEntry.new("empty", mode: FileEntry::FORMAT_DIR, top_level: true, pruned: true),
+    ]
+
+    [DeleteMode::Before, DeleteMode::During, DeleteMode::Delay,
+     DeleteMode::After, DeleteMode::Unspecified].each do |mode|
+      options = Options.new(recursive: true, del: mode, prune_empty: true)
+      candidates = Delete.scan(@sink, FileList.new(entries), Rules.new, options,
+        protocol: 31)
+
+      assert_empty candidates, "mode #{mode} scheduled the pruned tree"
+      assert_equal "keep\n", File.read(File.join(@sink, "empty", "nested", "valuable")),
+        "mode #{mode} removed content below the pruned directory"
+    end
+  end
+
+  # The same for a top-level entry a fold emptied: it names nothing the list
+  # describes, so it is no scan root either.
+  def test_a_folded_top_level_directory_is_not_scanned_for_deletion
+    Dir.mkdir_p(File.join(@sink, "dup", "sub"))
+    File.write(File.join(@sink, "dup", "sub", "valuable"), "keep\n")
+    entries = [
+      FileEntry.new("dup", mode: FileEntry::FORMAT_DIR, top_level: true, folded: true),
+    ]
+
+    candidates = Delete.scan(@sink, FileList.new(entries), Rules.new, scan_options)
+
+    assert_empty candidates
+    assert File.exists?(File.join(@sink, "dup", "sub", "valuable"))
+  end
+
   def test_a_protected_file_keeps_its_directory
     Dir.mkdir_p(File.join(@sink, "sub"))
     File.write(File.join(@sink, "sub", "protected.txt"), "kept\n")

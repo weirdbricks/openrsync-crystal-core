@@ -118,16 +118,20 @@ module OpenRsyncCrystalCore
       # name from being scheduled for deletion.
       wanted = Set(String).new
       list.entries.each do |entry|
-        # An entry the list carries but does not describe — a pruned directory,
-        # or a missing argument that asks for a deletion — is not a name the
-        # sink should still hold, so the sink's copy is a candidate.
-        next if entry.pruned? || entry.missing?
+        # An entry the list carries but does not describe (a pruned directory,
+        # a missing argument that asks for a deletion, or a name a fold
+        # emptied) is not a name the sink should still hold, so the sink's copy
+        # is a candidate.
+        next unless described?(entry)
 
         wanted << normalise(entry.name)
       end
 
       kept = kept.map { |name| normalise(name) }.to_set
-      tops = list.entries.select { |entry| entry.directory? && entry.top_level? }
+      # A top-level root drives the recursive scan below, so one the list does
+      # not describe must not seed it: a pruned top-level directory's contents
+      # are not the transfer's to delete (issue 89).
+      tops = list.entries.select { |entry| entry.directory? && entry.top_level? && described?(entry) }
         .map { |entry| normalise(entry.name) }
       return candidates if tops.empty?
 
@@ -204,7 +208,7 @@ module OpenRsyncCrystalCore
       root = named_root(root)
       wanted = Set(String).new
       list.entries.each do |entry|
-        next if entry.pruned? || entry.missing?
+        next unless described?(entry)
 
         wanted << normalise(entry.name)
       end
@@ -479,10 +483,18 @@ module OpenRsyncCrystalCore
     private def protected?(name : String, info : File::Info, rules : Rules,
                            options : Options, perishing : Bool,
                            backup : Backup?) : Bool
-      return true if backup.try(&.copy_of_backup?(name))
+      return true if backup.try(&.delete_protected?(name))
 
       rules.match(name, info.directory?, Side::Receiver, perishing,
         protections_only: options.del_excl) == -1
+    end
+
+    # Whether the list's entry describes a name this scan should know about.
+    # A pruned directory, a missing argument that only asks for a deletion, and
+    # a duplicate a fold emptied all keep their place in the index space but
+    # name nothing the transfer carries.
+    private def described?(entry : FileEntry) : Bool
+      !(entry.pruned? || entry.missing? || entry.folded?)
     end
 
     # Refuses a descent past the ceiling, so a pathological sink fails with

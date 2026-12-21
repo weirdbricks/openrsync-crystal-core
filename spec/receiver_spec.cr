@@ -193,6 +193,74 @@ class ReceiverTest < Minitest::Test
     end
   end
 
+  # A sender that records the prologue of the one request it answers, so the
+  # spec can see whether a partial copy outside the sink was offered as a
+  # basis, and then answers the file with its content.
+  class BasisObservingSender
+    getter blocks_offered : Int32 = -1
+
+    def initialize(@wire : OpenRsyncCrystalCore::Wire,
+                   @entries : Array(OpenRsyncCrystalCore::FileEntry),
+                   @options : OpenRsyncCrystalCore::FileList::Options,
+                   @seed : Int32)
+    end
+
+    def run : Nil
+      raise "expected an empty rule list" unless @wire.read_int.zero?
+
+      OpenRsyncCrystalCore::FileList.new(@entries).write(@wire, @options)
+      @wire.write_int(0)
+
+      index = @wire.read_int
+      raise "the file was not asked for" unless index == 0
+      ack = OpenRsyncCrystalCore::BlkSet.from_ack(
+        @wire.read_bytes(OpenRsyncCrystalCore::BlkSet::ACK_SIZE))
+      @blocks_offered = ack.blksz
+      @wire.read_bytes(ack.blksz * (4 + ack.csum)) if ack.blksz.positive?
+
+      @wire.write_int(index)
+      @wire.write_bytes(OpenRsyncCrystalCore::BlkSet.new(0, 0, 0, 0).ack_bytes)
+      @wire.write_int(4)
+      @wire.write_bytes("data".to_slice)
+      @wire.write_int(0)
+      @wire.write_bytes(OpenRsyncCrystalCore::Checksum.file("data".to_slice, @seed))
+
+      @wire.write_int(-1)
+      @wire.write_int(-1)
+      3.times { @wire.write_long(0_i64) }
+    end
+  end
+
+  # A sender whose one answer is cut off in the middle of a literal run: the
+  # stream ends after part of the bytes, so the receiver's temporary copy is
+  # settled by `settle_temp` the way a closed connection settles it.
+  class TruncatedAnswerSender
+    def initialize(@wire : OpenRsyncCrystalCore::Wire,
+                   @entries : Array(OpenRsyncCrystalCore::FileEntry),
+                   @options : OpenRsyncCrystalCore::FileList::Options,
+                   @output : IO)
+    end
+
+    def run : Nil
+      raise "expected an empty rule list" unless @wire.read_int.zero?
+
+      OpenRsyncCrystalCore::FileList.new(@entries).write(@wire, @options)
+      @wire.write_int(0)
+
+      index = @wire.read_int
+      raise "the file was not asked for" unless index == 0
+      ack = OpenRsyncCrystalCore::BlkSet.from_ack(
+        @wire.read_bytes(OpenRsyncCrystalCore::BlkSet::ACK_SIZE))
+
+      @wire.write_int(index)
+      @wire.write_bytes(ack.ack_bytes)
+      @wire.write_int(100)
+      @wire.write_bytes("part".to_slice)
+      @wire.flush
+      @output.close
+    end
+  end
+
   # A sender that answers every first-round request with the wrong bytes, so
   # every file is redone, and every redo with the right ones. It answers as it
   # reads, which is what fills a pipe whose other end is still writing: the
@@ -984,6 +1052,105 @@ class ReceiverTest < Minitest::Test
     end
   end
 
+  # A relative holding directory is below the sink and can be a name the peer
+  # supplied. A `.~tmp~` link to an outside directory must not receive the
+  # staged copy (issue 83).
+  def test_delay_updates_refuses_a_holding_directory_that_is_a_link
+    with_outside do |outside|
+      with_dest do |dest|
+        entries = [
+          OpenRsyncCrystalCore::FileEntry.new(
+            OpenRsyncCrystalCore::Receiver::DELAY_DIR, mode: 0o120777_u32, link: outside),
+          file_entry("payload"),
+        ]
+        owner, peer = scripted_pair(
+          receiver_options(preserve_links: true, delay_updates: true), dest, entries, [1])
+        spawn_scripted(peer)
+
+        error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+        assert_match(%r{payload: \.~tmp~ is not a directory inside the sink}, error.message)
+        assert_empty Dir.children(outside)
+        refute File.exists?(File.join(dest, "payload"))
+      end
+    end
+  end
+
+  # A transfer cut off mid-file settles its temp copy through the partial
+  # directory too: a planted `.partials` link must not be written through, and
+  # the temp file is dropped instead of landing outside the sink (issue 83).
+  def test_an_interrupted_transfer_does_not_settle_through_a_holding_link
+    with_outside do |outside|
+      with_dest do |dest|
+        File.symlink(outside, File.join(dest, ".partials"))
+        options = receiver_options(preserve_links: true, partial_dir: ".partials")
+        owner, peer_wire, peer_out = ends_of(options, dest, 0x1234_5678)
+        peer = TruncatedAnswerSender.new(peer_wire, [file_entry("payload")],
+          options.flist_options, peer_out)
+        spawn_watching { peer.run }
+
+        assert_raises(IO::Error) { owner.run }
+        assert_empty Dir.children(outside)
+        assert_equal [".partials"], Dir.children(dest).sort
+      end
+    end
+  end
+
+  # The partial copy a basis is offered from is confined to the destination's
+  # own parent: a planted `.partials` link that resolves outside the sink must
+  # not describe an outside file through block checksums (issue 83).
+  def test_a_partial_basis_below_a_holding_link_is_not_offered
+    with_outside do |outside|
+      with_dest do |dest|
+        secret = File.join(outside, "payload")
+        File.write(secret, "SECR")
+        File.symlink(outside, File.join(dest, ".partials"))
+        options = receiver_options(preserve_links: true, partial_dir: ".partials")
+        seed = 0x1234_5678
+        owner, peer_wire, _peer_out = ends_of(options, dest, seed)
+        peer = BasisObservingSender.new(peer_wire, [file_entry("payload")],
+          options.flist_options, seed)
+        done = spawn_watching { peer.run }
+        owner.run
+        if error = done.receive
+          raise error
+        end
+
+        assert_equal 0, peer.blocks_offered,
+          "the outside partial copy was offered as a basis"
+        assert_equal "SECR", File.read(secret)
+        assert_equal "data", File.read(File.join(dest, "payload"))
+      end
+    end
+  end
+
+  # A hard-link follower that replaces a symlink the sink holds is backed up
+  # first, keeping the link as the backup (issue 111). The leader is already
+  # in place here, so only the follower's link pass runs.
+  def test_a_hard_link_follower_replacing_a_link_is_backed_up
+    with_dest do |dest|
+      leader = File.join(dest, "aaa.txt")
+      File.write(leader, "data")
+      File.chmod(leader, 0o644)
+      seed_stamp(leader)
+      target = File.join(dest, "target")
+      File.write(target, "kept\n")
+      follower = File.join(dest, "zzz.txt")
+      File.symlink(target, follower)
+
+      entries = [linked_entry("aaa.txt"), linked_entry("zzz.txt")]
+      owner, peer = scripted_pair(
+        receiver_options(hard_links: true, backup: true), dest, entries)
+      run_scripted(owner, peer)
+
+      assert_equal 0, owner.errors
+      backup = File.join(dest, "zzz.txt~")
+      assert File.symlink?(backup)
+      assert_equal target, File.readlink(backup)
+      refute File.symlink?(follower)
+      assert_equal File.info(leader).@stat.st_ino, File.info(follower).@stat.st_ino
+    end
+  end
+
   # `apply_metadata` restates what the copy already holds: with `-p` on and
   # the sender's mode already the copy's, the chmod is skipped, so the
   # change time the setup left behind stands. The held mode carries the
@@ -1436,12 +1603,16 @@ class ReceiverTest < Minitest::Test
                                ignore_existing : Bool = false,
                                ignore_non_existing : Bool = false,
                                hard_links : Bool = false,
-                               checksum : Bool = false) : OpenRsyncCrystalCore::Options
+                               checksum : Bool = false,
+                               backup : Bool = false,
+                               delay_updates : Bool = false,
+                               partial_dir : String? = nil) : OpenRsyncCrystalCore::Options
     OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
       preserve_perms: true, preserve_uids: false, preserve_gids: preserve_gids,
       preserve_links: preserve_links, ignore_existing: ignore_existing,
       ignore_non_existing: ignore_non_existing, hard_links: hard_links,
-      checksum: checksum)
+      checksum: checksum, backup: backup, delay_updates: delay_updates,
+      partial_dir: partial_dir)
   end
 
   private def keep_dirlinks_options : OpenRsyncCrystalCore::Options
