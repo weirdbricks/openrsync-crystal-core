@@ -131,8 +131,13 @@ module OpenRsyncCrystalCore
       # A top-level root drives the recursive scan below, so one the list does
       # not describe must not seed it: a pruned top-level directory's contents
       # are not the transfer's to delete (issue 89).
-      tops = list.entries.select { |entry| entry.directory? && entry.top_level? && described?(entry) }
-        .map { |entry| normalise(entry.name) }
+      # An implied parent carries `TOP_LEVEL` beside `NO_CONTENT_DIR` (from
+      # protocol 30), but it is not a directory this transfer owns: the scan
+      # starts at the named directories alone, or a `--delete` would remove
+      # everything beside every implied parent (issue 149).
+      tops = list.entries.select do |entry|
+        entry.directory? && entry.top_level? && !entry.implied_dir? && described?(entry)
+      end.map { |entry| normalise(entry.name) }
       return candidates if tops.empty?
 
       # Different spellings of one top fold to the same path; walking it once
@@ -272,8 +277,9 @@ module OpenRsyncCrystalCore
       chain = ["."] + (1...parts.size).map { |count| parts.first(count).join('/') }
       return chain unless known
 
-      tops = known.entries.select { |entry| entry.directory? && entry.top_level? }
-        .map { |entry| normalise(entry.name) }
+      tops = known.entries.select do |entry|
+        entry.directory? && entry.top_level? && !entry.implied_dir?
+      end.map { |entry| normalise(entry.name) }
       start = chain.index { |ancestor| tops.includes?(ancestor) }
       start ? chain[start..] : chain
     end

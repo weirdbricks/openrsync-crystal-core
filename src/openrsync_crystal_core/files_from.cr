@@ -90,7 +90,14 @@ module OpenRsyncCrystalCore
       # `--dirs`).
       getter? contents : Bool
 
-      def initialize(@path : String, @contents : Bool)
+      # Whether the entry as written began with `./`, which asks for the
+      # transfer root itself as an implied parent (the same mark an argument
+      # spelled `./name` carries under `--relative`). The cleaned #path drops
+      # that prefix, so this remembers it for the walk and for forwarding the
+      # list to a peer.
+      getter? implies_root : Bool
+
+      def initialize(@path : String, @contents : Bool, @implies_root : Bool = false)
       end
     end
 
@@ -239,7 +246,8 @@ module OpenRsyncCrystalCore
       # Test the cleaned line, not the raw entry: a CRLF entry ends in '\r',
       # and its trailing slash would be invisible there, losing the request
       # for the directory's contents.
-      Name.new(path, line.ends_with?('/') || path.empty?)
+      Name.new(path, line.ends_with?('/') || path.empty?,
+        !path.empty? && line.starts_with?("./"))
     end
 
     # Reads a name list off the connection, the way the peer that forwards one
@@ -325,7 +333,8 @@ module OpenRsyncCrystalCore
                   parts.join('/')
                 end
 
-      Name.new(cleaned, contents || cleaned.empty?)
+      Name.new(cleaned, contents || cleaned.empty?,
+        !cleaned.empty? && path.starts_with?("./"))
     end
 
     # Writes a name list the way the peer that forwards one reads it: one name
@@ -343,8 +352,13 @@ module OpenRsyncCrystalCore
     def write_connection(wire : Wire, names : Array(Name)) : Nil
       io = IO::Memory.new
       names.each do |name|
-        io << (name.path.empty? ? "." : name.path)
-        io << '/' if name.contents? && !name.path.empty?
+        if name.path.empty?
+          io << "."
+        else
+          io << "./" if name.implies_root?
+          io << name.path
+          io << '/' if name.contents?
+        end
         io.write_byte(0_u8)
         send_piece(wire, io)
       end

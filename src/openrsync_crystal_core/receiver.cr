@@ -1591,9 +1591,7 @@ module OpenRsyncCrystalCore
       return unless @server && @session.protocol >= 29 && @session.wire.multiplex_writes?
 
       ->(candidate : Delete::Candidate) do
-        text = candidate.directory? ? "#{candidate.name}\0" : candidate.name
-        @session.wire.write_bytes(text.to_slice, IOTag::Deleted)
-        @session.wire.flush
+        announce_deletion(candidate.name, candidate.directory?)
       end
     end
 
@@ -1800,33 +1798,32 @@ module OpenRsyncCrystalCore
     # `--force` or a delete timing, and a dry run removes nothing.
     #
     # A name the sink does not hold is not an error; there is nothing to delete.
+    # A non-empty directory without `--force` or a delete timing is left as it
+    # is and reported in stock's own words, with exit 0 rather than a counted
+    # failure (issue 161).
     private def delete_missing(list : FileList) : Nil
       list.entries.each do |entry|
         next unless entry.missing?
 
         path = path_for(entry)
-        next unless File.info?(path, follow_symlinks: false)
+        info = File.info?(path, follow_symlinks: false)
+        next unless info
 
         guard_parents!(entry.name)
-        if @options.dry_run.full?
-          report_deletion(entry, false)
-          next
-        end
-
-        if File.directory?(path) && !File.symlink?(path)
+        if info.directory? && !info.symlink?
           if Dir.empty?(path)
-            Dir.delete(path)
+            Dir.delete(path) if @options.dry_run.disabled?
             report_deletion(entry, true)
           elsif @options.force_delete || deleting?
             remove_tree(entry.name, path)
           else
             # rsync's own answer for a non-empty directory without either.
-            @errors += 1
+            tell_peer("cannot delete non-empty directory: #{entry.name}")
           end
           next
         end
 
-        File.delete(path)
+        File.delete(path) if @options.dry_run.disabled?
         report_deletion(entry, false)
       rescue File::Error
         # A name that would not go is a counted error, which is how every other
@@ -1835,14 +1832,14 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # Removes a directory and everything below it, which `--force` asks for when
-    # a name has to hold something that is not a directory. Each name below is
-    # reported the way a deletion is, and the directory itself is not, which is
-    # what stock rsync 3.5.0 prints (measured: `*deleting x/keep.txt` and then
-    # the new file, with no line for `x/`).
+    # Removes a directory and everything below it, which `--force` or a delete
+    # timing asks for when a missing argument names a non-empty directory. Each
+    # name below is reported the way a deletion is, before its parent, and the
+    # directory itself is reported with its trailing slash — stock rsync 3.5.0
+    # prints the whole tree it removed, in that order (`*deleting gone/inner/`,
+    # then `*deleting gone/`). A dry run walks the same tree and reports what
+    # would go without removing anything.
     private def remove_tree(name : String, path : String) : Nil
-      return if @options.dry_run.full?
-
       children = begin
         Dir.children(path)
       rescue File::Error
@@ -1857,6 +1854,8 @@ module OpenRsyncCrystalCore
 
         if info.directory? && !info.symlink?
           remove_tree(child_name, child_path)
+        elsif !@options.dry_run.disabled?
+          report_deletion_name(child_name)
         else
           begin
             File.delete(child_path)
@@ -1867,14 +1866,22 @@ module OpenRsyncCrystalCore
         end
       end
 
-      Dir.delete(path)
-    rescue File::Error
-      @errors += 1
+      unless @options.dry_run.disabled?
+        report_deletion_name(name, true)
+        return
+      end
+      begin
+        Dir.delete(path)
+        report_deletion_name(name, true)
+      rescue File::Error
+        @errors += 1
+      end
     end
 
     # One `*deleting` line, naming a transfer-relative path, to the caller's
-    # report and to the peer's log file when one was named. rsync writes the
-    # same record into both sinks, in each one's own format.
+    # report and to the peer's log file when one was named, and as a deletion
+    # message when this side is the receiving server. rsync writes the same
+    # record into every sink, in each one's own format.
     private def report_deletion_name(name : String, directory : Bool = false) : Nil
       if io = @itemize_io
         io.puts "*deleting   #{name}#{directory ? "/" : ""}"
@@ -1883,6 +1890,18 @@ module OpenRsyncCrystalCore
         log.item(LogFile::Line.new(name, directory ? FileEntry::FORMAT_DIR : 0_u32,
           0_i64, 0_i64, nil, false, Itemized.new, "del.", deletion: true))
       end
+      announce_deletion(name, directory)
+    end
+
+    # Tells a stock client's sender that this side removed `name`, the message
+    # its own `-i` and `-v` print `*deleting` from: a directory's name ends in
+    # a NUL byte where the client would print a slash (measured).
+    private def announce_deletion(name : String, directory : Bool) : Nil
+      return unless @server && @session.protocol >= 29 && @session.wire.multiplex_writes?
+
+      text = directory ? "#{name}\0" : name
+      @session.wire.write_bytes(text.to_slice, IOTag::Deleted)
+      @session.wire.flush
     end
 
     # The same line for an entry of the list.
@@ -3972,7 +3991,7 @@ module OpenRsyncCrystalCore
     # an entry is skipped by every step that creates, dresses or reports
     # something.
     private def undescribed?(entry : FileEntry) : Bool
-      entry.pruned? || entry.missing? || entry.folded? ||
+      entry.pruned? || entry.missing? || entry.mode_less? || entry.folded? ||
         (!entry.regular? && !wanted?(entry))
     end
 
