@@ -368,19 +368,47 @@ class ServerArgvTest < Minitest::Test
     assert_includes error.message.to_s, "unknown option"
   end
 
-  # A path is a remote argument, so one that reads as an option is that option:
-  # a peer cannot smuggle a path past this parser, and it cannot make an option
-  # it did not ask for either.
-  def test_a_path_that_reads_as_an_option_is_the_option
+  # A word after the full stop is a path or nothing, never an option. Without
+  # `--secluded-args` the shell that started this side expands a wildcard into
+  # the words after the stop, so `*` can bring `--delete`, `-e` and `-n` in
+  # after `.`. Stock's server reads those as options (`-e` takes the name after
+  # it, and `-n` is a dry run), and this side acts on none of them: each such
+  # word is absorbed while another path follows it.
+  def test_a_word_after_the_full_stop_that_reads_as_an_option_is_absorbed
     invocation = parse_words("--server -r . -o")
+    refute invocation.options.preserve_uids,
+      "-o after the full stop is a name the shell expanded, not an option"
+    assert_equal ["-o"], invocation.paths,
+      "with no other path named, the absorbed word is the path it is"
 
-    assert invocation.options.preserve_uids
-    assert_equal ["."], invocation.paths
+    invocation = parse_words("--server -r . src/ --not-an-option")
+    assert_equal ["src/"], invocation.paths
+  end
 
-    error = assert_raises(OpenRsyncCrystalCore::Error) do
-      parse_words("--server -r . --not-an-option")
-    end
-    assert_includes error.message.to_s, "unknown option"
+  # The words of a shell that expanded `*` to `--delete -e -n a k` after the
+  # full stop: the names are the paths, and the `-e` among them does not take
+  # `-n` or `a` as a capability string, nor replace the client's own, so nothing
+  # is refused.
+  def test_a_shell_expansion_of_dash_names_after_the_full_stop_names_the_paths
+    invocation = parse_words("--server --sender -logDtpre.iLsfxC . --delete -e -n a k")
+
+    assert_equal ["a", "k"], invocation.paths
+    assert_equal ".iLsfxC", invocation.capabilities
+  end
+
+  # With every name after the stop a dash name, those names are the sources and
+  # the directory default does not walk the directory in their place.
+  def test_names_that_are_all_absorbed_are_the_sources_and_nothing_is_walked
+    invocation = parse_words("--server --sender -r . --delete")
+
+    assert_equal ["--delete"], invocation.paths
+  end
+
+  # A bare `-` is a name, not an option, and it stays a path, as stock sends it.
+  def test_a_bare_dash_after_the_full_stop_is_a_path
+    invocation = parse_words("--server --sender -r . a -")
+
+    assert_equal ["a", "-"], invocation.paths
   end
 
   def test_an_empty_path_is_refused

@@ -119,6 +119,29 @@ class InteropRequestedNamesTest < Minitest::Test
     end
   end
 
+  # Without --secluded-args the remote shell expands a wildcard in a source, as
+  # it does for stock, so the names it finds come back and are held to the
+  # pattern like any other: a directory's children, a `*/`, a pattern that
+  # matches nothing.
+  def test_wildcards_the_remote_shell_expands_are_accepted
+    {
+      "star suffix"       => ["a*.txt"],
+      "directories"       => ["d*"],
+      "directories slash" => ["d*/"],
+      "query and class"   => ["?1.txt", "[ab].txt"],
+      "inside a dir"      => ["dir/*"],
+      "middle component"  => ["*/f"],
+      "two components"    => ["d*/h"],
+      "dir then sub"      => ["dir*/sub"],
+      "literal star name" => ["st*r"],
+      "escaped star"      => ["st\\*r"],
+      "no match"          => ["nomatch*"],
+      "everything"        => ["*"],
+    }.each do |label, sources|
+      verify(label, sources, recursive: true)
+    end
+  end
+
   def test_wildcards_the_remote_shell_expands_come_through
     # The words reach the far shell unquoted, as an `--old-args` run's would.
     [27, 31].each do |protocol|

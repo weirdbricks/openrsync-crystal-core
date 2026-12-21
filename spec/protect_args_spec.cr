@@ -215,6 +215,141 @@ class ProtectArgsTest < Minitest::Test
       protect_args: protect_args)
   end
 
+  # The words arrive without a shell, so a wildcard in one of them is expanded
+  # here, as stock's server expands it: each match is a source of its own, and
+  # a `*` matches a leading dot too.
+  def test_a_secluded_source_wildcard_is_expanded_by_this_side
+    with_names(%w[a1.txt a2.txt .hid b.txt]) do |dir|
+      stream = words_stream(["rsync", ".", File.join(dir, "a*.txt"), File.join(dir, "*.hid")])
+      invocation = OpenRsyncCrystalCore::ServerArgv.parse(%w[--server --sender -s], stream)
+
+      assert_equal [File.join(dir, "a1.txt"), File.join(dir, "a2.txt"), File.join(dir, ".hid")],
+        invocation.paths
+    end
+  end
+
+  # A pattern that matches nothing is kept as it was written, so the transfer
+  # fails on it as it does on stock.
+  def test_a_secluded_wildcard_that_matches_nothing_is_kept_as_written
+    with_names(%w[a1.txt]) do |dir|
+      pattern = File.join(dir, "zz*")
+      stream = words_stream(["rsync", ".", pattern])
+      invocation = OpenRsyncCrystalCore::ServerArgv.parse(%w[--server --sender -s], stream)
+
+      assert_equal [pattern], invocation.paths
+    end
+  end
+
+  # Without the letter the shell that started this side has done the expanding,
+  # so the path is the one it was given.
+  def test_a_wildcard_is_not_expanded_here_without_secluded_args
+    with_names(%w[a1.txt]) do |dir|
+      pattern = File.join(dir, "a*")
+      invocation = OpenRsyncCrystalCore::ServerArgv.parse(%w[--server --sender -r .] + [pattern])
+
+      assert_equal [pattern], invocation.paths
+    end
+  end
+
+  # A receiver takes one destination. A pattern that names one directory is that
+  # directory; one that names several is refused, as it is when a peer sends two.
+  def test_a_secluded_destination_wildcard_must_name_one_directory
+    with_names(%w[d1/ d2/]) do |dir|
+      one = File.join(dir, "d1*")
+      invocation = OpenRsyncCrystalCore::ServerArgv.parse(%w[--server -s], words_stream(["rsync", ".", one]))
+      assert_equal [File.join(dir, "d1")], invocation.paths
+
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        OpenRsyncCrystalCore::ServerArgv.parse(%w[--server -s],
+          words_stream(["rsync", ".", File.join(dir, "d*")]))
+      end
+      assert_includes error.message.to_s, "one destination"
+    end
+  end
+
+  # A name behind a directory this side may not search cannot be seen, so the
+  # pattern that reaches it matches nothing and is kept as written. Nothing
+  # raises. (A user who can search anything, root for one, skips the check.)
+  def test_a_secluded_wildcard_behind_an_unsearchable_directory_does_not_raise
+    with_names(%w[a1/]) do |dir|
+      locked = File.join(dir, "a1", "locked")
+      Dir.mkdir_p(locked)
+      File.write(File.join(locked, "x"), "")
+      File.chmod(locked, 0o000)
+      begin
+        skip "this user can search a directory without search permission" if (Dir.children(locked) rescue nil)
+
+        pattern = File.join(dir, "a*", "locked", "x")
+        invocation = OpenRsyncCrystalCore::ServerArgv.parse(%w[--server --sender -s],
+          words_stream(["rsync", ".", pattern]))
+
+        assert_equal [pattern], invocation.paths
+      ensure
+        File.chmod(locked, 0o755)
+      end
+    end
+  end
+
+  # Stock's server reads a name its own wildcard expansion produced, after the
+  # full stop, as an option: `--delete` and `-n` are read, and `-e` takes the
+  # name after it. This side expands the wildcard itself, so a name that starts
+  # with a dash is left out of the sources rather than read, and the others are
+  # sent. (Measured: stock sends `a1.txt` and nothing from the dash names here.)
+  def test_a_secluded_wildcard_leaves_out_a_dash_name_rather_than_read_it
+    with_names(%w[a1.txt --delete -e -n]) do |dir|
+      Dir.cd(dir) do
+        invocation = OpenRsyncCrystalCore::ServerArgv.parse(%w[--server --sender -r -s],
+          words_stream(["rsync", ".", "*"]))
+
+        assert_equal ["a1.txt"], invocation.paths
+        assert_equal "", invocation.capabilities
+      end
+    end
+  end
+
+  # When the only names a wildcard matches start with a dash, they are the
+  # sources, as stock sends them, and the recursive default does not walk the
+  # directory in their place (`other.txt` is not sent).
+  def test_a_secluded_wildcard_whose_only_matches_start_with_a_dash_sends_them
+    with_names(%w[--delete other.txt]) do |dir|
+      Dir.cd(dir) do
+        invocation = OpenRsyncCrystalCore::ServerArgv.parse(%w[--server --sender -r -s],
+          words_stream(["rsync", ".", "--*"]))
+
+        assert_equal ["--delete"], invocation.paths
+      end
+    end
+  end
+
+  # A name the client sent over the connection is a path whatever it starts
+  # with, as stock sends it: only what a wildcard expanded is left out above.
+  def test_a_dash_name_the_client_sent_over_the_connection_is_a_path
+    invocation = OpenRsyncCrystalCore::ServerArgv.parse(%w[--server --sender -s],
+      words_stream(["rsync", ".", "-e", "a1.txt"]))
+
+    assert_equal ["-e", "a1.txt"], invocation.paths
+    assert_equal "", invocation.capabilities
+  end
+
+  # The fixture: the named entries under a fresh directory, a directory's name
+  # with a trailing slash.
+  private def with_names(names : Array(String), &)
+    dir = File.join(Dir.tempdir, "openrsync-secluded-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(dir)
+    begin
+      names.each do |name|
+        if name.ends_with?('/')
+          Dir.mkdir_p(File.join(dir, name.rchop))
+        else
+          File.write(File.join(dir, name), "")
+        end
+      end
+      yield dir
+    ensure
+      FileUtils.rm_rf(dir)
+    end
+  end
+
   # A word list as a peer writes one: one NUL per word, and the empty word that
   # ends the list.
   private def words_stream(words : Array(String)) : IO::Memory

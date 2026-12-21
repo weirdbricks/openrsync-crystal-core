@@ -1865,9 +1865,11 @@ a run that trusts the peer):
 | `-R a/b/c/.` | `a`, `a/b`, `a/b/c`, and `c`'s contents |
 | `-R /x/a` | leading slashes are dropped |
 | `-R -d a/b/` and `-R -d a/b/.` | `a/b` and its children, one level; `-R -d a/b` is `a/b` alone |
-| wildcards under `--secluded-args` | the remote rsync expands `* ? [..]` (a `*` matches hidden names too, `\*` is a literal star), each match is then an argument of its own; an expansion that matches nothing is the literal text |
-| the same without `--secluded-args` | **no** expansion: the builder single-quotes every word with a wildcard, `~` or `$`, so the remote shell expands nothing and the server takes the text literally |
-| `~`, `~user`, `~/x` | stock 3.5.0's server does not expand a tilde at all (measured: not found); the matcher still takes `~` as one top-level name of unknown spelling, and `~/x` as `x`, for a remote that does |
+| wildcards in a source under `--secluded-args` | the server expands `* ? [..]` itself, as stock's server does (`ServerArgv#expand_secluded`): a `*` matches hidden names too, `\*` is a literal star, each match is an argument of its own, an expansion that matches nothing is the literal text; a match whose name starts with `-` is left out of the sources, since stock reads such a word as an option (see the next row), and when every match is one, those matches are the sources |
+| dash words after the full stop, without `--secluded-args` | the shell's expansion of a wildcard can put `--delete`, `-e` or `-n` after `.`. Stock's server reads those as options: `-e` takes the next word, `-n` is a dry run, and `--log-file=` and `--files-from=` act. This side reads none of them. A word after the stop that starts with `-` (and is longer than `-`) is absorbed, except `--link-dest`, `--copy-dest` and `--compare-dest`, which are read there as they are anywhere; when every word after the stop is absorbed, those words are the sources. A bare `-` is a path. The client's own names are `./`-prefixed, so they never reach this rule. Measured against stock 3.5.0: the port and stock agree on the tree and exit status except where stock acts on the word (`-e`, `-n`, `--files-from`, `--log-file`); the port then transfers what the other names name |
+| the same without `--secluded-args` | the **remote shell** expands them, as it does for stock: `ServerArgs.quote_remote_path` leaves `* ? [ ]` unescaped in a source or destination path, and a backslash before one as an escape of it (`x\*` is a literal `x*`); every other special byte is escaped, so nothing else is expanded. Option values and the host are always quoted whole. Measured: `[ks]s`, `k?`, `*`, `d*/`, `d*/sub`, `-d` and `.hid` expand as stock's do; `[!a]s` and `{ks,bs}` match nothing in stock or the port alike, because stock escapes `!` and braces |
+| `~`, `~user`, `~/x` | a leading `~` with a `/` after it stays unescaped, so the remote shell expands it as it does for stock (`~/x` is the remote home's `x`); a bare `~` and `~x` are escaped. Under `--secluded-args` the server does not expand a tilde at all (measured: not found) |
+| a wildcard destination (a push) | the same rules; a destination that matches **two or more** names is refused (`a receiver takes one destination`), where stock takes the first without `-s` and the last with it. The receiver cannot tell an expanded wildcard from a peer's extra word, so the guard stays |
 | `--files-from` names | the names are the arguments below the source directory, and the list implies `-d`; without `-R` a name is its last component and `dir/` brings its contents to the root |
 | `--list-only` | implies `-d` |
 | `--delete-missing-args` | a typeless entry under the argument's own name (the full path under `-R`), and never below it |
@@ -1899,7 +1901,7 @@ than what a legitimate sender writes):
   one directory (this side cannot tell which names are in it), and a wildcard
   argument accounts for the names its pattern matches whether or not the
   transfer used `--secluded-args`, so a hostile sender can add a name a
-  *quoted* wildcard argument matches.
+  wildcard argument matches.
   Under `-r` anything below an argument's name is accounted for, since this
   side cannot tell a file argument from a directory one.
 - **`--relative` with `~`** cannot know the expanded path, so that argument
@@ -1907,10 +1909,13 @@ than what a legitimate sender writes):
   argument, whichever name arrives first.
 - **A name with a `.` component** (`./x`) is refused outright; stock's sender
   never writes one, and the sink would resolve it to the root.
-- **A shell's `$VAR`, brace expansion and word splitting are not modelled**:
-  the builder quotes every such word, so the remote shell cannot expand them.
-  A transport that hands the words to a shell unquoted, or an `--old-args`
-  style caller, must pass `sources: nil` or the expanded names it expects.
+- **The shell's expansion on the far side is what stock does, measured, and
+  nothing more.** A source or destination path keeps stock's wildcards and its
+  leading `~`, and has every other special byte escaped, so `$VAR`, braces,
+  quotes and word splitting do not happen (`ServerArgs.quote_remote_path`).
+  Option values and the host are quoted whole. A transport that hands the words
+  to a shell unquoted, or an `--old-args` style caller, must pass
+  `sources: nil` or the expanded names it expects.
 - **`--delete-excluded` changes nothing here**: measured, a sender still
   leaves an excluded name out of a pull's list, so the rules count as they do
   without it.
@@ -2874,8 +2879,10 @@ used for everything else.
   per entry, but ssh space-joins the words from the remote program onwards and
   the remote login shell splits them again, so those words are validated
   (no control bytes, no option-shaped path or option value) and shell-quoted
-  there. A `--` guard goes in front of the host only when the command really
-  is ssh, since a custom `-e` command need not understand it.
+  there. A path is quoted as stock quotes it (`ServerArgs.quote_remote_path`),
+  which leaves its wildcards to the remote shell; the rest is quoted whole.
+  A `--` guard goes in front of the host only when the command really is ssh,
+  since a custom `-e` command need not understand it.
 
 - **The walks have no `fts`.** `Delete`, `LocalTree` and the sending walk
   walk their trees themselves instead of porting `fts`: `-x` is one device
@@ -3262,10 +3269,15 @@ used for everything else.
   writer puts its program name there and its parser skips `argv[0]`), one
   option per word with a value in a word of its own, then the full stop and the
   paths, and an empty word ends the list. They are parsed by the same loop as
-  the command line, so `--sender` may arrive in them too. `ServerArgs.build`
-  stops where rsync stops ("unprotected args stop here", `options.c`) and writes
-  `-s` as the last word; `ServerArgs.protected_arguments` builds the words and
-  `Handshake.client(arguments:)` writes them — **the two calls belong
+  the command line, so `--sender` may arrive in them too. The paths among them
+  are expanded here when they hold a wildcard (`ServerArgv#expand_secluded`), as
+  stock's server expands them, since no shell has done it; a destination that
+  matches two or more names is refused. A name a wildcard matched that starts
+  with `-` is left out of the sources, as the dash-words row of the table says,
+  while a name the client wrote in the stream is a path whatever it starts with.
+  `ServerArgs.build` stops where rsync stops ("unprotected args stop here",
+  `options.c`) and writes `-s` as the last word; `ServerArgs.protected_arguments`
+  builds the words and `Handshake.client(arguments:)` writes them — **the two calls belong
   together**, or the peer waits for a list that never comes. One divergence:
   this port leaves the options that take values on the command line where rsync
   moves them into the stream, which a peer reads the same way, because it parses

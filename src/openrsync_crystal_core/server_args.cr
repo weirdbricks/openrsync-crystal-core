@@ -875,6 +875,14 @@ module OpenRsyncCrystalCore
     # options, `--foo=bar` values and ordinary paths use.
     SAFE_REMOTE_CHARACTERS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/=:+,@%-"
 
+    # The wildcards a remote login shell expands. Stock rsync leaves them
+    # unescaped in a source or destination path, so the remote shell expands
+    # them there (and in nothing else: an option value gets them escaped).
+    WILDCARD_CHARACTERS = "*?[]"
+
+    TILDE     = '~'.ord.to_u8
+    BACKSLASH = '\\'.ord.to_u8
+
     # Builds the argv for the remote server.
     #
     # *mode* is `:sender` when we are the sender and the remote end is the
@@ -965,12 +973,13 @@ module OpenRsyncCrystalCore
       # belong together: `protected_arguments` builds the words and
       # `Handshake.client` writes them.
       args << "-s" if protect_args
+      paths_from = nil
       unless protect_args
-        append_tail(args, options, receiver, sources: sources, sink: sink)
+        paths_from = append_tail(args, options, receiver, sources: sources, sink: sink)
       end
       # Only the remote form has a login shell between us and rsync; the
       # local form is exec'd with its argv intact.
-      quote_remote_command(args, remote_start) if host
+      quote_remote_command(args, remote_start, paths_from) if host
       args
     end
 
@@ -1001,13 +1010,18 @@ module OpenRsyncCrystalCore
 
     # The part of the command line a `--secluded-args` run sends over the
     # connection instead: everything after the letter cluster.
+    #
+    # Returns the index of the first path word, so the remote shell's quoting
+    # can treat the paths apart from the options.
     private def append_tail(args : Array(String), options : Options, receiver : Bool,
                             *, sources : Array(String) = [] of String,
-                            sink : String? = nil) : Nil
+                            sink : String? = nil) : Int32
       append_direction_flags(args, options, receiver)
       append_list_flags(args, options, receiver)
       args << DOT
+      paths_from = args.size
       append_paths(args, receiver, sources, sink)
+      paths_from
     end
 
     # Whether this run asks for incremental recursion, which is the one
@@ -1195,13 +1209,60 @@ module OpenRsyncCrystalCore
 
     # Quotes the words from the remote program onwards for the remote login
     # shell, after checking each one for control bytes. Options are already
-    # safe words; option values and paths may need wrapping.
-    private def quote_remote_command(args : Array(String), start : Int32) : Nil
+    # safe words; option values are quoted whole, and paths from *paths_from*
+    # on are quoted as `quote_remote_path` says.
+    private def quote_remote_command(args : Array(String), start : Int32, paths_from : Int32?) : Nil
       start.upto(args.size - 1) do |index|
         word = args[index]
         reject_control!("remote command word", word)
-        args[index] = quote_remote_word(word)
+        args[index] = if paths_from && index >= paths_from
+                        quote_remote_path(word)
+                      else
+                        quote_remote_word(word)
+                      end
       end
+    end
+
+    # A source or destination path, as the remote shell reads it. A path
+    # stock rsync leaves open to the shell (a wildcard, a backslash, or a
+    # leading `~` that has a `/` after it) keeps stock's spelling: wildcards
+    # and a leading `~` go through unescaped, a backslash before a wildcard is
+    # kept as an escape of it, and every other byte that is not a plain
+    # character is backslash-escaped, so nothing else is expanded. Any other
+    # path is single-quoted as a whole, which the remote shell reads as one
+    # literal word.
+    #
+    # Measured against stock 3.5.0 through a logging stand-in for ssh: `*` and
+    # `[ks]s` stay raw, `\*` stays `\*`, `x\y` becomes `x\\y`, `!` `{` `;` `$`
+    # and a space are escaped, `~/x` and `~user/x` stay raw, `~x` and a bare
+    # `~` become `\~`, and `^` (which stock leaves raw) is escaped here.
+    private def quote_remote_path(word : String) : String
+      return quote_remote_word(word) unless open_to_remote_shell?(word)
+
+      bytes = word.to_slice
+      buffer = IO::Memory.new
+      bytes.each_with_index do |byte, index|
+        if index == 0 && byte == TILDE && word.includes?('/')
+          buffer.write_byte byte
+        elsif byte == BACKSLASH
+          following = index + 1 < bytes.size ? bytes[index + 1] : nil
+          buffer.write_byte BACKSLASH unless following && WILDCARD_CHARACTERS.to_slice.includes?(following)
+          buffer.write_byte byte
+        elsif WILDCARD_CHARACTERS.to_slice.includes?(byte) ||
+              SAFE_REMOTE_CHARACTERS.to_slice.includes?(byte) || byte >= 0x80
+          buffer.write_byte byte
+        else
+          buffer.write_byte BACKSLASH
+          buffer.write_byte byte
+        end
+      end
+      String.new(buffer.to_slice)
+    end
+
+    # Whether stock rsync would leave this path open to the remote shell.
+    private def open_to_remote_shell?(word : String) : Bool
+      word.to_slice.any? { |byte| WILDCARD_CHARACTERS.to_slice.includes?(byte) || byte == BACKSLASH } ||
+        (word.starts_with?('~') && word.includes?('/'))
     end
 
     # A plain word travels unchanged so ordinary command lines keep their

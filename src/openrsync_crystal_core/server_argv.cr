@@ -62,6 +62,11 @@ module OpenRsyncCrystalCore
     # to perform before a path could be resolved.
     DOT = "."
 
+    # The bytes that make a secluded path a pattern, which the server expands
+    # (`expand_secluded`). A backslash alone does not: it is only an escape
+    # in a pattern that has one of these.
+    GLOB_CHARACTERS = "*?["
+
     # Longest secluded-argument stream a peer may hand this side, in bytes. The
     # words are the tail of a command line — options, the dot and the paths —
     # and rsync itself caps nothing here (its `read_args()` grows the array as
@@ -403,6 +408,9 @@ module OpenRsyncCrystalCore
         @values = Hash(String, String).new
         @capabilities = ""
         @paths = [] of String
+        @past_stop = false
+        @from_connection = false
+        @absorbed_words = [] of String
         @modify_window = nil
         @compress_choice = nil
         @compress_level = nil
@@ -437,6 +445,7 @@ module OpenRsyncCrystalCore
         end
 
         read_secluded_arguments if @protect_args
+        expand_secluded_paths if @protect_args
         resolve_paths
 
         Invocation.new(mode: @sender ? :sender : :receiver, options: options,
@@ -484,6 +493,7 @@ module OpenRsyncCrystalCore
 
         words.shift
         @words = words
+        @from_connection = true
         index = 0
         while index < @words.size
           index = word(@words[index], index)
@@ -509,6 +519,14 @@ module OpenRsyncCrystalCore
         String.new(buffer.to_slice)
       end
 
+      # When nothing but absorbed words follows the full stop, those words are
+      # the names given. A file name is only ever sent, never read as an option,
+      # so they are the paths, and the dot directory default in `resolve_paths`
+      # does not walk the directory in their place.
+      private def absorbed_words_are_the_paths : Nil
+        @paths = @absorbed_words if @paths.empty? && !@absorbed_words.empty?
+      end
+
       # The dot directory and the paths under it, checked and completed the
       # way rsync's own server startup does.
       private def resolve_paths : Nil
@@ -520,6 +538,7 @@ module OpenRsyncCrystalCore
                           "this port only resolves paths against #{DOT}")
         end
         @paths.shift
+        absorbed_words_are_the_paths
 
         if @sender
           # A sender with no source of its own walks the dot directory, which
@@ -549,6 +568,71 @@ module OpenRsyncCrystalCore
             end
           end
         end
+      end
+
+      # The words of `--secluded-args` reach this side without a shell, so the
+      # wildcards in the paths after the full stop are expanded here, as stock's
+      # server expands them. Without the letter the shell that started this side
+      # has done it. The full stop itself is checked by `resolve_paths`, so it is
+      # left alone here.
+      private def expand_secluded_paths : Nil
+        return unless @paths.first? == DOT
+
+        @paths = [DOT] + @paths[1..].flat_map { |path| expand_secluded(path) }
+      end
+
+      # The paths a `--secluded-args` word stands for on this host, as stock
+      # rsync's server gets them from `glob_expand`: each component with a
+      # wildcard matches the names in the directory it is read from (a `*`
+      # matches a leading dot too, and `.` and `..` never match), and the
+      # matches are kept only if they exist. A word that matches nothing is
+      # kept as written, so the transfer fails on it as it does on stock.
+      private def expand_secluded(path : String) : Array(String)
+        return [path] unless path.to_slice.any? { |byte| GLOB_CHARACTERS.to_slice.includes?(byte) }
+
+        root = path.starts_with?('/') ? "/" : ""
+        bases = [root]
+        path[root.size..].split('/').each do |part|
+          bases = bases.flat_map do |base|
+            if part.to_slice.any? { |byte| GLOB_CHARACTERS.to_slice.includes?(byte) }
+              listing(base.empty? ? "." : base).select { |name| RMatch.matches?(part, name) }
+                .map { |name| join_path(base, name) }
+            else
+              [join_path(base, part)]
+            end
+          end
+        end
+
+        found = bases.select { |found_path| present?(found_path) }
+        return [path] if found.empty?
+
+        # A match that starts with `-` is absorbed, as a shell-expanded word
+        # is by `after_the_stop`, so no name reaches the sender as an option.
+        @absorbed_words.concat(found.select { |found_path| absorbed_word?(found_path) })
+        found.reject { |found_path| absorbed_word?(found_path) }
+      end
+
+      # Whether a name is there, as an entry rather than what it points to. A
+      # name behind a directory this side may not search cannot be seen, so it
+      # is not there.
+      private def present?(path : String) : Bool
+        !File.info?(path, follow_symlinks: false).nil?
+      rescue File::Error
+        false
+      end
+
+      # The names in a directory, sorted, and none if it cannot be read: a
+      # wildcard that cannot be listed matches nothing.
+      private def listing(directory : String) : Array(String)
+        Dir.children(directory).sort
+      rescue File::Error
+        [] of String
+      end
+
+      private def join_path(base : String, name : String) : String
+        return name if base.empty?
+
+        base.ends_with?('/') ? "#{base}#{name}" : "#{base}/#{name}"
       end
 
       # A name list is resolved against one source directory, which is what
@@ -586,6 +670,8 @@ module OpenRsyncCrystalCore
       # while a `-B` or `-e` ending a cluster and a value word after an option
       # that wants one take the next.
       private def word(word : String, index : Int32) : Int32
+        return after_the_stop(word, index) if @past_stop
+
         if word.starts_with?("--")
           long(word, index)
         elsif word.size > 1 && word.starts_with?('-')
@@ -593,9 +679,42 @@ module OpenRsyncCrystalCore
         elsif word == "-"
           raise Error.new("a bare '-' is neither an option nor a path")
         else
+          @past_stop = true if word == DOT
           path(word)
           index + 1
         end
+      end
+
+      # The basis-directory options are the only options this parser reads after
+      # the full stop, where popt reads any option: the pinned forms of a push
+      # carry them there, and a value after one is its own word, as in
+      # `--link-dest /old`.
+      AFTER_STOP_OPTIONS = %w[compare-dest copy-dest link-dest]
+
+      # A word after the full stop is a path, never an option, apart from those
+      # basis options. Without `--secluded-args` the shell that started this side
+      # has expanded a wildcard into those words, so a name that starts with `-`
+      # (`--delete`, `-e`, `-n`) is one stock's server reads as an option, and
+      # `-e` takes the name after it. The port acts on none of them: such a word
+      # is absorbed here. A word the client sent over the connection is a path,
+      # whatever it starts with, as stock sends it.
+      private def after_the_stop(word : String, index : Int32) : Int32
+        if word.starts_with?("--") && AFTER_STOP_OPTIONS.includes?(word[2..].partition('=')[0])
+          return long(word, index)
+        end
+
+        if !@from_connection && absorbed_word?(word)
+          @absorbed_words << word
+        else
+          path(word)
+        end
+        index + 1
+      end
+
+      # A word that stock's server would read as an option after the full stop,
+      # which is any `-` word longer than the bare `-`.
+      private def absorbed_word?(word : String) : Bool
+        word.size > 1 && word.starts_with?('-')
       end
 
       # A path from the command line: never empty, never carrying a control

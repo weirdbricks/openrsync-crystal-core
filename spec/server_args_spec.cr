@@ -1,5 +1,6 @@
 require "./spec_helper"
 require "../src/openrsync_crystal_core/server_args"
+require "file_utils"
 
 # Every `expected` below is the verbatim argv that openrsync's
 # `fargs_cmdline()` (`fargs.c`) returns for the same options, captured by
@@ -898,6 +899,96 @@ class ServerArgsTest < Minitest::Test
       ServerArgs.build(Options.new, :sender, sink: "$(reboot)", host: REMOTE).last
     assert_equal "'`id`'",
       ServerArgs.build(Options.new, :sender, sink: "`id`", host: REMOTE).last
+  end
+
+  # Stock rsync leaves a wildcard in a source or a destination to the remote
+  # shell, so `host:dir/*.txt` is expanded there. Everything else in the path is
+  # escaped, and the text is what stock 3.5.0 writes for the same name, measured
+  # through a logging stand-in for ssh.
+  def test_wildcards_in_a_path_are_left_for_the_remote_shell
+    {
+      "s/*s"       => "s/*s",
+      "s/k?"       => "s/k?",
+      "s/[ks]s"    => "s/[ks]s",
+      "s/[!a]s"    => "s/[\\!a]s",
+      "s/{ks,bs}*" => "s/\\{ks,bs\\}*",
+      "s/\\*s"     => "s/\\*s",
+      "s/back\\s*" => "s/back\\\\s*",
+      "a b*"       => "a\\ b*",
+      "s/x*'y"     => "s/x*\\'y",
+      "~/x*"       => "~/x*",
+      "~user/x*"   => "~user/x*",
+      "~x*"        => "\\~x*",
+    }.each do |path, expected|
+      argv = ServerArgs.build(Options.new, :receiver, sources: [path], host: REMOTE)
+      assert_equal expected, argv.last, "for #{path.inspect}"
+    end
+  end
+
+  # A destination is a path too, so a push's wildcard reaches the remote shell as
+  # it would from a source.
+  def test_a_wildcard_destination_is_left_for_the_remote_shell
+    argv = ServerArgs.build(Options.new, :sender, sink: "dx*/", host: REMOTE)
+
+    assert_equal "dx*/", argv.last
+  end
+
+  # A wildcard only opens a path to the shell. An option value and a host never
+  # take a wildcard, so they stay single-quoted whole, as stock escapes them.
+  def test_a_wildcard_in_an_option_value_stays_quoted
+    argv = ServerArgs.build(Options.new(temp_dir: "/var/tmp/t*"), :sender, host: REMOTE)
+
+    assert_includes argv, "'/var/tmp/t*'"
+    argv = ServerArgs.build(Options.new(backup_dir: "b*"), :sender, host: REMOTE)
+    assert_includes argv, "'b*'"
+  end
+
+  # Every byte that can sit in a name, except the wildcards and `/`, is read by
+  # a real shell as itself next to a wildcard: the word expands to the one file
+  # it names, so no byte does anything else to the remote command line.
+  def test_every_byte_beside_a_wildcard_is_read_as_itself_by_a_shell
+    dir = File.join(Dir.tempdir, "openrsync-quoting-#{Random::Secure.hex(4)}")
+    Dir.mkdir_p(dir)
+    begin
+      (0x20..0x7e).each do |code|
+        byte = code.to_u8
+        next if "*?[]/".includes?(byte.unsafe_chr)
+
+        name = "a#{byte.unsafe_chr}bX"
+        File.write(File.join(dir, name), "")
+        argv = ServerArgs.build(Options.new, :receiver, sources: ["a#{byte.unsafe_chr}b*"], host: REMOTE)
+        output = IO::Memory.new
+        status = Process.run("/bin/sh", ["-c", "printf '<%s>' #{argv.last}"],
+          chdir: dir, output: output, error: output)
+        assert status.success?, "shell refused #{argv.last}: #{output}"
+        assert_equal "<#{name}>", output.to_s, "for byte 0x#{code.to_s(16)} in #{argv.last}"
+        File.delete(File.join(dir, name))
+      end
+    ensure
+      FileUtils.rm_rf(dir)
+    end
+  end
+
+  # A name is bytes, not text: one that is not valid UTF-8 keeps its bytes and
+  # its wildcard, and the shell finds the file those bytes name.
+  def test_a_name_that_is_not_utf8_keeps_its_bytes_beside_a_wildcard
+    path = String.new(Bytes[0x61, 0xe9, 0x62, 0x2a])
+    argv = ServerArgs.build(Options.new, :receiver, sources: [path], host: REMOTE)
+
+    assert_equal path, argv.last
+    dir = File.join(Dir.tempdir, "openrsync-utf8-#{Random::Secure.hex(4)}")
+    Dir.mkdir_p(dir)
+    begin
+      name = String.new(Bytes[0x61, 0xe9, 0x62, 0x58])
+      File.write(File.join(dir, name), "")
+      output = IO::Memory.new
+      status = Process.run("/bin/sh", ["-c", "printf '<%s>' #{argv.last}"],
+        chdir: dir, output: output, error: output)
+      assert status.success?, "shell refused #{argv.last}: #{output}"
+      assert_equal "<#{name}>", output.to_s
+    ensure
+      FileUtils.rm_rf(dir)
+    end
   end
 
   def test_an_option_value_with_a_space_is_shell_quoted
