@@ -886,6 +886,7 @@ module OpenRsyncCrystalCore
       # This runs before anything is created, so every path below is resolved
       # against the sink it settles on.
       resolve_destination(list)
+      settle_rules_base
       # The entries the list does not describe as names to write: a missing
       # argument the peer asks this side to delete, and the directories
       # `--prune-empty-dirs` takes back out. Both are settled before anything is
@@ -1118,6 +1119,7 @@ module OpenRsyncCrystalCore
       # nothing left to sort here: the wire index is the position in the sorted
       # chunk that `FileChunks` assigned.
       resolve_destination(chunks.list)
+      settle_rules_base
       @backup = build_backup
       @basis = BasisDirs.for(@options, @sink)
       @fuzzy = FuzzyBasis.for(@options, @basis, @session.protocol)
@@ -1923,6 +1925,12 @@ module OpenRsyncCrystalCore
       return false if @options.del_excl && @session.protocol < 29
 
       true
+    end
+
+    # Absolute filter rules on the receiving side resolve against the sink's
+    # root, the tree whose names this side checks and deletes.
+    private def settle_rules_base : Nil
+      @rules.base = @sink unless @sink.empty?
     end
 
     # The sink with the frame the rest of this class expects: no trailing

@@ -100,7 +100,7 @@ RULE_OK|-/ abs
 MATCH|abs|0|1|0|-1
 MATCH|sub/abs|0|1|0|-1
 RULE_OK|-/ /root/leaf
-MATCH|leaf|0|1|0|0
+MATCH|leaf|0|1|0|-1
 RULE_OK|- abs/***
 MATCH|abs/deep|0|1|0|-1
 #SECTION perishable

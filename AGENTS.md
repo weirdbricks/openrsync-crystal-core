@@ -1808,7 +1808,8 @@ a run that trusts the peer):
 | `dir/`, `dir/.`, `.`, `""`, `dir/..`, `dir//` | `.` and the directory's children as top-level names; one level under `-d`; **nothing at all** with neither `-r` nor `-d` ("skipping directory") |
 | `dir//sub`, `./dir`, `dir/./sub`, `dir/../d2` | `sub`, `dir`, `sub`, `d2`: only the last component counts |
 | `-R a/b` | `a` (a directory, implied) and `a/b`, with `a/b/...` under `-r` |
-| `-R a/./b/c` | `b` (implied) and `b/c`: the path counts from the last `/./` |
+| `-R a/./b/c` | `b` (implied) and `b/c`: the path counts from the first `/./` |
+| `-R a/././b/c`, `-R a/b/././c` | `.` plus `b` and `b/c`, or `c`: a repeated `/./` leaves a leading `./` after the first and brings the root along |
 | `-R a/b/./` | `.` and the contents, like `a/b/` without `-R` |
 | `-R ./a/b` | `.`, `a` and `a/b`: a leading `./` brings the root along |
 | `-R a/b/c/.` | `a`, `a/b`, `a/b/c`, and `c`'s contents |

@@ -10,8 +10,11 @@ class RulesTest < Minitest::Test
   # own `rules.c` through the same commands, so the golden pins the matching
   # behaviour rule by rule. Each section starts from an empty rule list.
   #
-  # One line departs from the C on purpose: `- **/deep` also selects a top-level
+  # Two lines depart from the C on purpose: `- **/deep` also selects a top-level
   # `deep`, as stock rsync 3.5.0 does (issue #27); the C needs a directory first.
+  # The absolute section's `-/ /root/leaf` also selects `leaf` here and in stock
+  # rsync 3.5.0, where the C's leading slash on the constructed subject never
+  # matches its stripped pattern (issue #125).
   #
   # The fixture spells the files it reads under `/tmp`; the test rewrites that
   # prefix to a directory of its own so two runs, or two workers, never share
@@ -127,10 +130,112 @@ class RulesTest < Minitest::Test
   def test_base_resolves_absolute_rules
     rules = Rules.new
     rules.base = "/root"
-    assert_equal "/root", rules.base
+    assert_equal "/root/", rules.base
     rules.add("-/ var")
     assert_equal(-1, rules.match("var", false, Side::Sender))
     assert_equal(-1, rules.match("srv/var", false, Side::Sender))
+  end
+
+  # Issue #125: the absolute path built from the base and the name has to join
+  # with a separator and be compared without its leading slash, because the
+  # pattern analysis strips the pattern's own leading slash. Stock rsync 3.5.0
+  # excludes the file with either spelling of the base.
+  def test_an_absolute_rule_matches_with_or_without_a_trailing_slash_on_its_base
+    ["/root", "/root/"].each do |root|
+      rules = Rules.new
+      rules.base = root
+      rules.add("-/ /root/leaf")
+
+      assert_equal(-1, rules.match("leaf", false, Side::Sender), root)
+      assert_equal 0, rules.match("other/leaf", false, Side::Sender), root
+    end
+  end
+
+  # No caller sets the base by hand when walking a tree: the walk itself makes
+  # each source its root, so a stock client's `-/ PATH` rule reaches the file.
+  def test_a_tree_walk_sets_the_rule_base_to_its_source
+    tree = File.join(@root, "absolute-walk")
+    Dir.mkdir_p(File.join(tree, "sub"))
+    File.write(File.join(tree, "a"), "a\n")
+    File.write(File.join(tree, "sub", "b"), "b\n")
+
+    rules = Rules.new
+    rules.add("-/ #{tree}/a")
+    rules.add("-/ #{tree}/sub/b")
+
+    nodes = LocalTree.scan(["#{tree}/"], recursive: true, rules: rules)
+    listed = nodes.map(&.entry.name)
+    refute_includes listed, "a"
+    refute_includes listed, "sub/b"
+    assert_includes listed, "sub"
+  end
+
+  # Issue #88: a clear retires the rules before it for both roles' wire lists,
+  # not only the receiving side's. Otherwise a sender forwards the retired
+  # include and the peer lets through a name the later protect rule hides.
+  def test_cleared_rules_are_not_sent_from_either_side
+    ["+ old", "- old", "P old", "R old"].each do |first|
+      kind = first.split(' ')[0]
+      sent = Rules.new
+      sent.add("#{kind} old")
+      sent.add("!")
+      sent.add("#{kind} new")
+
+      sides = kind == "P" || kind == "R" ? [Side::Sender] : [Side::Sender, Side::Receiver]
+      sides.each do |side|
+        received = round_trip(sent, side, 29)
+        assert_equal ["new"], received.rules.map(&.pattern), "#{first} on #{side}"
+      end
+    end
+
+    sent = Rules.new
+    ["+ vital", "!", "P vital"].each { |line| sent.add(line) }
+    received = round_trip(sent, Side::Sender, 29)
+    assert_equal(-1, received.match("vital", false, Side::Receiver))
+  end
+
+  # Issue #91: a per-directory rule file naming itself or another file that
+  # leads back to it must not recurse forever. Stock rsync 3.5.0 exits 0 and
+  # applies the rules once; a snapshot must not change that.
+  def test_a_self_referential_dir_merge_file_is_not_followed_twice
+    tree = File.join(@root, "cycle-self")
+    Dir.mkdir_p(tree)
+    File.write(File.join(tree, ".rsync-filter"), ": .rsync-filter\n- *.o\n")
+
+    rules = Rules.new
+    rules.add(": .rsync-filter")
+    rules.dir_push(tree)
+
+    assert_equal(-1, rules.match("a.o", false, Side::Sender))
+    assert_equal 0, rules.match("a.c", false, Side::Sender)
+  end
+
+  def test_an_indirect_dir_merge_cycle_is_not_followed_again
+    tree = File.join(@root, "cycle-indirect")
+    Dir.mkdir_p(tree)
+    File.write(File.join(tree, ".a"), ": .b\n- *.o\n")
+    File.write(File.join(tree, ".b"), ": .a\n- *.tmp\n")
+
+    rules = Rules.new
+    rules.add(": .a")
+    rules.dir_push(tree)
+
+    assert_equal(-1, rules.match("a.o", false, Side::Sender))
+    assert_equal(-1, rules.match("a.tmp", false, Side::Sender))
+    assert_equal 0, rules.match("a.c", false, Side::Sender)
+  end
+
+  def test_a_snapshot_dir_merge_cycle_is_not_followed_again
+    tree = File.join(@root, "cycle-snapshot")
+    Dir.mkdir_p(tree)
+    File.write(File.join(tree, ".rsync-filter"), ": .rsync-filter\n- *.o\n")
+
+    rules = Rules.new
+    rules.add(": .rsync-filter")
+    rules.snapshot!
+    rules.dir_push(tree)
+
+    assert_equal(-1, rules.match("a.o", false, Side::Sender))
   end
 
   def test_a_relative_base_hangs_off_the_working_directory

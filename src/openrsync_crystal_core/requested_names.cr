@@ -17,8 +17,9 @@ module OpenRsyncCrystalCore
   #      `c`, with `c`'s whole subtree under `-r` — and an argument that names a
   #      directory's *contents* (`dir/`, `dir/.`, `.`, `..`, empty) sends the
   #      directory's children as top-level names, plus `.`;
-  #    * with `--relative` the whole path counts after the last `/./`, its
-  #      parents are sent as directories only, and `./x` adds `.`;
+  #    * with `--relative` the whole path counts after the first `/./`, its
+  #      parents are sent as directories only, and `./x` (or a repeated `/./`
+  #      that leaves `./` behind, as in `a/././b`) adds `.`;
   #    * a directory is walked below its own name under `-r`, and one level
   #      deep under `-d` when its contents were asked for; with neither option
   #      a directory argument is skipped, and so is everything below it;
@@ -192,6 +193,13 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # Whether the leading component of a `~` argument carries wildcard syntax,
+    # which makes it a pattern rather than an uncertain home directory.
+    private def tilde_wild?(text : String) : Bool
+      first = text.split('/', 2).first
+      Part.new(first).wild?
+    end
+
     private def allow_everything : Nil
       @allow_all = true
       @dot_ok = true
@@ -207,9 +215,10 @@ module OpenRsyncCrystalCore
       last = text.rpartition('/')[2]
       if last == "." || last == ".."
         allow_everything
-      elsif !text.includes?('/') && text.starts_with?('~')
+      elsif !text.includes?('/') && text.starts_with?('~') && !tilde_wild?(last)
         # `~` and `~user` expand to a directory whose name this side cannot
-        # know: one top-level name, whatever it is.
+        # know: one top-level name, whatever it is. A wildcard pattern such as
+        # `~*` is not a tilde expansion and has to match its pattern instead.
         @tilde_slots += 1
       else
         part = Part.new(last)
@@ -218,19 +227,25 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # With `--relative` the path counts from the last `/./` (or a leading
+    # With `--relative` the path counts from the first `/./` (or a leading
     # `./`, which also brings the root `.` along as an implied parent), with
-    # doubled slashes folded and leading slashes dropped.
+    # doubled slashes folded and leading slashes dropped. A repeated `/./`
+    # leaves a leading `./` after the first one (`a/././b` leaves `./b`),
+    # which asks for the root too, exactly as the sender's own split does.
     private def add_relative(text : String) : Nil
-      if text.starts_with?('~')
+      if text.starts_with?('~') && !tilde_wild?(text)
         @any = true
         return
       end
 
       text = text.lstrip('/')
       contents = text.ends_with?('/')
-      if pivot = text.rindex("/./")
+      if pivot = text.index("/./")
         rest = text[(pivot + 3)..]
+        if rest.starts_with?("./")
+          rest = rest[2..]
+          @dot_ok = true
+        end
       elsif text.starts_with?("./")
         rest = text[2..]
         @dot_ok = true
@@ -242,6 +257,7 @@ module OpenRsyncCrystalCore
         components.pop
         contents = true
       end
+      components.reject! { |component| component == "." }
 
       if components.empty?
         allow_everything

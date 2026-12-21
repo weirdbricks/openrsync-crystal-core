@@ -528,6 +528,7 @@ module OpenRsyncCrystalCore
         protocol, problems)
 
       sources.each do |source|
+        settings.rules.try(&.base = source) unless source.empty?
         add_source(nodes, contents, source, settings)
       rescue error : File::Error
         problems.argument(source, error)
@@ -753,6 +754,7 @@ module OpenRsyncCrystalCore
       walked = Set(String).new
       contents = Set(String).new
       device = listed_device(root, follow, one_file_system, walk_device, errors)
+      rules.try(&.base = root) unless root.empty?
 
       names.each do |name|
         add_listed_name(nodes, seen, walked, contents, root, name,
@@ -785,7 +787,22 @@ module OpenRsyncCrystalCore
       if seen.add?(wire) && (entry = node(wire, path, stat))
         nodes << entry
       end
+
+      walk_listed(nodes, walked, path, wire, recursive, name.contents?, rules,
+        follow, stat, device, max_depth, problems)
+    end
+
+    # A listed directory is walked only when recursion asks for its whole
+    # subtree or a trailing slash asked for its contents; a bare name without
+    # `-r` is its own entry and nothing else. Only a walk marks the name as
+    # walked, so a later `dir/` entry still brings the contents.
+    private def walk_listed(nodes : Array(Node), walked : Set(String),
+                            path : String, wire : String, recursive : Bool,
+                            contents : Bool, rules : Rules?, follow : Follow,
+                            stat : FileStat::Info, device : Int64?,
+                            max_depth : Int32, problems : Problems) : Nil
       return unless stat.directory?
+      return unless recursive || contents
       return unless walked.add?(wire)
 
       walk(nodes, path, wire == "." ? "" : wire, recursive, rules, follow,
@@ -1168,6 +1185,7 @@ module OpenRsyncCrystalCore
         @missing.each { |source| @named << wire_name(source, @relative) }
 
         @sources.each do |source|
+          @rules.try(&.base = source) unless source.empty?
           add_source(entries, contents, source)
         rescue error : File::Error
           @problems.argument(source, error)
