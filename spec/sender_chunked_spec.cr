@@ -939,6 +939,25 @@ class SenderChunkedTest < Minitest::Test
     end
   end
 
+  # A `--files-from` list naming the root (`.`) has the root's own contents in
+  # the first chunk, so planning a chunk for `.` sent an empty chunk and an
+  # extra round stock rsync never writes. Measured against stock rsync 3.5.0:
+  # a root-level list over one directory is the root chunk and that directory's
+  # chunk, two in all.
+  def test_a_list_in_hand_naming_the_root_plans_no_empty_root_chunk
+    with_tree(dirs: 1, files: 1) do |source|
+      names = OpenRsyncCrystalCore::FilesFrom.parse_all(".\n")
+      with_transfer(source, names: names) do |sender, transfer, peer, done|
+        read = chunk_names(peer, chunks_reader(transfer), done)
+
+        assert_equal [{nil, [".", "d0"]},
+                      {"d0", ["d0/f0.txt"]}], read
+        assert_entries_sit_in_their_directory(read)
+        assert_equal 2, sender.chunks_written
+      end
+    end
+  end
+
   # A planned chunk below a planned chunk arrives after its parent's chunk,
   # so the directory list the markers name is built in the order a walk
   # would have built it.

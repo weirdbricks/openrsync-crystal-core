@@ -115,4 +115,48 @@ class TransportTest < Minitest::Test
     child.close
     assert child.closed?
   end
+
+  # A child that fills its stderr pipe must not stop writing stdout: stderr is
+  # drained as it arrives, so a caller blocked reading stdout still gets the
+  # rest and can read everything the peer wrote afterwards.
+  def test_a_child_that_fills_stderr_does_not_deadlock_stdout
+    child = OpenRsyncCrystalCore::Transport::Child.new(
+      ["sh", "-c", "head -c 200000 /dev/zero >&2; printf done"])
+    begin
+      child.read_timeout = 5.seconds
+      output = IO::Memory.new
+      buffer = Bytes.new(64)
+      while (read = child.read(buffer)) > 0
+        output.write(buffer[0, read])
+      end
+
+      assert_equal "done", output.to_s
+      stderr = child.stderr.gets_to_end
+      assert_equal 200_000, stderr.bytesize
+      assert_equal 0, child.wait(5.seconds)
+    ensure
+      child.close
+    end
+  end
+
+  # A peer that stopped reading its input cannot hold #close in the buffered
+  # flush before the reap deadline starts: the buffered write gets the same
+  # budget and the peer is killed at about CLOSE_TIMEOUT rather than when it
+  # finally exits.
+  def test_close_kills_a_non_reading_child_within_its_timeout
+    child = OpenRsyncCrystalCore::Transport::Child.new(["sleep", "7"])
+    pid = child.pid
+    # More than the pipe holds, and small enough to sit in the write buffer
+    # until #close flushes it.
+    child.write(Bytes.new(250_000, 1_u8))
+
+    started = Time.instant
+    child.close
+    elapsed = Time.instant - started
+
+    assert child.closed?
+    refute ::Process.exists?(pid), "the child was not reaped"
+    assert elapsed < OpenRsyncCrystalCore::Transport::Child::CLOSE_TIMEOUT + 1.second,
+      "close waited #{elapsed} for a child that never read its input"
+  end
 end

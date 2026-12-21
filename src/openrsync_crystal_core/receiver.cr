@@ -636,6 +636,9 @@ module OpenRsyncCrystalCore
       errors = @session.protocol >= 30 ? list.io_error : @session.wire.read_int
       record_io_error(errors)
 
+      return finish_empty_list if leaves_empty_list?(list.entries.size)
+      prune_empty_dirs(list) if @options.prune_empty
+
       if io = @listing_io
         Listing.write(io, list, @options.preserve_links)
       end
@@ -686,9 +689,19 @@ module OpenRsyncCrystalCore
       # a walk that began at one file, or at one directory with no contents of
       # its own, would otherwise leave the receiving side with nothing to print
       # and no way to learn that the walk is over.
-      chunks.read_extra(@session.wire) if chunks.entries.size == 1
+      chunks.read_extra(@session.wire) if chunks.entries.size < 2
       wait_for(forwarding)
       refuse_io_errors(chunks)
+
+      # The same empty-list branch the transfer takes: nothing arrived and the
+      # walk said it was over, so the peer serves no round and a marker written
+      # here would land in a closed stream.
+      if leaves_empty_list?(chunks)
+        @chunks_received = chunks.chunks.size
+        @stats.file_list_size = @session.wire.total_read - before
+        @stats.count_list(chunks.entries)
+        return finish_empty_list
+      end
 
       # One round retires one chunk, and the peer counts its phases on exactly
       # those retirements: while it still holds a chunk it answers the marker
@@ -705,6 +718,7 @@ module OpenRsyncCrystalCore
       @chunks_received = chunks.chunks.size
       @stats.file_list_size = @session.wire.total_read - before
       @stats.count_list(chunks.entries)
+      prune_empty_dirs(chunks.list) if @options.prune_empty
 
       if io = @listing_io
         write_listed_tree(chunks, io)
@@ -775,7 +789,9 @@ module OpenRsyncCrystalCore
 
         frames[frames.size - 1] = {chunk, cursor + 1}
         entry = entries[cursor]
-        Listing.write(io, entry, @options.preserve_links) unless entry.folded?
+        next if entry.folded? || entry.pruned?
+
+        Listing.write(io, entry, @options.preserve_links)
 
         child = chunks.chunks[index]?
         next unless child && listed_child?(chunks, child, entry)
@@ -794,7 +810,9 @@ module OpenRsyncCrystalCore
     private def write_listed_chunk(chunks : FileChunks, chunk : FileChunks::Chunk,
                                    io : IO) : Nil
       chunk_entries(chunks, chunk).each do |entry|
-        Listing.write(io, entry, @options.preserve_links) unless entry.folded?
+        next if entry.folded? || entry.pruned?
+
+        Listing.write(io, entry, @options.preserve_links)
       end
     end
 
@@ -1516,7 +1534,8 @@ module OpenRsyncCrystalCore
         options = options.copy_with(out_format: options.out_format || "%n")
       end
       counts = Delete.apply(deletions, options, report, backup: @backup, warn: refused,
-        announce: deletion_announcer, interrupt: -> { @session.wire.check_stopped! })
+        announce: deletion_announcer, interrupt: -> { @session.wire.check_stopped! },
+        log: @log)
       @deleted_total += counts.total
       @stats.count_deletions(counts)
       @deletions_skipped += counts.skipped
@@ -1834,11 +1853,17 @@ module OpenRsyncCrystalCore
       @errors += 1
     end
 
-    # One `*deleting` line, naming a transfer-relative path.
+    # One `*deleting` line, naming a transfer-relative path, to the caller's
+    # report and to the peer's log file when one was named. rsync writes the
+    # same record into both sinks, in each one's own format.
     private def report_deletion_name(name : String, directory : Bool = false) : Nil
-      return unless io = @itemize_io
-
-      io.puts "*deleting   #{name}#{directory ? "/" : ""}"
+      if io = @itemize_io
+        io.puts "*deleting   #{name}#{directory ? "/" : ""}"
+      end
+      if log = @log
+        log.item(LogFile::Line.new(name, directory ? FileEntry::FORMAT_DIR : 0_u32,
+          0_i64, 0_i64, nil, false, Itemized.new, "del.", deletion: true))
+      end
     end
 
     # The same line for an entry of the list.

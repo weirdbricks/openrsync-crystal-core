@@ -351,7 +351,17 @@ module OpenRsyncCrystalCore
       # exit 0). A listing is printed in the sorted order, because that is the
       # list a push has in hand by then.
       if io = @listing_io
-        nodes.each { |node| Listing.write(io, node.entry, @options.preserve_links) }
+        # A name two arguments both describe arrives once in the list the peer
+        # folds, so it earns one line rather than a duplicate. The chunked
+        # listing already skips the copy a fold emptied; a one-piece list has
+        # no fold marker yet, so the first copy wins here as it does there.
+        listed = Set(String).new
+        nodes.each do |node|
+          entry = node.entry
+          next unless listed.add?(entry.name)
+
+          Listing.write(io, entry, @options.preserve_links)
+        end
       end
       built = Time.instant
 
@@ -467,7 +477,7 @@ module OpenRsyncCrystalCore
       LocalTree::Walk.new(sources, @options.recursive, @rules,
         @options.link_following, @options.one_file_system > 0,
         relative: @options.relative, protocol: @session.protocol,
-        errors: @skipped, dirs: @options.dirs,
+        errors: @skipped, dirs: @options.lists_dirs?,
         prune_empty: @options.prune_empty,
         missing: @options.delete_missing_args ? missing : [] of String,
         vanished: @vanished_names, failures: @io_failures)
@@ -575,7 +585,11 @@ module OpenRsyncCrystalCore
       end
 
       planned = [] of Planned
-      order(root.select(&.entry.directory?), children).each do |directory|
+      # The transfer root "." is never a planned chunk: its contents are the
+      # first chunk's, and planning one for it sent an empty chunk and an
+      # extra round stock rsync never writes.
+      order(root.select { |node| node.entry.directory? && node.entry.name != "." },
+        children).each do |directory|
         planned << {directory, children[directory.entry.name]? || [] of LocalTree::Node}
       end
       {root, planned}
@@ -768,7 +782,7 @@ module OpenRsyncCrystalCore
           walked = LocalTree.scan(sources, @options.recursive, @rules, follow,
             @options.one_file_system > 0, relative: @options.relative,
             no_implied_dirs: @options.noimpdirs, errors: skipped,
-            dirs: @options.dirs, prune_empty: @options.prune_empty,
+            dirs: @options.lists_dirs?, prune_empty: @options.prune_empty,
             protocol: @session.protocol, failures: @io_failures,
             vanished: @vanished_names)
           walked.concat(missing_nodes(walked))

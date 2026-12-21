@@ -553,7 +553,8 @@ module OpenRsyncCrystalCore
               report : IO? = nil, backup : Backup? = nil,
               warn : Proc(Candidate, File::Error, Nil)? = nil,
               announce : Proc(Candidate, Nil)? = nil,
-              interrupt : Proc(Nil)? = nil) : Counts
+              interrupt : Proc(Nil)? = nil,
+              log : LogFile? = nil) : Counts
       limit = options.max_delete
       format = LogFile::Format.parse(options.out_format || LogFile::DEFAULT_FORMAT, "--out-format") if report
       counts = Counts.new
@@ -577,7 +578,7 @@ module OpenRsyncCrystalCore
         unless options.dry_run.disabled?
           count += 1
           counts = tally(counts, kind)
-          report_deletion(report, candidate, format)
+          report_deletion(report, candidate, format, log)
           announce.try(&.call(candidate))
           next
         end
@@ -588,7 +589,7 @@ module OpenRsyncCrystalCore
 
         count += 1
         counts = tally(counts, kind)
-        report_deletion(report, candidate, format)
+        report_deletion(report, candidate, format, log)
         announce.try(&.call(candidate))
       end
       Counts.new(counts.regular, counts.dirs, counts.symlinks, counts.devices,
@@ -637,19 +638,24 @@ module OpenRsyncCrystalCore
     # directory's name carries its slash, and the other escapes are those of an
     # empty item. A format with neither `%i` nor `%o` is not used at all: the
     # line is `deleting NAME`. The line is escaped like every other, since the
-    # name is whatever the sink holds.
-    private def report_deletion(report : IO?, candidate : Candidate, format : LogFile::Format?) : Nil
-      return unless report && format
+    # name is whatever the sink holds. The peer's `--log-file`, when the caller
+    # named one, gets the same record in its own format.
+    private def report_deletion(report : IO?, candidate : Candidate,
+                                format : LogFile::Format?, log : LogFile?) : Nil
+      return unless (report && format) || log
 
       mode = candidate.directory? ? FileEntry::FORMAT_DIR : 0_u32
       line = LogFile::Line.new(candidate.name, mode, 0_i64, 0_i64, nil, false,
         Itemized.new, "del.", deletion: true)
-      text = if format.has?('i') || format.has?('o')
-               format.render(line)
-             else
-               "deleting #{candidate.directory? ? "#{candidate.name}/" : candidate.name}"
-             end
-      report.puts LogFile.escaped(text)
+      if report && format
+        text = if format.has?('i') || format.has?('o')
+                 format.render(line)
+               else
+                 "deleting #{candidate.directory? ? "#{candidate.name}/" : candidate.name}"
+               end
+        report.puts LogFile.escaped(text)
+      end
+      log.try(&.item(line))
     end
 
     # Removes one candidate and reports whether it really went away. Anything

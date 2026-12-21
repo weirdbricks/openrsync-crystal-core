@@ -194,6 +194,27 @@ class InteropFilesFromRemoteTest < Minitest::Test
     end
   end
 
+  # The same empty list under `--list-only`: both listing shapes read the empty
+  # list and stop without writing a round the peer will not answer. Measured
+  # against stock rsync 3.5.0 at 27 (one piece) and 31 (chunked), which exit 0.
+  def test_a_listing_of_an_empty_remote_list_finishes_cleanly
+    [27, 30, 31].each do |protocol|
+      [false, true].each do |chunked|
+        next if chunked && protocol < 30
+
+        with_trees do |source, dest, _|
+          list = write_list("")
+          transfer = options(FilesFrom.parse_argument(":#{list}")).copy_with(list_only: true)
+          receiver = pull(source, dest, transfer, protocol, inc_recurse: chunked)
+
+          assert_empty Dir.children(dest), "at #{protocol}, chunked=#{chunked}"
+          assert_equal 0, receiver.stats.total_files
+          assert_equal 0, receiver.errors
+        end
+      end
+    end
+  end
+
   # ---- names a transfer root cannot hold ----------------------------------
 
   # A name that arrives over the connection is refused when it would have to be
