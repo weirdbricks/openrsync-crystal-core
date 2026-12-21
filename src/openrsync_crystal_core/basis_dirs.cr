@@ -34,7 +34,9 @@ module OpenRsyncCrystalCore
   #
   # A relative directory is resolved against the destination, which is rsync's
   # rule ("If DIR is a relative path, it is relative to the destination
-  # directory"), and an absolute one is used as it stands.
+  # directory"), and an absolute one is used as it stands. A directory that is
+  # not there, or is not a directory, is left out of the search with a line in
+  # #notices, as stock rsync does; the run goes on with the rest of the list.
   class BasisDirs
     # One directory of the search: the path the peer's names are joined to,
     # and the same directory resolved, which is what a candidate is checked
@@ -50,6 +52,12 @@ module OpenRsyncCrystalCore
 
     # The directories, with what each is checked against.
     @entries : Array(Directory)
+
+    # The lines stock rsync prints for the directories it had to leave out: one
+    # that is not there (a dangling symlink too) or is not a directory. Each
+    # one is skipped and the run goes on, exactly as stock does; the caller
+    # decides where the lines go.
+    getter notices : Array(String)
 
     # The directories a run was given, or nil when it named none. `sink` is
     # the destination they are resolved against, and it has to be the sink the
@@ -74,8 +82,24 @@ module OpenRsyncCrystalCore
 
       @dirs = [] of String
       @entries = [] of Directory
+      @notices = [] of String
       names.each do |name|
-        path = resolve(label, name, sink)
+        path = resolve(name, sink)
+        # A component this side may not search reads as absent, which is what
+        # stock rsync's stat finds too.
+        info = begin
+          File.info?(path, follow_symlinks: true)
+        rescue File::Error
+          nil
+        end
+        unless info
+          @notices << "#{label} arg does not exist: #{path}"
+          next
+        end
+        unless info.directory?
+          @notices << "#{label} arg is not a dir: #{path}"
+          next
+        end
         @dirs << path
         @entries << Directory.new(path, File.realpath(path))
       end
@@ -160,6 +184,10 @@ module OpenRsyncCrystalCore
       return unless resolves_inside?(path, dir.root)
 
       path
+    rescue File::Error
+      # A component this side may not search holds no copy, which is what
+      # stock rsync finds too: the entry is transferred, not refused.
+      nil
     end
 
     # Whether a received name may be spent inside a basis directory: a name the
@@ -205,12 +233,12 @@ module OpenRsyncCrystalCore
       false
     end
 
-    # One directory as the run will use it: an absolute one stands alone, a
-    # relative one hangs off the destination, and either has to be a directory
-    # this side can read a file out of. A list entry that names something else
-    # is refused here rather than turning every file of the transfer into a
-    # silent miss.
-    private def resolve(label : String, name : String, sink : String) : String
+    # One directory as the run will use it: an absolute one stands alone and a
+    # relative one hangs off the destination. Whether it is there, and is a
+    # directory, is for #initialize to report. An empty name or a control byte
+    # is refused here, since it cannot name anything.
+    private def resolve(name : String, sink : String) : String
+      label = @mode.label
       if name.empty?
         raise Error.new("#{label}: an empty directory name is no basis")
       end
@@ -225,11 +253,6 @@ module OpenRsyncCrystalCore
 
       folded = (name.starts_with?('/') ? name : File.join(sink, name)).rstrip('/')
       folded = "/" if folded.empty?
-      unless File.directory?(folded)
-        raise Error.new("#{label}: #{folded} is not a directory this side can " \
-                        "read a basis file from")
-      end
-
       folded
     end
   end

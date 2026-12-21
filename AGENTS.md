@@ -3217,6 +3217,20 @@ used for everything else.
   copy is preferred over the caller's directories, where rsync keeps both in
   one list.
 
+- **A basis directory that is not there is a notice, not a refusal (issue
+  174).** A missing one, a dangling symlink and a file are left out of the
+  search with the line stock prints (`--link-dest arg does not exist: DIR`,
+  `... is not a dir: DIR`), and the run goes on and exits 0. A receiving server
+  sends the line to its client as an error message from protocol 29 and as an
+  info message below it (measured: stock prints it on stdout at 27). A client
+  keeps it in `BasisDirs#notices`, which `Receiver#problems` carries; the CLI
+  does not print `problems` yet, so a pull through it is silent. A directory
+  whose parent the run may not search reads as absent; one it may not search
+  itself holds no copy. Not matched: stock refuses more than one basis
+  directory below protocol 29 (`Using more than one --link-dest option requires
+  protocol 29`), and this port does not. Rotating backups rely on it: the first
+  run's `--link-dest` names a directory that does not exist yet.
+
 - **A basis directory also settles a name the sink already holds.** Measured
   against stock rsync 3.5.0: when the sink's copy passes the quick check
   (`Verdict::Same`) and a `--link-dest` copy is the same file in content *and* in

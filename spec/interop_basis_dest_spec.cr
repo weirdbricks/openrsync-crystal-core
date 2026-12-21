@@ -408,18 +408,44 @@ class InteropBasisDestTest < Minitest::Test
     assert_includes error.message.to_s, "--copy-dest"
   end
 
-  # A directory that is not there is refused before anything is written, with
-  # the option that named it in the diagnostic.
-  def test_a_basis_directory_that_is_not_there_is_refused
-    with_trees do |source, dest, basis|
-      missing = File.join(File.dirname(basis), "nope")
+  # A directory that is not there is not a refusal. Stock rsync prints one line
+  # for it, makes the transfer without it and exits 0, and so does this side as
+  # the receiver: the line is in its problems, and the file arrives whole since
+  # no copy stands in for it.
+  def test_a_pull_with_a_basis_directory_that_is_not_there_is_a_notice
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, basis|
+        missing = File.join(File.dirname(basis), "nope")
 
-      error = assert_raises(OpenRsyncCrystalCore::Error) do
-        pull(source, dest, basis_options(OpenRsyncCrystalCore::BaseMode::Link, missing), 31)
+        problems = pull_problems(source, dest,
+          basis_options(OpenRsyncCrystalCore::BaseMode::Link, missing), protocol)
+
+        assert_equal ["--link-dest arg does not exist: #{missing}"], problems,
+          "for protocol #{protocol}"
+        assert_equal payload, File.read(File.join(dest, "payload.bin")).to_slice,
+          "the transfer did not go on without the directory (protocol #{protocol})"
       end
-      assert_includes error.message.to_s, "--link-dest"
-      assert_includes error.message.to_s, "not a directory"
-      assert_empty Dir.children(dest), "a refused run left something in the sink"
+    end
+  end
+
+  # The same run with this side as the server: stock rsync as the client prints
+  # the line on its stderr, where the server's message to it lands, and the
+  # transfer is made the same way.
+  def test_a_push_with_a_basis_directory_that_is_not_there_is_a_notice
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, basis|
+        missing = File.join(File.dirname(basis), "nope")
+
+        _, diagnostics = run_rsync_streams(["-a", "--stats", "--link-dest", missing,
+                                            "--protocol=#{protocol}", "-e", stand_in,
+                                            "--rsync-path=#{server_binary}",
+                                            "#{source}/", "host:#{dest}/"])
+
+        assert_equal "--link-dest arg does not exist: #{missing}\n", diagnostics,
+          "for protocol #{protocol}"
+        assert_equal payload, File.read(File.join(dest, "payload.bin")).to_slice,
+          "the transfer did not go on without the directory (protocol #{protocol})"
+      end
     end
   end
 
@@ -558,6 +584,22 @@ class InteropBasisDestTest < Minitest::Test
       del: delete ? OpenRsyncCrystalCore::DeleteMode::Before : OpenRsyncCrystalCore::DeleteMode::None)
   end
 
+  # One pull whose problems are returned: the lines this side reports about the
+  # run that are not errors, such as a basis directory that is not there.
+  private def pull_problems(source : String, dest : String,
+                            options : OpenRsyncCrystalCore::Options,
+                            protocol : Int32) : Array(String)
+    argv = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
+      sources: ["#{source}/"], protocol: protocol)
+    problems = [] of String
+    run_client(argv, protocol) do |session|
+      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"])
+      receiver.run
+      problems = receiver.problems
+    end
+    problems
+  end
+
   # One pull whose itemized report is captured, for the lines it prints.
   private def pull_itemized(source : String, dest : String,
                             options : OpenRsyncCrystalCore::Options,
@@ -606,6 +648,14 @@ class InteropBasisDestTest < Minitest::Test
   # Runs stock rsync as a client and insists on a clean exit. The output is
   # returned because `--stats` is how a spec sees that a delta happened.
   private def run_rsync(argv : Array(String)) : String
+    output, diagnostics = run_rsync_streams(argv)
+    assert_equal "", diagnostics, "the client complained on stderr"
+    output
+  end
+
+  # Runs stock rsync as a client and returns what it printed on each stream,
+  # for a run that is expected to say something on stderr.
+  private def run_rsync_streams(argv : Array(String)) : {String, String}
     output = IO::Memory.new
     diagnostics = IO::Memory.new
     process = Process.new("rsync", argv, output: output, error: diagnostics)
@@ -624,8 +674,7 @@ class InteropBasisDestTest < Minitest::Test
       raise OpenRsyncCrystalCore::Error.new(
         "rsync exited #{status.exit_code}: #{output}\n#{diagnostics}")
     end
-    assert_equal "", diagnostics.to_s, "the client complained on stderr"
-    output.to_s
+    {output.to_s, diagnostics.to_s}
   end
 
   # One of rsync's `--stats` numbers, with the thousands separators it prints.

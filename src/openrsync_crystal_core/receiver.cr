@@ -127,9 +127,11 @@ module OpenRsyncCrystalCore
     # over its own diagnostics stream.
     property diagnostics : IO?
 
-    # The first lines #report_problem produced, so a caller that has no stream
-    # for them can still show what went wrong. Capped (MAX_PROBLEMS): a peer
-    # that lists a million names this side cannot write must not grow it.
+    # The first lines #report_problem produced, and the notices about alternate
+    # basis directories this run left out, so a caller that has no stream for
+    # them can still show what went wrong. Capped (MAX_PROBLEMS) for the first
+    # kind: a peer that lists a million names this side cannot write must not
+    # grow it.
     getter problems : Array(String)
 
     # Whether the sending peer reported vanished files (`IOERR_VANISHED` in
@@ -976,10 +978,11 @@ module OpenRsyncCrystalCore
       # one this side cannot run is refused before the first name is written
       # rather than at the first file that would need a copy.
       @backup = build_backup
-      # The alternate basis directories are resolved here for the same reason,
-      # and one that is not a directory this side can read is refused before the
-      # first name is written rather than at the first file that would need it.
+      # The alternate basis directories are resolved here for the same reason.
+      # One that is not there is reported now and left out of the search, as
+      # stock rsync does, rather than found missing at the first file.
       @basis = BasisDirs.for(@options, @sink)
+      report_basis_notices
       # And the fuzzy scan, which a repeated option points at those same
       # directories: one that cannot be run is refused here for the third time
       # in the same way, before anything is written.
@@ -1201,6 +1204,7 @@ module OpenRsyncCrystalCore
       settle_rules_base
       @backup = build_backup
       @basis = BasisDirs.for(@options, @sink)
+      report_basis_notices
       @fuzzy = FuzzyBasis.for(@options, @basis, @session.protocol)
       transfer_chunks(chunks)
 
@@ -4235,6 +4239,33 @@ module OpenRsyncCrystalCore
     rescue error : File::Error
       entry_failed("could not make way for new #{way_noun(entry)}:", entry.name, error)
       false
+    end
+
+    # The lines about alternate basis directories this run leaves out. Stock
+    # prints them once the options are read, before anything is transferred,
+    # and goes on without them, so this does the same and counts none of them
+    # as an error.
+    private def report_basis_notices : Nil
+      @basis.try(&.notices.each { |line| report_notice(line) })
+    end
+
+    # One such line. A receiving server sends it to its client on the stream:
+    # from protocol 29 as an error message, which is how stock's client shows
+    # it on stderr, and below that as an info message, which stock's client
+    # prints on stdout (both measured). A client role keeps it in #problems
+    # and, when a stream was given, writes it there as it is.
+    private def report_notice(line : String) : Nil
+      @problems << line
+      if @server
+        return unless @session.wire.multiplex_writes?
+
+        tag = @session.protocol >= 29 ? IOTag::Error : IOTag::Info
+        @session.wire.write_bytes("#{line}\n".to_slice, tag)
+      else
+        @diagnostics.try(&.puts(line))
+      end
+    rescue IO::Error
+      # A stream nobody reads is not a reason to stop the transfer.
     end
 
     # A line of ordinary output, which stock prints on the client's side: a

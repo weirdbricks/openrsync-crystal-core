@@ -129,14 +129,108 @@ class BasisDirsTest < Minitest::Test
     end
   end
 
-  def test_a_directory_that_is_not_there_is_refused
+  # A directory that is not there is left out of the search with the line stock
+  # rsync prints for it, and the run goes on with the rest of the list. Nothing
+  # is refused: a rotating backup's first run has no previous directory yet.
+  def test_a_directory_that_is_not_there_is_a_notice
+    with_basis do |root, basis|
+      missing = File.join(root, "nope")
+      dirs = OpenRsyncCrystalCore::BasisDirs.new([missing, basis],
+        OpenRsyncCrystalCore::BaseMode::Link, root)
+
+      assert_equal [basis], dirs.dirs
+      assert_equal ["--link-dest arg does not exist: #{missing}"], dirs.notices
+    end
+  end
+
+  def test_a_list_of_missing_directories_is_empty_with_a_notice_each
     with_basis do |root, _basis|
-      error = assert_raises(OpenRsyncCrystalCore::Error) do
-        OpenRsyncCrystalCore::BasisDirs.new([File.join(root, "nope")],
-          OpenRsyncCrystalCore::BaseMode::Link, root)
+      missing = File.join(root, "nope")
+      dirs = OpenRsyncCrystalCore::BasisDirs.new([missing],
+        OpenRsyncCrystalCore::BaseMode::Copy, root)
+
+      assert dirs.empty?
+      assert_nil dirs.first_copy("a.txt")
+      assert_equal ["--copy-dest arg does not exist: #{missing}"], dirs.notices
+    end
+  end
+
+  # A regular file is not a directory to search, and stock says so in its own
+  # words. A dangling symlink is a name that is not there.
+  def test_a_file_and_a_dangling_link_are_notices
+    with_basis do |root, _basis|
+      file = File.join(root, "file")
+      File.write(file, "not a directory\n")
+      dangling = File.join(root, "dangling")
+      File.symlink(File.join(root, "nowhere"), dangling)
+
+      dirs = OpenRsyncCrystalCore::BasisDirs.new([file, dangling],
+        OpenRsyncCrystalCore::BaseMode::Compare, root)
+
+      assert dirs.empty?
+      assert_equal ["--compare-dest arg is not a dir: #{file}",
+                    "--compare-dest arg does not exist: #{dangling}"], dirs.notices
+    end
+  end
+
+  # A symlink to a directory is that directory: its target is what the list
+  # describes, so it is searched like one and draws no line.
+  def test_a_symlink_to_a_directory_is_searched
+    with_basis do |root, basis|
+      link = File.join(root, "via-link")
+      File.symlink(basis, link)
+      File.write(File.join(basis, "a.txt"), "one\n")
+
+      dirs = OpenRsyncCrystalCore::BasisDirs.new([link],
+        OpenRsyncCrystalCore::BaseMode::Link, root)
+
+      assert_equal [link], dirs.dirs
+      assert_empty dirs.notices
+      assert_equal File.join(link, "a.txt"), dirs.first_copy("a.txt")
+    end
+  end
+
+  # A directory this side may not search is there, so no line is printed for it;
+  # it holds no copy anyone can read, so the entries are transferred.
+  def test_a_directory_that_cannot_be_searched_holds_no_copy
+    return if root?
+
+    with_basis do |root, basis|
+      File.write(File.join(basis, "a.txt"), "one\n")
+      File.chmod(basis, 0o000)
+      begin
+        dirs = OpenRsyncCrystalCore::BasisDirs.new([basis],
+          OpenRsyncCrystalCore::BaseMode::Compare, root)
+
+        assert_equal [basis], dirs.dirs
+        assert_empty dirs.notices
+        assert_nil dirs.first_copy("a.txt")
+        assert_nil dirs.match("a.txt") { true }
+      ensure
+        File.chmod(basis, 0o755)
       end
-      assert_includes error.message.to_s, "--link-dest"
-      assert_includes error.message.to_s, "not a directory"
+    end
+  end
+
+  # A parent the run may not search cannot be seen through, so the directory
+  # below it is absent as far as stock rsync is concerned.
+  def test_a_directory_below_one_that_cannot_be_searched_is_not_there
+    return if root?
+
+    with_basis do |root, basis|
+      locked = File.join(root, "locked")
+      Dir.mkdir_p(File.join(locked, "basis"))
+      File.chmod(locked, 0o000)
+      begin
+        dirs = OpenRsyncCrystalCore::BasisDirs.new([File.join(locked, "basis"), basis],
+          OpenRsyncCrystalCore::BaseMode::Link, root)
+
+        assert_equal [basis], dirs.dirs
+        assert_equal ["--link-dest arg does not exist: #{File.join(locked, "basis")}"],
+          dirs.notices
+      ensure
+        File.chmod(locked, 0o755)
+      end
     end
   end
 
@@ -216,6 +310,10 @@ class BasisDirsTest < Minitest::Test
       assert_equal File.join(basis, "linked.txt"),
         dirs.first_copy("linked.txt", OpenRsyncCrystalCore::BasisDirs::Kind::Symlink)
     end
+  end
+
+  private def root? : Bool
+    LibC.geteuid.zero?
   end
 
   private def parse_words(words : String)
