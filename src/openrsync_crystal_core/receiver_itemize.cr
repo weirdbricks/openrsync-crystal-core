@@ -52,15 +52,39 @@ module OpenRsyncCrystalCore
       # A name the list carries but does not describe — a pruned directory, a
       # missing argument — is not something this run did, so it earns no line.
       return true if undescribed?(entry)
+      return true if entry.symlink? && ignored_link?(entry)
       return true if entry.regular? && left_alone?(entry)
       # A special entry this side cannot make is not reported as made.
       return true if skipped_special?(entry)
-      # A file an alternate basis directory already holds is not one this run
-      # touches, so it earns no line: stock rsync 3.5.0 prints none for one
-      # under `--compare-dest`, `--copy-dest` or `--link-dest` alike, even
-      # though two of the three do leave a copy or a link behind. A hard-link
-      # follower is the exception: its link is a line of its own.
+      return true if basis_answers?(entry, links)
+      # A directory the basis holds still gets made in the sink, but stock
+      # does not report it as new (issue 162).
+      entry.directory? && basis_holds_directory?(entry)
+    end
+
+    # A symlink this run neither makes nor replaces is not a change: a run
+    # without `-l` skips it, and `--safe-links` drops one that could leave the
+    # tree. Stock rsync 3.5.0 prints no itemized line for either (issue 162).
+    private def ignored_link?(entry : FileEntry) : Bool
+      return true unless @options.preserve_links
+
+      @options.safe_links && unsafe_link?(entry)
+    end
+
+    # A file an alternate basis directory already holds is not one this run
+    # touches, so it earns no line: stock rsync 3.5.0 prints none for one under
+    # `--compare-dest`, `--copy-dest` or `--link-dest` alike, even though two of
+    # the three do leave a copy or a link behind. A hard-link follower is the
+    # exception: its link is a line of its own.
+    private def basis_answers?(entry : FileEntry, links : HardLinks?) : Bool
       entry.regular? && link_leader(entry, links).nil? && basis_settles?(entry)
+    end
+
+    # Whether an alternate basis directory already holds a directory at the
+    # entry's name.
+    private def basis_holds_directory?(entry : FileEntry) : Bool
+      dirs = @basis
+      !dirs.nil? && dirs.holds_directory?(entry.name)
     end
 
     # The line an entry earns, or nil when the sink already agrees with it.
@@ -212,7 +236,7 @@ module OpenRsyncCrystalCore
         transfer: moved,
         checksum: (moved && @options.checksum) || retargeted,
         size: entry.regular? && stat.size != entry.size,
-        time: !same_stamp?(entry, path),
+        time: time_moved?(entry, path, moved, retargeted),
         perms: perms_moved?(entry, stat, path),
         owner: @options.preserve_uids? && held_owner(path, stat) != entry.uid,
         group: @options.preserve_gids? && held_group(path, stat) != entry.gid,
@@ -221,6 +245,25 @@ module OpenRsyncCrystalCore
         xattr: xattr_moved?(entry, path),
         preserving_times: times,
       )
+    end
+
+    # Whether the itemized time slot reports a change (issue 162). With `-t`
+    # the comparison is made wherever the run will put the time right: a
+    # directory whose time `-O` or `-b` omits, and a link whose time `-J`
+    # omits, are not changes this run makes. Without `-t` the time slot is `T`
+    # only when the run puts the time to the transfer time — a file whose data
+    # moves, or a link remade for a new target — and never on an unchanged name
+    # whose stamp merely differs.
+    private def time_moved?(entry : FileEntry, path : String, moved : Bool,
+                            retargeted : Bool) : Bool
+      if @options.preserve_times
+        return false if entry.directory? && omit_dir_times?
+        return false if entry.symlink? && @options.omit_link_times
+
+        !same_stamp?(entry, path)
+      else
+        moved || retargeted
+      end
     end
 
     # Whether what the sink holds at a name is the kind of thing the sender
@@ -283,7 +326,10 @@ module OpenRsyncCrystalCore
     # all, because nothing is going to move them: measured, a sink of `0640`
     # against a sender's `0600` earns no line.
     private def perms_moved?(entry : FileEntry, stat : File::Info, path : String) : Bool
-      held = held_mode(path, stat).to_u32
+      # A directory this side opened for the run was widened to `rwx` before
+      # the report was built; the sink's own mode is the one to compare against
+      # (issue 162).
+      held = @opened_dirs[entry.name]? || held_mode(path, stat).to_u32
       if @options.preserve_perms?
         return (entry.mode & 0o7777) != held
       end
@@ -329,7 +375,11 @@ module OpenRsyncCrystalCore
 
       return stored_acl_moved?(entry, path) if @options.fake_super
 
-      mode = entry.name == "." ? (stat.permissions.value & 0o7777).to_u32 : entry.mode
+      mode = if entry.name == "."
+               @opened_dirs[entry.name]? || (stat.permissions.value & 0o7777).to_u32
+             else
+               entry.mode
+             end
       return true if Acls.blob(held_acl(path), mode, false) !=
                        Acls.blob(entry.access_acl || Acl.empty, mode, false)
       return false unless entry.directory?

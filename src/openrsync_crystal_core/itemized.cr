@@ -177,7 +177,7 @@ module OpenRsyncCrystalCore
       return '.' unless @time
       return 'T' unless @preserving_times
 
-      (mode & FileEntry::FORMAT_MASK) == FileEntry::FORMAT_LINK ? 'T' : 't'
+      't'
     end
 
     # An item that did not move and whose attributes did not move either

@@ -390,6 +390,16 @@ module OpenRsyncCrystalCore
     # putting the mode back afterwards (#open_directory, #close_directory).
     @opened_dirs : Hash(String, UInt32)
 
+    # The directories this run itself created. Their final mode waits for the
+    # closing pass when it would take away owner write or search permission,
+    # so later chunks can still reach through them and hard links can be made
+    # inside them (issue 153).
+    @created_dirs : Set(String)
+
+    # The names this run wrote itself: a hard-link follower it produced needs
+    # no backup of its own bytes when it is linked to its leader (issue 154).
+    @landed_files : Set(String)
+
     # The directories of the list by name, kept only for a run that makes
     # backups: the directories a backup directory makes are dressed from them.
     @backup_dirs : Hash(String, FileEntry)
@@ -451,6 +461,8 @@ module OpenRsyncCrystalCore
       @problem_lines = 0
       @backup_failure = nil
       @opened_dirs = {} of String => UInt32
+      @created_dirs = Set(String).new
+      @landed_files = Set(String).new
       @backup_dirs = {} of String => FileEntry
       @vanished = false
       @peer_io_error = 0
@@ -612,6 +624,13 @@ module OpenRsyncCrystalCore
       # `start_filesfrom_forwarding()`).
       forwarding = forward_names
 
+      # A receiving server sends a `--list-only` listing back to its client as
+      # info messages, one per line, which is what stock rsync does (issue
+      # 164): a push's client prints the lines the receiving side returns.
+      if @options.list_only && @server && @listing_io.nil? && @session.wire.multiplex_writes?
+        @listing_io = InfoLines.new(@session.wire)
+      end
+
       if @options.list_only
         run_listing(forwarding)
       elsif @session.inc_recurse?
@@ -638,9 +657,10 @@ module OpenRsyncCrystalCore
     # client pull prints the entries and leaves the destination exactly as it
     # was, exit 0.
     #
-    # A list that arrives in one piece is printed in the order it holds its
-    # entries, which is the order the sending walk wrote them. A list that
-    # arrives in chunks is the other half: #run_listed_chunks.
+    # A list that arrives in one piece is sorted the way the receiving side
+    # sorts it before printing, because a pushing client may send it in walk
+    # order (`list.sort_by_name!`). A list that arrives in chunks is the other
+    # half: #run_listed_chunks.
     private def run_listing(forwarding : Channel(Exception?)?) : Nil
       return run_listed_chunks(forwarding) if @session.inc_recurse?
 
@@ -651,6 +671,12 @@ module OpenRsyncCrystalCore
       @chunks_received = 1
       @stats.file_list_size = @session.wire.total_read - before
       @stats.count_list(list.entries)
+      # The receiving side sorts a list into the order its wire indices refer
+      # to (rsync's `flist_sort_and_clean`), and its listing prints that order.
+      # A pushing client may send its one-piece list in walk order, as stock
+      # rsync 3.5.0 does at protocol 27, so the listing must sort it here too
+      # (issue 164).
+      list.sort_by_name!(@session.protocol)
       wait_for(forwarding)
       errors = @session.protocol >= 30 ? list.io_error : @session.wire.read_int
       record_io_error(errors)
@@ -1488,10 +1514,29 @@ module OpenRsyncCrystalCore
       # it is reached through it in later chunks, and a deletion pass, the
       # renames of a delayed update and the hard links come after the last one.
       return if @opened_dirs.has_key?(entry.name)
+      # The same for a directory this run created whose final mode would make
+      # it unwritable or unsearchable: its mode goes on in the closing pass,
+      # after the links and the deletions that still have to reach inside it
+      # (issue 153).
+      return if @created_dirs.includes?(entry.name) && !directory_stays_usable?(entry)
       # A directory that was never made has nothing to dress.
       return if @failed_dirs.includes?(entry.name) || under_failed_dir?(entry.name)
 
       apply_one_directory(entry)
+    end
+
+    # Whether a directory's final mode still lets this run write and search
+    # inside it after its chunk retires. A directory this run created is made
+    # with the default permissions and only receives its final mode at the end
+    # of its chunk, which is too early for a directory that will hold hard
+    # links, delayed renames or deletions later in the run (issue 153).
+    private def directory_stays_usable?(entry : FileEntry) : Bool
+      mode = if @options.preserve_perms?
+               entry.mode & (@options.fake_super ? 0o777_u32 : 0o7777_u32)
+             else
+               Permissions.dest_mode(entry.mode, nil, @options.executability, @default_perms)
+             end
+      (mode & 0o300_u32) == 0o300_u32
     end
 
     # Records a chunk's closing I/O-error word, which rides in the same field
@@ -3112,6 +3157,7 @@ module OpenRsyncCrystalCore
     private def make_directory(entry : FileEntry, path : String) : Bool
       guard_parents!(entry.name)
       info = File.info?(path, follow_symlinks: false)
+      existed = !info.nil? && info.directory?
       # Whatever the directory replaces is kept when a backup scheme is on, so
       # a file becoming a directory leaves its old bytes beside it rather than
       # losing them; rsync does the same.
@@ -3121,6 +3167,7 @@ module OpenRsyncCrystalCore
       else
         Dir.mkdir_p(path)
       end
+      @created_dirs << entry.name unless existed
       true
     rescue error : File::Error
       entry_failed("mkdir failed:", entry.name, error)
@@ -5064,6 +5111,7 @@ module OpenRsyncCrystalCore
       @stats.files_transferred += 1
       @stats.add_transferred(entry.size)
       apply_metadata(entry, path, acls: false, accurate_time: true)
+      @landed_files << entry.name
     end
 
     # Links the destination to a copy in a basis directory, and reports whether
@@ -5085,6 +5133,7 @@ module OpenRsyncCrystalCore
       begin
         keep_replaced(entry, path)
         File.rename(temp, path)
+        @landed_files << entry.name
         true
       rescue File::Error
         File.delete?(temp)
@@ -5491,6 +5540,7 @@ module OpenRsyncCrystalCore
       # directory, which the rename into place later carries along with the
       # bytes.
       apply_metadata(entry, @staged_path || path, acls: false, accurate_time: true)
+      @landed_files << entry.name unless @staged_path
       # A partial copy that has served its purpose goes now the file is in
       # place, which is what rsync's `handle_partial_dir(PDIR_DELETE)` does
       # once a transfer finishes. A staged copy is not one: it is the file
@@ -6197,6 +6247,7 @@ module OpenRsyncCrystalCore
         keep_backup(entry.name, path)
         File.delete(path) if File.symlink?(path)
         File.rename(copy, path)
+        @landed_files << entry.name
         remove_holding_dir(copy)
         @delayed_indexes.delete(index)
         report_success(index, entry)
@@ -7000,8 +7051,10 @@ module OpenRsyncCrystalCore
 
         # What the link replaces is kept when a backup scheme is on, as stock
         # does for a name it links over, whatever kind it is: a symlink kept
-        # as a backup stays a symlink (issue 111).
-        keep_backup(follower, follower_path) if follower_info
+        # as a backup stays a symlink (issue 111). A follower this same run
+        # wrote is no copy from before the run, so backing it up would only
+        # leave a spurious copy of the first copy (issue 154).
+        keep_backup(follower, follower_path) if follower_info && !@landed_files.includes?(follower)
         begin
           clear_for_link(follower_path)
           File.link(leader_path, follower_path)

@@ -876,9 +876,17 @@ module OpenRsyncCrystalCore
       nodes.each do |node|
         next unless node.entry.regular?
 
-        digest = Checksum.file_stream(nil, checksum_algorithm)
-        Chunks.each(node.path, noatime: @options.open_noatime) { |piece| digest.update(piece) }
-        node.entry.digest = digest.final
+        begin
+          digest = Checksum.file_stream(nil, checksum_algorithm)
+          Chunks.each(node.path, noatime: @options.open_noatime) { |piece| digest.update(piece) }
+          node.entry.digest = digest.final
+        rescue File::Error | IO::Error
+          # A source this side cannot read still travels in the list with the
+          # zero digest it already carries, as stock rsync's checksum pass
+          # leaves it: the transfer path counts the failure if the peer asks
+          # for the file (issue 151). Aborting here ended the whole transfer
+          # before any other entry could be sent.
+        end
       end
     end
 
