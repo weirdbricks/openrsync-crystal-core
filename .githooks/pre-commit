@@ -10,11 +10,11 @@ if ! git diff --cached --name-only --diff-filter=ACMR | grep -qE '\.cr$|(^|/)sha
   exit 0
 fi
 AMEBA=lib/ameba/bin/ameba
-ENTRIES=(src/openrsync_crystal_core.cr spec/all_spec.cr spec/support/rsync_server.cr)
+ENTRIES=(src/openrsync_crystal_core.cr spec/all_spec.cr spec/support/rsync_server.cr tools/*.cr)
 fail=0
-if ! out=$(crystal tool format --check src spec 2>&1); then
+if ! out=$(crystal tool format --check src spec tools 2>&1); then
   echo "$out" | tail -40
-  echo "pre-commit: run \`crystal tool format src spec\` and re-add" >&2
+  echo "pre-commit: run \`crystal tool format src spec tools\` and re-add" >&2
   fail=1
 fi
 if [ ! -x "$AMEBA" ]; then

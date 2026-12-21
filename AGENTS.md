@@ -2342,7 +2342,7 @@ crystal build lib/ameba/src/cli.cr -o lib/ameba/bin/ameba  # once, with an offic
 crystal run spec/all_spec.cr               # full suite (minitest fork)
 crystal run spec/all_spec.cr -- --seed 42  # reproduce a random order
 lib/ameba/bin/ameba --no-color             # must be fully clean
-crystal tool format --check src spec
+crystal tool format --check src spec tools
 ```
 
 Tests use `weirdbricks/minitest.cr` (`v1.8.2-weirdbricks.1`, bumped together
@@ -2354,12 +2354,99 @@ them from an `at_exit` hook, so a new spec file has to be required from
 requests, against a stock rsync built from a pinned release. When the reference
 version moves, change the version and checksum there.
 
+## Comparing with stock (`tools/`)
+
+Two programs run the same transfer with stock rsync alone and with this port on
+one side, and report where the exit status, the tree or the output differ. They
+find what the suite does not think to ask; CI does not run them. Mode `srv` is a
+stock client with this port's server, `cli` is the sibling
+`openrsync-crystal-cli` with a stock server. They look for each other and for
+the port's binaries in the directory they are run from:
+
+```sh
+mkdir -p bin                                    # ignored by git
+for t in fuzz cases lsh; do crystal build tools/$t.cr -o bin/$t; done
+crystal build tools/server.cr -o bin/port-server
+(cd ../openrsync-crystal-cli && crystal build src/cli.cr -o "$OLDPWD/bin/port-cli")
+export FUZZ_ROOT=$(mktemp -d /dev/shm/fuzz.XXXXXX)
+
+bin/fuzz srv 1 50                               # random trees and options, seeds from 1, 50 s
+bin/fuzz srv 1234 show                          # one seed, its trees kept
+bin/fuzz srv 1234 show -a --delete              # the same trees, other options
+bin/cases tree                                  # the fixed matrix: its tree, once
+for p in 0 1 2 3; do bin/cases srv $p 14 & done; wait   # parts 0-3 of 14
+```
+
+- `port-server` has to be rebuilt after a change to `src/`; an old one is
+  compared without a word.
+- A difference is a lead, not a bug: some are deliberate (next sections), some
+  are stock's own, and some options the CLI does not know. Reduce it by hand
+  before filing it.
+- A seed names a tree and options only while the order of the random draws in
+  `tools/fuzz.cr` stays the same.
+- `tools/cases.txt` holds the matrix. Give a new option a line there, and a
+  weight in `options` in `tools/fuzz.cr`.
+
+### What to do with a difference
+
+1. Look for it in "Deliberate divergences from the C", in the list below and in
+   the issues, closed ones included (`gh issue list --state all`).
+2. Cut it down by hand to a tree of two or three names and as few options as
+   still show it. Run that six ways: push and pull, each with stock on both
+   sides, with the port's CLI as the client, and with the port as the server.
+   Compare the exit status and the tree (type, mode, link count, size, time),
+   not only the output:
+
+   ```sh
+   rsync OPTS -e bin/lsh s/ h:$PWD/d/                                 # stock
+   bin/port-cli OPTS -e bin/lsh s/ h:$PWD/d/                          # port as client
+   rsync OPTS -e bin/lsh --rsync-path=bin/port-server s/ h:$PWD/d/    # port as server
+   ```
+
+   `h:` paths are absolute. The CLI speaks protocol 27 unless told
+   `--protocol=31`, so give both sides the same protocol before blaming the port.
+3. File what is real and new, labelled `bug`: severity, the command, a table of
+   stock against port, the cause if known, the tree's commit, and what was not
+   measured. A fault of the CLI belongs in its own repository.
+
+Known, and not to be filed again:
+
+- `-z` below protocol 30 is refused.
+- With `--fake-super` but without `-o`/`-g`, stock writes meaningless ids into
+  `user.rsync.%stat`.
+- With `--copy-dest`, stock gives a file that replaces a symlink the link's 0777.
+- Reports only, same tree: which name of a hard-linked group is shown as sent;
+  a second `.f...p` line for a linked name; `cd+++` against `.d..t` for
+  directories under `-R --no-implied-dirs`; no `cd` line for a directory whose
+  `mkdir` failed.
+- `skipped` in the summary of `fuzz` counts runs where one side refused an
+  option or the tester itself failed (`HARNESS`); look at the latter.
+
+### Before a fix is called done
+
+Issue fixes here have caused new issues (#123 caused #170) and covered only the
+reported example (#65 left #171, #165 left #183). So for each fix:
+
+- Test the family, not the example: push and pull, the port as client and as
+  server, protocols 31, 30, 29 and 27, an empty destination and one that already
+  holds a file, a symlink, a directory with contents or a read-only directory at
+  the name, and with and without `--delete`, `-H` and incremental recursion.
+- Add specs for the family, and run the whole suite.
+- Rebuild `bin/port-server` and `bin/port-cli`, run `fuzz` for a few minutes in
+  both modes on new seeds, and the parts of `cases` that hold the option.
+- A new limit on what a peer may send needs a measurement of what an honest
+  stock peer sends for a large tree.
+
+Before a release: all 14 parts of `cases` and several thousand new `fuzz` seeds
+in both modes, with every remaining difference explained.
+
 ## Gates
 
 `git config core.hooksPath .githooks` enables the pre-commit hook: a
-`crystal tool format --check src spec` that reports no drift, ameba over the
+`crystal tool format --check src spec tools` that reports no drift, ameba over the
 whole repo, and a warning-free `crystal build --no-codegen` of
-`src/openrsync_crystal_core.cr` and `spec/all_spec.cr`. No exclusions, no
+`src/openrsync_crystal_core.cr`, `spec/all_spec.cr` and the programs in
+`tools/`. No exclusions, no
 inline `# ameba:disable`, deprecations included. The hook is bash; Crystal is
 used for everything else.
 

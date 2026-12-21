@@ -1,0 +1,194 @@
+-a
+-a --files-from=@/list
+-a --files-from=@/list --no-relative
+-r --files-from=@/list
+-a --files-from=@/list0 -0
+-a --files-from=:@/list
+-a --files-from=@/list --delete
+-a --files-from=@/list --no-implied-dirs
+-aR
+-aR --no-implied-dirs
+-axx
+-F
+-aF
+-aFF
+-aFF --delete
+-aFF --delete-excluded
+-aC --delete
+-a --filter=:C
+-a --filter=.@/rules
+-a --filter=:n-_.rules
+-a --filter=:e_.rules
+-a --filter=:w-_.words
+-a --filter=:_/.rules
+-a --filter=dir-merge_.rules
+-a --filter=:s_.rules --delete
+-a --filter=:r_.rules --delete
+-a --exclude-from=@/rules
+-a --include-from=@/rules --exclude=*
+-a --include=*/ --include=*.c --exclude=*
+-a --include=*/ --include=*.c --exclude=* -m
+-a --include=*/ --include=*.c --exclude=* -m --delete
+-a --exclude=sub/deep --delete
+-a --exclude=/sub/**/x.c
+-a --exclude=sub/***
+-a --exclude=[[:upper:]]*
+-a --exclude=[!a-m]*
+-a --exclude=a\?b
+-a --filter=!_ --exclude=*.c
+-a --max-size=1K
+-a --max-size=1.5k
+-a --max-size=1KB
+-a --max-size=1000-1
+-a --min-size=1K+1
+-a --max-size=1KiB --delete
+-a --chmod=Dg+s,ugo+w,Fo-w,+X
+-a --chmod=D755,F600
+-a --chmod=a=rX
+-a --chmod=u=rwx,go=
+-rt --chmod=F640
+-a -E --no-p
+-rtE
+-a --existing
+-a --ignore-existing
+-a --existing --ignore-existing --delete
+-au
+-aI
+-aW
+-aS
+-aS --inplace
+-aS --preallocate
+-a --inplace
+-a --append
+-a --append-verify
+-a --partial-dir=.pp
+-a --delay-updates
+-a --delay-updates --delete-after
+-a -T@/tmp
+-ab
+-ab --suffix=.b
+-ab --suffix=.b --delete
+-ab --backup-dir=.bk --delete
+-ab --backup-dir=@/bk --delete
+-ay
+-ayy --compare-dest=@/alt
+-a --compare-dest=@/alt
+-a --copy-dest=@/alt
+-a --link-dest=@/alt
+-aH --link-dest=@/alt
+-a --link-dest=@/alt --link-dest=@/alt2
+-a --compare-dest=../alt
+-a --delete
+-a --delete-before
+-a --delete-during
+-a --delete-delay
+-a --delete-after
+-a --delete-excluded --exclude=*.c
+-a --delete --max-delete=1
+-a --delete --force
+-rl --force
+-d
+-dt
+-d --delete
+-d --no-r
+-lptgoD
+-aO
+-aJ
+-aK
+-aL
+-ak
+-a --copy-unsafe-links
+-a --safe-links
+-a --munge-links
+-aH
+-aH --no-inc-recursive
+-aH --delete
+-aH --inplace
+-aHA
+-aHX
+-aX
+-aXX
+-aA
+-aU
+-a --size-only
+-ac
+-a -c --size-only
+-ac --cc=xxh3
+-a --cc=md4
+-a --cc=xxh64,md5
+-a --cc=none
+-ac --cc=sha1
+-az
+-azz
+-az --zc=zstd --zl=19
+-az --zc=lz4
+-az --zc=zlib --zl=9
+-az --zl=0
+-az --skip-compress=c/txt
+-a --modify-window=5
+-a -@-1
+-a --block-size=700
+-a --block-size=1M
+-a --block-size=200000
+-a --usermap=*:0
+-a --groupmap=1000:4
+-a --chown=:4
+-a --numeric-ids
+-a --no-t
+-a --no-p --no-g --no-o
+-a --no-D
+-a --devices
+-a --specials
+-a --timeout=30
+-a --bwlimit=90000
+-a --checksum-seed=5
+-a --stop-after=5
+-a --max-alloc=2G
+-a -s
+-a --old-args
+-a --trust-sender
+-a --mkpath
+-a --fsync
+-a --ignore-errors --delete
+-a --ignore-missing-args
+-a --delete-missing-args
+-a --remove-source-files
+-a --remove-source-files --exclude=*.c
+-an
+-an --delete
+-an --delete --existing
+-acn
+-aHn
+-aii
+-aiv
+-avv
+-a --out-format=%i|%n|%L|%l|%o|%b|%f|%M|%B|%C
+-a --out-format=%n%L_%l
+-a --out-format=%n
+-a --out-format=%U:%G_%i_%t
+-a --info=name2,del2,skip2
+-a --info=backup2 -b
+-v --list-only -r
+--list-only
+-a --list-only
+-a --list-only --delete
+-aq
+-a --iconv=.
+-a --log-file=@/log
+-a --log-file=@/log --log-file-format=%i_%n
+-a --write-batch=@/batch
+-a --only-write-batch=@/batch
+-a --fake-super
+-a --super
+-a --no-whole-file
+-a --protocol=30
+-a --protocol=29
+-a --protocol=28
+-a --protocol=27
+-aH --protocol=29
+-aH --protocol=28
+-ac --protocol=29
+-a --delete --protocol=29
+-aR --protocol=29
+-aU --protocol=29
+-a --devices --specials --protocol=27

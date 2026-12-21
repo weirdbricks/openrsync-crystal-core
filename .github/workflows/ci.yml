@@ -68,7 +68,7 @@ jobs:
         run: crystal build lib/ameba/src/cli.cr -o lib/ameba/bin/ameba
 
       - name: Format
-        run: crystal tool format --check src spec
+        run: crystal tool format --check src spec tools
 
       - name: Lint
         run: lib/ameba/bin/ameba --no-color
