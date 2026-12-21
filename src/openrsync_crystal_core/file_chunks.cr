@@ -204,10 +204,11 @@ module OpenRsyncCrystalCore
     # Reads the entries of one chunk up to its own end-of-list marker and
     # records it as #chunks grew by one.
     #
-    # *parent* is the wire index of the chunk's directory, or nil for the first
-    # chunk, which belongs to no directory.
+    # *parent* is the directory-list index of the chunk's directory, or nil
+    # for the first chunk, which belongs to no directory.
     def read_chunk(wire : Wire, parent : Int32? = nil) : Chunk
       chunk = Chunk.new(parent, @next_ndx, @entries.size)
+      directory = chunk_directory(chunk)
       dirs_from = @directories.size
       @current = chunk
       begin
@@ -215,7 +216,7 @@ module OpenRsyncCrystalCore
           flag = FileList.read_flag(wire, @options)
           break if end_of_chunk?(wire, flag)
 
-          read_one(wire, flag, chunk)
+          read_one(wire, flag, chunk, directory)
         end
       ensure
         @current = nil
@@ -225,6 +226,66 @@ module OpenRsyncCrystalCore
       @next_ndx = chunk.ndx_start + chunk.count + 1
       @chunks << chunk
       chunk
+    end
+
+    # The directory a chunk's entries have to sit in, as the name the receiving
+    # side compares each entry's parent against (`flist.c`, `recv_file_list()`).
+    # The first chunk belongs to the transfer root, which is the empty name; a
+    # marked chunk belongs to the directory its marker named.
+    private def chunk_directory(chunk : Chunk) : String
+      parent = chunk.parent
+      return "" unless parent
+
+      directory = @directories[parent]?
+      unless directory
+        raise ProtocolError.new(
+          "file-list chunk names directory #{parent}, but this side has read " \
+          "#{@directories.size}")
+      end
+      clean_name(directory.name)
+    end
+
+    # Cleans a pathname the way `clean_fname()` does in the reference before
+    # its parent is compared: no trailing slash, no leading or interior `.`
+    # component, and a name that cleans away becomes `.`. The names validation
+    # has already refused doubled slashes, leading slashes and backtracking.
+    private def clean_name(name : String) : String
+      parts = name.split('/')
+      kept = [] of String
+      parts.each_with_index do |part, index|
+        next if part.empty?
+        next if part == "." && index != parts.size - 1
+
+        kept << part
+      end
+      kept.empty? ? "." : kept.join('/')
+    end
+
+    # The directory an entry sits in, or the empty string when it sits in the
+    # transfer root. The comparison mirrors the reference's `file->dirname`
+    # against the chunk's directory name.
+    private def entry_parent(name : String) : String
+      cleaned = clean_name(name)
+      if slash = cleaned.rindex('/')
+        cleaned[0, slash]
+      else
+        ""
+      end
+    end
+
+    # Refuses an entry whose parent is not the directory the chunk belongs to,
+    # which is the check every receiving side makes (`flist.c`, "ABORTING due
+    # to invalid path from sender"). Without it a peer could put `b/x` in the
+    # chunk of `a`, and per-chunk accounting and delete-during would act on it
+    # as though it belonged to a directory it does not.
+    private def check_in_chunk_directory!(entry : FileEntry, directory : String) : Nil
+      sits = entry_parent(entry.name)
+      return if sits == directory
+
+      raise ProtocolError.new(
+        "invalid path from sender: #{entry.name} sits in " \
+        "#{sits.empty? ? "the transfer root" : sits}, not in " \
+        "#{directory.empty? ? "the transfer root" : directory}")
     end
 
     # Puts a chunk's entries in the order their wire indexes name them, and
@@ -342,9 +403,11 @@ module OpenRsyncCrystalCore
 
     # Reads one entry into the list, holding it to the ceilings the whole
     # transfer shares and folding it away when the chunk already names it.
-    private def read_one(wire : Wire, flag : UInt32, chunk : Chunk) : Nil
+    private def read_one(wire : Wire, flag : UInt32, chunk : Chunk,
+                         directory : String) : Nil
       entry = FileList.read_entry(wire, flag, @state, @options, self, @xattrs, @acls)
       @requested.try(&.check!(entry))
+      check_in_chunk_directory!(entry, directory)
       entry.wire_index = chunk.ndx_start + chunk.count
 
       @name_bytes += entry.name.bytesize

@@ -606,6 +606,24 @@ class LocalTreeTest < Minitest::Test
     end
   end
 
+  # A missing argument that folds to the transfer root (`gone/.`) is not a
+  # typeless entry for the chunked walk either: stock fails its change_dir into
+  # the absent directory and sends nothing of it. The typeless entry would name
+  # the transfer root itself, which a receiver refuses as a non-directory root.
+  def test_a_chunked_walk_does_not_emit_a_missing_transfer_root
+    errors = [] of String
+    walk = LocalTree::Walk.new([] of String, true,
+      missing: [File.join(@root, "gone", "."), File.join(@root, "nope.txt")],
+      errors: errors)
+
+    entries = walk.start
+    assert_equal ["nope.txt"], names(entries)
+    assert entries.all?(&.entry.mode_less?)
+    assert_equal 1, errors.size
+    assert_includes errors.first, "gone"
+    assert_includes errors.first, "change_dir failed"
+  end
+
   def test_normalise_strips_the_path_noise
     assert_equal "a/b", LocalTree.normalise("./a//b/")
     assert_equal "b", LocalTree.normalise("a/./../b")

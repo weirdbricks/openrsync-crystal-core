@@ -198,18 +198,33 @@ class ServerChunkedTest < Minitest::Test
     end
   end
 
-  # A name arrives once in a transfer: two entries with one name would be two
-  # writes to one path, and the second would be applied against a list that no
-  # longer describes it.
-  def test_a_receiving_server_refuses_a_duplicate_pathname
+  # Every entry of a chunk has to sit in the directory its marker named: stock
+  # aborts the run on a name whose parent does not match (`flist.c`, "ABORTING
+  # due to invalid path from sender"). Per-chunk accounting and delete-during
+  # rely on that invariant.
+  def test_a_receiving_server_refuses_an_entry_outside_its_chunks_directory
     with_server do |peer, status, diagnostics|
-      write_chunk(peer, [directory_entry("."), directory_entry("d0")])
+      write_chunk(peer, [directory_entry("d0")])
       peer.write_ndx(OpenRsyncCrystalCore::Wire::NDX_FLIST_OFFSET, PROTOCOL)
-      write_chunk_entries(peer, [directory_entry("d0")], close: true)
+      write_chunk_entries(peer, [directory_entry("other/x")], close: true)
       peer.flush
 
       assert_status status, OpenRsyncCrystalCore::Server::EXIT_PROTOCOL, diagnostics
-      assert_includes diagnostics.to_s, "duplicate pathname d0"
+      assert_includes diagnostics.to_s, "invalid path from sender: other/x"
+      assert_includes diagnostics.to_s, "not in d0"
+    end
+  end
+
+  # The first chunk belongs to the transfer root, so a name below a directory
+  # cannot travel in it.
+  def test_a_receiving_server_refuses_a_first_chunk_entry_below_a_directory
+    with_server do |peer, status, diagnostics|
+      write_chunk(peer, [directory_entry("a/b")])
+      peer.flush
+
+      assert_status status, OpenRsyncCrystalCore::Server::EXIT_PROTOCOL, diagnostics
+      assert_includes diagnostics.to_s, "invalid path from sender: a/b"
+      assert_includes diagnostics.to_s, "the transfer root"
     end
   end
 
