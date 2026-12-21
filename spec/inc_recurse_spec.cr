@@ -709,6 +709,28 @@ class IncRecurseTest < Minitest::Test
     assert_equal 4, io.size - io.pos
   end
 
+  # The safe end-of-list marker is a negotiated capability below protocol 31.
+  # Without it, those two bytes are an entry flag word and the chunk does not
+  # close on them.
+  def test_a_chunk_safe_end_marker_is_not_accepted_without_the_capability
+    io = IO::Memory.new
+    peer = Wire.new(io)
+    peer.write_short((OpenRsyncCrystalCore::FileList::EXTENDED_FLAGS |
+                      OpenRsyncCrystalCore::FileList::IO_ERROR_ENDLIST).to_u16!)
+    peer.write_varint(1)
+    peer.write_byte('x'.ord.to_u8)
+    peer.write_varlong(0_i64, 3)
+    peer.write_varlong(0_i64, 4)
+    peer.write_uint(0o100644_u32)
+    write_end(peer)
+
+    wire = rewind(io)
+    chunks = reader_for(wire, 30)
+    chunks.read_chunk(wire)
+    assert_equal %w[x], chunks.entries.map(&.name)
+    assert_equal 0, chunks.list.io_error
+  end
+
   # A session that never asked for a chunked list never reads one: a marker
   # arriving in its answer stream is a peer writing a list this side has no
   # room for, and it is refused where it appears rather than read as an index.

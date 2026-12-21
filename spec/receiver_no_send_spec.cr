@@ -56,13 +56,15 @@ class ReceiverNoSendTest < Minitest::Test
   # both sides share. With `linked`, a and b are one file, and b leads: a group the
   # sink holds nowhere is led by its last name, as stock does.
   private def walk(transfer : OpenRsyncCrystalCore::Options,
-                   linked : Bool = false) : {Array(Bytes), Bytes, Hash(String, Int32)}
+                   linked : Bool = false,
+                   io_error : Int32 = 0) : {Array(Bytes), Bytes, Hash(String, Int32)}
     io = IO::Memory.new
     options = transfer.flist_options(PROTOCOL, true, false)
     writer = OpenRsyncCrystalCore::FlistWriter.new(Wire.new(io), options, PROTOCOL)
     dot = directory(".")
     dot.entry.top_level = true
-    writer.write([dot, file("a", linked), file("b", linked), directory("d")], dot)
+    writer.write([dot, file("a", linked), file("b", linked), directory("d")], dot,
+      io_error)
     pieces = [io.to_slice.dup]
     io.clear
 
@@ -88,13 +90,13 @@ class ReceiverNoSendTest < Minitest::Test
   # Returns how the receiver ended, how many errors it counted, and the
   # destination.
   private def with_pull(transfer : OpenRsyncCrystalCore::Options, setup : String -> Nil = ->(_dest : String) { },
-                        linked : Bool = false,
+                        linked : Bool = false, io_error : Int32 = 0,
                         &script : Wire, Array(Bytes), Bytes, Hash(String, Int32) -> Nil) : {Exception?, Int64, String}
     root = File.join(Dir.tempdir, "openrsync-no-send-#{Random::Secure.hex(4)}")
     dest = File.join(root, "dest")
     Dir.mkdir_p(dest)
     setup.call(dest)
-    chunks, ending, indexes = walk(transfer, linked)
+    chunks, ending, indexes = walk(transfer, linked, io_error)
 
     ours_in, peer_out = IO.pipe
     peer_in, ours_out = IO.pipe
@@ -322,6 +324,31 @@ class ReceiverNoSendTest < Minitest::Test
       ensure
         cleanup(dest)
       end
+    end
+  end
+
+  # One general error bit announced by the first chunk stays one error when the
+  # second chunk closes with no new bit: the chunk list keeps the cumulative OR
+  # of every closing word, so counting each word counted the same bit again.
+  def test_a_general_chunk_error_bit_is_counted_once
+    error, errors, dest = with_pull(transfer_options,
+      io_error: OpenRsyncCrystalCore::FileList::IOERR_GENERAL) do |peer, chunks, ending, slots|
+      assert_equal slots["a"], read_request(peer)
+      assert_equal slots["b"], read_request(peer)
+      write_data(peer, slots["a"], "good")
+      write_data(peer, slots["b"], "fine")
+      peer.flush
+      expect_marker(peer)
+      finish_walk(peer, chunks, ending, slots)
+    end
+    begin
+      assert_nil error
+      assert_equal 1, errors
+      assert_equal "good", File.read(File.join(dest, "a"))
+      assert_equal "fine", File.read(File.join(dest, "b"))
+      assert_equal "deep", File.read(File.join(dest, "d", "x"))
+    ensure
+      cleanup(dest)
     end
   end
 

@@ -331,7 +331,7 @@ module OpenRsyncCrystalCore
         record_io_error(wire.read_varint)
         return true
       end
-      if @options.protocol >= 30 &&
+      if @options.protocol >= 30 && @options.safe_end_of_list? &&
          flag == (FileList::EXTENDED_FLAGS | FileList::IO_ERROR_ENDLIST)
         record_io_error(wire.read_varint)
         return true

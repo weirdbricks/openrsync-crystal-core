@@ -150,6 +150,25 @@ class GapsReceiverTest < Minitest::Test
     end
   end
 
+  # A compatibility-flags word with the high bit set is malformed, and reaches
+  # the caller through the library's error contract rather than as an
+  # OverflowError from converting it to UInt32.
+  def test_a_batch_with_negative_compatibility_flags_is_refused
+    with_tree do |root|
+      path = File.join(root, "negative.batch")
+      io = IO::Memory.new
+      wire = Wire.new(io)
+      wire.write_int(0)
+      wire.write_int(31)
+      wire.write_bytes(Bytes[0xf0_u8, 0xff, 0xff, 0xff, 0xff])
+      wire.write_int(0)
+      File.write(path, io.to_slice)
+
+      error = assert_raises(Error) { Batch::Reader.open(path) }
+      assert_match(/compatibility flags -1 are negative/, error.message.to_s)
+    end
+  end
+
   # Below protocol 30 a recording cannot be replayed here: its answers
   # carry no change-flag word to tell a report from a request.
   def test_a_pre_30_batch_is_refused_as_unreplayable

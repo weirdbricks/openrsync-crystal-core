@@ -75,7 +75,9 @@ module OpenRsyncCrystalCore
     # reported them, drained by the sending side once it has written what they
     # name. This is the one per-file acknowledgement the protocol has, and the
     # only thing that ever tells a sender it may remove a source file
-    # (`--remove-source-files`).
+    # (`--remove-source-files`). The queue is bounded at #MAX_CONFIRMATIONS:
+    # nothing but the sending side drains it, and a hostile peer can otherwise
+    # send these for as long as it likes.
     getter confirmed : Array(Confirmation)
 
     # The file indexes the peer has said it will not send (`MSG_NO_SEND`), in
@@ -87,8 +89,9 @@ module OpenRsyncCrystalCore
     # The `IOERR_*` bits the peer has announced in `MSG_IO_ERROR` messages so
     # far: a sender that could not read a file says so this way, after its list
     # has gone, and a receiving side that deletes late must still hear it. Only
-    # a well-formed four-byte message counts; the bits are a mask, so a hostile
-    # peer can set nothing here that the list's own closing word could not.
+    # a well-formed four-byte message counts, and any other length is refused
+    # like a malformed success report; the bits are a mask, so a hostile peer
+    # can set nothing here that the list's own closing word could not.
     getter peer_io_error : Int32 = 0
 
     # Whether a `MSG_NO_SEND` is decoded and queued in #no_sends instead of
@@ -448,6 +451,8 @@ module OpenRsyncCrystalCore
     # Writes `data` with `tag`. Only data may be written before multiplexing
     # starts, since untagged output has nowhere to carry a tag.
     def write_bytes(data : Bytes, tag : IOTag = IOTag::Data) : Nil
+      check_stopped! unless @reporting.get == 1
+
       # A recording copies the raw stream, before any framing: that is what a
       # batch file holds, and what its reader expects.
       @batch_sink.try(&.write(data)) if tag.data?
@@ -737,6 +742,7 @@ module OpenRsyncCrystalCore
     # Reads `count` bytes of payload, pulling frames from the wire as needed
     # and stashing anything that is not data.
     def read_bytes(count : Int32) : Bytes
+      check_stopped!
       # The length is the peer's number: `--max-alloc` is the ceiling on what
       # one allocation may cost, and it is checked before one byte of buffer
       # exists. openrsync bounds each site instead (a literal token, a block
@@ -782,6 +788,7 @@ module OpenRsyncCrystalCore
     end
 
     def read_bytes_into(dest : Bytes) : Bytes
+      check_stopped!
       count = dest.size
       if @max_alloc > 0 && count.to_i64 > @max_alloc
         raise ProtocolError.new("a #{count}-byte read is past the " \
@@ -823,6 +830,7 @@ module OpenRsyncCrystalCore
     # The view is the caller's to keep: a payload handed out this way is
     # retired rather than recycled, so no later frame is ever read into it.
     def read_transient(count : Int32) : Bytes?
+      check_stopped!
       if @max_alloc > 0 && count.to_i64 > @max_alloc
         raise ProtocolError.new("a #{count}-byte read is past the " \
                                 "#{@max_alloc}-byte allocation ceiling")
@@ -907,6 +915,12 @@ module OpenRsyncCrystalCore
     # being asked rather than one with files to skip.
     MAX_NO_SENDS = 1024
 
+    # The most success reports kept undrained. The sending side drains the queue
+    # after each answer and each round, and a receiving side has no use for the
+    # message at all, so a queue this long is a peer that talks without being
+    # asked rather than one with files to confirm.
+    MAX_CONFIRMATIONS = 1024
+
     # A `MSG_NO_SEND` carries the index alone.
     NO_SEND_SIZE = 4
 
@@ -933,7 +947,11 @@ module OpenRsyncCrystalCore
     # index.
     private def record_peer_message(frame : Mplex::Frame) : Nil
       if frame.tag.success?
-        @confirmed << decode_confirmation(frame.payload)
+        confirmation = decode_confirmation(frame.payload)
+        if @confirmed.size >= MAX_CONFIRMATIONS
+          raise ProtocolError.new("peer sent more than #{MAX_CONFIRMATIONS} success reports without this side draining them")
+        end
+        @confirmed << confirmation
         return
       end
 
@@ -942,7 +960,11 @@ module OpenRsyncCrystalCore
         return
       end
 
-      if frame.tag.io_error? && frame.payload.size == IO_ERROR_SIZE
+      if frame.tag.io_error?
+        unless frame.payload.size == IO_ERROR_SIZE
+          raise ProtocolError.new(
+            "an I/O error message of #{frame.payload.size} bytes is not one this protocol sends")
+        end
         @peer_io_error |= IO::ByteFormat::LittleEndian.decode(Int32, frame.payload)
         return
       end
@@ -994,6 +1016,7 @@ module OpenRsyncCrystalCore
     # that says so is read here as a frame and not as bytes, which is what
     # lets the caller stop waiting without a byte of an index half read.
     def data_or_no_send? : Bool
+      check_stopped!
       return false unless @no_sends.empty?
       return true unless @multiplex_reads && @collect_no_sends
 
@@ -1041,6 +1064,7 @@ module OpenRsyncCrystalCore
     # The next framed message, taken from the reader fiber when one is
     # running and straight off the stream otherwise.
     private def next_frame : Mplex::Frame
+      check_stopped!
       flush_before_wait
       unless reader = @reader
         return guard { Mplex.read(@io, @max_alloc, @pool) }

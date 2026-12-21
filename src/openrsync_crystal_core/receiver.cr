@@ -1614,12 +1614,19 @@ module OpenRsyncCrystalCore
     # remembered on its own (exit 24 when nothing else failed). A peer that
     # stops the transfer at this point leaves the sender writing into a
     # closed end, which is the exit-12 the reference never produces.
+    #
+    # A chunked list's closing word is cumulative (`FileChunks#record_io_error`
+    # ORs each chunk's bits into `list.io_error`), so the same bit arrives
+    # again with every later chunk. Only a bit this side has not seen yet is a
+    # new error; counting the word each time inflated #errors by one per chunk
+    # for one general bit.
     private def record_io_error(errors : Int32) : Nil
-      return if errors.zero?
+      news = errors & ~@peer_io_error
+      return if news.zero?
 
-      @peer_io_error |= errors
-      @errors += 1 unless (errors & FileList::IOERR_GENERAL).zero?
-      @vanished = true unless (errors & FileList::IOERR_VANISHED).zero?
+      @peer_io_error |= news
+      @errors += 1 unless (news & FileList::IOERR_GENERAL).zero?
+      @vanished = true unless (news & FileList::IOERR_VANISHED).zero?
     end
 
     # The rounds that follow the redo, each one closed by a marker the sender

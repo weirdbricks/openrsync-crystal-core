@@ -249,4 +249,94 @@ class WireFixTest < Minitest::Test
   ensure
     child.try(&.close)
   end
+
+  # A malformed `MSG_IO_ERROR` is not a diagnostic frame: stock rsync requires
+  # exactly four bytes and aborts otherwise, so another length is refused
+  # instead of being kept in #peer_messages.
+  def test_a_malformed_io_error_message_is_refused
+    [1, 3, 5, 8].each do |size|
+      io = IO::Memory.new
+      OpenRsyncCrystalCore::Mplex.write(io, OpenRsyncCrystalCore::IOTag::IOError,
+        Bytes.new(size))
+      OpenRsyncCrystalCore::Mplex.write(io, OpenRsyncCrystalCore::IOTag::Data,
+        Bytes.new(4))
+      io.rewind
+      wire = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
+
+      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { wire.read_int }
+      assert_includes error.message.to_s, "I/O error"
+      assert_empty wire.peer_messages
+    end
+  end
+
+  # Every `MSG_SUCCESS` frame is decoded into #confirmed, so a peer that sends
+  # them endlessly must not be able to grow that queue without bound.
+  def test_success_confirmations_are_bounded
+    io = IO::Memory.new
+    payload = Bytes.new(OpenRsyncCrystalCore::Wire::CONFIRMATION_SIZE)
+    (OpenRsyncCrystalCore::Wire::MAX_CONFIRMATIONS + 1).times do |index|
+      IO::ByteFormat::LittleEndian.encode(index, payload)
+      OpenRsyncCrystalCore::Mplex.write(io, OpenRsyncCrystalCore::IOTag::Success, payload)
+    end
+    OpenRsyncCrystalCore::Mplex.write(io, OpenRsyncCrystalCore::IOTag::Data,
+      Bytes.new(4))
+    io.rewind
+    wire = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
+
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { wire.read_int }
+    assert_includes error.message.to_s, "success reports"
+  end
+
+  # A stop is noticed before a buffered payload is handed out, not only when
+  # the next frame has to be read off the stream.
+  def test_a_stopped_wire_does_not_serve_a_buffered_payload
+    io = IO::Memory.new
+    writer = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
+    writer.coalesced_writes do
+      writer.write_int(7)
+      writer.write_int(8)
+    end
+    io.rewind
+    wire = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
+
+    assert_equal 7, wire.read_int
+    wire.stop(close_io: false)
+    assert_raises(OpenRsyncCrystalCore::Stopped) { wire.read_int }
+  end
+
+  # The same holds for frames the reader fiber already pulled into its queue.
+  def test_a_stopped_wire_does_not_serve_a_queued_frame
+    io = IO::Memory.new
+    writer = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
+    writer.write_int(1)
+    writer.write_int(2)
+    io.rewind
+    wire = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
+    wire.start_reader
+
+    assert_equal 1, wire.read_int
+    wire.stop(close_io: false)
+    assert_raises(OpenRsyncCrystalCore::Stopped) { wire.read_int }
+  end
+
+  # A coalesced write is refused at the write itself, not only when the block
+  # or a flush finally pushes the gathered bytes out.
+  def test_a_stopped_wire_refuses_a_coalesced_write_at_once
+    wire = OpenRsyncCrystalCore::Wire.new(IO::Memory.new, multiplexed: true)
+    wire.stop(close_io: false)
+    write = -> do
+      wire.write_int(1)
+      false
+  rescue OpenRsyncCrystalCore::Stopped
+    true
+    end
+    refused = false
+    begin
+      wire.coalesced_writes { refused = write.call }
+    rescue OpenRsyncCrystalCore::Stopped
+      # The gathered bytes cannot be flushed once the wire is stopped.
+    end
+
+    assert refused, "the stop was not noticed until the gathered bytes flushed"
+  end
 end

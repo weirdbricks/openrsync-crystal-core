@@ -565,8 +565,11 @@ module OpenRsyncCrystalCore
       session.negotiate(remote_version)
 
       if session.protocol >= 30
-        flags = session.wire.read_varint.to_u32
-        session.negotiate_flags(flags)
+        value = session.wire.read_varint
+        if value < 0
+          raise ProtocolError.new("peer announced a negative compatibility flags word #{value}")
+        end
+        session.negotiate_flags(value.to_u32)
         refuse_unnegotiable_compression(session)
         negotiate_strings(session)
       end

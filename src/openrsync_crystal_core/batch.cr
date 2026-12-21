@@ -307,7 +307,14 @@ module OpenRsyncCrystalCore
                             "from a file this side asked for")
           end
 
-          compat = protocol >= 30 ? wire.read_varint.to_u32 : 0_u32
+          compat = 0_u32
+          if protocol >= 30
+            value = wire.read_varint
+            if value < 0
+              raise Error.new("#{path}: the batch file's compatibility flags #{value} are negative")
+            end
+            compat = value.to_u32
+          end
           seed = wire.read_int
           new(path, protocol, compat, seed, flags, io)
         rescue error

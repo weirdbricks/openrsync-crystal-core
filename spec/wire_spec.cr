@@ -218,24 +218,25 @@ class WireTest < Minitest::Test
   end
 
   # Stock rsync emits MSG_REDO and MSG_IO_ERROR in normal operation. They are
-  # not data, so they belong in #peer_messages instead of killing the read.
-  def test_redo_and_io_error_frames_reach_peer_messages
+  # not data, so a redo stays in #peer_messages and a well-formed I/O error is
+  # folded into #peer_io_error instead of killing the read.
+  def test_redo_and_io_error_frames_are_read_out_of_band
     io = IO::Memory.new
     writer = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
     writer.write_bytes("redo".to_slice, OpenRsyncCrystalCore::IOTag::Redo)
-    writer.write_bytes("dsk".to_slice, OpenRsyncCrystalCore::IOTag::IOError)
+    writer.write_int(1, OpenRsyncCrystalCore::IOTag::IOError)
     writer.write_int(7)
 
     io.rewind
     reader = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
     assert_equal 7, reader.read_int
-    assert_equal [OpenRsyncCrystalCore::IOTag::Redo, OpenRsyncCrystalCore::IOTag::IOError],
-      reader.peer_messages.map(&.tag)
+    assert_equal [OpenRsyncCrystalCore::IOTag::Redo], reader.peer_messages.map(&.tag)
+    assert_equal 1, reader.peer_io_error
   end
 
   # A well-formed `MSG_IO_ERROR` is a four-byte mask and is folded into
   # #peer_io_error; the bits of several messages add up, and a message of any
-  # other length is only kept as a message.
+  # other length is refused.
   def test_an_io_error_message_sets_the_peer_io_error_bits
     io = IO::Memory.new
     writer = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)

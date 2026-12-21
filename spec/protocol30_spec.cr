@@ -262,6 +262,26 @@ class Protocol30SessionTest < Minitest::Test
     end
   end
 
+  # A compatibility-flags word with the high bit set is malformed rather than a
+  # conversion overflow.
+  def test_a_negative_compatibility_flags_word_is_refused
+    peer = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(peer)
+    wire.write_int(30)
+    wire.write_bytes(Bytes[0xf0_u8, 0xff, 0xff, 0xff, 0xff])
+    wire.write_int(0)
+    peer.rewind
+
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, IO::Memory.new)),
+      local_version: 30)
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::Handshake.client(session)
+    end
+    assert_includes error.message.to_s, "negative compatibility"
+    refute session.wire.multiplex_reads?
+  end
+
   def test_the_capability_string_appears_only_from_protocol_30
     assert_equal "e.fxC", OpenRsyncCrystalCore::Session.capability_string(30)
     assert_nil OpenRsyncCrystalCore::Session.capability_string(29)
@@ -299,10 +319,11 @@ class Protocol30ListTest < Minitest::Test
   IO_ERROR = "19012e003c006b5c8117fd41000098066c6f636b6564003c0000400000041001"
 
   private def read(hex : String, hard_links : Bool = false, checksum : Bool = false,
-                   preserve_ids : Bool = true) : OpenRsyncCrystalCore::FileList
+                   preserve_ids : Bool = true, safe_flist : Bool = true) : OpenRsyncCrystalCore::FileList
     options = OpenRsyncCrystalCore::FileList::Options.new(protocol: 30,
       hard_links: hard_links, checksum: checksum,
-      preserve_uids: preserve_ids, preserve_gids: preserve_ids)
+      preserve_uids: preserve_ids, preserve_gids: preserve_ids,
+      safe_flist: safe_flist)
     bytes = Bytes.new(hex.size // 2) { |index| hex[index * 2, 2].to_u8(16) }
     OpenRsyncCrystalCore::FileList.read(
       OpenRsyncCrystalCore::Wire.new(IO::Memory.new(bytes)), options)
@@ -354,6 +375,31 @@ class Protocol30ListTest < Minitest::Test
     assert_equal %w[. locked], list.entries.map(&.name)
     assert list.entries[1].directory?
     assert_equal 1, list.io_error
+  end
+
+  # The safe end-of-list marker is a negotiated capability below protocol 31.
+  # Without it, those two bytes are an entry flag word, not the end of the
+  # list: the next byte is read as a one-byte name length and the entry that
+  # follows is decoded instead of the list closing with an error count.
+  def test_a_safe_end_of_list_marker_is_not_accepted_without_the_capability
+    io = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    wire.write_short((OpenRsyncCrystalCore::FileList::EXTENDED_FLAGS |
+                      OpenRsyncCrystalCore::FileList::IO_ERROR_ENDLIST).to_u16!)
+    wire.write_varint(1)
+    wire.write_byte('x'.ord.to_u8)
+    wire.write_varlong(0_i64, 3)
+    wire.write_varlong(0_i64, 4)
+    wire.write_uint(0o100644_u32)
+    wire.write_byte(0_u8)
+
+    options = OpenRsyncCrystalCore::FileList::Options.new(protocol: 30,
+      preserve_uids: false, preserve_gids: false,
+      numeric_ids: OpenRsyncCrystalCore::NidsMode::Full)
+    list = OpenRsyncCrystalCore::FileList.read(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new(io.to_slice)), options)
+    assert_equal %w[x], list.entries.map(&.name)
+    assert_equal 0, list.io_error
   end
 end
 
