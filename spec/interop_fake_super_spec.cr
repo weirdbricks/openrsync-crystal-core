@@ -353,13 +353,91 @@ class InteropFakeSuperTest < Minitest::Test
     end
   end
 
+  # A fake-super special is an empty regular placeholder. A stale regular file
+  # at its name must not keep its payload: stock rsync replaces it with an
+  # empty placeholder, and so must this side (issue 109).
+  def test_a_fake_super_special_placeholder_does_not_keep_a_stale_payload
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, reference|
+        assert_equal 0, LibC.mkfifo(File.join(source, "fifo"), 0o644_u16)
+        payload = "thirteen bytes"
+        [dest, reference].each do |sink|
+          File.write(File.join(sink, "fifo"), payload)
+        end
+
+        options = options(fake_super: true, xattrs: true)
+        argv = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
+          sources: ["#{source}/"], protocol: protocol)
+        argv.insert(-2, "--fake-super")
+        run_client(argv, protocol) do |session|
+          OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"]).run
+        end
+
+        status = Process.run("rsync", ["-aX", "--fake-super", "#{source}/", "#{reference}/"],
+          output: Process::Redirect::Close, error: Process::Redirect::Close)
+        assert status.success?, "the reference run failed"
+
+        target = File.join(dest, "fifo")
+        assert File.file?(target), "the fifo placeholder is not a regular file"
+        assert_equal 0, File.info(target).size,
+          "the fifo placeholder kept a stale payload"
+        assert_equal spec_xattr_text(File.join(reference, "fifo"), STAT),
+          spec_xattr_text(target, STAT),
+          "the fifo placeholder's stored stat is not stock rsync's"
+      end
+    end
+  end
+
+  # A fake-super basis copy is a regular placeholder whose real mode and ids
+  # belong to the placeholder file, not to the entry the sender described. The
+  # comparison has to read its stored `rsync.%stat`, which is what stock rsync
+  # accepts for a `--compare-dest` or `--link-dest` match (issue 108).
+  def test_basis_matching_reads_a_fake_super_placeholders_stored_stat
+    {
+      OpenRsyncCrystalCore::BaseMode::Link    => :linked,
+      OpenRsyncCrystalCore::BaseMode::Compare => :absent,
+    }.each do |mode, outcome|
+      with_trees do |source, dest, basis|
+        status = Process.run("rsync", ["-aX", "--fake-super", "#{source}/", "#{basis}/"],
+          output: Process::Redirect::Close, error: Process::Redirect::Close)
+        assert status.success?, "the reference basis sink failed"
+
+        options = options(fake_super: true, xattrs: true,
+          basedir: [basis], alt_base_mode: mode)
+        argv = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
+          sources: ["#{source}/"], protocol: 31)
+        argv.insert(-2, "--fake-super")
+        run_client(argv, 31) do |session|
+          OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"]).run
+        end
+
+        %w[setuid.txt owned.txt].each do |name|
+          target = File.join(dest, name)
+          case outcome
+          when :linked
+            assert File.file?(target), "#{name} did not reach the sink under --link-dest"
+            assert_equal OpenRsyncCrystalCore::FileIdentity.of(File.join(basis, name)),
+              OpenRsyncCrystalCore::FileIdentity.of(target),
+              "#{name} was copied instead of linked from its fake-super basis"
+          when :absent
+            refute File.exists?(target),
+              "#{name} was transferred instead of being left absent under --compare-dest"
+          end
+        end
+      end
+    end
+  end
+
   private def options(fake_super : Bool = false, xattrs : Bool = false,
-                      acls : Bool = false, inplace : Bool = false) : OpenRsyncCrystalCore::Options
+                      acls : Bool = false, inplace : Bool = false,
+                      basedir : Array(String) = [] of String,
+                      alt_base_mode : OpenRsyncCrystalCore::BaseMode = OpenRsyncCrystalCore::BaseMode::Off) : OpenRsyncCrystalCore::Options
     OpenRsyncCrystalCore::Options.new(
       preserve_uids: true, preserve_gids: true, preserve_perms: true,
       preserve_times: true, preserve_links: true, devices: true,
       specials: true, recursive: true, fake_super: fake_super, xattrs: xattrs,
-      acls: acls, inplace: inplace)
+      acls: acls, inplace: inplace, basedir: basedir,
+      alt_base_mode: alt_base_mode)
   end
 
   # One pull into a sink with `-i`'s report handed back.

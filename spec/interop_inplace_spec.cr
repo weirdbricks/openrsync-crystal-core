@@ -86,6 +86,32 @@ class InteropInplaceTest < Minitest::Test
     end
   end
 
+  # An in-place update keeps the destination's inode, so a `-X` name the source
+  # no longer carries has to be removed from that inode rather than outliving
+  # the transfer, exactly as stock rsync does (issue 100).
+  def test_a_pull_in_place_removes_a_stale_xattr_like_stock_rsync
+    PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, reference|
+        spec_set_xattr(File.join(source, "hello.txt"), "user.kept", "kept")
+        [dest, reference].each do |sink|
+          spec_set_xattr(File.join(sink, "hello.txt"), "user.stale", "gone")
+        end
+        inode = FileIdentity.of(File.join(dest, "hello.txt"))
+
+        pull(options(inplace: true, xattrs: true), source, dest, protocol)
+        stock(source, reference, ["--inplace", "-X"])
+
+        assert_equal inode, FileIdentity.of(File.join(dest, "hello.txt")),
+          "the in-place write replaced the destination at protocol #{protocol}"
+        assert_nil spec_xattr(File.join(dest, "hello.txt"), "user.stale"),
+          "a stale attribute survived the in-place write at protocol #{protocol}"
+        assert_equal "kept", spec_xattr_text(File.join(dest, "hello.txt"), "user.kept")
+        assert_equal spec_xattr_text(File.join(reference, "hello.txt"), "user.kept"),
+          spec_xattr_text(File.join(dest, "hello.txt"), "user.kept")
+      end
+    end
+  end
+
   # A destination longer than the sender's copy is cut back to the sender's
   # size, in the inode it already lived in: an in-place write only ever writes
   # the bytes that arrive, so the tail has to go with `ftruncate`.
@@ -249,10 +275,11 @@ class InteropInplaceTest < Minitest::Test
 
   private def options(inplace : Bool = false, backup : Bool = false,
                       temp_dir : String? = nil,
-                      dry_run : DryRun = DryRun::Disabled) : Options
+                      dry_run : DryRun = DryRun::Disabled,
+                      xattrs : Bool = false) : Options
     Options.new(recursive: true, preserve_times: true, preserve_perms: true,
       preserve_links: true, inplace: inplace, backup: backup, temp_dir: temp_dir,
-      dry_run: dry_run)
+      dry_run: dry_run, xattrs: xattrs)
   end
 
   # How long a transfer against a stock peer may take before the spec gives up

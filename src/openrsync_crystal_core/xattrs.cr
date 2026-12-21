@@ -11,6 +11,8 @@ lib LibC
   fun lremovexattr(path : Char*, name : Char*) : Int
   fun fsetxattr(fd : Int, name : Char*, value : Void*, size : SizeT, flags : Int) : Int
   fun fgetxattr(fd : Int, name : Char*, value : Void*, size : SizeT) : SSizeT
+  fun flistxattr(fd : Int, list : Char*, size : SizeT) : SSizeT
+  fun fremovexattr(fd : Int, name : Char*) : Int
 end
 
 module OpenRsyncCrystalCore
@@ -363,8 +365,15 @@ module OpenRsyncCrystalCore
         if mode > MAX_MODE
           raise Error.new("#{STAT_NAME} mode #{matched[1]} is wider than a file mode")
         end
-        new(mode, matched[4].to_u32, matched[5].to_u32,
-          matched[2].to_i32, matched[3].to_i32)
+        uid = matched[4].to_u32?
+        gid = matched[5].to_u32?
+        major = matched[2].to_i32?
+        minor = matched[3].to_i32?
+        if uid && gid && major && minor
+          new(mode, uid, gid, major, minor)
+        else
+          raise Error.new("corrupt #{STAT_NAME} value #{text.inspect}")
+        end
       end
 
       # Whether this and another description say the same thing about a file,
@@ -599,23 +608,27 @@ module OpenRsyncCrystalCore
 
     # Sets one received set on an open descriptor: what a transferred file
     # takes, since the descriptor is the one its bytes were written through
-    # and the rename into place keeps what it carries. Nothing is removed
-    # here: the descriptor names a file this side just made.
+    # and the rename into place keeps what it carries. A temporary file has no
+    # names to remove, while an in-place or appended update keeps the
+    # destination inode, so the sender's set is the whole answer there and a
+    # name it did not send is removed here as it is through a path (issue 100).
     #
     # A value that did not travel is copied from the copy the destination
     # already holds at `basis` when that copy really is the value the digest
-    # stands for — the same comparison rsync's `rsync_xal_set()` makes against
-    # its basis file, which is why a delta over a file whose long attributes
-    # did not change costs no attribute bytes. A value nothing answers for is
+    # stands for (the same comparison rsync's `rsync_xal_set()` makes against
+    # its basis file, which is why a delta over a file whose long attributes did
+    # not change costs no attribute bytes). A value nothing answers for is
     # counted, since the file would otherwise land without a name the sender
     # described. Returns the number of names the kernel refused or the transfer
     # could not supply.
     def apply_fd(fd : Int32, items : Array(Xattr), policy : Policy,
                  basis : String? = nil) : Int32
       failures = 0
+      sent = Set(String).new
       items.each do |item|
         next unless policy.manages?(item.name)
 
+        sent << item.name
         value = item.inline? ? item.datum : basis.try { |path| held_value(path, item) }
         if value
           failures += 1 unless set_fd(fd, item.name, value)
@@ -623,7 +636,7 @@ module OpenRsyncCrystalCore
           failures += 1
         end
       end
-      failures
+      failures + remove_fd_extras(fd, sent, policy)
     end
 
     # Sets one received set through a path, which is how an attributes-only
@@ -658,12 +671,16 @@ module OpenRsyncCrystalCore
     # carried, of the values this side needs, each relative to the position
     # before it and ended by a single zero byte. rsync's
     # `send_xattr_request()` writes the same list and its reader tolerates a
-    # negative step, so a position may go backwards; what it may never be is
-    # the position just written, because a step of zero is how the message
-    # ends.
+    # negative step, so a position may go backwards; a position may not repeat
+    # at all, since a repeat cannot be told from a step of zero folded into the
+    # stream.
     def write_request(wire : Wire, positions : Array(Int32)) : Nil
       previous = 0
+      seen = Set(Int32).new
       positions.each do |position|
+        unless seen.add?(position)
+          raise Error.new("extended-attribute position #{position} named twice in one message")
+        end
         wire.write_varint(step_from(previous, position))
         previous = position
       end
@@ -673,11 +690,12 @@ module OpenRsyncCrystalCore
     # Reads a request and returns the positions it named, checked against the
     # set it refers to. Every refusal here is a peer's claim that cannot be
     # acted on: a list longer than the entry's own set can fill, a position the
-    # set does not hold, a value nothing abbreviated stands at, and an
-    # accumulator that would wrap. A position cannot repeat, because a step of
-    # zero is how the message ends.
+    # set does not hold, a value nothing abbreviated stands at, a position
+    # named twice even after stepping backwards, and an accumulator that would
+    # wrap.
     def read_request(wire : Wire, items : Array(Xattr)) : Array(Int32)
       positions = [] of Int32
+      seen = Set(Int32).new
       current = 0
       loop do
         step = wire.read_varint
@@ -689,6 +707,10 @@ module OpenRsyncCrystalCore
         end
         current = advance(current, step)
         item = item_at(items, current)
+        unless seen.add?(current)
+          raise ProtocolError.new(
+            "peer asked for extended-attribute position #{current} twice")
+        end
         if item.inline?
           raise ProtocolError.new(
             "attribute ##{current} (#{item.name}) was not listed by its digest, so it cannot be asked for")
@@ -706,8 +728,12 @@ module OpenRsyncCrystalCore
     # never writes an answer its own reader would refuse.
     def write_answer(wire : Wire, answers : Array(Tuple(Int32, Bytes))) : Nil
       previous = 0
+      seen = Set(Int32).new
       total = 0_i64
       answers.each do |(position, value)|
+        unless seen.add?(position)
+          raise Error.new("extended-attribute position #{position} named twice in one message")
+        end
         if value.size > MAX_DATUM
           raise Error.new("#{value.size} bytes of extended-attribute value is more than the #{MAX_DATUM} a transfer carries")
         end
@@ -738,6 +764,7 @@ module OpenRsyncCrystalCore
       items.each { |item| total += item.datum_length }
       current = 0
       count = 0
+      seen = Set(Int32).new
       loop do
         step = wire.read_varint
         break if step.zero?
@@ -749,6 +776,10 @@ module OpenRsyncCrystalCore
         end
         current = advance(current, step)
         item = item_at(updated, current)
+        unless seen.add?(current)
+          raise ProtocolError.new(
+            "peer answered extended-attribute position #{current} twice")
+        end
         if item.inline?
           raise ProtocolError.new(
             "peer answered attribute ##{current} (#{item.name}), which was not listed by its digest")
@@ -962,6 +993,17 @@ module OpenRsyncCrystalCore
       split_names(buffer[0, read])
     end
 
+    private def fd_names(fd : Int32) : Array(String)
+      size = LibC.flistxattr(fd, nil, 0)
+      return [] of String if size <= 0
+
+      buffer = Bytes.new(size)
+      read = LibC.flistxattr(fd, buffer.to_unsafe.as(LibC::Char*), size.to_u64)
+      return [] of String if read <= 0
+
+      split_names(buffer[0, read])
+    end
+
     # A `llistxattr` buffer is the names one after another, each ended by a
     # NUL. A trailing entry with no NUL is not a name and is left out.
     private def split_names(bytes : Bytes) : Array(String)
@@ -1026,6 +1068,19 @@ module OpenRsyncCrystalCore
         next unless policy.removable?(name)
 
         failures += 1 unless LibC.lremovexattr(path, name).zero?
+      end
+      failures
+    end
+
+    # The same removal through an open descriptor, for an in-place or appended
+    # write that keeps the destination's inode.
+    private def remove_fd_extras(fd : Int32, sent : Set(String), policy : Policy) : Int32
+      failures = 0
+      fd_names(fd).each do |name|
+        next if sent.includes?(name)
+        next unless policy.removable?(name)
+
+        failures += 1 unless LibC.fremovexattr(fd, name).zero?
       end
       failures
     end

@@ -457,7 +457,7 @@ class XattrFileSystemTest < Minitest::Test
   end
 
   # The transferred-file path sets through the descriptor the bytes were
-  # written through, and removes nothing: it names a file this side just made.
+  # written through. A fresh temporary file has no extras to remove.
   def test_applying_through_a_descriptor_sets_the_sent_names
     with_file do |path|
       File.open(path, "r+") do |file|
@@ -468,6 +468,25 @@ class XattrFileSystemTest < Minitest::Test
       end
 
       assert_equal "v", String.new(spec_xattrs(path)["user.fresh"])
+    end
+  end
+
+  # An in-place or appended update keeps the destination's inode, so a name
+  # the sender did not send is removed through the descriptor as well: the
+  # sender's set is the whole answer (issue 100).
+  def test_applying_through_a_descriptor_removes_the_names_the_sender_did_not_send
+    with_file do |path|
+      spec_set_xattr(path, "user.stale", "gone")
+      File.open(path, "r+") do |file|
+        failures = OpenRsyncCrystalCore::Xattrs.apply_fd(file.fd,
+          [OpenRsyncCrystalCore::Xattr.value("user.fresh", "v".to_slice)],
+          OpenRsyncCrystalCore::Xattrs::Policy.new)
+        assert_equal 0, failures
+      end
+
+      assert_nil spec_xattr(path, "user.stale"),
+        "a stale attribute survived on the existing inode"
+      assert_equal "v", spec_xattr_text(path, "user.fresh")
     end
   end
 
@@ -643,6 +662,23 @@ class XattrRoundTest < Minitest::Test
     assert_equal [3, 1], OpenRsyncCrystalCore::Xattrs.read_request(stream, mixed)
   end
 
+  # A repeat that is not consecutive used to slip past the check for a step
+  # of zero: +1, +1, -1 names position 1 twice. The reader tracks every
+  # position it has seen, so the second naming is refused (issue 143).
+  def test_a_request_that_names_a_position_twice_is_refused
+    stream = wire do |block_wire|
+      block_wire.write_varint(1)
+      block_wire.write_varint(1)
+      block_wire.write_varint(-1)
+      block_wire.write_byte(0_u8)
+    end
+
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::Xattrs.read_request(stream, all_long)
+    end
+    assert_includes error.message.to_s, "twice"
+  end
+
   # A message that names nothing is a single zero byte, which is what an item
   # whose values all fit in the list gets.
   def test_an_empty_request_is_one_zero_byte
@@ -760,6 +796,22 @@ class XattrRoundTest < Minitest::Test
     assert answer.items[0].inline?
     assert_equal 0, answer.items[0].datum_length
     assert_empty answer.items[0].datum
+  end
+
+  # The same non-consecutive repeat in an answer is refused before it can
+  # replace a value a second time (issue 143).
+  def test_an_answer_that_names_a_position_twice_is_refused
+    stream = wire do |block_wire|
+      answer_pair(block_wire, 1, bytes("A" * 40))
+      answer_pair(block_wire, 1, bytes("B" * 40))
+      answer_pair(block_wire, -1, bytes("C" * 40))
+      block_wire.write_byte(0_u8)
+    end
+
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::Xattrs.read_answer(stream, all_long)
+    end
+    assert_includes error.message.to_s, "twice"
   end
 
   def test_an_answered_position_outside_the_set_is_refused

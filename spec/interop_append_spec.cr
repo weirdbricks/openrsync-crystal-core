@@ -71,6 +71,32 @@ class InteropAppendTest < Minitest::Test
     end
   end
 
+  # An append keeps the destination's inode, so a `-X` name the source no
+  # longer carries must go with the rest of the attributes, exactly as stock
+  # rsync does (issue 100).
+  def test_a_pull_append_removes_a_stale_xattr_like_stock_rsync
+    [AppendMode::Append, AppendMode::Verify].each do |mode|
+      with_pair do |source, dest, reference|
+        spec_set_xattr(File.join(source, "grow.txt"), "user.kept", "kept")
+        [dest, reference].each do |sink|
+          spec_set_xattr(File.join(sink, "grow.txt"), "user.stale", "gone")
+        end
+        inode = FileIdentity.of(File.join(dest, "grow.txt"))
+
+        pull(options(mode, xattrs: true), source, dest, 31)
+        stock(source, reference, [flag(mode), "-X"], 31)
+
+        assert_equal inode, FileIdentity.of(File.join(dest, "grow.txt")),
+          "#{flag(mode)} replaced the destination inode"
+        assert_nil spec_xattr(File.join(dest, "grow.txt"), "user.stale"),
+          "#{flag(mode)} kept a stale attribute on the existing inode"
+        assert_equal "kept", spec_xattr_text(File.join(dest, "grow.txt"), "user.kept")
+        assert_equal spec_xattr_text(File.join(reference, "grow.txt"), "user.kept"),
+          spec_xattr_text(File.join(dest, "grow.txt"), "user.kept")
+      end
+    end
+  end
+
   # The inode survives, because an append is an in-place write: rsync's own
   # parser sets `inplace` for both spellings, and the file that grows is the
   # file that was there.
@@ -422,9 +448,9 @@ class InteropAppendTest < Minitest::Test
     mode.verifies? ? "--append-verify" : "--append"
   end
 
-  private def options(mode : AppendMode) : Options
+  private def options(mode : AppendMode, xattrs : Bool = false) : Options
     Options.new(recursive: true, preserve_times: true, preserve_perms: true,
-      preserve_links: true, append: mode)
+      preserve_links: true, append: mode, xattrs: xattrs)
   end
 
   # The file the sink holds a proper prefix of, and the one it holds a wrong
