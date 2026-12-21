@@ -221,6 +221,20 @@ class ServerInteropTest < Minitest::Test
     end
   end
 
+  # Issue #125: a stock client's absolute-modifier rule resolves against the
+  # source tree the sending server walks. The rule is `-/ PATH` with the whole
+  # source path, and the file it names must not be sent.
+  def test_a_pull_honours_the_clients_absolute_filter_rule
+    with_trees do |source, dest, program|
+      target = File.join(source, "hello.txt")
+      run_rsync(["-a", "--filter=-/ #{target}", "--protocol=31", "-e", program,
+                 "--rsync-path=#{server_binary}", "host:#{source}/", "#{dest}/"])
+
+      refute File.exists?(File.join(dest, "hello.txt")), "the absolute rule excluded nothing"
+      assert_equal "", File.read(File.join(dest, "empty.txt"))
+    end
+  end
+
   # A pull with `--files-from` hands the names to the sender over the
   # connection: unframed below protocol 31, which is the one window where the
   # client answers with a bare write on a framed connection, and inside the

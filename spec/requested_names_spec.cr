@@ -202,6 +202,32 @@ class RequestedNamesTest < Minitest::Test
     refute two.accepts?("three")
   end
 
+  # Issue #92: a wildcard argument that happens to open with `~` is a pattern,
+  # not the uncertain bare `~`/`~user` home case. Stock under --secluded-args
+  # expands `~*` to the names it matches, so `wanted` is not accounted for.
+  def test_a_tilde_wildcard_matches_its_pattern_instead_of_claiming_a_slot
+    star = matcher(["~*"], recursive: true)
+    assert star.accepts?("~alice", directory: true)
+    assert star.accepts?("~alice/file")
+    refute star.accepts?("wanted", directory: true)
+    refute star.accepts?("wanted/file")
+
+    query = matcher(["~?"])
+    assert query.accepts?("~a")
+    refute query.accepts?("~alice")
+    refute query.accepts?("wanted")
+
+    brackets = matcher(["~[ab]"])
+    assert brackets.accepts?("~a")
+    assert brackets.accepts?("~b")
+    refute brackets.accepts?("~c")
+    refute brackets.accepts?("wanted")
+
+    # A tilde with a wildcard in a later component is still an unknown home.
+    relative = matcher(["~/~*"], relative: true)
+    assert relative.accepts?("wanted")
+  end
+
   def test_a_tilde_path_is_decided_by_its_last_component
     names = matcher(["~/wanted"])
 
@@ -247,6 +273,34 @@ class RequestedNamesTest < Minitest::Test
     last = matcher(["a/b/./c"], relative: true, recursive: true)
     assert last.accepts?("c", directory: true)
     refute last.accepts?("b", directory: true)
+  end
+
+  # Issue #128: a second `/./` leaves `./` behind after the first marker, so
+  # the sender writes the root `.` along with the rest of the path. The
+  # matcher used to split at the last marker and reject `.`.
+  def test_repeated_slash_dot_slash_pivots_bring_the_root_along
+    first = matcher(["a/././b/c"], relative: true, recursive: true)
+    assert first.accepts?(".", directory: true)
+    assert first.accepts?("b", directory: true)
+    assert first.accepts?("b/c")
+    assert first.accepts?("b/c/leaf")
+    refute first.accepts?("a", directory: true)
+    refute first.accepts?("a/b/c")
+
+    second = matcher(["a/b/././c"], relative: true, recursive: true)
+    assert second.accepts?(".", directory: true)
+    assert second.accepts?("c", directory: true)
+    assert second.accepts?("c/leaf")
+    refute second.accepts?("b", directory: true)
+
+    more = matcher(["a/./././b/c"], relative: true, recursive: true)
+    assert more.accepts?(".", directory: true)
+    assert more.accepts?("b/c")
+    refute more.accepts?("c")
+
+    leading = matcher(["./a/././b/c"], relative: true, recursive: true)
+    assert leading.accepts?(".", directory: true)
+    assert leading.accepts?("b/c")
   end
 
   def test_a_trailing_pivot_asks_for_the_contents_at_the_root

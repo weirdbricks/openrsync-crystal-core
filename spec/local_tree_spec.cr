@@ -48,6 +48,17 @@ class LocalTreeTest < Minitest::Test
     assert_equal ["sub", "sub/b.txt", "sub/deep"], names(nodes)
   end
 
+  # Issue #90: a bare directory in a --files-from list is only its own entry
+  # without recursion; it does not bring its children until `-r` asks. A
+  # trailing slash still asks for one level.
+  def test_a_bare_listed_directory_only_walks_when_recursion_asks
+    nodes = from_list("sub")
+    assert_equal ["sub"], names(nodes)
+
+    recursive = from_list("sub", recursive: true)
+    assert_equal ["sub", "sub/b.txt", "sub/deep", "sub/deep/c.txt"], names(recursive)
+  end
+
   def test_recursion_reaches_inside_the_named_directory
     nodes = from_list("sub/", recursive: true)
 

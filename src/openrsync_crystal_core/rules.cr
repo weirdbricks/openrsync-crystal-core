@@ -91,7 +91,7 @@ module OpenRsyncCrystalCore
     # working directory.
     def base=(root : String) : Nil
       if root.starts_with?('/')
-        @base = root
+        @base = root.ends_with?('/') ? root : "#{root}/"
         @cwd_end = nil
         return
       end
@@ -148,27 +148,62 @@ module OpenRsyncCrystalCore
                  inherited : RuleModifier = RuleModifier::None,
                  must_exist : Bool = true, delimiter : Char = '\n',
                  text : String? = nil) : Nil
-      contents =
-        if text
-          text
-        elsif file == "-"
-          STDIN.gets_to_end
-        elsif bounded?
-          return unless must_exist || File.exists?(file)
+      key = rule_file_key(file)
+      return if rule_file_blocked?(key)
 
-          read_rule_file(file)
-        else
-          begin
-            File.read(file)
-          rescue error : File::NotFoundError
-            return unless must_exist
-            raise FilterError.new("cannot read rules from #{file}: #{error.message}")
+      @state.active << key
+      begin
+        contents =
+          if text
+            text
+          elsif file == "-"
+            STDIN.gets_to_end
+          elsif bounded?
+            return unless must_exist || File.exists?(file)
+
+            read_rule_file(file)
+          else
+            begin
+              File.read(file)
+            rescue error : File::NotFoundError
+              return unless must_exist
+              raise FilterError.new("cannot read rules from #{file}: #{error.message}")
+            end
           end
-        end
 
-      contents.split(delimiter).each do |line|
-        add(line, default_type, inherited, delimiter)
+        contents.split(delimiter).each do |line|
+          add(line, default_type, inherited, delimiter)
+        end
+      ensure
+        @state.active.pop?
       end
+    end
+
+    # Largest chain of nested rule files followed before a rule file is
+    # refused, matching stock rsync's MAX_MERGE_DEPTH. A cycle is already cut
+    # by the active-file set; this bounds a chain of distinct files too.
+    MAX_MERGE_DEPTH = 32
+
+    # Canonical name of a rule file for cycle detection: the resolved path
+    # when it exists, and the expanded spelling otherwise.
+    private def rule_file_key(file : String) : String
+      File.realpath(file)
+    rescue File::Error
+      File.expand_path(file)
+    end
+
+    # Whether a rule file is already being read or walked (a cycle), or the
+    # nesting past the depth bound; a cycle is skipped and a chain that deep is
+    # refused.
+    private def rule_file_blocked?(key : String) : Bool
+      return true if @state.active.includes?(key)
+
+      if @state.active.size >= MAX_MERGE_DEPTH
+        raise FilterError.new("rule files are nested deeper than " \
+                              "#{MAX_MERGE_DEPTH} levels")
+      end
+
+      false
     end
 
     # Largest per-directory rule file read: bigger is refused rather than read
@@ -692,6 +727,7 @@ module OpenRsyncCrystalCore
                            delta_excluded : Bool) : Array({String, FilterRule})
       lines = [] of {String, FilterRule}
       @rules.each_with_index do |rule, index|
+        next if cleared?(index)
         next unless transferable?(rule, side, delta_excluded)
 
         command = wire_spelling(rule, index, side, protocol, delta_excluded)
@@ -756,11 +792,11 @@ module OpenRsyncCrystalCore
         (rule.original_modifiers & FilterRule::SEND_RECV_MASK) == FilterRule::SEND_RECV_MASK
     end
 
-    # What a receiving side leaves off its list: a rule a clear rule retired, a
-    # clear rule itself, one only the receiving side acts on, and the rules `-C`
-    # stands for (the sender expands those itself).
+    # What a receiving side leaves off its list: a clear rule itself, one only
+    # the receiving side acts on, and the rules `-C` stands for (the sender
+    # expands those itself). Retired rules are already skipped by `wire_lines`.
     private def receiver_skips?(rule : FilterRule, index : Int32) : Bool
-      return true if cleared?(index) || rule.type.clear? || receiver_only?(rule)
+      return true if rule.type.clear? || receiver_only?(rule)
 
       start = @cvs_start
       !start.nil? && index >= start
@@ -1018,6 +1054,9 @@ module OpenRsyncCrystalCore
     protected def dir_push_rule(rule : FilterRule, index : Int32, path : String,
                                 strip_dir : Int32, delimiter : Char) : Nil
       key = File.expand_path(File.join(path, rule.pattern))
+      canonical = rule_file_key(key)
+      return if rule_file_blocked?(canonical)
+
       snapshot = @state.bypass? ? nil : @state.snapshot
       file = key
       text = nil
@@ -1045,7 +1084,7 @@ module OpenRsyncCrystalCore
       merged = Rules.new(@state)
       merged.bounded = true
       chain = MergeRule.new(merged, path.byte_slice(strip_dir), @state.depth,
-        !rule.modifiers.merge_no_inherit?)
+        !rule.modifiers.merge_no_inherit?, canonical)
       chains = @chains[index] ||= [] of MergeRule
       chains.unshift(chain)
 
@@ -1199,8 +1238,14 @@ module OpenRsyncCrystalCore
 
       chains.each do |chain|
         next if !chain.inherited && @state.depth > chain.depth
+        next if @state.active.includes?(chain.key)
 
-        action = chain.ruleset.walk(filter, post_order, &block)
+        @state.active << chain.key
+        action = begin
+          chain.ruleset.walk(filter, post_order, &block)
+        ensure
+          @state.active.pop?
+        end
         # A clear rule inside a merged list ends that list's chain, but the
         # list that merged it in carries on.
         return Iteration::Continue if action.halt_chain?
@@ -1404,7 +1449,7 @@ module OpenRsyncCrystalCore
   # One directory's worth of rules merged into a dir-merge directive, from
   # `struct merge_rule`.
   private record MergeRule, ruleset : Rules, path : String, depth : Int32,
-    inherited : Bool
+    inherited : Bool, key : String
 
   # What every list in one tree of merged rules shares, openrsync's
   # `rule_dir_depth` and stock rsync's `saw_xattr_filter`.
@@ -1425,6 +1470,9 @@ module OpenRsyncCrystalCore
     getter failed : Set(String) = Set(String).new
     property snapshot_bytes : Int64 = 0_i64
     property? bypass : Bool = false
+    # Rule files being read or walked right now, outermost first, by canonical
+    # path: a cycle names one already here and is not followed again.
+    getter active : Array(String) = [] of String
   end
 
   # The path under test with the pieces every rule needs, from `struct
@@ -1452,8 +1500,8 @@ module OpenRsyncCrystalCore
     end
 
     private def resolve(base : String) : String
-      return path if path.starts_with?('/')
-      base + path
+      resolved = path.starts_with?('/') ? path : base + path
+      resolved.starts_with?('/') ? resolved.byte_slice(1) : resolved
     end
   end
 end
