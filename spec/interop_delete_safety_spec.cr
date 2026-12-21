@@ -211,7 +211,7 @@ class InteropDeleteSafetyTest < Minitest::Test
     [{nil, nil}, {0_i64, "--max-delete=-1"}, {-3_i64, "--max-delete=-1"},
      {7_i64, "--max-delete=7"}].each do |limit, word|
       options = OpenRsyncCrystalCore::Options.new(recursive: true, max_delete: limit)
-      argv = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver, sources: ["x/"])
+      argv = OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: "x/")
       found = argv.find(&.starts_with?("--max-delete"))
       assert_equal word, found, "for #{limit.inspect}"
     end

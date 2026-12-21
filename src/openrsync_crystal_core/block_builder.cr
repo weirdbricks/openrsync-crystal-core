@@ -11,6 +11,23 @@ module OpenRsyncCrystalCore
     # Longest block a protocol-30 peer accepts, rsync's `MAX_BLOCK_SIZE`.
     MAX_BLOCK_LEN_30 = 1 << 17
 
+    # Longest block rsync accepts below protocol 30. The reference raises its
+    # `MAX_BLOCK_SIZE` to this for the older protocol, and refuses anything
+    # longer at option-parse time.
+    MAX_BLOCK_LEN_LEGACY = 1 << 29
+
+    # The longest block a peer at *protocol* accepts: 128 KiB from 30, and
+    # 512 MiB below it, which is rsync's own `MAX_BLOCK_SIZE`.
+    def max_block_size(protocol : Int32) : Int32
+      protocol >= 30 ? MAX_BLOCK_LEN_30 : MAX_BLOCK_LEN_LEGACY
+    end
+
+    # That ceiling in rsync's own three-significant-digit spelling, for the
+    # diagnostic its option parser writes.
+    def max_block_size_text(protocol : Int32) : String
+      protocol >= 30 ? "128.00K" : "512.00M"
+    end
+
     # The block length rsync settles on: the configured size, else the square
     # root of the file rounded up to a multiple of eight, never below
     # #BLOCK_SIZE_MIN.

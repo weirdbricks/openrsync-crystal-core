@@ -143,7 +143,7 @@ module OpenRsyncCrystalCore
       # `--secluded-args` moves the tail of this command line onto the
       # connection, so the stream is handed to the parser: the words arrive
       # before the version banner and are read before anything else.
-      invocation = ServerArgv.parse(@words, @streams)
+      invocation = ServerArgv.parse(@words, @streams, @protocol)
       session = open_session(invocation)
       run_role(session, invocation)
       session.close
@@ -199,6 +199,7 @@ module OpenRsyncCrystalCore
       apply_checksum(session, invocation)
       refuse_fuzzy(session, invocation)
       refuse_atimes(session, invocation)
+      refuse_block_size(session, invocation)
       session
     end
 
@@ -281,6 +282,19 @@ module OpenRsyncCrystalCore
 
       raise Error.new("refusing --atimes: access times need protocol 28 or " \
                       "higher, and this run settled on #{session.protocol}")
+    end
+
+    # `-B` is bounded by the protocol's ceiling, 128 KiB from protocol 30 and
+    # 512 MiB below it, which is stock rsync's `MAX_BLOCK_SIZE`. The command
+    # line parse can only refuse the universal ceiling, so the negotiated
+    # version settles the rest here, before a block list is built.
+    private def refuse_block_size(session : Session,
+                                  invocation : ServerArgv::Invocation) : Nil
+      size = invocation.options.block_size
+      return if size <= BlockBuilder.max_block_size(session.protocol)
+
+      raise Error.new("--block-size=#{size} is too large " \
+                      "(max: #{BlockBuilder.max_block_size_text(session.protocol)})")
     end
 
     # The compression the argv asked for, as the session's stream. A `-z` and a

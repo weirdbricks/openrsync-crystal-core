@@ -36,10 +36,11 @@ module OpenRsyncCrystalCore
     # One size argument, `option` being the name rsync's diagnostic uses:
     # `--max-alloc=abc is invalid`, `--max-alloc=1 is too small (min: 1.00M or
     # 0 for unlimited)`, `--max-alloc=999999999999999999999 is too large`.
-    def parse_size(value : String, option : String, min_value : Int64) : Int64
+    def parse_size(value : String, option : String, min_value : Int64,
+                   default_suffix : Char = 'b') : Int64
       chars = value.chars
       index = scan_number(chars, 0)
-      power, index = suffix(chars, index, option, value)
+      power, index = suffix(chars, index, option, value, default_suffix)
       mult, index = multiplier(chars, index, option, value)
       resolved = scaled(number_of(chars, option, value), power, mult, option, value)
       resolved, index = adjusted(chars, index, resolved)
@@ -68,9 +69,11 @@ module OpenRsyncCrystalCore
     # where a suffix would go is rsync's own branch: the default suffix applies
     # (`--max-alloc` reads bytes) and the sign is left for the adjustment.
     private def suffix(chars : Array(Char), index : Int32, option : String,
-                       value : String) : {Int32, Int32}
-      return {0, index} if index >= chars.size
-      return {0, index} if chars[index] == '+' || chars[index] == '-'
+                       value : String, default_suffix : Char) : {Int32, Int32}
+      default_power = power_of(default_suffix) || raise ArgumentError.new(
+        "unknown default suffix #{default_suffix.inspect}")
+      return {default_power, index} if index >= chars.size
+      return {default_power, index} if chars[index] == '+' || chars[index] == '-'
 
       power = power_of(chars[index]) || raise invalid(option, value)
       {power, index + 1}

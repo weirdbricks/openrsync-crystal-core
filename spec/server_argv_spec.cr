@@ -109,15 +109,20 @@ class ServerArgvTest < Minitest::Test
 
     {27 => "--delete-before", 30 => "--delete-during", 31 => "--delete-during"}
       .each do |protocol, word|
-        [:sender, :receiver].each do |mode|
-          argv = OpenRsyncCrystalCore::ServerArgs.build(bare, mode,
-            sources: ["src/"], sink: "dst/", protocol: protocol)
+        argv = OpenRsyncCrystalCore::ServerArgs.build(bare, :sender,
+          sources: ["src/"], sink: "dst/", protocol: protocol)
 
-          assert_includes argv, word, "#{mode} at #{protocol}"
-          unless word == "--delete-before"
-            refute_includes argv, "--delete-before", "#{mode} at #{protocol}"
-          end
+        assert_includes argv, word, "sender at #{protocol}"
+        unless word == "--delete-before"
+          refute_includes argv, "--delete-before", "sender at #{protocol}"
         end
+
+        # A pull's peer is the sender, which never deletes, so the settled
+        # timing is kept home (issue 112).
+        pulled = OpenRsyncCrystalCore::ServerArgs.build(bare, :receiver,
+          sources: ["src/"], sink: "dst/", protocol: protocol)
+        refute pulled.any?(&.starts_with?("--delete")),
+          "receiver at #{protocol} should send no delete timing"
       end
   end
 
@@ -407,12 +412,20 @@ class ServerArgvTest < Minitest::Test
   end
 
   def test_a_value_that_is_not_a_number_is_refused
-    ["--bwlimit=lots", "--checksum-seed=abc", "--block-size=x", "--timeout=soon",
-     "--max-delete=many"].each do |word|
+    ["--checksum-seed=abc", "--timeout=soon", "--max-delete=many"].each do |word|
       error = assert_raises(OpenRsyncCrystalCore::Error) do
         OpenRsyncCrystalCore::ServerArgv.parse(["--server", word, "-r", ".", "dest/"])
       end
       assert_includes error.message.to_s, "number", "for #{word}"
+    end
+
+    # `--bwlimit` and `-B` use rsync's size grammar, whose diagnostic says the
+    # value is invalid.
+    ["--bwlimit=lots", "--block-size=x"].each do |word|
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        OpenRsyncCrystalCore::ServerArgv.parse(["--server", word, "-r", ".", "dest/"])
+      end
+      assert_includes error.message.to_s, "invalid", "for #{word}"
     end
   end
 
@@ -448,6 +461,192 @@ class ServerArgvTest < Minitest::Test
     invocation = parse_words("--server --timeout=30 . dest/")
 
     assert_equal 30.seconds, invocation.timeout
+  end
+
+  # Stock rsync settles option order last-one-wins for the switches that have
+  # a long negation, rather than letting one spelling always win (issue 114).
+  def test_option_order_is_last_one_wins
+    {
+      "-r --no-r"                          => :recursive,
+      "--mkpath --no-mkpath"               => :mkpath,
+      "--delay-updates --no-delay-updates" => :delay_updates,
+      "--super --no-super"                 => :super_user,
+      "--relative --no-relative"           => :relative,
+      "--specials --no-specials"           => :specials,
+      "--open-noatime --no-open-noatime"   => :open_noatime,
+    }.each do |words, field|
+      off = parse_words("--server #{words} . dest/").options
+      assert off_method(off, field), "#{words} should settle off"
+
+      positive, negative = words.split(' ', 2)
+      on_words = "#{negative} #{positive}"
+      on = parse_words("--server #{on_words} . dest/").options
+      assert on_method(on, field), "#{on_words} should settle on"
+    end
+
+    assert parse_words("--server --no-r -r . dest/").options.recursive
+    assert parse_words("--server --no-mkpath --mkpath . dest/").options.mkpath
+    assert parse_words("--server --no-delay-updates --delay-updates . dest/")
+      .options.delay_updates
+    assert parse_words("--server --no-super --super . dest/").options.super_user
+    assert parse_words("--server --no-relative --relative . dest/").options.relative
+    assert parse_words("--server --no-specials --specials . dest/").options.specials
+    assert parse_words("--server --no-specials -D . dest/").options.specials
+    refute parse_words("--server -D --no-specials . dest/").options.specials
+
+    # The two removal spellings are last-one-wins too.
+    assert_equal 2, parse_words("--server --remove-source-files --remove-sent-files . dest/")
+      .options.remove_source_files
+    assert_equal 1, parse_words("--server --remove-sent-files --remove-source-files . dest/")
+      .options.remove_source_files
+
+    # Append and append-verify are one option in two strengths, in order.
+    assert_equal OpenRsyncCrystalCore::AppendMode::Verify,
+      parse_words("--server --append --append-verify . dest/").options.append
+    assert_equal OpenRsyncCrystalCore::AppendMode::Append,
+      parse_words("--server --append-verify --append . dest/").options.append
+    assert_equal OpenRsyncCrystalCore::AppendMode::Verify,
+      parse_words("--server --append --append . dest/").options.append
+  end
+
+  # Two different explicit delete timings are a syntax error in stock rsync;
+  # a repeat of the same one, or a bare --delete beside one, is not (issue 114).
+  def test_multiple_explicit_delete_timings_are_refused
+    [%w[--delete-before --delete-after], %w[--delete-during --delete-delay],
+     %w[--delete-after --delete-before]].each do |words|
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        parse_words("--server -r #{words.join(' ')} . dest/")
+      end
+      assert_includes error.message.to_s, "multiple --delete-WHEN"
+    end
+
+    assert_equal OpenRsyncCrystalCore::DeleteMode::Before,
+      parse_words("--server -r --delete-before --delete-before . dest/").options.del
+    assert_equal OpenRsyncCrystalCore::DeleteMode::During,
+      parse_words("--server -r --delete --delete-during . dest/").options.del
+    assert_equal OpenRsyncCrystalCore::DeleteMode::During,
+      parse_words("--server -r --delete-during --delete . dest/").options.del
+  end
+
+  # The long `--atimes` populates the same option as `-U`, hangs off the same
+  # preserve flag, and keeps `--no-atimes` in order. Its repeat sets
+  # `--open-noatime`, as stock rsync documents for a doubled `-U` (issue 115).
+  def test_the_atimes_spellings_and_their_repeat_are_normalized
+    long = parse_words("--server -r --atimes . dest/").options
+    assert_equal 1, long.atimes
+    assert long.preserve_atimes?
+    refute long.open_noatime
+
+    short = parse_words("--server -r -U . dest/").options
+    assert_equal long.atimes, short.atimes
+    assert short.preserve_atimes?
+
+    repeated = parse_words("--server -r --atimes --atimes . dest/").options
+    assert repeated.preserve_atimes?
+    assert repeated.open_noatime
+
+    doubled = parse_words("--server -r -UU . dest/").options
+    assert doubled.preserve_atimes?
+    assert doubled.open_noatime, "a doubled -U sets --open-noatime"
+
+    cleared = parse_words("--server -r --atimes --no-atimes . dest/").options
+    refute cleared.preserve_atimes?
+    assert_equal 0, cleared.atimes
+    reenabled = parse_words("--server -r --no-atimes --atimes . dest/").options
+    assert reenabled.preserve_atimes?
+  end
+
+  # `--atimes` below protocol 28 was silently dropped before, so the long form
+  # bypassed the refusal; now the option is populated and refused by name.
+  def test_the_atimes_long_form_reaches_the_protocol_28_gate
+    options = parse_words("--server -r --atimes . dest/").options
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: "dst/",
+        protocol: 27)
+    end
+    assert_includes error.message.to_s, "access times need protocol 28"
+  end
+
+  # `--bwlimit` reads rsync's size grammar with KiB as its default suffix, and
+  # a huge value is refused as "too large" instead of escaping as an
+  # OverflowError (issue 113).
+  def test_bwlimit_uses_the_size_grammar_and_bounds_the_value
+    assert_equal 102_400_i64,
+      parse_words("--server --bwlimit=100 -r . dest/").options.bwlimit
+    assert_equal 1_048_576_i64,
+      parse_words("--server --bwlimit=1m -r . dest/").options.bwlimit
+    assert_equal 1024_i64,
+      parse_words("--server --bwlimit=1K -r . dest/").options.bwlimit
+    assert_equal 1_572_864_i64,
+      parse_words("--server --bwlimit=1.5M -r . dest/").options.bwlimit
+
+    ["--bwlimit=999999999999999999999", "--bwlimit=-1",
+     "--bwlimit=9223372036854775807"].each do |word|
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        parse_words("--server #{word} -r . dest/")
+      end
+      assert_includes error.message.to_s, "too large", "for #{word}"
+    end
+  end
+
+  # A huge `--bwlimit` used to raise an unhandled OverflowError out of the
+  # server; it is a syntax error with the value named, as stock rsync's is
+  # (issue 113).
+  def test_a_huge_bwlimit_is_a_syntax_error_not_an_escape
+    status = OpenRsyncCrystalCore::Server.run(
+      ["--server", "--bwlimit=999999999999999999999", "-r", ".", "dest/"],
+      IO::Memory.new, IO::Memory.new, IO::Memory.new)
+    assert_equal OpenRsyncCrystalCore::Server::EXIT_SYNTAX, status
+
+    status = OpenRsyncCrystalCore::Server.run(
+      ["--server", "-r", "-B134217728", ".", "dest/"],
+      IO::Memory.new, IO::Memory.new, IO::Memory.new)
+    assert_equal OpenRsyncCrystalCore::Server::EXIT_SYNTAX, status,
+      "a block size past the protocol ceiling must not start a transfer"
+  end
+
+  # `-B` also accepts size suffixes, refuses negative and huge values, and
+  # bounds the result so a later conversion to Int32 cannot overflow (issue 113).
+  def test_block_size_reads_suffixes_and_refuses_bad_values
+    assert_equal 1024_i64,
+      parse_words("--server -r -B1K . dest/").options.block_size
+    assert_equal 1024_i64,
+      parse_words("--server -r --block-size=1K . dest/").options.block_size
+    assert_equal 512_i64,
+      parse_words("--server -r --block-size=0.5K . dest/").options.block_size
+    assert_equal 0_i64,
+      parse_words("--server -r -B0 . dest/").options.block_size
+
+    # Protocol 27 allows up to 512 MiB, which the parser learns from the
+    # version the server announces.
+    older = OpenRsyncCrystalCore::ServerArgv.parse(
+      ["--server", "-r", "-B131073", ".", "dest/"], nil, 27)
+    assert_equal 131_073_i64, older.options.block_size
+
+    ["-B-1", "--block-size=-1", "-B999999999999999999999",
+     "--block-size=536870913", "--block-size=131073"].each do |word|
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        parse_words("--server -r #{word} . dest/")
+      end
+      assert_includes error.message.to_s, "too large", "for #{word}"
+    end
+
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server -r -B-1 . dest/")
+    end
+    assert_includes error.message.to_s, "max: 128.00K"
+  end
+
+  # Integer options are 32-bit in stock rsync, so a value past that is refused
+  # rather than wrapped or passed to an unchecked conversion (issue 113).
+  def test_integer_options_are_bounded_to_the_32_bit_range
+    ["--timeout=2147483648", "--timeout=-2147483649",
+     "--max-delete=2147483648", "--max-delete=-2147483649"].each do |word|
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        parse_words("--server #{word} -r . dest/")
+      end
+      assert_includes error.message.to_s, "out of range", "for #{word}"
+    end
   end
 
   # A sending side builds the list, so a size filter would have to drop entries
@@ -713,5 +912,22 @@ class ServerArgvTest < Minitest::Test
   # this port's own use of it.
   private def parse_words(words : String) : OpenRsyncCrystalCore::ServerArgv::Invocation
     OpenRsyncCrystalCore::ServerArgv.parse(words.split(' '))
+  end
+
+  private def on_method(options : OpenRsyncCrystalCore::Options, field : Symbol) : Bool
+    case field
+    when :recursive     then options.recursive
+    when :mkpath        then options.mkpath
+    when :delay_updates then options.delay_updates
+    when :super_user    then options.super_user
+    when :relative      then options.relative
+    when :specials      then options.specials
+    when :open_noatime  then options.open_noatime
+    else                     raise "unknown field #{field}"
+    end
+  end
+
+  private def off_method(options : OpenRsyncCrystalCore::Options, field : Symbol) : Bool
+    !on_method(options, field)
   end
 end

@@ -89,11 +89,12 @@ class ServerArgsTest < Minitest::Test
       sink: "/var/www",
       expected: %w[ssh -- example.com rsync --server --delete-before -r . /var/www]),
 
-    # --delete-during on a pull.
+    # A delete timing is the receiving side's to act on, so a pull's sending
+    # peer is sent no timing word (issue 112).
     CommandCase.new(name: "delete_during_pull", mode: :receiver,
       options: Options.new(recursive: true, del: OpenRsyncCrystalCore::DeleteMode::During),
       sources: ["src"], sink: "dst",
-      expected: %w[ssh -- example.com rsync --server --sender --delete-during -r . src]),
+      expected: %w[ssh -- example.com rsync --server --sender -r . src]),
 
     # Each --delete timing.
     CommandCase.new(name: "delete_after",
@@ -297,8 +298,9 @@ class ServerArgsTest < Minitest::Test
     CommandCase.new(name: "backup_suffix_default_given",
       options: Options.new(backup_suffix: "~", backup_suffix_given: true),
       expected: %w[ssh -- example.com rsync --server --suffix '~' .]),
-    CommandCase.new(name: "backup_suffix_empty", options: Options.new(backup_suffix: ""),
-      expected: %w[ssh -- example.com rsync --server .]),
+    CommandCase.new(name: "backup_suffix_empty_with_dir",
+      options: Options.new(backup_dir: "/tmp/bak", backup_suffix: ""),
+      expected: %w[ssh -- example.com rsync --server --backup-dir /tmp/bak .]),
 
     # Size bounds are only sent when set; 0 is a real value.
     CommandCase.new(name: "max_size", options: Options.new(max_size: 1024),
@@ -360,6 +362,83 @@ class ServerArgsTest < Minitest::Test
         sources: entry.sources, sink: entry.sink, host: entry.host, verbose: entry.verbose)
       assert_equal entry.expected, actual, "command line for #{entry.name}"
     end
+  end
+
+  # The receiver-only options belong to the side that holds the destination,
+  # so stock keeps them off a pull's sending server and sends them to a push's
+  # receiver (issues 112 and 95).
+  def test_receiver_only_options_are_not_forwarded_to_a_pull_sender
+    options = Options.new(recursive: true,
+      del: OpenRsyncCrystalCore::DeleteMode::During, del_excl: true,
+      max_delete: 5_i64, ignore_existing: true, ignore_non_existing: true,
+      omit_dir_times: true, max_size: 1024_i64, min_size: 16_i64)
+
+    push = ServerArgs.build(options, :sender, sink: "dst", host: REMOTE)
+    pull = ServerArgs.build(options, :receiver, sources: ["src/"], host: REMOTE)
+
+    %w[--delete-during --delete-excluded --max-delete=5 --ignore-existing
+      --ignore-non-existing -O --max-size=1024 --min-size=16].each do |word|
+      assert_includes push, word, "push argv should carry #{word}"
+      refute_includes pull, word, "pull argv should not carry #{word}"
+    end
+  end
+
+  # A bare delete's settled timing is also a receiver-only word: a pull keeps
+  # the timing to itself and neither collapses it nor sends it to the sender.
+  def test_a_pull_keeps_its_delete_timing_home
+    options = Options.new(recursive: true,
+      del: OpenRsyncCrystalCore::DeleteMode::Unspecified)
+
+    pull = ServerArgs.build(options, :receiver, sources: ["src/"],
+      host: REMOTE, protocol: 31)
+    refute pull.any?(&.starts_with?("--delete")),
+      "a pull's sending server has no delete timing to act on"
+  end
+
+  # An empty backup suffix is meaningless beside the original name: stock
+  # refuses it unless a backup directory was named, and so does the builder
+  # (issue 117).
+  def test_an_empty_backup_suffix_without_a_backup_dir_is_refused
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      ServerArgs.build(Options.new(backup: true, backup_suffix: ""),
+        :sender, host: REMOTE)
+    end
+    assert_includes error.message.to_s, "--suffix cannot be empty without a --backup-dir"
+
+    allowed = ServerArgs.build(
+      Options.new(backup: true, backup_suffix: "", backup_dir: "/tmp/bak"),
+      :sender, host: REMOTE)
+    assert_includes allowed, "--backup-dir"
+    refute_includes allowed, "--suffix"
+  end
+
+  # A block size is bounded by the protocol's ceiling: 128 KiB from protocol 30
+  # and 512 MiB below it (issue 113).
+  def test_a_block_size_past_the_protocol_ceiling_is_refused
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      ServerArgs.build(Options.new(recursive: true, block_size: 131_073_i64),
+        :sender, host: REMOTE, protocol: 30)
+    end
+    assert_includes error.message.to_s, "too large"
+    assert_includes error.message.to_s, "128.00K"
+
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      ServerArgs.build(Options.new(recursive: true, block_size: 536_870_913_i64),
+        :sender, host: REMOTE, protocol: 27)
+    end
+    assert_includes error.message.to_s, "too large"
+    assert_includes error.message.to_s, "512.00M"
+
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      ServerArgs.build(Options.new(recursive: true, block_size: -1_i64),
+        :sender, host: REMOTE, protocol: 31)
+    end
+    assert_includes error.message.to_s, "too large"
+
+    at_ceiling = ServerArgs.build(
+      Options.new(recursive: true, block_size: 131_072_i64), :sender,
+      host: REMOTE, protocol: 30)
+    assert_includes at_ceiling, "-B131072"
   end
 
   # Compression only exists as the `zlibx` method negotiated over the protocol
