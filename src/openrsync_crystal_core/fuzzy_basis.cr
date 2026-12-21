@@ -101,8 +101,10 @@ module OpenRsyncCrystalCore
 
     # The copy this side may offer its sender as the basis of one arriving
     # file, or nil when nothing near enough is there. `path` is where the file
-    # is going, which is what picks the directory scanned; the entry's own name
-    # is what a candidate's name is measured against.
+    # is going, which is what picks the directory scanned; the entry's own
+    # basename is what a candidate's basename is measured against, because a
+    # candidate is a name in a scanned directory and the entry's name may carry
+    # the relative directories above it.
     def find(entry : FileEntry, path : String) : String?
       directory = File.dirname(path)
       lists = scan(directory, File.dirname(entry.name))
@@ -119,7 +121,7 @@ module OpenRsyncCrystalCore
         end
       end
 
-      nearest(lists, entry.name)
+      nearest(lists, File.basename(entry.name))
     end
 
     # The candidate whose name is closest to `name`, or nil when every one of

@@ -135,6 +135,65 @@ class InteropIdMapTest < Minitest::Test
     end
   end
 
+  # A directory whose owner cannot be set keeps its own mode too: the
+  # transfer root already skips the rest of its metadata on a failed chown,
+  # and a nested directory must follow the same rule instead of applying the
+  # sender's 0700 after the refused chown (issue 110).
+  def test_super_leaves_a_nested_directory_mode_alone_after_a_failed_chown
+    with_pair do |source, dest, reference|
+      File.chmod(source, 0o700)
+      File.chmod(File.join(source, "sub"), 0o700)
+      File.chmod(dest, 0o755)
+      Dir.mkdir(File.join(dest, "sub"))
+      File.chmod(File.join(dest, "sub"), 0o755)
+      File.chmod(reference, 0o755)
+      Dir.mkdir(File.join(reference, "sub"))
+      File.chmod(File.join(reference, "sub"), 0o755)
+
+      status = push_into_server_status(source, dest, 30,
+        "--super", "--usermap=*:root")
+      stock_status = stock_status(reference, ["--super", "--usermap=*:root"])
+
+      assert_equal stock_status, status, "the exit status differs from stock"
+      assert_equal 23, status, "a refused chown is not a clean run"
+      assert_equal 0o755, mode_of(File.join(dest, "sub")),
+        "the sender's mode was applied after the directory chown was refused"
+      assert_equal mode_of(File.join(reference, "sub")),
+        mode_of(File.join(dest, "sub")), "the nested directory mode differs from stock"
+      assert_equal mode_of(reference), mode_of(dest),
+        "the transfer root mode differs from stock"
+    end
+  end
+
+  # A directory the run widened to write inside it is put back as it was
+  # when the chown fails, rather than keeping the widened mode.
+  def test_super_restores_a_widened_directory_mode_after_a_failed_chown
+    with_pair do |source, dest, reference|
+      File.chmod(File.join(source, "sub"), 0o700)
+      Dir.mkdir(File.join(dest, "sub"))
+      Dir.mkdir(File.join(reference, "sub"))
+      File.chmod(File.join(dest, "sub"), 0o500)
+      File.chmod(File.join(reference, "sub"), 0o500)
+
+      begin
+        status = push_into_server_status(source, dest, 30,
+          "--super", "--usermap=*:root")
+        stock_status = stock_status(reference, ["--super", "--usermap=*:root"])
+        ours = mode_of(File.join(dest, "sub"))
+        stock_mode = mode_of(File.join(reference, "sub"))
+
+        assert_equal stock_status, status, "the exit status differs from stock"
+        assert_equal 23, status, "a refused chown is not a clean run"
+        assert_equal 0o500, ours,
+          "the widened directory mode was not restored after the chown failed"
+        assert_equal stock_mode, ours, "the nested directory mode differs from stock"
+      ensure
+        File.chmod(File.join(dest, "sub"), 0o700)
+        File.chmod(File.join(reference, "sub"), 0o700)
+      end
+    end
+  end
+
   # Without `--super` the same map is applied to the *description* but never
   # attempted, so the run is clean and the sink keeps its owner: that is the
   # pair of behaviours the option turns on.
