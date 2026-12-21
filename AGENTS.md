@@ -1660,7 +1660,16 @@ tree its runs leave behind — and each has a spec of its own in
   stock rsync excludes identically at 27 in either direction). A client receiver and a sending server add the list for
   their own tree but do not write it (stock's pulling client sends none); a
   client sender adds the whole thing, because its rules only travel when the
-  peer asked for a list at all.
+  peer asked for a list at all. The names a client receiver adds are
+  protections under `--delete-excluded` (a pull keeps `core` and `x.o`, #193),
+  which is `add_cvs_exclude(..., protects_deletions:)` and
+  `Rules#protected_cvs_name?`; a receiving server's names and a peer's are
+  unsided, so a push deletes them, as stock does. Only the built-in list
+  (with `~/.cvsignore` and `$CVSIGNORE`) protects: the per-directory half does not.
+  A receiving server reads the client's rules before it adds `-C`, as stock's
+  server does, so a `+ y.o` the client sent is judged first (#193). A
+  receiver's per-directory half is added at every protocol, 27 included, so a
+  `.cvsignore` in the sink protects its names under `--delete` there too.
 - **The CVS dir-merge travels as `:C` alone.** Its modifier is the whole
   modifier string: rsync's parser refuses a dir-merge that spells the implied
   `-nw` beside it ("invalid modifier 'C' at position 2 in filter rule:

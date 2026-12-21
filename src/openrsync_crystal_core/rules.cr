@@ -64,6 +64,13 @@ module OpenRsyncCrystalCore
     @cvs_marker : Int32?
     @cvs_directive : Int32?
 
+    # Where the built-in names begin (the marker's own index, or the first name
+    # below protocol 29), and whether this list is a client receiver's own. A
+    # client receiver keeps those names under `--delete-excluded` (#193); the
+    # names a peer sent, and a receiving server's own, are unsided and do not.
+    @cvs_names : Int32?
+    @cvs_protects : Bool = false
+
     # Whether the built-in names are added as perishable rules, which stock does
     # from protocol 30: they then do not protect a name inside a directory that
     # is being deleted.
@@ -357,9 +364,17 @@ module OpenRsyncCrystalCore
     # The two are appended in the order rsync's own parser appends them
     # (`options.c`, after the user's rules), so a later `-f` still wins over
     # them, which is the order the reference documents.
+    #
+    # `protects_deletions` is set by a client receiver (a pull): stock keeps the
+    # names this adds when the run is `--delete-excluded`, measured at 27, 29,
+    # 30 and 31, whereas the same list on a receiving server (a push) and in a
+    # local transfer is deleted like any other exclude. The per-directory half
+    # is not protected either way.
     def add_cvs_exclude(protocol : Int32 = Session::SUPPORTED_MAX,
-                        per_directory : Bool = protocol >= 29) : Nil
+                        per_directory : Bool = protocol >= 29,
+                        protects_deletions : Bool = false) : Nil
       @cvs_start = @rules.size
+      @cvs_protects = protects_deletions
       # Perishable from protocol 30, and only the names: the per-directory
       # file is an ordinary rule file (measured: stock's `-p` is on each name
       # of its list at 30 and 31 and on none at 29).
@@ -368,11 +383,20 @@ module OpenRsyncCrystalCore
         @cvs_directive = @rules.size
         add(":C")
         @cvs_marker = @rules.size
+        @cvs_names = @rules.size
         add("-C")
       else
+        @cvs_names = @rules.size
         add_cvsignore_list
       end
       @cvs_perishable = false
+    end
+
+    # Whether the rule at `index` is one of the names `-C` adds to a list a
+    # client receiver holds, which stock keeps under `--delete-excluded`.
+    protected def protected_cvs_name?(index : Int32) : Bool
+      names = @cvs_names
+      @cvs_protects && !names.nil? && index >= names
     end
 
     # The built-in CVS ignore list with the two places a transfer may add to it,
@@ -609,7 +633,8 @@ module OpenRsyncCrystalCore
         next Iteration::HaltChain if rule.type.clear?
         next Iteration::Continue unless rule.original_modifiers.xattr? == xattr
         next Iteration::Continue unless actionable?(rule, side, perishing)
-        next Iteration::Continue if protections_only && unsided_rule?(rule)
+        next Iteration::Continue if protections_only && unsided_rule?(rule) &&
+                                    !ruleset.protected_cvs_name?(index)
 
         result = match_action(rule, context)
         result == 0 ? Iteration::Continue : Iteration::Halt

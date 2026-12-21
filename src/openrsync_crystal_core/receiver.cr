@@ -601,20 +601,22 @@ module OpenRsyncCrystalCore
       # `--max-alloc` bounds every allocation this process makes from a
       # length the peer named, so it is set before the first message is read.
       @session.wire.max_alloc = @options.max_alloc
+      # A server receiver never writes its own list: the client sender sent its
+      # own when this side asked for one, and reads nothing back. It reads that
+      # list before `-C` is added, because stock's server judges the rules the
+      # client sent ahead of the built-in names (`+ core` before `-C`, #193).
+      @rules.read(@session.wire, @session.protocol) if @server && peer_sends_rules?
+
       # `-C` is an expansion of the rule list, so it happens before the list is
       # written to the peer or used against the sink. A client receiver sends
       # its own list, so the rules travel and the peer ends up with the same
       # ones — which the `C` letter on its command line asks it for anyway.
-      @rules.add_cvs_exclude(@session.protocol) if @options.cvs_exclude
+      @rules.add_cvs_exclude(@session.protocol, true, protects_deletions: !@server) if @options.cvs_exclude
       # The rules are final from here, which is what the question about the
       # names they would have excluded is built from.
       @requested = RequestedNames.new(@sources, @options, @rules, @names)
 
-      if @server
-        # A server receiver never writes its own list: the client sender sent
-        # its own when this side asked for one, and reads nothing back.
-        @rules.read(@session.wire, @session.protocol) if peer_sends_rules?
-      else
+      unless @server
         # The receiver always sends its filter rules first; an empty list is a
         # single zero, and stock rsync desyncs without it.
         @rules.write(@session.wire, Side::Receiver, @session.protocol,

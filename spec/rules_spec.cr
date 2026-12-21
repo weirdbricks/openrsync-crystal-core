@@ -698,6 +698,37 @@ class RulesTest < Minitest::Test
     [".git", ".hg", ".bzr", ".svn"].each { |name| assert_includes names, name }
   end
 
+  # Under `--delete-excluded` a client receiver keeps the built-in `-C` names,
+  # which stock does (#193), while a receiving server's own list and the names
+  # a peer sent are unsided, so they do not protect; a rule the user gave stays
+  # unsided on any side, and a name a perishable rule would protect inside a
+  # directory being deleted is not protected at 30 and above.
+  def test_a_client_receiver_keeps_the_cvs_names_under_delete_excluded
+    client = Rules.new
+    client.add_cvs_exclude(31, true, protects_deletions: true)
+    assert_equal -1, client.match("core", false, Side::Receiver, false, protections_only: true)
+    assert_equal -1, client.match(".git", true, Side::Receiver, false, protections_only: true)
+    assert_equal 0, client.match("core", false, Side::Receiver, true, protections_only: true)
+
+    server = Rules.new
+    server.add_cvs_exclude(31, true)
+    assert_equal 0, server.match("core", false, Side::Receiver, false, protections_only: true)
+
+    peer = Rules.new
+    peer.add("- core")
+    assert_equal 0, peer.match("core", false, Side::Receiver, false, protections_only: true)
+
+    own = Rules.new
+    own.add("- mine")
+    own.add_cvs_exclude(31, true, protects_deletions: true)
+    assert_equal 0, own.match("mine", false, Side::Receiver, false, protections_only: true)
+    assert_equal -1, own.match("core", false, Side::Receiver, false, protections_only: true)
+
+    old = Rules.new
+    old.add_cvs_exclude(29, true, protects_deletions: true)
+    assert_equal -1, old.match("core", false, Side::Receiver, true, protections_only: true)
+  end
+
   private def round_trip(rules : Rules, side : Side, protocol : Int32,
                          delta_excluded : Bool = false) : Rules
     io = IO::Memory.new

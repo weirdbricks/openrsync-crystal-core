@@ -125,6 +125,45 @@ class InteropDeleteExcludedTest < Minitest::Test
     compare(cases, [false], roles: [:stock_pull_ours])
   end
 
+  # A pull keeps the built-in `-C` names under `--delete-excluded` (#193): the
+  # client that receives holds them as protections, where a receiving server
+  # does not (a push deletes them, as stock does).
+  def test_cvs_exclude_keeps_the_built_in_names_of_a_pull_under_delete_excluded
+    pulls = [[] of String, ["+ s.o"], ["- keep.txt"]].map do |filters|
+      Case.new("-C with #{filters}", filters, protocols: [29, 30, 31],
+        delete: "", cvs: true, remote: true)
+    end
+    compare(pulls, [true], roles: [:ours_pull, :stock_pull_ours])
+
+    pushes = [[] of String, ["+ s.o"], ["- keep.txt"]].map do |filters|
+      Case.new("push -C with #{filters}", filters, protocols: [29, 30, 31],
+        delete: "", cvs: true, remote: true, push: true)
+    end
+    compare(pushes, [true], roles: [:ours_push, :stock_push_ours])
+  end
+
+  # The names a sink's own `.cvsignore` lists are kept by a plain `--delete` at
+  # every protocol, 27 included: a receiving client holds the per-directory
+  # half locally, and a receiving server does too (#193).
+  def test_cvs_exclude_keeps_what_the_sinks_cvsignore_names_at_every_protocol
+    pulls = [Case.new("-C with the sink's .cvsignore", [] of String, protocols: [27, 29, 31],
+      delete: "--delete", cvs: true, remote: true)]
+    compare(pulls, [false], roles: [:ours_pull, :stock_pull_ours])
+
+    pushes = [Case.new("push -C with the sink's .cvsignore", [] of String, protocols: [27, 29, 31],
+      delete: "--delete", cvs: true, remote: true, push: true)]
+    compare(pushes, [false], roles: [:ours_push, :stock_push_ours])
+  end
+
+  # A receiving server judges the rules the client sent before the built-in
+  # `-C` names, as stock does: a client's `+ y.o` (a risk for the sink's `y.o`,
+  # which the source lacks and `*.o` names) is what decides it, so `y.o` goes (#193).
+  def test_an_include_a_push_sends_is_judged_before_the_cvs_names
+    cases = [Case.new("push -C with + y.o", ["+ y.o"], protocols: [27, 29, 31],
+      delete: "--delete", cvs: true, remote: true, push: true)]
+    compare(cases, [false], roles: [:ours_push, :stock_push_ours])
+  end
+
   # A push at protocol 27 (#54 and review): a stock sender sends the plain rule
   # for what only letters make sided, expands `-C` itself, and sends nothing for
   # a per-directory rule that does not travel. The reference is stock pushing to
@@ -381,6 +420,9 @@ class InteropDeleteExcludedTest < Minitest::Test
           put(source, name, text)
         end
         put(dest, "core", "old\n")
+        # The sink's own `.cvsignore` names what a plain `--delete` keeps (#193).
+        put(dest, ".cvsignore", "dz.keep\n")
+        put(dest, "dz.keep", "d\n")
       end
       if file
         replacement = source_file || file
