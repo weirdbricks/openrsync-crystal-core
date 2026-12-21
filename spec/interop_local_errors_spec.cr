@@ -243,6 +243,7 @@ module ShapeRunner
     list.concat(unwritable_file_shapes)
     list.concat(backup_directory_shapes)
     list.concat(skipped_entry_shapes)
+    list.concat(loop_link_shapes)
     list
   end
 
@@ -274,6 +275,84 @@ module ShapeRunner
       end
     end
     list
+  end
+
+  # A link in the destination that cannot be followed where the list has a name
+  # below it (issue 191): a loop, a dangling link, a link to a file, a link into
+  # a directory nobody may search. Under --ignore-existing the name below it is
+  # looked at before anything is written there, so that one entry fails and is
+  # counted once while the rest of the list arrives. Stock 3.5.0 gives the same
+  # tree and exit 23 at every protocol, with either list.
+  private def loop_link_shapes : Array(Shape)
+    list = [] of Shape
+    ignore = ->(_x : String) { base(ignore_existing: true) }
+    during = ->(_x : String) { base(ignore_existing: true, del: DeleteMode::During) }
+    list << Shape.new("a link that loops at a directory's name",
+      ->(s : String, d : String, _x : String) {
+        loop_fixtures(s)
+        File.symlink("b", File.join(d, "b"))
+      },
+      ["-a", "--ignore-existing"], ["@SRC@/"], ignore)
+    list << Shape.new("a two-link loop at a directory's name",
+      ->(s : String, d : String, _x : String) {
+        loop_fixtures(s)
+        File.symlink("c", File.join(d, "b"))
+        File.symlink("b", File.join(d, "c"))
+      },
+      ["-a", "--ignore-existing"], ["@SRC@/"], ignore)
+    list << Shape.new("a link that loops under --delete-during",
+      ->(s : String, d : String, _x : String) {
+        loop_fixtures(s)
+        File.symlink("b", File.join(d, "b"))
+      },
+      ["-a", "--ignore-existing", "--delete-during"], ["@SRC@/"], during)
+    list << Shape.new("a dangling link at a directory's name",
+      ->(s : String, d : String, _x : String) {
+        loop_fixtures(s)
+        File.symlink("nowhere", File.join(d, "b"))
+      },
+      ["-a", "--ignore-existing"], ["@SRC@/"], ignore)
+    list << Shape.new("a link to a file at a directory's name",
+      ->(s : String, d : String, _x : String) {
+        loop_fixtures(s)
+        put(File.join(d, "fileX"))
+        File.symlink("fileX", File.join(d, "b"))
+      },
+      ["-a", "--ignore-existing"], ["@SRC@/"], ignore)
+    list << Shape.new("a link into a directory nobody may search",
+      ->(s : String, d : String, _x : String) {
+        loop_fixtures(s)
+        Dir.mkdir_p(File.join(d, "locked"))
+        File.symlink("locked", File.join(d, "b"))
+        File.chmod(File.join(d, "locked"), 0o000)
+      },
+      ["-a", "--ignore-existing"], ["@SRC@/"], ignore)
+    list << Shape.new("a link that loops at a directory's parent",
+      ->(s : String, d : String, _x : String) {
+        put(File.join(s, "a", "f"))
+        put(File.join(s, "z", "f"))
+        put(File.join(s, "p", "b", "f"))
+        File.symlink("p", File.join(d, "p"))
+      },
+      ["-a", "--ignore-existing"], ["@SRC@/"], ignore)
+    list << Shape.new("a link that loops under a directory the sink holds",
+      ->(s : String, d : String, _x : String) {
+        put(File.join(s, "a", "f"))
+        put(File.join(s, "z", "f"))
+        put(File.join(s, "p", "b", "f"))
+        put(File.join(d, "p", "keep"))
+        File.symlink("b", File.join(d, "p", "b"))
+      },
+      ["-a", "--ignore-existing"], ["@SRC@/"], ignore)
+    list
+  end
+
+  # The source of the loop shapes: a directory with a file under it, and the
+  # names on either side of it, so the entries after the failing one are checked.
+  private def loop_fixtures(source : String) : Nil
+    put(File.join(source, "a", "f"))
+    put(File.join(source, "b", "f"))
+    put(File.join(source, "z", "f"))
   end
 
   private def supplementary_group : UInt32?

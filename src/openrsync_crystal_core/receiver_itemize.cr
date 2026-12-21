@@ -38,13 +38,41 @@ module OpenRsyncCrystalCore
       return unless io || log
       io_format = LogFile::Format.parse(@options.out_format || LogFile::DEFAULT_FORMAT, "--out-format")
 
-      list.entries.each do |entry|
-        next if unearned?(entry, links)
-        next unless line = earned_line(entry, links)
+      lines = [] of {FileEntry, LogFile::Line}
+      quietly do
+        list.entries.each do |entry|
+          next unless line = examined_line(entry, links)
 
+          lines << {entry, line}
+        rescue File::Error
+          # Nothing is printed for it here (see #examined_line).
+        end
+      end
+      lines.each do |_entry, line|
         io.try { |sink| sink.puts(LogFile.escaped(io_format.render(line))) }
         log.try(&.item(line))
       end
+    end
+
+    # What one entry prints, or nil when it prints nothing. A lookup that fails
+    # for the entry is that entry's failure (#unreachable!), and it prints nothing.
+    private def examined_line(entry : FileEntry, links : HardLinks?) : LogFile::Line?
+      return if unearned?(entry, links)
+
+      earned_line(entry, links)
+    rescue error : File::Error
+      unreachable!(entry.name, error)
+      nil
+    end
+
+    # What one entry changes as a receiving server reports it, or nil when it
+    # changes nothing or cannot be looked at (#unreachable!).
+    private def examined_item(entry : FileEntry, links : HardLinks?,
+                              unchanged : Bool = false) : {Itemized, String?}?
+      earned_item(entry, links, unchanged)
+    rescue error : File::Error
+      unreachable!(entry.name, error)
+      nil
     end
 
     # Whether an entry earns no line at all, whatever happened to it.
@@ -129,14 +157,19 @@ module OpenRsyncCrystalCore
       old = @session.protocol < 29
       return if !@server || (old && !@options.dry_run.full?)
 
-      list.entries.each do |entry|
-        next if unearned?(entry, links)
-        next unless item = earned_item(entry, links, @options.itemize_all && !old)
-        # Below 29 no flags travel: a dry run names the files it would send by
-        # their index alone, and nothing else is named.
-        next if old && !(item[0].transfer? && entry.regular?)
+      quietly do
+        list.entries.each do |entry|
+          next if unearned?(entry, links)
+          next unless item = examined_item(entry, links, @options.itemize_all && !old)
+          # Below 29 no flags travel: a dry run names the files it would send by
+          # their index alone, and nothing else is named.
+          next if old && !(item[0].transfer? && entry.regular?)
 
-        @wire_items[entry.name] = {wire_bits(entry, item[0], item[1]), item[1]}
+          @wire_items[entry.name] = {wire_bits(entry, item[0], item[1]), item[1]}
+        rescue File::Error
+          # Nothing is named for it here; the request for the name counts a
+          # failure that stays (#request_entry).
+        end
       end
     end
 

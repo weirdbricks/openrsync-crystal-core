@@ -354,9 +354,19 @@ module OpenRsyncCrystalCore
     # Directories the list describes where `--ignore-existing` keeps something
     # that is not one: each name below them fails, as it does in stock.
     @held_dirs : Set(String)
+
     # What `--existing` / `--ignore-existing` made of each name, asked once, before
     # the run writes anything under it (#wanted?).
     @wanted : Hash(String, Bool)
+    # The names whose sink entry could not be looked at (a loop through a link
+    # above it, a parent that cannot be searched, a name too long). The failure
+    # is counted once, by #unreachable!, and every later step skips the name
+    # (#undescribed?), as stock's generator returns after its failed stat.
+    @unreachable : Set(String)
+    # Whether a pass that looks at names before the directories above them are
+    # made is running (#quietly): a lookup that fails there is raised to that
+    # pass, which skips the name, and is counted by the pass that makes it.
+    @quiet : Bool
     # Hard-link followers this run does not link to their leader: one the
     # options leave alone, or one whose leader is not coming and which is asked
     # for on its own.
@@ -461,6 +471,8 @@ module OpenRsyncCrystalCore
       @failed_dirs = Set(String).new
       @held_dirs = Set(String).new
       @wanted = {} of String => Bool
+      @unreachable = Set(String).new
+      @quiet = false
       @unlinked_followers = Set(String).new
       @left_alone = {} of String => Bool
       @held_at_start = {} of String => Bool
@@ -3244,13 +3256,18 @@ module OpenRsyncCrystalCore
       return unless @options.dry_run.disabled?
 
       entries = list.is_a?(FileList) ? list.entries : list
-      entries.each do |entry|
-        next unless entry.directory?
-        next if undescribed?(entry)
-        next if under_failed_dir?(entry.name)
+      quietly do
+        entries.each do |entry|
+          next unless entry.directory?
+          next if undescribed?(entry)
+          next if under_failed_dir?(entry.name)
 
-        @backup_dirs[fold_name(entry.name)] = entry if @backup
-        open_directory(entry, path_for(entry))
+          @backup_dirs[fold_name(entry.name)] = entry if @backup
+          open_directory(entry, path_for(entry))
+        rescue File::Error
+          # Not opened: the pass that makes this name looks at it again, after
+          # the directories above it, and counts the failure if it stays.
+        end
       end
     end
 
@@ -3294,10 +3311,13 @@ module OpenRsyncCrystalCore
       return if LibC.geteuid.zero?
       return unless FileStat.of(path).uid == LibC.geteuid
 
-      chmod_directory(path, held | 0o700_u32)
+      begin
+        chmod_directory(path, held | 0o700_u32)
+      rescue error : File::Error
+        entry_failed("failed to set permissions on", entry.name, error)
+        return
+      end
       @opened_dirs[entry.name] = held
-    rescue error : File::Error
-      entry_failed("failed to set permissions on", entry.name, error)
     end
 
     # One `chmod` of a directory, never through a symlink. A system whose
@@ -3382,7 +3402,13 @@ module OpenRsyncCrystalCore
       return false unless @options.keep_dirlinks
       return false unless File.symlink?(path)
 
-      target = File.info?(path)
+      # A link that cannot be followed (a loop, a parent that cannot be searched)
+      # is not a directory to keep: it is replaced as a link is, as stock does.
+      target = begin
+        File.info?(path)
+      rescue File::Error
+        nil
+      end
       return false unless target && target.directory?
 
       below_sink?(path)
@@ -3765,7 +3791,7 @@ module OpenRsyncCrystalCore
         path = path_for(entry)
         make_way!(entry, path, File.info?(path, follow_symlinks: false))
       rescue error : File::Error
-        entry_failed("failed to examine", entry.name, error)
+        unreachable!(entry.name, error)
       end
     end
 
@@ -4005,7 +4031,7 @@ module OpenRsyncCrystalCore
       # Whatever failed here happened before this entry's request began to be
       # written (see #request), so the stream is still in step.
       mark_not_landed(entry.name)
-      entry_failed("failed to examine", entry.name, error)
+      unreachable!(entry.name, error)
     end
 
     # Whether the entry is below a directory that was not made, which skips it;
@@ -4044,17 +4070,24 @@ module OpenRsyncCrystalCore
     # the directory is not in the set, and its content is deleted as before.
     private def names_left_alone(list : FileList) : Set(String)
       names = Set(String).new
-      list.entries.each do |entry|
-        next if entry.directory? || entry.pruned? || entry.missing?
+      quietly do
+        list.entries.each do |entry|
+          next if entry.directory? || entry.pruned? || entry.missing?
 
-        names << entry.name if entry_skipped?(entry)
+          names << entry.name if entry_skipped?(entry)
+        rescue File::Error
+          # A name that cannot be looked at yet is kept whole, as a scan keeps
+          # what it cannot read. Nothing is counted here: the transfer's own
+          # lookup of the name counts it, once the directories above it are open.
+          names << entry.name
+        end
       end
       names
     end
 
     private def entry_skipped?(entry : FileEntry) : Bool
-      return true unless wanted?(entry)
-      return left_alone?(entry) if entry.regular?
+      return true unless wanted_name?(entry.name, entry.directory?)
+      return leaves_alone?(entry) if entry.regular?
       return !@options.preserve_links || (@options.safe_links && unsafe_link?(entry)) if entry.symlink?
 
       special?(entry) && skipped_special?(entry)
@@ -4072,7 +4105,33 @@ module OpenRsyncCrystalCore
     # something.
     private def undescribed?(entry : FileEntry) : Bool
       entry.pruned? || entry.missing? || entry.mode_less? || entry.folded? ||
-        (!entry.regular? && !wanted?(entry))
+        @unreachable.includes?(entry.name) || (!entry.regular? && !wanted?(entry))
+    end
+
+    # Runs a pass that looks at the names of the list before the directories above
+    # them are made or opened (stock looks at each name when it makes it, after
+    # its parents). A lookup that fails inside it is not counted there: it raises
+    # to the pass, which skips the name, and the later pass counts it if it still
+    # fails.
+    private def quietly(& : -> Nil) : Nil
+      previous = @quiet
+      @quiet = true
+      begin
+        yield
+      ensure
+        @quiet = previous
+      end
+    end
+
+    # One name whose sink entry could not be looked at: a failure of that entry,
+    # counted once, and the name is skipped from here on (#undescribed?). A lookup
+    # that is not a File::Error is not this entry's and is not caught here.
+    private def unreachable!(name : String, error : File::Error) : Nil
+      raise error if @quiet
+      return if @unreachable.includes?(name)
+
+      @unreachable << name
+      entry_failed("failed to examine", name, error)
     end
 
     # Whether `--existing` and `--ignore-existing` leave this name to the run:
@@ -4087,6 +4146,12 @@ module OpenRsyncCrystalCore
     # hard-link follower is judged by what became of its leader.
     private def wanted?(entry : FileEntry) : Bool
       wanted_name?(entry.name, entry.directory?)
+    rescue error : File::Error
+      # The sink cannot say whether it holds the name: that is this entry's
+      # failure, and the entry is skipped (#undescribed?) rather than taken as
+      # one the options leave out, which would skip what is below it silently.
+      unreachable!(entry.name, error)
+      true
     end
 
     private def wanted_name?(name : String, directory : Bool = false) : Bool
@@ -4167,6 +4232,9 @@ module OpenRsyncCrystalCore
     # anything there: a file this run lands would answer differently afterwards.
     private def left_alone?(entry : FileEntry) : Bool
       @left_alone.fetch(entry.name) { |name| @left_alone[name] = leaves_alone?(entry) }
+    rescue error : File::Error
+      unreachable!(entry.name, error)
+      true
     end
 
     # Whether a `--compare-dest` directory holds this file, so the sink is not to
@@ -4179,7 +4247,7 @@ module OpenRsyncCrystalCore
     end
 
     private def leaves_alone?(entry : FileEntry) : Bool
-      return true unless wanted?(entry)
+      return true unless wanted_name?(entry.name, entry.directory?)
       return true if outside_size_limits?(entry)
 
       return true if kept_by_append?(entry)

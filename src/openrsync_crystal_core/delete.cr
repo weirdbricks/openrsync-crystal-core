@@ -332,6 +332,11 @@ module OpenRsyncCrystalCore
       return if top != "." && !same_device?(device, path)
 
       path
+    rescue File::Error
+      # A top that cannot be examined (a link above it that loops, a parent that
+      # cannot be searched) is not entered, so nothing below it is scheduled. The
+      # receiver's own lookup of that name is the one that counts the failure.
+      nil
     end
 
     # Whether `path` is on the filesystem the walk stays on. With `-x` off

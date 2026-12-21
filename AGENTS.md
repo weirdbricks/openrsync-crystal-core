@@ -2134,6 +2134,23 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   rename, the staging of a delayed update, the `chmod` of a landed name, and a
   hard-link follower. A follower of a leader in `@failed_files` is left as it
   was.
+- **A name whose sink entry cannot be looked at (issue 191).** A `File::Error`
+  from a destination lookup of one name (a loop through a link above it, a
+  parent that cannot be searched, a name too long) is that entry's failure:
+  `Receiver#unreachable!` counts it once through `entry_failed`, and
+  `#undescribed?` then skips the name in every later step, as stock's generator
+  returns after its failed stat. The passes that look at names before the
+  directories above them are made or opened (`#quietly`: `open_directories`,
+  the `--delete` pre-scan, the `-i` report and a receiving server's wire items)
+  do not count. Stock makes each name after its parents, so a failure there is
+  retried by the pass that makes the name and counted only if it stays. A
+  `-K` link that cannot be followed is not a dirlink and is replaced, as stock
+  does. Not counted here, measured as stock's own or left alone: a `--delete`
+  scan of an unreadable directory (stock counts the failed `opendir`, this port
+  keeps it quietly), paths longer than `PATH_MAX` (stock succeeds), and a name
+  under a loop whose parent a `--delay-updates` run makes after the wire-items
+  pass: its file arrives as stock's does, but the `-i` line the client gets
+  reads unchanged where stock reads new.
 - **The wire stays in step.** A file whose copy cannot be opened has its answer
   read to the end and dropped (`refuse_answer`), read to its end whatever
   its length (`Discard`, no limit: a file that grew while its answer was being
