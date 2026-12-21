@@ -409,12 +409,6 @@ module OpenRsyncCrystalCore
     # putting the mode back afterwards (#open_directory, #close_directory).
     @opened_dirs : Hash(String, UInt32)
 
-    # The directories this run itself created. Their final mode waits for the
-    # closing pass when it would take away owner write or search permission,
-    # so later chunks can still reach through them and hard links can be made
-    # inside them (issue 153).
-    @created_dirs : Set(String)
-
     # The names this run wrote itself: a hard-link follower it produced needs
     # no backup of its own bytes when it is linked to its leader (issue 154).
     @landed_files : Set(String)
@@ -482,7 +476,6 @@ module OpenRsyncCrystalCore
       @problem_lines = 0
       @backup_failure = nil
       @opened_dirs = {} of String => UInt32
-      @created_dirs = Set(String).new
       @landed_files = Set(String).new
       @backup_dirs = {} of String => FileEntry
       @vanished = false
@@ -1550,22 +1543,79 @@ module OpenRsyncCrystalCore
       # it is reached through it in later chunks, and a deletion pass, the
       # renames of a delayed update and the hard links come after the last one.
       return if @opened_dirs.has_key?(entry.name)
-      # The same for a directory this run created whose final mode would make
-      # it unwritable or unsearchable: its mode goes on in the closing pass,
-      # after the links and the deletions that still have to reach inside it
-      # (issue 153).
-      return if @created_dirs.includes?(entry.name) && !directory_stays_usable?(entry)
       # A directory that was never made has nothing to dress.
       return if @failed_dirs.includes?(entry.name) || under_failed_dir?(entry.name)
+      # A final mode that would take away owner write or search waits for the
+      # closing pass while this run still has work inside the directory, whether
+      # the run made it or found it (issues 153 and 172). Without such work the
+      # mode goes on now, as stock's does: a run that is cut short leaves the
+      # directory read-only.
+      return if !directory_stays_usable?(entry) && work_left_in?(chunks, chunk, entry)
 
       apply_one_directory(entry)
     end
 
+    # Whether this run still has to write, link or remove inside a directory once
+    # its chunk has retired: a follower of a hard link that is not linked yet, a
+    # delayed update's renames, and the removals a pull makes after its last
+    # chunk (`--delete`, `--delete-delay`, `--delete-after`) of a name the
+    # directory holds that the list does not name. Conservative where it cannot
+    # tell: a directory it cannot list counts as having work left.
+    private def work_left_in?(chunks : FileChunks, chunk : FileChunks::Chunk,
+                              entry : FileEntry) : Bool
+      entries = chunk_entries(chunks, chunk)
+      path = path_for(entry)
+      if @options.hard_links && entries.any?(&.hard_link_leader)
+        link_landed_followers(entries, path)
+        return true if entries.any? { |member| unlinked_follower?(member) }
+      end
+      return true if @options.delay_updates && entries.any?(&.regular?)
+      return false unless deleting?
+      return false if deletes_per_chunk?
+
+      named = entries.map { |member| File.basename(member.name) }.to_set
+      Dir.children(path).any? { |name| !named.includes?(name) }
+    rescue File::Error
+      true
+    end
+
+    # Links the followers of a chunk into a directory whose final mode is about
+    # to take away owner write, so that a link stock makes as the chunk retires
+    # is made then, and the directory is not left writable for it. Only where
+    # this is safe: the directory is writable by this run, no delayed update
+    # holds the leaders' final bytes, and no follower stands on a directory (a
+    # name the closing pass may have to make way for). Anything else is left to
+    # the closing pass, which makes the same attempt once.
+    private def link_landed_followers(entries : Array(FileEntry), path : String) : Nil
+      return if @options.delay_updates
+
+      info = File.info?(path, follow_symlinks: false)
+      return unless info && info.directory?
+      return unless (Permissions.mode_of(info) & 0o300_u32) == 0o300_u32
+
+      links = elect_leaders(HardLinks.build(FileList.new(entries)))
+      on_directory = links.followers.each_key.any? do |name|
+        found = File.info?(path_for_name(name), follow_symlinks: false)
+        found && found.directory?
+      end
+      return if on_directory
+
+      link_followers(links)
+    end
+
+    # Whether a follower of a chunk is not yet the same file as its leader.
+    private def unlinked_follower?(member : FileEntry) : Bool
+      leader = member.hard_link_leader
+      return false unless leader
+
+      follower_info = File.info?(path_for_name(member.name), follow_symlinks: false)
+      leader_info = File.info?(path_for_name(leader), follow_symlinks: false)
+      !(follower_info && leader_info && follower_info.same_file?(leader_info))
+    end
+
     # Whether a directory's final mode still lets this run write and search
-    # inside it after its chunk retires. A directory this run created is made
-    # with the default permissions and only receives its final mode at the end
-    # of its chunk, which is too early for a directory that will hold hard
-    # links, delayed renames or deletions later in the run (issue 153).
+    # inside it. Only a final mode without owner write or search waits for the
+    # closing pass (see #work_left_in?); the rest goes on as the chunk retires.
     private def directory_stays_usable?(entry : FileEntry) : Bool
       mode = if @options.preserve_perms?
                entry.mode & (@options.fake_super ? 0o777_u32 : 0o7777_u32)
@@ -3214,7 +3264,6 @@ module OpenRsyncCrystalCore
     private def make_directory(entry : FileEntry, path : String) : Bool
       guard_parents!(entry.name)
       info = File.info?(path, follow_symlinks: false)
-      existed = !info.nil? && info.directory?
       # Whatever the directory replaces is kept when a backup scheme is on, so
       # a file becoming a directory leaves its old bytes beside it rather than
       # losing them; rsync does the same.
@@ -3224,7 +3273,6 @@ module OpenRsyncCrystalCore
       else
         Dir.mkdir_p(path)
       end
-      @created_dirs << entry.name unless existed
       true
     rescue error : File::Error
       entry_failed("mkdir failed:", entry.name, error)

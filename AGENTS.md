@@ -349,10 +349,13 @@ connection changes, so it is the one to be careful with.
 - **Directory attributes go on when their chunk retires**, since the walk sends
   a directory's contents before anything a sibling holds
   (`Receiver#stamp_chunk_directory`), and again at the end with every other
-  directory. A directory this run created whose final mode lacks owner write or
-  search waits for the closing pass instead, so the hard links, delayed renames
-  and deletions that come after the last chunk can still reach inside it (issue
-  153).
+  directory. A directory whose final mode lacks owner write or search waits for
+  the closing pass while this run still has work inside it: a follower not yet
+  linked (linked at the retire when its leader has landed and the directory is
+  writable), a delayed update, or a removal after the last chunk (a pull's
+  `--delete`, `--delete-delay`, `--delete-after`). Without such work it goes on at
+  the retire, as stock's does, so a run cut short leaves the directory read-only
+  (issues 153 and 172).
 - **The one-entry case**: if the first chunk holds exactly one entry, the
   receiving side reads one more message before the transfer starts, which is
   either `NDX_FLIST_EOF` or the next chunk's marker. A single-file or

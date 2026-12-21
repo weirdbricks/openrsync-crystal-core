@@ -1,7 +1,7 @@
 require "./spec_helper"
 require "file_utils"
 
-# Focused regressions for issues 151, 153, 154, 162 and 164 against stock rsync
+# Focused regressions for issues 151, 153, 154, 162, 164 and 172 against stock rsync
 # 3.5.0, in both roles this port plays: the sending/receiving client and the
 # sending/receiving server.
 class InteropIssueFixesTest < Minitest::Test
@@ -95,6 +95,93 @@ class InteropIssueFixesTest < Minitest::Test
         assert_linked(dest, "ro/a", "ro/b")
         assert_equal 0o555, File.info(File.join(dest, "ro")).permissions.value & 0o777
       end
+    end
+  end
+
+  # --- issue 172 ---------------------------------------------------------------
+
+  # A directory the destination already holds, with owner write, which the
+  # source makes read-only: a hard link into it is made after its chunk retires,
+  # so the directory keeps owner write until the closing pass (issue 172).
+  def test_links_into_an_existing_read_only_directory_survive_chunked
+    [30, 31].each do |protocol|
+      with_held_hardlink_tree do |source, dest|
+        receiver, _status, stderr = port_pull(base_options(hard_links: true),
+          ["#{source}/"], dest, protocol, chunked: true)
+        assert_equal 0, receiver.errors, "pull at #{protocol}: #{stderr}"
+        assert_linked(dest, "ro/a", "ro/b")
+        assert_equal 0o555, File.info(File.join(dest, "ro")).permissions.value & 0o777
+      end
+
+      with_held_hardlink_tree do |source, dest|
+        sender, _status, stderr = port_push(base_options(hard_links: true),
+          ["#{source}/"], dest, protocol, chunked: true)
+        assert_equal 0, sender.errors, "push at #{protocol}: #{stderr}"
+        assert_linked(dest, "ro/a", "ro/b")
+        assert_equal 0o555, File.info(File.join(dest, "ro")).permissions.value & 0o777
+      end
+
+      with_held_hardlink_tree do |source, dest|
+        outcome = stock_push(source, dest,
+          ["-aH", "--rsync-path=#{server_binary}"], protocol)
+        assert_equal 0, outcome.status.exit_code,
+          "stock push to our server at #{protocol}: #{outcome.stderr}"
+        assert_linked(dest, "ro/a", "ro/b")
+        assert_equal 0o555, File.info(File.join(dest, "ro")).permissions.value & 0o777
+      end
+    end
+  end
+
+  # The removals of a run come after the last chunk for `--delete-delay` and
+  # `--delete-after`, and after the whole list for a pull under `--delete`, so
+  # an existing read-only directory with a name the source lacks keeps owner
+  # write until they are done (issue 172).
+  def test_deletions_in_an_existing_read_only_directory_survive_chunked
+    [30, 31].each do |protocol|
+      [DeleteMode::During, DeleteMode::Delay, DeleteMode::After].each do |del|
+        with_extra_name_tree do |source, dest|
+          receiver, _status, stderr = port_pull(base_options(del: del),
+            ["#{source}/"], dest, protocol, chunked: true)
+          assert_equal 0, receiver.errors, "pull at #{protocol} #{del}: #{stderr}"
+          assert_equal %w[ro/a], files_under(dest), "pull at #{protocol} #{del}"
+          assert_equal 0o555, File.info(File.join(dest, "ro")).permissions.value & 0o777
+        end
+
+        with_extra_name_tree do |source, dest|
+          flag = {DeleteMode::During => "--delete", DeleteMode::Delay => "--delete-delay",
+                  DeleteMode::After => "--delete-after"}[del]
+          outcome = stock_push(source, dest, ["-a", flag, "--rsync-path=#{server_binary}"],
+            protocol)
+          assert_equal 0, outcome.status.exit_code,
+            "stock push #{flag} to our server at #{protocol}: #{outcome.stderr}"
+          assert_equal %w[ro/a], files_under(dest), "push at #{protocol} #{flag}"
+          assert_equal 0o555, File.info(File.join(dest, "ro")).permissions.value & 0o777
+        end
+      end
+    end
+  end
+
+  # The source holds `ro/a` and `ro/b` as one file, and the destination already
+  # has the directory `ro` with owner write.
+  private def with_held_hardlink_tree(&)
+    with_hardlink_tree do |source, dest|
+      Dir.mkdir_p(File.join(dest, "ro"))
+      File.chmod(File.join(dest, "ro"), 0o775)
+      yield source, dest
+    end
+  end
+
+  # The source holds `ro/a` read-only, and the destination's `ro` holds an extra
+  # name `x` the source does not have.
+  private def with_extra_name_tree(&)
+    with_root("extra name in a read-only directory") do |root|
+      source = File.join(root, "source")
+      dest = File.join(root, "dest")
+      put(File.join(source, "ro", "a"))
+      File.chmod(File.join(source, "ro"), 0o555)
+      put(File.join(dest, "ro", "x"))
+      File.chmod(File.join(dest, "ro"), 0o775)
+      yield source, dest
     end
   end
 
