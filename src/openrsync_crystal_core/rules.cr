@@ -114,6 +114,11 @@ module OpenRsyncCrystalCore
     # which is how an exclude file is read. `inherited` carries the modifiers
     # of the dir-merge directive that points at the line, including word
     # splitting, where each blank-separated word is a rule of its own.
+    #
+    # A line is never a comment here: a pattern given on the command line or
+    # received from the peer may begin with `#` or `;`. The whole-line comments
+    # of a rule file are skipped by #add_file, which is the only caller that
+    # reads lines out of a file.
     def add(line : String, default_type : RuleType = RuleType::None,
             inherited : RuleModifier = RuleModifier::None,
             delimiter : Char = '\n') : Nil
@@ -128,7 +133,6 @@ module OpenRsyncCrystalCore
       while pos < line.bytesize
         pos = skip_blanks(line, pos) if word_split
         return if pos >= line.bytesize
-        return if !word_split && comment?(line.byte_at(pos))
 
         rule, pos = parse_one(line, pos, default_type, inherited, word_split, patterns_only)
         @clear_index = @rules.size if rule.type.clear?
@@ -172,6 +176,8 @@ module OpenRsyncCrystalCore
           end
 
         contents.split(delimiter).each do |line|
+          next if comment_line?(line, inherited)
+
           add(line, default_type, inherited, delimiter)
         end
       ensure
@@ -1441,6 +1447,15 @@ module OpenRsyncCrystalCore
 
     private def comment?(byte : UInt8) : Bool
       byte == HASH || byte == SEMI
+    end
+
+    # Whether a line of a rule file is a whole-line comment, as stock's
+    # `parse_filter_file` reads it. A word-split line is not one: stock reads
+    # its words as rules, so `#a` there is the pattern "#a" (measured with
+    # `merge,-w` and with a `.cvsignore`, which is word-split too).
+    private def comment_line?(line : String, inherited : RuleModifier) : Bool
+      return false if inherited.merge_word_split?
+      !line.empty? && comment?(line.byte_at(0))
     end
 
     # `isspace` as the C locale sees it.

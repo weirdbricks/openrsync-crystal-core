@@ -77,10 +77,51 @@ class RulesTest < Minitest::Test
     assert_equal 0, rules.match("a.h", false, Side::Sender)
   end
 
-  def test_comments_and_blank_lines_are_ignored
+  def test_comments_and_blank_lines_in_a_rule_file_are_ignored
     rules = Rules.new
-    rules.add("# a comment")
-    rules.add("; another")
+    rules.add_file("comments.rules", RuleType::Exclude,
+      text: "# a comment\n; another\n\n  #not a comment\n")
+    assert_equal ["  #not a comment"], rules.rules.map(&.pattern)
+  end
+
+  # Only a rule file has comments. A pattern on the command line (or received
+  # from the peer) that begins with `#` or `;` is a pattern, as stock reads it,
+  # and a bare filter with no command is refused the same way a bare word is.
+  def test_a_command_line_pattern_may_begin_with_a_comment_character
+    rules = Rules.new
+    rules.add("# a comment", RuleType::Exclude)
+    rules.add("; another", RuleType::Exclude)
+    assert_equal ["# a comment", "; another"], rules.rules.map(&.pattern)
+    assert_equal(-1, rules.match("# a comment", false, Side::Sender))
+
+    assert_raises(FilterError) { Rules.new.add("#a") }
+  end
+
+  # The same holds on the wire: a received `- #x` is an exclude of "#x" at
+  # protocol 27 and 31, and a received `P #x` is a protect of "#x".
+  def test_a_received_pattern_may_begin_with_a_comment_character
+    [27, 31].each do |protocol|
+      rules = read_rule("- #keep#", protocol)
+      assert_equal ["#keep#"], rules.rules.map(&.pattern), "exclude at #{protocol}"
+      assert_equal [RuleType::Exclude], rules.rules.map(&.type)
+    end
+
+    rules = read_rule("P ;keep", 31)
+    assert_equal [";keep"], rules.rules.map(&.pattern)
+    assert_equal [RuleType::Protect], rules.rules.map(&.type)
+  end
+
+  # A word-split rule file has no comments: each word is a rule, even one that
+  # begins with `#` (measured with `merge,-w` and with a `.cvsignore`).
+  def test_a_word_split_rule_file_has_no_comments
+    rules = Rules.new
+    rules.add_file("words.rules", RuleType::Exclude,
+      inherited: RuleModifier::MergeWordSplit, text: "#a ;b\n")
+    assert_equal ["#a", ";b"], rules.rules.map(&.pattern)
+  end
+
+  def test_blank_lines_are_ignored
+    rules = Rules.new
     rules.add("")
     assert_empty rules.rules
   end

@@ -2638,6 +2638,14 @@ used for everything else.
   would speak a grammar the peer's parser does not. The round trip is pinned
   in the specs.
 
+- **Only a rule file has comments** (#168). `Rules#add_file` skips a whole
+  line that starts with `#` or `;` (`comment_line?`), as stock's
+  `parse_filter_file` does, and does so for `-0` too. `Rules#add` never does:
+  a `--exclude`, `--filter`, `--include` or wire pattern beginning with `#`
+  or `;` is a pattern (`--exclude='#*#'`), and `--filter='#x'` with no command
+  is refused ("no rule command"), as stock refuses it. A word-split line
+  (`w`, a `.cvsignore`, `CVSIGNORE`) has no comments: its words are rules.
+
 - **`--files-from` has no openrsync counterpart.** `fargs.c` and `flist.c`
   know nothing about it, so the behaviour follows stock rsync's documentation
   and `sanitize_path()`, measured: names stay relative to the source directory,
