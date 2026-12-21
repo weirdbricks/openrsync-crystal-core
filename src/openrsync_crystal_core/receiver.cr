@@ -3151,11 +3151,16 @@ module OpenRsyncCrystalCore
     # comes back if the owner could not write it; one that could write and was
     # only missing `r` or `x` keeps the `rwx` it was given, which is where
     # rsync leaves it (measured: `0300` ends as `0700` under `-rt`).
-    private def close_directory(entry : FileEntry, path : String) : Nil
+    private def close_directory(entry : FileEntry, path : String,
+                                restore : Bool = false) : Nil
       original = @opened_dirs.delete(entry.name)
       return unless original
 
-      if @options.preserve_perms?
+      if restore
+        # A failed owner leaves the directory as the run found it, including
+        # the mode #open_directory widened to make it usable.
+        chmod_directory(path, original)
+      elsif @options.preserve_perms?
         apply_mode(entry, path) if entry.name == "."
       elsif (original & 0o200_u32).zero?
         chmod_directory(path, original)
@@ -6712,21 +6717,26 @@ module OpenRsyncCrystalCore
         # An owner that cannot be set ends that entry's attributes, as it does
         # for a file (`apply_metadata`), but the directory still has to be
         # closed.
-        if apply_owner(entry, path)
+        owned = apply_owner(entry, path)
+        if owned
           keep = @options.preserve_perms? ? nil : @opened_dirs[entry.name]? || sink_mode(path)
           apply_acls(entry, path, keep)
           apply_mode(entry, path)
           apply_fake_stat(entry, path)
           stamp_directory(entry, path)
         end
-        close_directory(entry, path)
+        close_directory(entry, path, restore: !owned)
         return
       end
 
-      apply_owner(entry, path)
-      apply_acls(entry, path)
-      apply_mode(entry, path)
-      close_directory(entry, path)
+      owned = apply_owner(entry, path)
+      if owned
+        apply_acls(entry, path)
+        apply_mode(entry, path)
+      end
+      close_directory(entry, path, restore: !owned)
+      return unless owned
+
       apply_fake_stat(entry, path)
       stamp_directory(entry, path)
     end

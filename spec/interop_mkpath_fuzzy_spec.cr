@@ -528,6 +528,28 @@ class MkpathFuzzyTest < Minitest::Test
     end
   end
 
+  # A near name in a deep directory is still a basis: the arriving entry's
+  # name carries the relative directories above it, while a scanned candidate
+  # is only its own basename, so the two are ranked by basename. Mixing the
+  # basename with the full relative pathname made the prefix look like edits
+  # and pushed a good candidate past the ceiling (issue 127).
+  def test_a_deep_directory_candidate_is_ranked_by_its_basename
+    with_directory do |dest|
+      deep = File.join(dest, "a", "very", "deep", "directory", "path")
+      Dir.mkdir_p(deep)
+      candidate = File.join(deep, "payload.bin.bak")
+      File.write(candidate, near_payload)
+      File.utime(OLD_STAMP, OLD_STAMP, candidate)
+
+      found = fuzzy_scan.find(
+        entry("a/very/deep/directory/path/payload.bin", PAYLOAD_SIZE, STAMP.to_unix),
+        File.join(deep, "payload.bin"))
+
+      assert_equal candidate, found,
+        "a good candidate in a deep directory was ranked against the full pathname"
+    end
+  end
+
   # --- the two options on a command line -----------------------------------
 
   # A stock client's receiving command line carries both, and this side reads
