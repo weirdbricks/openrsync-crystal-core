@@ -1157,6 +1157,42 @@ class FileListTest < Minitest::Test
     assert_equal({0x234, 5}, OpenRsyncCrystalCore::FileList.rdev_halves(overflow))
   end
 
+  # A hard-link device or inode is an identity, not a signed length: a value
+  # whose high bit is set must round-trip rather than be refused as negative.
+  def test_a_hard_link_identity_with_the_high_bit_set_round_trips
+    [27, 28, 29].each do |protocol|
+      options = options_hard_links(protocol)
+      device = Int64::MIN + 5_i64
+      inode = -42_i64
+      list = OpenRsyncCrystalCore::FileList.new([
+        hard_linked_file("a.txt", device, inode),
+        hard_linked_file("b.txt", device, inode),
+      ])
+
+      decoded = decode(encode(options, list), options)
+      expected = protocol < 28 ? device : device + 1
+      assert_equal [expected, expected], decoded.entries.map(&.device), "protocol #{protocol}"
+      assert_equal [inode, inode], decoded.entries.map(&.inode), "protocol #{protocol}"
+    end
+  end
+
+  # A negative byte-reduced flag word is malformed, not an OverflowError from
+  # converting it to UInt32.
+  def test_a_negative_varint_file_list_flag_is_refused
+    options = OpenRsyncCrystalCore::FileList::Options.new(
+      protocol: 30, varint_flags: true,
+      numeric_ids: OpenRsyncCrystalCore::NidsMode::Full)
+    io = IO::Memory.new
+    OpenRsyncCrystalCore::Wire.new(io).write_varint(-1)
+    io.rewind
+
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::FileList.read_flag(
+        OpenRsyncCrystalCore::Wire.new(io), options)
+    end
+    assert_includes error.message.to_s, "negative"
+  end
+
   # One entry whose size is the argument, so a fold can be seen to keep the copy
   # that arrived first rather than the last one read.
   private def write_plain_size(wire : OpenRsyncCrystalCore::Wire, name : String,

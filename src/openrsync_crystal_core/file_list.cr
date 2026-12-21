@@ -474,6 +474,13 @@ module OpenRsyncCrystalCore
       # host's root whichever name the peer used, and the only other thing the
       # form changes is the bytes the list occupies.
       id0_names : Bool = false do
+      # Whether the list may close with the marker that carries an I/O error
+      # count: the negotiated `CF_SAFE_FLIST` capability below protocol 31, and
+      # a rule from 31 on whether or not either side asked for it.
+      def safe_end_of_list? : Bool
+        safe_flist || protocol >= 31
+      end
+
       # The same options with an owner resolved where it is read, which only a
       # chunked list asks for (`Options#inline_ids`).
       def with_inline_ids : Options
@@ -855,7 +862,7 @@ module OpenRsyncCrystalCore
         wire.write_varint(0)
         wire.write_varint(io_error)
       elsif !io_error.zero? && options.protocol >= 30 &&
-            (options.safe_flist || options.protocol >= 31)
+            options.safe_end_of_list?
         wire.write_short((EXTENDED_FLAGS | IO_ERROR_ENDLIST).to_u16!)
         wire.write_varint(io_error)
       else
@@ -1039,7 +1046,8 @@ module OpenRsyncCrystalCore
             list.io_error = wire.read_varint
             break
           end
-        elsif options.protocol >= 30 && flag == (EXTENDED_FLAGS | IO_ERROR_ENDLIST)
+        elsif options.protocol >= 30 && options.safe_end_of_list? &&
+              flag == (EXTENDED_FLAGS | IO_ERROR_ENDLIST)
           # From protocol 30 the closing word can name an I/O error count
           # instead of being a lone zero, and the list ends either way.
           list.io_error = wire.read_varint
@@ -1109,7 +1117,12 @@ module OpenRsyncCrystalCore
     # Public because a chunked list (#read_entry's other caller) frames each
     # chunk with exactly the same word.
     def self.read_flag(wire : Wire, options : Options) : UInt32
-      return wire.read_varint.to_u32 if options.varint_flags
+      if options.varint_flags
+        flag = wire.read_varint
+        raise ProtocolError.new("file-list flag word #{flag} is negative") if flag < 0
+
+        return flag.to_u32
+      end
 
       flag = wire.read_byte.to_u32
       return flag if flag.zero? || options.protocol < 28 || (flag & EXTENDED_FLAGS).zero?
@@ -1441,8 +1454,8 @@ module OpenRsyncCrystalCore
       if options.protocol < 28
         return unless options.hard_links && entry.regular?
 
-        entry.device = wire.read_long
-        entry.inode = wire.read_long
+        entry.device = read_identity_bits(wire)
+        entry.inode = read_identity_bits(wire)
         return
       end
 
@@ -1455,9 +1468,16 @@ module OpenRsyncCrystalCore
       # the next entry's flags.
       return unless options.hard_links && (flag & HARDLINKED) != 0
 
-      entry.device = (flag & DEV_SAME) != 0 ? state.last_dev : (state.last_dev = wire.read_long)
-      entry.inode = wire.read_long
+      entry.device = (flag & DEV_SAME) != 0 ? state.last_dev : (state.last_dev = read_identity_bits(wire))
+      entry.inode = read_identity_bits(wire)
       entry.hard_linked = entry.regular?
+    end
+
+    # A device or inode is an identity, not a signed length: the writer sends
+    # the value's 64 bits, so one with the high bit set arrives as a negative
+    # `Int64` and is kept as the same bit pattern rather than refused.
+    private def self.read_identity_bits(wire : Wire) : Int64
+      wire.read_ulong.unsafe_as(Int64)
     end
 
     # The device number. Protocol 27 sends it as one int, or repeats the

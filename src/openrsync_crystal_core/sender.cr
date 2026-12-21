@@ -1206,6 +1206,7 @@ module OpenRsyncCrystalCore
 
         top_up if chunks
         serve_request(index)
+        remove_confirmed_sources
       end
 
       # The receiver's goodbye: the marker that follows the last round is read
@@ -1227,9 +1228,10 @@ module OpenRsyncCrystalCore
     #
     # Only the reports that have arrived are acted on, and the peer sends one
     # per file as it writes them, so this is called wherever the sender next
-    # reads from the wire: after each round's marker and once the goodbye has
-    # gone by. A file the peer is still working on is not removed until its own
-    # report arrives.
+    # reads from the wire: after each answer it serves, after each round's
+    # marker, and once the goodbye has gone by. Draining between answers also
+    # keeps the wire's queue bounded on a large transfer. A file the peer is
+    # still working on is not removed until its own report arrives.
     #
     # Three things stop a removal, and each is measured off the reference:
     #
