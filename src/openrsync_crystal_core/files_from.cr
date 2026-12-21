@@ -12,10 +12,11 @@ module OpenRsyncCrystalCore
   # Three shapes have to be told apart, because rsync treats them differently
   # and the difference is measurable against it:
   #
-  # * a list **file** the reading side opens (`--files-from=FILE`): lines
-  #   delimited by a newline, `--from0` switching to NUL, whole-entry comments
-  #   dropped, and every entry cleaned by rsync's `sanitize_path()` — measured
-  #   on 3.5.0, `../foo` becomes `foo` and `/sub/b` becomes `sub/b`;
+  # * a list **file** the reading side opens (`--files-from=FILE`): entries
+  #   delimited by a newline, a carriage return or a NUL (`--from0` leaves only
+  #   the NUL), whole-entry comments dropped unless the list is forwarded, and
+  #   every entry cleaned by rsync's `sanitize_path()` — measured on 3.5.0,
+  #   `../foo` becomes `foo` and `/sub/b` becomes `sub/b`;
   # * a list read **off the connection** (`--files-from=-`, or a remote list
   #   forwarded to us): always NUL separated whatever `--from0` says, no
   #   comment stripping at all (rsync's `reading_remotely` clears
@@ -195,8 +196,11 @@ module OpenRsyncCrystalCore
     end
 
     # Reads a name list from `io`, separated by `delimiter`.
-    def read(io : IO, delimiter : Char = '\n') : Array(Name)
-      parse_all(io.gets_to_end, delimiter)
+    #
+    # `comments` is false for a list this side forwards to the peer rather than
+    # builds itself (see #parse_all).
+    def read(io : IO, delimiter : Char = '\n', comments : Bool = true) : Array(Name)
+      parse_all(io.gets_to_end, delimiter, comments)
     end
 
     # Reads a name list from `path`, or standard input for "-".
@@ -204,8 +208,8 @@ module OpenRsyncCrystalCore
     # The size is bounded before the file is read: a list is held whole, so a
     # caller that is handed a path by a peer must not be able to make this
     # side allocate however much that file happens to hold.
-    def read_file(path : String, delimiter : Char = '\n') : Array(Name)
-      return parse_all(STDIN.gets_to_end, delimiter) if path == "-"
+    def read_file(path : String, delimiter : Char = '\n', comments : Bool = true) : Array(Name)
+      return parse_all(STDIN.gets_to_end, delimiter, comments) if path == "-"
 
       size = File.info(path).size
       if size > MAX_LIST
@@ -213,41 +217,68 @@ module OpenRsyncCrystalCore
                         "the #{MAX_LIST} this side holds")
       end
 
-      parse_all(File.read(path), delimiter)
+      parse_all(File.read(path), delimiter, comments)
     end
 
     # Turns a whole name list into names, dropping the entries that hold
     # nothing to transfer.
-    def parse_all(text : String, delimiter : Char = '\n') : Array(Name)
+    #
+    # A newline-delimited list ends an entry at a newline, a carriage return or
+    # a NUL, and `--from0` at a NUL only. Stock's reader does the same (measured
+    # on 3.5.0: `a<CR>b` is two names, a NUL ends a line, and an old-Mac list
+    # with CR line ends works). The split is on bytes: a name is bytes, and a
+    # name that is not valid UTF-8 (`caf\xe9`) is a name all the same, so no
+    # regular expression or other UTF-8 check is run on the list.
+    #
+    # `comments` is false for a list the reading side forwards to the peer
+    # instead of building: stock clears its comment test for that list (measured
+    # on 3.5.0, a `#b` line is a name on a push whose server forwards the list
+    # and on a pull whose client does, and a comment on the side that builds it).
+    # A comment is a piece that begins with `#` or `;`, so the piece after a
+    # carriage return is a line of its own for that test.
+    def parse_all(text : String, delimiter : Char = '\n', comments : Bool = true) : Array(Name)
       names = [] of Name
-      text.split(delimiter).each do |entry|
-        name = parse(entry, delimiter)
+      each_entry(text.to_slice, delimiter) do |entry|
+        name = parse(entry, comments)
         names << name if name
       end
       names
     end
 
+    # Yields each piece of `bytes` between delimiters as a String, copied byte
+    # for byte. Nothing here validates the encoding, so a name that is not
+    # UTF-8 comes out as the bytes it was.
+    private def each_entry(bytes : Bytes, delimiter : Char, & : String ->) : Nil
+      start = 0
+      bytes.each_with_index do |byte, index|
+        next unless delimits?(byte, delimiter)
+
+        yield String.new(bytes[start, index - start])
+        start = index + 1
+      end
+      yield String.new(bytes[start, bytes.size - start])
+    end
+
+    # Whether `byte` ends an entry of a list read with `delimiter`.
+    private def delimits?(byte : UInt8, delimiter : Char) : Bool
+      return byte == delimiter.ord.to_u8 unless delimiter == '\n'
+
+      byte == 0x0a_u8 || byte == 0x0d_u8 || byte == 0x00_u8
+    end
+
     # Cleans one entry, or returns nil when it holds nothing to transfer: an
-    # empty entry, or a comment, which rsync only recognises at the start of
-    # an entry.
-    #
-    # A trailing '\r' belongs to a CRLF line ending, so it is stripped only
-    # in the line-delimited mode; a `--from0` name carries whatever bytes it
-    # has, '\r' included.
-    def parse(entry : String, delimiter : Char = '\n') : Name?
-      line = delimiter == '\n' && entry.ends_with?('\r') ? entry.byte_slice(0, entry.bytesize - 1) : entry
-      return if line.empty?
-      return if line.starts_with?('#') || line.starts_with?(';')
-      reject_name!(line, delimiter)
+    # empty entry, or (when `comments`) a comment. The entry arrives already
+    # split at its delimiter, so it holds no newline, carriage return or, in a
+    # line-delimited list, NUL; any other byte is a byte of the name.
+    def parse(entry : String, comments : Bool = true) : Name?
+      return if entry.empty?
+      return if comments && (entry.starts_with?('#') || entry.starts_with?(';'))
 
-      path = resolve(line)
-      raise Error.new("#{line}: name is too long") if path.bytesize > MAX_NAME
+      path = resolve(entry)
+      raise Error.new("#{LogFile.escaped(entry)}: name is too long") if path.bytesize > MAX_NAME
 
-      # Test the cleaned line, not the raw entry: a CRLF entry ends in '\r',
-      # and its trailing slash would be invisible there, losing the request
-      # for the directory's contents.
-      Name.new(path, line.ends_with?('/') || path.empty?,
-        !path.empty? && line.starts_with?("./"))
+      Name.new(path, entry.ends_with?('/') || path.empty?,
+        !path.empty? && entry.starts_with?("./"))
     end
 
     # Reads a name list off the connection, the way the peer that forwards one
@@ -380,26 +411,6 @@ module OpenRsyncCrystalCore
 
       wire.write_bytes(io.to_slice)
       io.clear
-    end
-
-    # Rejects a name that cannot be one.
-    #
-    # In a newline-delimited list a name may hold no control byte at all: a
-    # NUL would split it into two entries, and a CR, an LF or a tab is what a
-    # file *list* is made of, so a name holding one is a list nothing wrote.
-    # `--from0` flips exactly that: a NUL becomes the delimiter, and the
-    # newline, carriage return and tab it replaces are ordinary bytes of a
-    # name again, which is the one way a file with a newline in its name can be
-    # listed. rsync passes every one of these through; this side refuses the
-    # ones that make a line-delimited list ambiguous.
-    private def reject_name!(entry : String, delimiter : Char = '\n') : Nil
-      return unless delimiter == '\n'
-
-      entry.each_byte do |byte|
-        next unless byte < 0x20 || byte == 0x7f
-
-        raise Error.new("name holds a control byte: #{entry.inspect}")
-      end
     end
 
     # Drops the leading slash and folds `.` and `..` components away. A `..`

@@ -352,7 +352,7 @@ module OpenRsyncCrystalCore
       rules = Rules.new
       if invocation.sender?
         rules.read(session.wire, session.protocol)
-        names = list_names(session, options)
+        names = list_names(session, options, comments: true)
         session.wire.start_reader
         sender = Sender.new(session, options, invocation.paths, rules, names,
           server: true)
@@ -360,7 +360,7 @@ module OpenRsyncCrystalCore
         sender.run
         @status = sender.errors.zero? ? (sender.vanished.zero? ? EXIT_OK : EXIT_VANISHED) : EXIT_PARTIAL
       else
-        names = list_names(session, options)
+        names = list_names(session, options, comments: false)
         session.wire.start_reader
         dest = invocation.paths.first
         # No arguments are held against the client's list: a push is limited
@@ -392,7 +392,11 @@ module OpenRsyncCrystalCore
     # arrives over the connection is forwarded verbatim). A file that cannot
     # be opened is a command line this side cannot act on, so it is rsync's
     # own exit 1 rather than the 11 a failed transfer source gives.
-    private def list_names(session : Session, options : Options) : Array(FilesFrom::Name)?
+    #
+    # `comments` is false for a receiving server: it forwards the list to the
+    # client rather than building one, and stock keeps a forwarded list's
+    # comment lines as names.
+    private def list_names(session : Session, options : Options, comments : Bool) : Array(FilesFrom::Name)?
       return unless options.files_from
 
       case path = options.files_from_path
@@ -400,7 +404,7 @@ module OpenRsyncCrystalCore
         read_names(session)
       else
         begin
-          FilesFrom.read_file(path, options.from_delimiter)
+          FilesFrom.read_file(path, options.from_delimiter, comments)
         rescue error : File::Error
           raise Error.new("--files-from: #{path}: #{error.message}")
         end

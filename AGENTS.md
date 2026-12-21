@@ -1511,10 +1511,18 @@ the peer, and a name list left in a buffered stream deadlocks both ends.
 **A list file and a name stream are not the same list.** Measured against stock,
 and both follow it:
 
-- a list **file** is delimited by a newline (`--from0` switches to NUL), drops
-  whole-entry comments that start with `#` or `;`, and has every entry cleaned
-  by rsync's `sanitize_path()` at depth zero — `../foo` becomes `foo`, `/sub/b`
-  becomes `sub/b`, `a/../..` becomes `.`;
+- a list **file** has its entries ended by a newline, a carriage return or a
+  NUL (`--from0` leaves only the NUL), so a name holds any other byte, a tab or
+  a control byte included, and a `#` or `;` piece after a CR is a comment line
+  of its own. Stock does this, measured on 3.5.0. Every entry is cleaned by
+  rsync's `sanitize_path()` at depth zero — `../foo` becomes `foo`, `/sub/b`
+  becomes `sub/b`, `a/../..` becomes `.`. A list the reading side *forwards*
+  (a client's pull, a receiving server's push) keeps its comment lines as names,
+  and one it builds drops them; `FilesFrom.parse_all(..., comments: false)` is
+  the forwarded reading. Known, not fixed here: stock's own builder drops the
+  rest of a line after a NUL (`a<NUL>b` is `a` there, `a` and `b` when forwarded),
+  and the CLI's `names_for` reads a pull's local list with comments dropped,
+  which stock forwards (`openrsync-crystal-cli`, `transfer.cr`);
 - a name **stream** is always NUL separated whatever `--from0` says, strips no
   comments (rsync clears `RL_DUMP_COMMENTS` for it, so `#foo` is a name), and
   may hold any byte but NUL — a newline included, which is the only way such a

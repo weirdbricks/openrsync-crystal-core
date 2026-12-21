@@ -275,15 +275,100 @@ class FilesFromTest < Minitest::Test
     end
   end
 
-  # A line-delimited list may hold no control byte at all, and `--from0` flips
-  # exactly that: what was a delimiter becomes an ordinary byte of a name.
-  def test_a_line_delimited_name_may_hold_no_control_byte
-    ["a\tb", "a\x01b"].each do |entry|
-      error = assert_raises(Error, "for #{entry.inspect}") do
-        FilesFrom.parse_all("#{entry}\n")
-      end
-      assert_includes error.message.to_s, "control byte"
+  # A tab, a control byte, an escape and a DEL are ordinary bytes of a name.
+  def test_a_line_delimited_name_may_hold_a_tab_or_a_control_byte
+    ["a\tb", "a\x01b", "a\x1bb", "a\x7fb", "\ta", "a\t"].each do |entry|
+      names = FilesFrom.parse_all("#{entry}\nn\n")
+
+      assert_equal [entry, "n"], names.map(&.path), "for #{entry.inspect}"
     end
+  end
+
+  # Stock ends an entry at a carriage return and at a NUL as well as a newline
+  # (measured on 3.5.0), so such a line is two names, not a refused list.
+  def test_a_line_delimited_list_splits_at_carriage_returns_and_nuls
+    {
+      "a\rb\n"         => ["a", "b"],
+      "a\rb\rc\r"      => ["a", "b", "c"],
+      "a\0b\n"         => ["a", "b"],
+      "a\r\n\r\nb\r\n" => ["a", "b"],
+      "\ra\n"          => ["a"],
+    }.each do |text, expected|
+      assert_equal expected, FilesFrom.parse_all(text).map(&.path), "for #{text.inspect}"
+    end
+  end
+
+  # The piece after a carriage return is a line of its own for the comment test.
+  def test_a_comment_after_a_carriage_return_is_a_comment
+    assert_equal ["a"], FilesFrom.parse_all("a\r#b\n").map(&.path)
+    assert_equal ["b"], FilesFrom.parse_all("#x\rb\n").map(&.path)
+    assert_equal ["a"], FilesFrom.parse_all("a\r;b\n").map(&.path)
+  end
+
+  # A list the reading side forwards keeps its comment lines as names.
+  def test_a_forwarded_list_keeps_its_comment_lines
+    assert_equal ["#b", "a"], FilesFrom.parse_all("#b\na\n", '\n', false).map(&.path)
+    assert_equal ["a"], FilesFrom.parse_all("a\n#b\n").map(&.path)
+  end
+
+  # The refusal shows the name, so it has to show it escaped: a control byte in
+  # a too-long name must not reach the terminal raw.
+  def test_a_too_long_line_delimited_name_is_shown_escaped
+    name = "a\x1b" + "x" * FilesFrom::MAX_NAME
+    error = assert_raises(Error) { FilesFrom.parse_all("#{name}\n") }
+
+    assert_includes error.message.to_s, "name is too long"
+    assert_includes error.message.to_s, "\\#033"
+    refute_includes error.message.to_s, "\x1b"
+  end
+
+  # A name is bytes, and a byte that is not UTF-8 (`\xe9`) is part of it. The
+  # split must not run a regular expression over the list (that raises on
+  # invalid UTF-8), and every name must come out as the bytes that went in.
+  def test_an_invalid_utf8_name_comes_out_byte_for_byte_in_a_line_list
+    names = FilesFrom.parse_all("caf\xe9\nn\xff\n")
+    assert_equal ["caf\xe9", "n\xff"], names.map(&.path)
+    assert_equal "caf\xe9".to_slice, names.first.path.to_slice
+  end
+
+  def test_an_invalid_utf8_name_is_split_on_a_carriage_return_and_a_nul
+    assert_equal ["caf\xe9", "b\xff"], FilesFrom.parse_all("caf\xe9\rb\xff\n").map(&.path)
+    assert_equal ["caf\xe9", "b\xff"], FilesFrom.parse_all("caf\xe9\0b\xff\n").map(&.path)
+  end
+
+  def test_an_invalid_utf8_name_is_one_entry_under_from0
+    names = FilesFrom.parse_all("caf\xe9\nx\xff\0n\0", '\0')
+    assert_equal ["caf\xe9\nx\xff", "n"], names.map(&.path)
+    assert_equal "caf\xe9\nx\xff".to_slice, names.first.path.to_slice
+  end
+
+  # The other tests on an entry must read its bytes too: the comment test, the
+  # trailing slash, the `./` prefix and the length.
+  def test_an_invalid_utf8_entry_is_read_by_its_bytes
+    assert_equal ["b"], FilesFrom.parse_all("#caf\xe9\nb\n").map(&.path)
+    assert_equal ["#caf\xe9", "\xe9"], FilesFrom.parse_all("#caf\xe9\n\xe9\n", '\n', false).map(&.path)
+    names = FilesFrom.parse_all("caf\xe9/\n./\xe9\n")
+    assert_equal ["caf\xe9", "\xe9"], names.map(&.path)
+    assert names.first.contents?
+    refute names.last.contents?
+    assert names.last.implies_root?
+  end
+
+  def test_an_invalid_utf8_too_long_name_is_shown_escaped
+    name = "\xe9" + "x" * FilesFrom::MAX_NAME
+    error = assert_raises(Error) { FilesFrom.parse_all("#{name}\n") }
+
+    assert_includes error.message.to_s, "name is too long"
+    assert_includes error.message.to_s, "\\#351"
+    refute_includes error.message.to_s, "\xe9"
+  end
+
+  def test_an_invalid_utf8_name_from_the_connection_is_kept_whole
+    names = [FilesFrom::Name.new("caf\xe9", true)]
+    read = forwarded(names, framed: false)
+    assert_equal "caf\xe9".to_slice, read.first.path.to_slice
+    assert read.first.contents?
+    assert_equal "caf\xe9", FilesFrom.parse_connection("caf\xe9").path
   end
 
   def test_a_nul_delimited_name_may_hold_a_control_byte
@@ -325,7 +410,6 @@ class FilesFromTest < Minitest::Test
     assert_nil FilesFrom.parse("# comment")
     assert_nil FilesFrom.parse("; comment")
     assert_nil FilesFrom.parse("")
-    assert_nil FilesFrom.parse("# comment", '\0')
   end
 
   def test_a_from0_name_keeps_its_carriage_return
