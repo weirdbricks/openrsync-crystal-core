@@ -243,8 +243,15 @@ module OpenRsyncCrystalCore
           "(#{SUPPORTED_MIN}..#{SUPPORTED_MAX})")
       end
 
-      @wants_compression = wants_compression || !@compression_choice.nil? ||
-                           !@compression_level_request.nil?
+      requested = wants_compression
+      if choice = @compression_choice
+        # An explicit `--compress-choice=none` turns compression off, even
+        # beside `-z` or a level, which is what stock rsync's parser settles on.
+        requested = !choice.none?
+      elsif !@compression_level_request.nil?
+        requested = true
+      end
+      @wants_compression = requested
       if @wants_compression && @local_version < 30
         raise ArgumentError.new(
           "compression needs protocol 30 or higher, asked for #{@local_version}")
@@ -322,6 +329,11 @@ module OpenRsyncCrystalCore
         raise ProtocolError.new(
           "remote protocol #{remote_version} is older than the oldest this " \
           "port speaks (#{SUPPORTED_MIN})")
+      end
+      if @wants_compression && negotiated < 30
+        raise ProtocolError.new(
+          "compression needs protocol 30 or higher, and this peer settled on " \
+          "#{negotiated}")
       end
 
       @remote_version = remote_version
@@ -479,6 +491,7 @@ module OpenRsyncCrystalCore
     def compression=(method : Compression) : Compression
       if method.none?
         @compression = method
+        @wants_compression = false
         return method
       end
 
@@ -503,7 +516,13 @@ module OpenRsyncCrystalCore
     # a zlib level of zero leave a plain transfer standing on both ends.
     def settle_compression(method : Compression, level : Int32? = nil) : Compression
       @compression_level_request = level
-      @wants_compression = @wants_compression || !method.none?
+      if method.none?
+        @wants_compression = false
+        @compression = method
+        return method
+      end
+
+      @wants_compression = true
       self.compression = method
     end
 
@@ -717,6 +736,12 @@ module OpenRsyncCrystalCore
     # then already know. Reading follows the same rule, since the peer skipped
     # the same list for the same reason.
     private def negotiate_strings(session : Session) : Nil
+      # An explicit `--compress-choice` travels on the peer's command line and
+      # needs no name list, so it is applied whatever the peer announced: this
+      # port's own server never announces the varint flag word, and the two
+      # ends still have to agree on the named stream.
+      apply_explicit_compression(session)
+
       return unless session.varint_flist_flags?
 
       wire = session.wire
@@ -732,11 +757,7 @@ module OpenRsyncCrystalCore
 
       settle_checksum(session) if session.negotiates_checksum?
 
-      if choice = session.compression_choice
-        session.compression = choice
-        return
-      end
-
+      return unless session.compression_choice.nil?
       return unless session.wants_compression?
 
       compressions = offered(wire, "compression")
@@ -748,6 +769,14 @@ module OpenRsyncCrystalCore
       end
 
       session.compression = method
+    end
+
+    # Applies a named compression method before any name list is read or
+    # written, since the peer's command line already named it to both ends.
+    private def apply_explicit_compression(session : Session) : Nil
+      if choice = session.compression_choice
+        session.compression = choice
+      end
     end
 
     # The methods a recording runs with, which are pinned rather than
