@@ -183,6 +183,7 @@ module OpenRsyncCrystalCore
     # pattern, since no one expands what a list holds.
     private def add_listed(name : FilesFrom::Name) : Nil
       path = name.path
+      @dot_ok = true if name.implies_root?
       if @relative
         parts = path.split('/', remove_empty: true).map { |text| Part.new(text, literal: true) }
         add_parts(parts, name.contents? || path.empty?)

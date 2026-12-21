@@ -367,7 +367,15 @@ module OpenRsyncCrystalCore
                                 contents : Set(String)) : Nil
         marked = Set(String).new
 
-        dirs = nodes.select(&.entry.directory?).map(&.entry.name)
+        # An implied parent is never a delete-scan root: the reference marks
+        # it `XMIT_TOP_DIR|XMIT_NO_CONTENT_DIR`, and a receiving side keeps
+        # what sits beside it. It is not an ancestor here either — counting it
+        # among the marked names made a named directory below it (the `deep`
+        # of `-R sub/deep`) look like something below a marked directory and
+        # drop its own `TOP_LEVEL` bit, which left every receiver below
+        # protocol 30 with no top to scan (issue 163).
+        dirs = nodes.select { |node| node.entry.directory? && !node.entry.implied_dir? }
+          .map(&.entry.name)
         dirs.sort! { |a, b| FileList.compare_names(a, b) }
 
         dirs.each do |name|
@@ -386,9 +394,9 @@ module OpenRsyncCrystalCore
         end
 
         nodes.each do |node|
-          # An implied parent is already the top of the path that reached
-          # through it, and the reference marks it so (`XMIT_TOP_DIR` beside
-          # `NO_CONTENT_DIR`), so the names this scan collected say nothing
+          # An implied parent keeps the pair `mark_implied` gave it (or the
+          # walk's `imply` did): the reference marks it `XMIT_TOP_DIR` beside
+          # `NO_CONTENT_DIR`, and the names this scan collected say nothing
           # about it either way.
           next if node.entry.implied_dir?
 
@@ -782,8 +790,16 @@ module OpenRsyncCrystalCore
 
       contents << wire if name.contents?
       return if hidden?(rules, wire, stat)
+      if name.implies_root? && !name.path.empty?
+        return unless add_listed_root(nodes, seen, root, rules, follow)
+      end
       return unless add_parents(nodes, seen, root, name.path, rules, follow)
 
+      # A name the list spells out is the argument's own entry, whichever
+      # order it comes in: an implied copy of the same name described only
+      # the path through it, and the explicit name is what says whether its
+      # contents or its top-dir bit are the caller's.
+      replace_implied(nodes, seen, wire)
       if seen.add?(wire) && (entry = node(wire, path, stat))
         nodes << entry
       end
@@ -824,9 +840,44 @@ module OpenRsyncCrystalCore
       nil
     end
 
+    # Adds the transfer root as an implied parent for a `--files-from` entry
+    # spelled `./name`, the same way a `./name` argument under `--relative`
+    # names it: a `.` entry carrying the source root's attributes and marked
+    # as having no content of its own. A receiver then puts the source root's
+    # stamp on the destination root (issue 167), and a delete scan leaves the
+    # root's siblings alone (issue 149).
+    private def add_listed_root(nodes : Array(Node), seen : Set(String),
+                                root : String, rules : Rules?,
+                                follow : Follow) : Bool
+      stat = resolved(root, ".", follow, rules)
+      return false if hidden?(rules, ".", stat)
+      return false unless stat.directory?
+
+      if seen.add?(".") && (entry = node(".", root, stat))
+        mark_implied([entry])
+        nodes << entry
+      end
+      true
+    end
+
+    # Drops an implied copy of `wire` before the list's own entry for it is
+    # added, so a later explicit name is not shadowed by a parent an earlier
+    # name only reached through.
+    private def replace_implied(nodes : Array(Node), seen : Set(String),
+                                wire : String) : Nil
+      index = nodes.index { |node| node.entry.name == wire && node.entry.implied_dir? }
+      return unless index
+
+      nodes.delete_at(index)
+      seen.delete(wire)
+    end
+
     # Adds the directories `path` hangs off, outermost first, and reports
     # whether they all survived the rules: a name below a hidden directory is
-    # not transferable either.
+    # not transferable either. Each one added is an implied parent, marked as
+    # carrying no content of its own so a receiver's delete scan does not
+    # treat the siblings a `--files-from` run never mentioned as extraneous
+    # (issue 150).
     private def add_parents(nodes : Array(Node), seen : Set(String), root : String,
                             path : String, rules : Rules?, follow : Follow) : Bool
       return true if path.empty?
@@ -841,6 +892,7 @@ module OpenRsyncCrystalCore
         return false if hidden?(rules, parent, stat)
 
         if seen.add?(parent) && (entry = node(parent, local, stat))
+          mark_implied([entry])
           nodes << entry
         end
       end
