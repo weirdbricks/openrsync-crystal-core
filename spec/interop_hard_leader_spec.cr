@@ -101,6 +101,15 @@ class InteropHardLeaderTest < Minitest::Test
       source(s)
       held.each { |name| put(File.join(d, name), "hello\n", old: true) }
       more.try(&.call(s, d, x))
+      # The two sides are made one after the other, and stock's pair and ours at
+      # another moment, so a directory's time is only the same when it is set:
+      # otherwise `./` or a directory shows up as a time change whenever the
+      # clock ticked over in between.
+      [s, d].each do |root|
+        (Dir.glob("#{root}/**/*").select { |path| File.directory?(path) } << root).each do |dir|
+          File.utime(Time.unix(1_600_000_000), Time.unix(1_600_000_000), dir)
+        end
+      end
     }
     all = ["-aHi", *words]
     # A chunked list only knows the names that have arrived: a group the sink
