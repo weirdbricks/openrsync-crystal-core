@@ -134,7 +134,7 @@ class ReceiverNoSendTest < Minitest::Test
       end
       select
       when failure = played.receive
-        raise failure if failure
+        raise "the script failed (#{failure.class}: #{failure.message}); #{receiver_outcome(done)}" if failure
       when timeout(PATIENCE)
         raise "the receiver stopped answering the script"
       end
@@ -154,6 +154,18 @@ class ReceiverNoSendTest < Minitest::Test
       peer_out.close rescue nil
       ours_in.close rescue nil
       ours_out.close rescue nil
+    end
+  end
+
+  # How the receiver ended, for a script that failed: the script reading the
+  # end of the stream says only that the receiver stopped, and why it stopped
+  # is what a failure has to show.
+  private def receiver_outcome(done : Channel(Exception?)) : String
+    select
+    when value = done.receive
+      value ? "the receiver raised #{value.class}: #{value.message}" : "the receiver ended without an error"
+    when timeout(5.seconds)
+      "the receiver was still running"
     end
   end
 
