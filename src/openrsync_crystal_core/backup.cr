@@ -112,23 +112,34 @@ module OpenRsyncCrystalCore
       "#{File.join(dir, relative)}#{@suffix}"
     end
 
-    # Whether *name* is a copy this scheme already made, in the two places the
-    # reference asks:
+    # Whether *name* is a copy this scheme already made, which is what keeps a
+    # removal from copying a copy: `x~` goes rather than becoming `x~~`.
     #
-    # * a delete scan keeps such a name under `--delete`, which is rsync's
-    #   auto-added `P *<suffix>` rule;
-    # * a removal does not copy a copy, so `x~` goes rather than becoming
-    #   `x~~`.
-    #
-    # A name that is nothing but the suffix is not one of these, which is
+    # A basename that is nothing but the suffix is not one of these, which is
     # rsync's own "longer than the suffix" test, and neither is anything under
     # a backup directory: that form writes no suffix into the sink at all.
+    # The delete scan's automatic `P *<suffix>` protection is a glob and does
+    # match the bare suffix; see #delete_protected?.
     def copy_of_backup?(name : String) : Bool
       suffix = @suffix
       return false if @dir || suffix.empty?
 
       base = name.rpartition('/')[2]
       base.bytesize > suffix.bytesize && base.ends_with?(suffix)
+    end
+
+    # Whether a delete scan must keep *name* because it is covered by rsync's
+    # auto-added `P *<suffix>` protection. The rule is a glob ending in the
+    # suffix, so unlike #copy_of_backup? it covers a name equal to the suffix
+    # as well as one longer than it (issue 126). Nothing under a backup
+    # directory is protected this way, since that form writes no suffix into
+    # the sink.
+    def delete_protected?(name : String) : Bool
+      suffix = @suffix
+      return false if @dir || suffix.empty?
+
+      base = name.rpartition('/')[2]
+      base.bytesize >= suffix.bytesize && base.ends_with?(suffix)
     end
 
     # Moves the sink's copy of *name*, which lives at *path*, aside, and
@@ -285,7 +296,7 @@ module OpenRsyncCrystalCore
       raise error unless error.os_error == Errno::EXDEV
 
       if info.symlink?
-        File.symlink(File.readlink(from), to)
+        replace_with_symlink(File.readlink(from), to)
       elsif info.file?
         copy_across(from, to, info)
       else
@@ -307,7 +318,7 @@ module OpenRsyncCrystalCore
     # refuses the link lets the error out, as every other refusal here does.
     private def duplicate(from : String, to : String, info : File::Info) : Nil
       if info.symlink?
-        File.symlink(File.readlink(from), to)
+        replace_with_symlink(File.readlink(from), to)
       elsif info.file?
         copy_across(from, to, info)
       else
@@ -315,25 +326,88 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # A backup leaf, a copy or a link, is replaced rather than opened through:
+    # a name the sink already holds at `to` is the peer's to plant, and opening
+    # or creating through a symlink there would write the copy, its mode and
+    # its stamp outside the backup tree (issue 84). A fresh name is therefore
+    # made exclusively beside it and renamed over it, which replaces whatever
+    # leaf is there without following it.
+    private def replace_with_symlink(target : String, to : String) : Nil
+      dir = File.dirname(to)
+      tries = 0
+      loop do
+        temp = File.join(dir, ".rsync-bak-#{Random::Secure.hex(6)}")
+        begin
+          File.symlink(target, temp)
+        rescue error : File::AlreadyExistsError
+          raise error if (tries += 1) >= 8
+          next
+        end
+        begin
+          File.rename(temp, to)
+          return
+        rescue error
+          File.delete?(temp) rescue nil
+          raise error
+        end
+      end
+    end
+
     # A regular file's bytes and the two things a copy has to keep beyond them,
     # which `File.rename` would have kept for free: the mode and the stamp. The
     # owner is not copied, since only a superuser can set one and a copy is
     # this side's own bookkeeping rather than a transfer.
+    #
+    # The copy is built under an exclusive, no-follow name beside `to` and then
+    # renamed over it: opening `to` itself would follow a symlink planted at the
+    # backup leaf, writing the old file's bytes, mode and stamp through it
+    # outside the backup tree (issue 84). The metadata goes on the descriptor
+    # the bytes were written through, before the rename, so there is no window
+    # in which the new copy could be swapped for a link before it is stamped.
     private def copy_across(from : String, to : String, info : File::Info) : Nil
-      File.open(to, "w") do |copy|
-        Chunks.each(from) { |piece| copy.write(piece) }
-      end
-      # The mode goes on with `chmod` rather than with the open, which the
-      # umask would narrow: a rename keeps the bits exactly, so a copy has to
-      # as well or the two forms of one option would differ.
-      File.chmod(to, (info.permissions.value & 0o7777).to_i)
-      # The stamp goes on through `utimensat` from the raw stat: a `Time` holds
-      # only the years 1 to 9999, and the source may carry any 64-bit count.
+      # The raw stat is read before the copy: a `Time` holds only the years 1 to
+      # 9999, and the source may carry any 64-bit count.
       held = FileStat.of(from)
-      times = uninitialized LibC::Timespec[2]
-      times[0] = LibC::Timespec.new(tv_sec: held.mtime_sec, tv_nsec: held.mtime_nsec.to_i64)
-      times[1] = times[0]
-      LibC.utimensat(LibC::AT_FDCWD, to, times, 0)
+      dir = File.dirname(to)
+      tries = 0
+      loop do
+        temp = File.join(dir, ".rsync-bak-#{Random::Secure.hex(6)}")
+        fd = LibC.open(temp,
+          LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL | LibC::O_NOFOLLOW, 0o600)
+        if fd < 0
+          raise File::Error.from_errno("Cannot create the backup file", file: temp) unless Errno.value == Errno::EEXIST
+          raise File::Error.from_errno("Cannot create the backup file", file: temp) if (tries += 1) >= 8
+          next
+        end
+
+        begin
+          file = IO::FileDescriptor.new(fd)
+          begin
+            Chunks.each(from) { |piece| file.write(piece) }
+            file.flush
+            # The mode goes on with `fchmod` rather than with the open, which
+            # the umask would narrow: a rename keeps the bits exactly, so a
+            # copy has to as well or the two forms of one option would differ.
+            unless LibC.fchmod(fd, (info.permissions.value & 0o7777).to_i).zero?
+              raise File::Error.from_errno("Unable to set permissions on", file: temp)
+            end
+            times = uninitialized LibC::Timespec[2]
+            times[0] = LibC::Timespec.new(tv_sec: held.mtime_sec,
+              tv_nsec: held.mtime_nsec.to_i64)
+            times[1] = times[0]
+            unless LibC.futimens(fd, times).zero?
+              raise File::Error.from_errno("Unable to set times on", file: temp)
+            end
+          ensure
+            file.close unless file.closed?
+          end
+          File.rename(temp, to)
+          return
+        rescue error
+          File.delete?(temp) rescue nil
+          raise error
+        end
+      end
     end
   end
 end

@@ -4497,8 +4497,12 @@ module OpenRsyncCrystalCore
     private def basis_path(entry : FileEntry, path : String) : {String, Bool?}
       return {path, true} if usable_copy?(path)
 
+      # A relative holding directory that is not made of real directories
+      # below the destination's own parent is no place to read a basis from:
+      # the partial copy is ignored rather than described (issue 83).
       partial = partial_path(entry, path)
-      if partial && usable_copy?(partial) && resolves_inside?(partial, File.dirname(partial))
+      if partial && broken_holding_parent(path).nil? &&
+         usable_copy?(partial) && partial_basis_inside?(partial, path)
         return {partial, true}
       end
 
@@ -4880,6 +4884,53 @@ module OpenRsyncCrystalCore
     # give one such directory per directory of the transfer.
     private def partial_path(entry : FileEntry, path : String) : String?
       Receiver.partial_name(@partial_dir, path, entry.name)
+    end
+
+    # The first component of the relative holding directory below the
+    # destination's own directory that is not a real directory, or nil when
+    # every component is sound or not there yet. The holding directory comes
+    # from the caller's `--partial-dir` or `--delay-updates`, but a relative
+    # one lives below the sink and can be a name the peer supplied, so a link
+    # planted there (`.~tmp~ -> outside`, say) must not carry staging, settling
+    # or a basis read out of the tree (issue 83).
+    private def broken_holding_parent(path : String) : String?
+      dir = @partial_dir
+      return if dir.nil? || dir.starts_with?('/')
+
+      current = File.dirname(path)
+      relative = [] of String
+      dir.split('/').each do |part|
+        next if part.empty? || part == "."
+        return part if part == ".."
+
+        relative << part
+        current = File.join(current, part)
+        info = File.info?(current, follow_symlinks: false)
+        return unless info
+        return relative.join('/') unless info.directory?
+      end
+      nil
+    end
+
+    # Refuses a relative holding directory whose components below the
+    # destination's directory leave the sink through anything but real
+    # directories.
+    private def guard_holding_parent!(entry : FileEntry, path : String) : Nil
+      component = broken_holding_parent(path)
+      return unless component
+
+      raise ProtocolError.new(
+        "#{entry.name}: #{component} is not a directory inside the sink")
+    end
+
+    # Whether the partial copy a basis is read from stays inside the directory
+    # it is supposed to be in: the destination's own parent for a relative
+    # holding directory, anchored there because resolving against the partial
+    # file's own parent would let the two resolve outside together.
+    private def partial_basis_inside?(partial : String, path : String) : Bool
+      dir = @partial_dir
+      anchor = dir && !dir.starts_with?('/') ? File.dirname(path) : File.dirname(partial)
+      resolves_inside?(partial, anchor)
     end
 
     # The last component of a received name, which is the only part of it that
@@ -5286,7 +5337,7 @@ module OpenRsyncCrystalCore
                 # of what is being replaced is taken at the rename instead, so a
                 # transfer that fails to land leaves the destination untouched.
                 staged = staged_name(entry, path)
-                stage_file(staged, temp, entry)
+                stage_file(staged, temp, entry, path)
                 @staged_path = staged
                 @delayed << {entry, path, staged, @receiving_index}
                 @delayed_indexes << @receiving_index
@@ -5820,9 +5871,7 @@ module OpenRsyncCrystalCore
         if discard
           File.delete?(temp)
         elsif (@options.keeps_partial? || @options.delay_updates) && (partial = partial_path(entry, path))
-          Dir.mkdir_p(File.dirname(partial), HOLDING_DIR_MODE)
-          File.delete?(partial) if File.symlink?(partial)
-          File.rename(temp, partial)
+          settle_partial_temp(temp, partial, path)
         elsif @options.keeps_partial?
           File.delete(path) if File.symlink?(path)
           File.rename(temp, path)
@@ -5832,6 +5881,21 @@ module OpenRsyncCrystalCore
       rescue File::Error | Error
         # A partial that could not be kept leaves the temp file where it is.
       end
+    end
+
+    # Moves an unfinished copy into the partial directory, unless a relative
+    # holding directory's components are not real directories below the
+    # destination's own parent: then the temp file is dropped rather than
+    # settled through a link outside the sink (issue 83).
+    private def settle_partial_temp(temp : String, partial : String, path : String) : Nil
+      if broken_holding_parent(path)
+        File.delete?(temp)
+        return
+      end
+
+      Dir.mkdir_p(File.dirname(partial), HOLDING_DIR_MODE)
+      File.delete?(partial) if File.symlink?(partial)
+      File.rename(temp, partial)
     end
 
     # The name a delayed update stages one file under: the destination's own
@@ -5848,7 +5912,9 @@ module OpenRsyncCrystalCore
     # Moves a received copy into the holding directory, making it first. What
     # lands there is a complete, verified, attribute-bearing file: only the
     # rename is left.
-    private def stage_file(staged : String, temp : String, entry : FileEntry) : Nil
+    private def stage_file(staged : String, temp : String, entry : FileEntry,
+                           path : String) : Nil
+      guard_holding_parent!(entry, path)
       Dir.mkdir_p(File.dirname(staged), HOLDING_DIR_MODE)
       File.delete?(staged) if File.symlink?(staged)
       rename_into_place(temp, staged, entry)
@@ -5877,6 +5943,7 @@ module OpenRsyncCrystalCore
         # receiver does.
         @session.wire.check_stopped!
         guard_parents!(entry.name)
+        guard_holding_parent!(entry, path)
         keep_backup(entry.name, path)
         File.delete(path) if File.symlink?(path)
         File.rename(copy, path)
@@ -5996,6 +6063,7 @@ module OpenRsyncCrystalCore
       partial = partial_path(entry, path)
       return unless partial
       return if @options.dry_run.disabled? == false
+      return unless broken_holding_parent(path).nil?
 
       begin
         File.delete?(partial)
@@ -6672,8 +6740,9 @@ module OpenRsyncCrystalCore
         end
 
         # What the link replaces is kept when a backup scheme is on, as stock
-        # does for a name it links over.
-        keep_backup(follower, follower_path) if follower_info.try(&.file?)
+        # does for a name it links over, whatever kind it is: a symlink kept
+        # as a backup stays a symlink (issue 111).
+        keep_backup(follower, follower_path) if follower_info
         begin
           clear_for_link(follower_path)
           File.link(leader_path, follower_path)
