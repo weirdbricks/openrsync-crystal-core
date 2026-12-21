@@ -99,6 +99,27 @@ class FakeSuperStatTest < Minitest::Test
     end
   end
 
+  # A ten-digit field whose value does not fit the type it is read into used
+  # to pass the regex and raise ArgumentError from the checked conversion.
+  # Every field is bounded where it is read and refused as the library's own
+  # error instead (issue 142).
+  def test_an_out_of_range_field_is_refused_as_a_stat_error
+    [
+      "104755 0,0 9999999999:5000",
+      "104755 0,0 5000:9999999999",
+      "104755 0,0 4294967296:0",
+      "104755 0,0 0:4294967296",
+      "104755 9999999999,0 5000:5000",
+      "104755 0,9999999999 5000:5000",
+    ].each do |text|
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        OpenRsyncCrystalCore::Xattrs::Stat.parse(text.to_slice)
+      end
+
+      assert_includes error.message.to_s, "stat", text
+    end
+  end
+
   def test_a_value_longer_than_a_stat_is_refused
     text = "1" * (OpenRsyncCrystalCore::Xattrs::Stat::MAX_LENGTH + 1)
 

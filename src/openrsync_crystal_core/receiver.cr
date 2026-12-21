@@ -3639,7 +3639,7 @@ module OpenRsyncCrystalCore
       path = path_for(entry)
       info = File.info?(path, follow_symlinks: false)
 
-      if info && !same_special?(entry, info)
+      if info && !same_special?(entry, info, path)
         unless clear_for_special(entry, path, info)
           @errors += 1
           report_problem("could not make way for new special file: #{problem_text(entry.name)}")
@@ -3662,8 +3662,19 @@ module OpenRsyncCrystalCore
     # Whether what is already at the path is the thing the list describes. The
     # device number is not compared: `File::Info` does not carry one, so a
     # node of the right kind is left as it is.
-    private def same_special?(entry : FileEntry, info : File::Info) : Bool
-      return info.file? if @options.fake_super
+    #
+    # Under `--fake-super` a special is a regular placeholder. It is the same
+    # thing only when it is empty and its stored stat describes the same kind,
+    # so a stale regular file keeps no payload and a placeholder for another
+    # kind is replaced instead of re-described (issue 109).
+    private def same_special?(entry : FileEntry, info : File::Info,
+                              path : String) : Bool
+      if @options.fake_super
+        return false unless info.file? && info.size.zero?
+        stored = Xattrs.read_stat(path)
+        return false unless stored
+        return (stored.mode & FileEntry::FORMAT_MASK) == (entry.mode & FileEntry::FORMAT_MASK)
+      end
 
       kind = info.type
       if entry.fifo?
@@ -4158,7 +4169,7 @@ module OpenRsyncCrystalCore
       if entry.symlink?
         report_confirmed(index, entry) unless link_moved?(path, entry)
       elsif special?(entry)
-        report_confirmed(index, entry) if same_special?(entry, info)
+        report_confirmed(index, entry) if same_special?(entry, info, path)
       end
     end
 
@@ -4658,6 +4669,20 @@ module OpenRsyncCrystalCore
       Permissions.same_executability?(entry.mode, held)
     end
 
+    # Whether the copy's stored `--fake-super` stat answers for the entry about
+    # permissions. The real mode of a fake-super placeholder is the placeholder
+    # file's own, not what the stored stat says it stands for, so the stored
+    # mode is what a basis comparison has to read (issue 108).
+    private def same_stored_manner?(entry : FileEntry, stored : Xattrs::Stat) : Bool
+      unless (stored.mode & FileEntry::FORMAT_MASK) == (entry.mode & FileEntry::FORMAT_MASK)
+        return false
+      end
+      return (stored.mode & 0o7777) == (entry.mode & 0o7777) if @options.preserve_perms?
+      return true unless @options.executability && entry.regular?
+
+      Permissions.same_executability?(entry.mode, stored.mode)
+    end
+
     # Whether the copy already carries every attribute this run preserves.
     #
     # `perms` is false for a symlink, whose permissions are not its own. The
@@ -4665,17 +4690,19 @@ module OpenRsyncCrystalCore
     # the system resolved them to, and an entry carries the id the ids list
     # settled on, which is the same view `LocalTree` and `-i` take.
     #
+    # Under `--fake-super` the copy's real mode and ids are the placeholder's,
+    # not the described entry's: the stored stat is what carries the description
+    # the sender offered, so the comparison reads it whenever it is present.
+    #
     # A stamp from protocol 31 carries nanoseconds, and a link cannot be given
     # one the copy does not already have. Below 31 the wire has no sub-second
     # count to compare against, and nothing writes one to a linked file, so
     # there is nothing to disagree about.
     private def same_attributes?(entry : FileEntry, stat : File::Info,
                                  path : String, perms : Bool = true) : Bool
-      return false if perms && !same_manner?(entry, stat)
-      if @options.preserve_uids? && stat.owner_id.to_u32? != entry.uid
-        return false
-      end
-      if @options.preserve_gids? && stat.group_id.to_u32? != entry.gid
+      if @options.fake_super && (stored = Xattrs.read_stat(path))
+        return false unless same_stored_attributes?(entry, stored, perms)
+      elsif !same_real_attributes?(entry, stat, perms)
         return false
       end
       return true unless @options.preserve_times
@@ -4687,6 +4714,27 @@ module OpenRsyncCrystalCore
       # 3.5.0 measures too (a basis two seconds off is linked under
       # `--modify-window=5` and left to the delta without it).
       same_stamp?(entry, path)
+    end
+
+    # The attributes of a real copy: its own mode, owner and group as `File::Info`
+    # reports them.
+    private def same_real_attributes?(entry : FileEntry, stat : File::Info,
+                                      perms : Bool) : Bool
+      return false if perms && !same_manner?(entry, stat)
+      return false if @options.preserve_uids? && stat.owner_id.to_u32? != entry.uid
+      return false if @options.preserve_gids? && stat.group_id.to_u32? != entry.gid
+
+      true
+    end
+
+    # The attributes a fake-super placeholder describes in its stored stat.
+    private def same_stored_attributes?(entry : FileEntry, stored : Xattrs::Stat,
+                                        perms : Bool) : Bool
+      return false if perms && !same_stored_manner?(entry, stored)
+      return false if @options.preserve_uids? && stored.uid != entry.uid
+      return false if @options.preserve_gids? && stored.gid != entry.gid
+
+      true
     end
 
     # What a copy that agrees is worth, by the family the caller named.
@@ -6396,11 +6444,12 @@ module OpenRsyncCrystalCore
 
     # The extended attributes a received file carries, applied to the
     # descriptor its bytes were written through and before the rename into
-    # place. Nothing is removed here: the descriptor names a file this side just
-    # made, so whatever the destination held went with the inode the rename
-    # replaced. That copy is still in place at `basis`, and it is what a value
-    # the list could only describe by digest is read from when the round needs
-    # nothing from the peer.
+    # place. A name the sender did not send is removed as well: a temporary
+    # file has none, while an in-place or appended update keeps the
+    # destination's inode and would otherwise leave stale names behind
+    # (issue 100). For the rename path that copy is still in place at `basis`,
+    # and it is what a value the list could only describe by digest is read
+    # from when the round needs nothing from the peer.
     private def apply_temp_xattrs(entry : FileEntry, file : IO::FileDescriptor,
                                   basis : String) : Nil
       return unless @options.carries_attributes?
