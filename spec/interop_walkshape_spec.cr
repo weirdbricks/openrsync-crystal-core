@@ -141,6 +141,37 @@ class WalkShapeInteropTest < Minitest::Test
     end
   end
 
+  # `source/.` under --relative is a request for the directory's contents, as
+  # `source/` is: the name travels as `source`, so the `/.` is the only sign of
+  # it. Measured: stock rsync 3.5.0 receives `-dR source/.` as `source`,
+  # `source/a.txt` and `source/sub`, and gives `source` and `source/sub` the
+  # sender's attributes, with or without --no-implied-dirs, since neither is a
+  # directory the list holds no content for.
+  def test_dirs_relative_dot_suffix_pushes_the_named_directory_contents
+    PROTOCOLS.each do |protocol|
+      [false, true].each do |no_implied|
+        with_trees do |source, dest|
+          File.chmod(source, 0o750)
+          File.chmod(File.join(source, "sub"), 0o700)
+          base = File.basename(source)
+          Dir.cd(File.dirname(source)) do
+            push(options(dirs: true, relative: true, no_implied_dirs: no_implied),
+              ["#{base}/."], dest, protocol)
+          end
+
+          assert_includes names(dest), "#{base}/a.txt",
+            "#{base}/. at #{protocol} (no-implied #{no_implied}) sent no contents"
+          refute_includes names(dest), "#{base}/sub/b.txt",
+            "#{base}/. at #{protocol} walked below the first level"
+          assert_equal 0o750, File.info(File.join(dest, base)).permissions.value & 0o777,
+            "#{base} did not take the sender's mode at #{protocol} (no-implied #{no_implied})"
+          assert_equal 0o700, File.info(File.join(dest, base, "sub")).permissions.value & 0o777,
+            "#{base}/sub did not take the sender's mode at #{protocol} (no-implied #{no_implied})"
+        end
+      end
+    end
+  end
+
   # --- `--prune-empty-dirs` ----------------------------------------------
 
   # A push with `-m` leaves every directory that has nothing below it out of the
@@ -779,13 +810,15 @@ class WalkShapeInteropTest < Minitest::Test
                       cvs_exclude : Bool = false, force_delete : Bool = false,
                       list_only : Bool = false, ignore_missing_args : Bool = false,
                       delete_missing_args : Bool = false, relative : Bool = false,
+                      no_implied_dirs : Bool = false,
                       del : DeleteMode = DeleteMode::None,
                       dry_run : DryRun = DryRun::Disabled) : Options
     Options.new(recursive: !dirs, preserve_times: true, preserve_perms: true,
       preserve_links: true, dirs: dirs, prune_empty: prune_empty,
       cvs_exclude: cvs_exclude, force_delete: force_delete,
       list_only: list_only, ignore_missing_args: ignore_missing_args,
-      delete_missing_args: delete_missing_args, relative: relative, del: del, dry_run: dry_run)
+      delete_missing_args: delete_missing_args, relative: relative,
+      noimpdirs: no_implied_dirs, del: del, dry_run: dry_run)
   end
 
   # A push this side sends with stock rsync receiving.

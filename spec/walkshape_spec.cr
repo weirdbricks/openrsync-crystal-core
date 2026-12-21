@@ -143,6 +143,34 @@ class WalkShapeTest < Minitest::Test
     assert_equal [".", "empty", "filled", "gone", "sub"], names(nodes).sort!
   end
 
+  # Under --relative a named directory travels as its own name, so a trailing
+  # `/.` is the only sign left that its contents are wanted, as a trailing `/`
+  # is. Measured: stock rsync 3.5.0's `-dR sub/.` and `-dR sub/` both send
+  # `sub`, `sub/b.txt` and `sub/deep`, and nothing below `sub/deep`.
+  def test_dirs_relative_dot_suffix_lists_the_named_directorys_contents
+    tree
+
+    dot = Dir.cd(@root) { names(LocalTree.scan(["sub/."], recursive: false, dirs: true, relative: true)) }
+    slash = Dir.cd(@root) { names(LocalTree.scan(["sub/"], recursive: false, dirs: true, relative: true)) }
+
+    assert_equal ["sub", "sub/b.txt", "sub/deep"], dot.sort!
+    assert_equal slash.sort!, dot.sort!
+  end
+
+  # The directory whose contents travel is not marked as one that holds none:
+  # `--no-implied-dirs` reads that mark as "leave the sink's own attributes
+  # alone", and a directory sent with its contents is the one the sink should
+  # take the sender's attributes for. Its listed subdirectories keep the mark.
+  def test_dirs_relative_dot_suffix_does_not_mark_the_directory_it_lists
+    tree
+
+    nodes = Dir.cd(@root) { LocalTree.scan(["sub/."], recursive: false, dirs: true, relative: true) }
+
+    refute nodes.find! { |node| node.entry.name == "sub" }.entry.implied_dir?,
+      "a directory whose contents travel was marked as holding none"
+    assert nodes.find! { |node| node.entry.name == "sub/deep" }.entry.implied_dir?
+  end
+
   # --- `--prune-empty-dirs` ----------------------------------------------
 
   # A directory with nothing below it is left out, and a chain of them goes as

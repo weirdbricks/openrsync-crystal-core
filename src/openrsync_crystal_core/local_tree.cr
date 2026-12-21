@@ -543,7 +543,7 @@ module OpenRsyncCrystalCore
       end
 
       mark_top_dirs(nodes, recursive, contents)
-      bare_dirs(nodes) if settings.bare_directories?
+      bare_dirs(nodes, contents) if settings.bare_directories?
       prune_empty_dirs(nodes) if settings.prune_empty
       nodes
     end
@@ -622,11 +622,14 @@ module OpenRsyncCrystalCore
     # Whether this argument is the transfer root: a directory whose contents are
     # the list's own, which a trailing slash asks for and which an argument
     # spelled `.` already is (measured, stock rsync 3.5.0 lists `.` as a top dir
-    # for `-R .`, `-R ./` and `-a .` alike).
+    # for `-R .`, `-R ./` and `-a .` alike). A trailing `/.` asks for the same
+    # thing: under --relative its wire name folds to `src`, so the spelling is
+    # the only sign left that the contents are wanted (`-dR src/.` sends `src`,
+    # `src/f` and `src/sub` in stock rsync 3.5.0).
     private def transfer_root?(source : String, name : String, stat : FileStat::Info) : Bool
       return false unless stat.directory?
 
-      source.ends_with?('/') || name == "."
+      source.ends_with?('/') || source.ends_with?("/.") || name == "."
     end
 
     # What one directory argument contributes: `-d`'s single level, `-r`'s whole
@@ -695,10 +698,10 @@ module OpenRsyncCrystalCore
     # over a `dst/sub` holding 0700 and a 1999 stamp leaves it at the source's
     # 0775 and its 2020 stamp, at 27, 30 and 31), which is why marking a `-d`
     # directory this way costs a receiving side nothing.
-    private def bare_dirs(nodes : Array(Node)) : Nil
+    private def bare_dirs(nodes : Array(Node), contents : Set(String)) : Nil
       nodes.each do |node|
         next unless node.entry.directory?
-        next if node.entry.name == "."
+        next if node.entry.name == "." || contents.includes?(node.entry.name)
 
         node.entry.implied_dir = true
       end

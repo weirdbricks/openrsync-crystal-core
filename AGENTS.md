@@ -1567,10 +1567,10 @@ tree its runs leave behind — and each has a spec of its own in
 `spec/walkshape_spec.cr` and `spec/interop_walkshape_spec.cr`.
 
 - **`-d` is a listing depth, not a filter.** A directory named as an argument
-  contributes its immediate contents when the name ends in a slash and its own
-  entry alone otherwise ("a directory's contents are not copied unless the
-  directory name specified is \".\" or ends with a trailing slash"), and every
-  directory in that listing travels as a bare entry with no content.
+  contributes its immediate contents when the name ends in a slash or in `/.`
+  and its own entry alone otherwise ("a directory's contents are not copied
+  unless the directory name specified is \".\" or ends with a trailing slash"),
+  and every directory in that listing travels as a bare entry with no content.
   `LocalTree.scan`/`Walk` take `dirs:`, `Options#walks_directories?` is
   `recursive || dirs`, and **`-r` wins over `-d`** (`ServerArgs` writes one or
   the other; `ServerArgv` clears `dirs` when it saw `-r`).
@@ -1828,7 +1828,7 @@ a run that trusts the peer):
 | `-R ./a/b` | `.`, `a` and `a/b`: a leading `./` brings the root along |
 | `-R a/b/c/.` | `a`, `a/b`, `a/b/c`, and `c`'s contents |
 | `-R /x/a` | leading slashes are dropped |
-| `-R -d a/b/` | `a/b` and its children, one level; `-R -d a/b` is `a/b` alone |
+| `-R -d a/b/` and `-R -d a/b/.` | `a/b` and its children, one level; `-R -d a/b` is `a/b` alone |
 | wildcards under `--secluded-args` | the remote rsync expands `* ? [..]` (a `*` matches hidden names too, `\*` is a literal star), each match is then an argument of its own; an expansion that matches nothing is the literal text |
 | the same without `--secluded-args` | **no** expansion: the builder single-quotes every word with a wildcard, `~` or `$`, so the remote shell expands nothing and the server takes the text literally |
 | `~`, `~user`, `~/x` | stock 3.5.0's server does not expand a tilde at all (measured: not found); the matcher still takes `~` as one top-level name of unknown spelling, and `~/x` as `x`, for a remote that does |
