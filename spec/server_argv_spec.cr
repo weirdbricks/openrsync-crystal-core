@@ -474,6 +474,8 @@ class ServerArgvTest < Minitest::Test
       "--relative --no-relative"           => :relative,
       "--specials --no-specials"           => :specials,
       "--open-noatime --no-open-noatime"   => :open_noatime,
+      "-W --no-W"                          => :whole_file,
+      "--whole-file --no-whole-file"       => :whole_file,
     }.each do |words, field|
       off = parse_words("--server #{words} . dest/").options
       assert off_method(off, field), "#{words} should settle off"
@@ -507,6 +509,44 @@ class ServerArgvTest < Minitest::Test
       parse_words("--server --append-verify --append . dest/").options.append
     assert_equal OpenRsyncCrystalCore::AppendMode::Verify,
       parse_words("--server --append --append . dest/").options.append
+  end
+
+  # The command lines a stock client writes for `--inplace -S --no-W` (issue
+  # 187): it sends `--no-W` beside `--inplace`, and this side must take it
+  # rather than refuse it. Measured with a logging stand-in for ssh against
+  # rsync 3.5.0. A whole-file word beside `--append` is still the refusal it
+  # was, whichever spelling set it last.
+  def test_a_stock_no_whole_file_word_is_read_and_the_append_refusal_follows_it
+    push = parse_words("--server -logDtprSe.iLsfxCIvu --inplace --no-W . dst/")
+    assert push.options.inplace
+    assert push.options.sparse
+    refute push.options.whole_file
+
+    long = parse_words("--server -logDtprSe.iLsfxCIvu --inplace --no-whole-file . dst/")
+    refute long.options.whole_file
+
+    append = parse_words("--server -logDtpre.iLsfxCIvu --append --no-W . dst/")
+    assert append.options.appending?
+    refute append.options.whole_file
+
+    # `-W` set by the cluster is still whole-file, and so is `--whole-file`.
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server -lWogDtpre.iLsfxCIvu --append . dst/")
+    end
+    assert_includes error.message.to_s, "--append cannot be used with --whole-file"
+
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server -logDtpre.iLsfxCIvu --append --whole-file . dst/")
+    end
+    assert_includes error.message.to_s, "--append cannot be used with --whole-file"
+
+    # The last spelling decides: `--no-W` after `-W` clears it, so the append
+    # is accepted, and `-W` after `--no-W` sets it again, so it is refused.
+    refute parse_words("--server -logDtpre.iLsfxCIvu -W --no-W --append . dst/")
+      .options.whole_file
+    assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server -logDtpre.iLsfxCIvu --no-W -W --append . dst/")
+    end
   end
 
   # Two different explicit delete timings are a syntax error in stock rsync;
@@ -959,6 +999,7 @@ class ServerArgvTest < Minitest::Test
     when :relative      then options.relative
     when :specials      then options.specials
     when :open_noatime  then options.open_noatime
+    when :whole_file    then options.whole_file
     else                     raise "unknown field #{field}"
     end
   end

@@ -3636,4 +3636,13 @@ it did when every answer took the second pass.
   for these and for `-B`, `-x`, `--ignore-errors`, `--super` and `-XX` are in
   `spec/interop_option_coverage_spec.cr`.
 
+- **`--no-W` is read on a server command line (issue 187).** A stock client
+  writes `--no-W` when `--inplace` and an explicit `--no-W` come together (not
+  with `--append`, and not for `--no-W` alone), so `ServerArgv` reads `-W`,
+  `--whole-file`, `--no-W` and `--no-whole-file` last-one-wins, as stock does.
+  The flag only decides the `--append` refusal: the receiver offers blocks
+  whatever it is told (see "Deliberate divergences"), so `--no-W` changes no
+  delta. This port's client never writes `--no-W` and does not need to: a stock
+  server gives it a delta with or without the word.
+
 [or]: https://github.com/kristapsdz/openrsync

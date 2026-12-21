@@ -101,6 +101,9 @@ module OpenRsyncCrystalCore
       "no-r",
       "recursive",
       "no-recursive",
+      "whole-file",
+      "no-W",
+      "no-whole-file",
       "partial",
       "inplace",
       "fsync",
@@ -380,6 +383,12 @@ module OpenRsyncCrystalCore
       # was given.
       @relative : Bool?
 
+      # The settled whole-file state: `-W` and `--whole-file` set it, `--no-W`
+      # and `--no-whole-file` clear it, and the last word wins (`--no-W -W`
+      # is whole-file, `-W --no-W` is not), as stock keeps it. Off unless a
+      # word says otherwise.
+      @whole_file : Bool
+
       # The explicit delete timing the words named, refused when two different
       # ones appear. `@delete_bare` is the untimed `--delete`, which an explicit
       # timing overrides whichever order they arrive in.
@@ -407,6 +416,7 @@ module OpenRsyncCrystalCore
         @append_mode = AppendMode::Off
         @recursive = false
         @relative = nil
+        @whole_file = false
         @mkpath = false
         @delay_updates = false
         @super_user = false
@@ -867,6 +877,8 @@ module OpenRsyncCrystalCore
           @recursive = true
         when 'R'
           @relative = true
+        when 'W'
+          @whole_file = true
         when 'D'
           @devices_enabled = true
           @specials_enabled = true
@@ -1341,7 +1353,7 @@ module OpenRsyncCrystalCore
           devices: @devices_enabled,
           specials: @specials_enabled,
           update: letter?('u'),
-          whole_file: letter?('W'),
+          whole_file: @whole_file,
         )
 
         settled.refuse_inplace_conflicts!
@@ -1423,13 +1435,15 @@ module OpenRsyncCrystalCore
 
       private def note_mode_switch(name : String) : Nil
         case name
-        when "remove-source-files" then @removal = 1
-        when "remove-sent-files"   then @removal = 2
-        when "delete"              then @delete_bare = true
-        when "delete-before"       then note_delete_when(DeleteMode::Before)
-        when "delete-during"       then note_delete_when(DeleteMode::During)
-        when "delete-delay"        then note_delete_when(DeleteMode::Delay)
-        when "delete-after"        then note_delete_when(DeleteMode::After)
+        when "whole-file"            then @whole_file = true
+        when "no-W", "no-whole-file" then @whole_file = false
+        when "remove-source-files"   then @removal = 1
+        when "remove-sent-files"     then @removal = 2
+        when "delete"                then @delete_bare = true
+        when "delete-before"         then note_delete_when(DeleteMode::Before)
+        when "delete-during"         then note_delete_when(DeleteMode::During)
+        when "delete-delay"          then note_delete_when(DeleteMode::Delay)
+        when "delete-after"          then note_delete_when(DeleteMode::After)
         end
       end
 
