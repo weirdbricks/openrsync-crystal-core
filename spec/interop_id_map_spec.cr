@@ -116,6 +116,32 @@ class InteropIdMapTest < Minitest::Test
     end
   end
 
+  # A chunked push carries an ACL's ids by name inline, and the maps must reach
+  # that form too (issue 87): a stock client's `--usermap` and `--groupmap`
+  # rewrite the named entries of the ACL exactly as they rewrite owners.
+  def test_a_push_into_this_sides_server_maps_acl_ids_in_a_chunked_list
+    with_pair do |source, dest, _reference|
+      file = File.join(source, "hello.txt")
+      spec_set_acl(file, [
+        {ACL_TAG_USER_OBJ, 6_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_USER, 7_u8, 1_u32},
+        {ACL_TAG_GROUP_OBJ, 6_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_GROUP, 7_u8, 4_u32},
+        {ACL_TAG_MASK, 7_u8, ACL_ID_UNDEFINED},
+        {ACL_TAG_OTHER, 4_u8, ACL_ID_UNDEFINED},
+      ])
+
+      push_into_server(source, dest, 31, "-A",
+        "--usermap=*:1234", "--groupmap=*:2345")
+
+      ids = acl_named_ids(File.join(dest, "hello.txt"))
+      assert_equal [1234_u32], ids[ACL_TAG_USER]?,
+        "the ACL's named user was not mapped in the chunked list"
+      assert_equal [2345_u32], ids[ACL_TAG_GROUP]?,
+        "the ACL's named group kept the sender's id instead of the mapped one"
+    end
+  end
+
   # `--super`: with a map that names an id this process cannot set, the chown is
   # *attempted* — that is what the option is for — and its refusal is the run's
   # failure. Measured against stock: exit 23, the file keeps the temporary mode
@@ -408,5 +434,22 @@ class InteropIdMapTest < Minitest::Test
 
   private def mode_of(path : String) : Int32
     (File.info(path, follow_symlinks: false).permissions.value & 0o777).to_i32
+  end
+
+  # The ids a file's access ACL names, by tag: the kernel's little-endian
+  # `system.posix_acl_access` blob, read without going through the port's own
+  # decoder.
+  private def acl_named_ids(path : String) : Hash(UInt16, Array(UInt32))
+    bytes = spec_xattr(path, "system.posix_acl_access") ||
+            raise "no access ACL landed on #{path}"
+    ids = Hash(UInt16, Array(UInt32)).new
+    offset = 4
+    while offset + 8 <= bytes.size
+      tag = IO::ByteFormat::LittleEndian.decode(UInt16, bytes[offset, 2])
+      id = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[offset + 4, 4])
+      (ids[tag] ||= [] of UInt32) << id
+      offset += 8
+    end
+    ids
   end
 end

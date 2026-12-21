@@ -499,8 +499,9 @@ class AclBoundTest < Minitest::Test
   end
 
   private def read(wire : OpenRsyncCrystalCore::Wire,
-                   cache : OpenRsyncCrystalCore::Acls::Cache = OpenRsyncCrystalCore::Acls::Cache.new) : OpenRsyncCrystalCore::Acl
-    OpenRsyncCrystalCore::Acls.read(wire, cache)
+                   cache : OpenRsyncCrystalCore::Acls::Cache = OpenRsyncCrystalCore::Acls::Cache.new,
+                   options : OpenRsyncCrystalCore::FileList::Options? = nil) : OpenRsyncCrystalCore::Acl
+    OpenRsyncCrystalCore::Acls.read(wire, cache, options)
   end
 
   # The head of a literal ACL with one flag byte, which is where every bound
@@ -652,6 +653,71 @@ class AclBoundTest < Minitest::Test
     assert_equal 1_000_u32, first.names.first.id
     assert_equal 5_u8, second.user_obj,
       "the ACL after an inline name was read from the middle of the name"
+  end
+
+  # A chunked list has no id lists, so a named entry's inline name is resolved
+  # where it is read. The id map comes first, exactly as it does for an owner
+  # (issue 87): a name that also resolves on this host must still take the
+  # mapped id, not the host's own lookup.
+  def test_an_inline_name_takes_the_id_map_first
+    options = OpenRsyncCrystalCore::FileList::Options.new(
+      preserve_acls: true, protocol: 31, inline_ids: true,
+      user_map: OpenRsyncCrystalCore::IdMap.parse("root:4242", usernames: true))
+    acl = read(inline_named(id: 1_000_u32, name: "root", user: true), options: options)
+
+    assert_equal 4242_u32, acl.names.first.id
+  end
+
+  # `--numeric-ids` sends no names for owners, and an ACL's inline name is not
+  # looked up either; a numeric map still applies to the sender's id.
+  def test_an_inline_name_is_not_looked_up_under_numeric_ids_but_a_numeric_map_applies
+    plain = OpenRsyncCrystalCore::FileList::Options.new(
+      preserve_acls: true, protocol: 31, inline_ids: true,
+      numeric_ids: OpenRsyncCrystalCore::NidsMode::Full)
+    acl = read(inline_named(id: 1_000_u32, name: "root", user: true), options: plain)
+    assert_equal 1_000_u32, acl.names.first.id,
+      "a numeric-only list must keep the sender's number"
+
+    mapped = OpenRsyncCrystalCore::FileList::Options.new(
+      preserve_acls: true, protocol: 31, inline_ids: true,
+      numeric_ids: OpenRsyncCrystalCore::NidsMode::Full,
+      user_map: OpenRsyncCrystalCore::IdMap.parse("1000:4242", usernames: true))
+    acl = read(inline_named(id: 1_000_u32, name: "root", user: true), options: mapped)
+    assert_equal 4242_u32, acl.names.first.id
+  end
+
+  # A named entry is a user or a group, and only its own map applies; a map
+  # that matches nothing falls through to the host's name lookup.
+  def test_user_and_group_maps_are_separate_and_an_unmatched_map_falls_through
+    options = OpenRsyncCrystalCore::FileList::Options.new(
+      preserve_acls: true, protocol: 31, inline_ids: true,
+      user_map: OpenRsyncCrystalCore::IdMap.parse("*:1111", usernames: true),
+      group_map: OpenRsyncCrystalCore::IdMap.parse("4:2222", usernames: false))
+    user = read(inline_named(id: 1_000_u32, name: "root", user: true), options: options)
+    group = read(inline_named(id: 4_u32, name: "adm", user: false), options: options)
+
+    assert_equal 1111_u32, user.names.first.id
+    assert_equal 2222_u32, group.names.first.id
+
+    unmatched = OpenRsyncCrystalCore::FileList::Options.new(
+      preserve_acls: true, protocol: 31, inline_ids: true,
+      user_map: OpenRsyncCrystalCore::IdMap.parse("nobody-xyzzy:4242", usernames: true))
+    acl = read(inline_named(id: 1_000_u32, name: "root", user: true), options: unmatched)
+    if local = OpenRsyncCrystalCore::Idents.resolve_name("root")
+      assert_equal local, acl.names.first.id
+    end
+  end
+
+  # A single list carries no inline names of its own, and its map is applied
+  # once, later, by `FileList#assign_idents`; the reader must not map an id
+  # that an inline name (a nonconforming or recorded list) carries a second time.
+  def test_a_single_list_reader_does_not_apply_the_map_twice
+    options = OpenRsyncCrystalCore::FileList::Options.new(
+      preserve_acls: true, protocol: 31, inline_ids: false,
+      user_map: OpenRsyncCrystalCore::IdMap.parse("*:4242", usernames: true))
+    acl = read(inline_named(id: 1_000_u32, name: "root", user: true), options: options)
+
+    assert_equal 1_000_u32, acl.names.first.id
   end
 
   # A named entry with an inline name, as a chunked list writes it: the id, the

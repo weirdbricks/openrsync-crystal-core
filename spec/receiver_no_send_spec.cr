@@ -510,6 +510,60 @@ class ReceiverNoSendTest < Minitest::Test
     end
   end
 
+  # A leader the peer says it will not send must not leave its follower linked
+  # to the old bytes the sink already held under the leader's name (issue 85):
+  # the follower's own previous contents stay untouched.
+  def test_a_skipped_leader_keeps_the_followers_old_destination_bytes
+    setup = ->(dest : String) do
+      File.write(File.join(dest, "a"), "oldA")
+      File.write(File.join(dest, "b"), "oldB")
+    end
+    error, errors, dest = with_pull(transfer_options(hard_links: true), setup, linked: true) do |peer, chunks, ending, slots|
+      assert_equal slots["a"], read_request(peer)
+      write_no_send(peer, slots["a"])
+      expect_marker(peer)
+      finish_walk(peer, chunks, ending, slots)
+    end
+    begin
+      assert_nil error
+      assert_equal 1, errors
+      assert_equal "oldA", File.read(File.join(dest, "a"))
+      assert_equal "oldB", File.read(File.join(dest, "b")),
+        "the follower was linked to stale bytes the sender did not supply"
+      refute_equal File.info(File.join(dest, "a")).@stat.st_ino,
+        File.info(File.join(dest, "b")).@stat.st_ino
+    ensure
+      cleanup(dest)
+    end
+  end
+
+  # The same when the leader's first answer fails its checksum and the redo is
+  # answered by a no-send: the follower still keeps its old copy (issue 85).
+  def test_a_skipped_redo_leader_keeps_the_followers_old_destination_bytes
+    setup = ->(dest : String) do
+      File.write(File.join(dest, "a"), "oldA")
+      File.write(File.join(dest, "b"), "oldB")
+    end
+    error, errors, dest = with_pull(transfer_options(hard_links: true), setup, linked: true) do |peer, chunks, ending, slots|
+      assert_equal slots["a"], read_request(peer)
+      write_data(peer, slots["a"], "good", valid: false)
+      peer.flush
+      assert_equal slots["a"], read_request(peer)
+      expect_marker(peer)
+      write_no_send(peer, slots["a"])
+      finish_walk(peer, chunks, ending, slots)
+    end
+    begin
+      assert_nil error
+      assert_equal 1, errors
+      assert_equal "oldA", File.read(File.join(dest, "a"))
+      assert_equal "oldB", File.read(File.join(dest, "b")),
+        "the follower was linked to stale bytes the sender did not supply"
+    ensure
+      cleanup(dest)
+    end
+  end
+
   # === a hostile peer ===
 
   # A message of any other length is not a no-send of this protocol, and what it

@@ -640,6 +640,57 @@ class LocalTreeTest < Minitest::Test
     assert_equal ".", LocalTree.normalise("..")
   end
 
+  # Two directory arguments whose wire names fold together (a/ and b/ both
+  # name the transfer root ".") each contribute their own contents to that one
+  # chunk. The second source used to be listed as a copy of the first, losing
+  # the second root entirely (issue 82).
+  def test_the_walk_merges_two_root_arguments_with_one_wire_name
+    a = File.join(@root, "multi-a")
+    b = File.join(@root, "multi-b")
+    Dir.mkdir_p(File.join(a, "sub"))
+    Dir.mkdir_p(File.join(b, "sub"))
+    File.write(File.join(a, "from-a"), "A\n")
+    File.write(File.join(b, "from-b"), "B\n")
+    File.write(File.join(a, "same"), "from a\n")
+    File.write(File.join(b, "same"), "from b\n")
+    File.write(File.join(a, "sub", "as"), "AS\n")
+    File.write(File.join(b, "sub", "bs"), "BS\n")
+
+    chunks = walk_chunks(["#{a}/", "#{b}/"], relative: false)
+
+    assert_equal [".", "from-a", "from-b", "same", "sub"],
+      chunk_names(chunks.first)
+    same = chunks.first.entries.find! { |node| node.entry.name == "same" }
+    assert_equal File.join(a, "same"), same.path,
+      "the first source's entry must win the duplicate wire name"
+    assert_equal 2, chunks.size, "one chunk for the root and one for sub"
+    assert_equal "sub", chunks[1].parent.try(&.entry.name)
+    assert_equal ["sub/as", "sub/bs"], chunk_names(chunks[1])
+  end
+
+  # The same fold for two arguments that share a basename: x/s and y/s both
+  # travel as one wire "s", and their contents merge into its chunk instead of
+  # the second listing the first source again (issue 82).
+  def test_the_walk_merges_same_basename_directory_arguments
+    x = File.join(@root, "x", "s")
+    y = File.join(@root, "y", "s")
+    Dir.mkdir_p(x)
+    Dir.mkdir_p(y)
+    File.write(File.join(x, "from-x"), "X\n")
+    File.write(File.join(y, "from-y"), "Y\n")
+    File.write(File.join(x, "same"), "x\n")
+    File.write(File.join(y, "same"), "y\n")
+
+    chunks = walk_chunks([x, y], relative: false)
+
+    assert_equal ["s"], chunk_names(chunks.first)
+    assert_equal 2, chunks.size
+    assert_equal "s", chunks[1].parent.try(&.entry.name)
+    assert_equal ["s/from-x", "s/from-y", "s/same"], chunk_names(chunks[1])
+    same = chunks[1].entries.find! { |node| node.entry.name == "s/same" }
+    assert_equal File.join(x, "same"), same.path
+  end
+
   # A directory that cannot be read is left out of the walk instead of
   # ending it; the entries beside it still travel. Root sees through the
   # permission, so the case is skipped there.
@@ -834,8 +885,9 @@ class LocalTreeTest < Minitest::Test
   # Every chunk a walk writes, the first one included: it is what the sending
   # side hands the chunk writer.
   private def walk_chunks(sources : Array(String),
-                          protocol : Int32 = 31) : Array(WalkChunk)
-    walk = LocalTree::Walk.new(sources, true, relative: true, protocol: protocol)
+                          protocol : Int32 = 31,
+                          relative : Bool = true) : Array(WalkChunk)
+    walk = LocalTree::Walk.new(sources, true, relative: relative, protocol: protocol)
     chunks = [WalkChunk.new(nil, walk.start)]
     while step = walk.next_chunk
       chunks << WalkChunk.new(step.parent, step.entries)

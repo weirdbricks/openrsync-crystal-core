@@ -319,6 +319,25 @@ module OpenRsyncCrystalCore
       Failed
     end
 
+    # What an alternate basis directory did with one regular file: settled it
+    # (removed, copied or linked it as the family asked), did not settle it
+    # (no agreeing copy, or a copy/link that could not be made and falls back
+    # to the ordinary transfer), or failed to settle it (a removal the sink
+    # refused, which is an error and is never confirmed as landed; issue 86).
+    private enum BasisSettlement
+      NotSettled
+      Settled
+      Failed
+
+      def settled? : Bool
+        self == Settled
+      end
+
+      def failed? : Bool
+        self == Failed
+      end
+    end
+
     # The directories this side could not make, by name. Everything below one
     # is skipped (stock rsync says "Skipping any contents from this failed
     # directory" and goes on), and so is the metadata of the directory itself.
@@ -2176,6 +2195,12 @@ module OpenRsyncCrystalCore
         @lock.synchronize { !@pending.empty? }
       end
 
+      # The indexes still waiting for an answer, so a phase that ends without
+      # them can record each one as an entry that did not land (issue 85).
+      def waiting_indexes : Array(Int32)
+        @lock.synchronize { @pending.to_a }
+      end
+
       # How many requests are still waiting for their answer.
       def waiting : Int32
         @lock.synchronize { @pending.size }
@@ -2353,8 +2378,11 @@ module OpenRsyncCrystalCore
           # A sender below protocol 30 that cannot read a file leaves it
           # unanswered and counts an error instead of ending the transfer, so
           # the end of the phase turns up where an answer would have been.
-          # Whatever is still pending at that point is what it gave up on.
-          count_unanswered(requests.waiting)
+          # Whatever is still pending at that point is what it gave up on, and
+          # each one is an entry that did not land (issue 85).
+          pending = requests.waiting_indexes
+          pending.each { |waiting| note_unanswered(waiting) }
+          count_unanswered(pending.size)
           @marker_seen = true
           break
         end
@@ -2563,12 +2591,31 @@ module OpenRsyncCrystalCore
     end
 
     # A file the peer will not send is an error here too, and its attribute
-    # values, if it was owed any, are not coming either.
+    # values, if it was owed any, are not coming either. It also did not land:
+    # the sink may still hold an older copy of it, which a hard-link follower
+    # must not be linked to (issue 85).
     private def count_no_send(index : Int32) : Nil
       @xattr_answered << index
+      note_unanswered(index)
       # Whether it is an error is the sender's word in `MSG_IO_ERROR`, which can
       # arrive later than this: see #errors and #why_pending?.
       @not_sent += 1
+    end
+
+    # One file that was asked for and never answered, or that the peer said it
+    # would not send: it did not land, like one whose write failed. A hard-link
+    # follower consults @failed_files before it links itself to its leader's
+    # name, because the sink may still hold what an earlier run left there.
+    private def note_unanswered(index : Int32) : Nil
+      entry = entry_at(index)
+      mark_not_landed(entry.name) if entry
+    end
+
+    # The one place that records an entry as not put in place by this run,
+    # whether it failed to write, was not sent, went unanswered, failed its
+    # redo or could not be renamed out of a holding directory (issue 85).
+    private def mark_not_landed(name : String) : Nil
+      @failed_files << name
     end
 
     # A negative index that is not the end of a round: a deletion report to
@@ -2676,7 +2723,7 @@ module OpenRsyncCrystalCore
       # for.
       failed_redo.each do |index|
         name = entry_at(index).try(&.name) || index.to_s
-        @failed_files << name
+        mark_not_landed(name)
         @errors += 1
         report_problem("#{problem_text(name)} failed verification -- update discarded")
       end
@@ -2729,7 +2776,9 @@ module OpenRsyncCrystalCore
         next unless answer
 
         if answer == Wire::NDX_DONE
-          count_unanswered(asked.size - cursor - count_skipped_in(asked, cursor, asked.size, skipped, passed))
+          unanswered = unanswered_places(asked, cursor, asked.size, skipped, passed)
+          unanswered.each { |left| note_unanswered(left) }
+          count_unanswered(unanswered.size)
           marker[0] = true
           break
         end
@@ -2761,7 +2810,9 @@ module OpenRsyncCrystalCore
           raise ProtocolError.new(
             "peer answered #{answer} where the redo of #{expected} was asked for")
         end
-        count_unanswered(position - cursor - count_skipped_in(asked, cursor, position, skipped, passed))
+        unanswered = unanswered_places(asked, cursor, position, skipped, passed)
+        unanswered.each { |left| note_unanswered(left) }
+        count_unanswered(unanswered.size)
         cursor = position + 1
         taken[answer] = (taken[answer]? || 0) + 1
 
@@ -2827,21 +2878,23 @@ module OpenRsyncCrystalCore
       cursor
     end
 
-    # How many of the places in `from...to` are ones the peer said it would not
-    # send, using up their no-sends. What is left of a gap the cursor jumps was
-    # skipped without a word and is still to be counted.
-    private def count_skipped_in(asked : Array(Int32), from : Int32, to : Int32,
-                                 skipped : Hash(Int32, Int32),
-                                 passed : Hash(Int32, Int32)) : Int32
-      counted = 0
+    # The places in `from...to` the peer left unanswered, using up the no-sends
+    # that explain the ones it said it would not send. Each returned index is a
+    # file whose answer never came, so the caller can count it and record that
+    # it did not land (issue 85).
+    private def unanswered_places(asked : Array(Int32), from : Int32, to : Int32,
+                                  skipped : Hash(Int32, Int32),
+                                  passed : Hash(Int32, Int32)) : Array(Int32)
+      unanswered = [] of Int32
       (from...to).each do |place|
         index = asked[place]
-        next unless passed[index] < skipped[index]
-
-        passed[index] += 1
-        counted += 1
+        if passed[index] < skipped[index]
+          passed[index] += 1
+        else
+          unanswered << index
+        end
       end
-      counted
+      unanswered
     end
 
     # The place in the redo queue an answer belongs to: the earliest
@@ -3852,6 +3905,7 @@ module OpenRsyncCrystalCore
     rescue error : File::Error
       # Whatever failed here happened before this entry's request began to be
       # written (see #request), so the stream is still in step.
+      mark_not_landed(entry.name)
       entry_failed("failed to examine", entry.name, error)
     end
 
@@ -4278,10 +4332,7 @@ module OpenRsyncCrystalCore
         # sink's own mode or stamp, and `-n` makes no link): the space is shared
         # and a `-H` group the name is in follows the basis copy. A matching
         # `--compare-dest` copy takes the sink's away.
-        if settle_held_from_basis(entry, path)
-          report_confirmed(index, entry)
-          return
-        end
+        return if settle_held_at_request(index, entry, path)
 
         positions = xattr_requests(entry, path)
         # A file the sink already holds as the sender describes it has landed in
@@ -4319,7 +4370,7 @@ module OpenRsyncCrystalCore
         # without the name, given a copy of it or given a link to it, by the
         # family the caller named. A copy that does not agree is only the basis
         # of the delta below, which is what `basis_path` finds.
-        if settle_from_basis(entry, path)
+        if settle_from_basis(entry, path).settled?
           report_confirmed(index, entry)
           return
         end
@@ -4341,6 +4392,24 @@ module OpenRsyncCrystalCore
         request(index, entry, xattr_positions: xattr_requests(entry, path))
         request_sent(requests)
       end
+    end
+
+    # Settles a file the sink already holds against an alternate basis
+    # directory, reporting it landed when the basis answered for it. A removal
+    # the sink refused is an error and is not a landing: it is neither
+    # confirmed nor handed on as up to date, so the sender keeps a source the
+    # sink still holds (issue 86). Reports whether the entry was handled here.
+    private def settle_held_at_request(index : Int32, entry : FileEntry,
+                                       path : String) : Bool
+      settlement = settle_held_from_basis(entry, path)
+      return false unless settlement.settled? || settlement.failed?
+
+      if settlement.settled?
+        report_confirmed(index, entry)
+      else
+        mark_not_landed(entry.name)
+      end
+      true
     end
 
     # A directory, a link or a special file has no data to ask for, but its
@@ -4781,25 +4850,25 @@ module OpenRsyncCrystalCore
     # request from going out. Nothing is done for a dry run beyond the decision
     # itself: a run that changes nothing on disk makes no link and writes no
     # copy either.
-    private def settle_from_basis(entry : FileEntry, path : String) : Bool
+    private def settle_from_basis(entry : FileEntry, path : String) : BasisSettlement
       dirs = @basis
-      return false unless dirs
+      return BasisSettlement::NotSettled unless dirs
 
       # A link wants a copy that is the file in every attribute too, and the
       # first directory whose copy is not one does not end the search: stock
       # rsync 3.5.0 goes on to the next directory (measured), and only when none
       # has such a copy is the first agreeing one the basis of a copy.
       matched = settling_copy(dirs, entry)
-      return false unless matched
+      return BasisSettlement::NotSettled unless matched
+      return BasisSettlement::Settled unless @options.dry_run.disabled?
 
-      settle_by_mode(dirs.mode, entry, path, matched) if @options.dry_run.disabled?
-      true
+      settle_by_mode(dirs.mode, entry, path, matched)
     rescue error : File::Error
       # A copy that could not be made (an unreadable basis file, no room for a
       # temporary one) is counted, and the sender is asked for the file as if
       # no basis had held it: that is what rsync's generator falls back to.
       entry_failed("failed to copy", entry.name, error)
-      false
+      BasisSettlement::NotSettled
     end
 
     # The copy a basis directory settles `entry` with. A link or a
@@ -4849,27 +4918,39 @@ module OpenRsyncCrystalCore
     # the sink's copy as it is), and `--compare-dest` takes the copy away,
     # because the directory is where the file is kept. `--copy-dest` leaves it.
     # A dry run does nothing.
-    private def settle_held_from_basis(entry : FileEntry, path : String) : Bool
+    private def settle_held_from_basis(entry : FileEntry, path : String) : BasisSettlement
       dirs = @basis
-      return false unless dirs && @options.dry_run.disabled?
-      return false if dirs.mode.copy? || dirs.mode.off?
+      return BasisSettlement::NotSettled unless dirs
+      return BasisSettlement::NotSettled unless held_basis_mode?(dirs)
 
       matched = dirs.match(entry.name) { |candidate| linkable?(dirs, entry, candidate) }
-      return false unless matched
+      return BasisSettlement::NotSettled unless matched
 
       held = File.info?(path, follow_symlinks: false)
       copy = File.info?(matched, follow_symlinks: false)
-      return false unless held && copy
-
+      return BasisSettlement::NotSettled unless held && copy
       if dirs.mode.compare?
-        return false if same_name?(path, matched)
-
-        remove_stale(entry, path)
-        return true
+        return compare_held_settlement(entry, path, matched)
       end
-      return false if held.same_file?(copy)
+      return BasisSettlement::NotSettled if held.same_file?(copy)
 
-      link_from_basis(entry, path, matched)
+      link_from_basis(entry, path, matched) ? BasisSettlement::Settled : BasisSettlement::NotSettled
+    end
+
+    # Whether a basis directory is one that changes a copy the sink already
+    # holds, which only link-dest and compare-dest do, and the run really
+    # writes.
+    private def held_basis_mode?(dirs : BasisDirs) : Bool
+      @options.dry_run.disabled? && !dirs.mode.copy? && !dirs.mode.off?
+    end
+
+    # What --compare-dest does to a held copy that agrees with the basis:
+    # removes it, and a removal the sink refuses is a failed settlement.
+    private def compare_held_settlement(entry : FileEntry, path : String,
+                                        matched : String) : BasisSettlement
+      return BasisSettlement::NotSettled if same_name?(path, matched)
+
+      remove_stale(entry, path) ? BasisSettlement::Settled : BasisSettlement::Failed
     end
 
     # Whether the sink's copy and the basis directory's are one name, which is
@@ -4883,19 +4964,25 @@ module OpenRsyncCrystalCore
       true
     end
 
-    # What a basis directory's agreeing copy does to the sink, by family.
+    # What a basis directory's agreeing copy does to the sink, by family. A
+    # removal the sink refuses is a failure, not a settlement (issue 86).
     private def settle_by_mode(mode : BaseMode, entry : FileEntry, path : String,
-                               matched : String) : Nil
+                               matched : String) : BasisSettlement
       case mode
       when BaseMode::Compare
-        remove_stale(entry, path)
+        remove_stale(entry, path) ? BasisSettlement::Settled : BasisSettlement::Failed
       when BaseMode::Copy
         copy_from_basis(entry, path, matched)
+        BasisSettlement::Settled
       when BaseMode::Link
         unless link_agrees?(entry, matched) && link_from_basis(entry, path, matched)
           copy_from_basis(entry, path, matched)
         end
+        BasisSettlement::Settled
       when BaseMode::Off
+        BasisSettlement::NotSettled
+      else
+        BasisSettlement::NotSettled
       end
     end
 
@@ -4915,13 +5002,17 @@ module OpenRsyncCrystalCore
     # Removes the sink's own copy of a file the basis directories answered for.
     # Only a name that is there and is not already a directory goes: nothing
     # this side did not write is removed from below the sink otherwise.
-    private def remove_stale(entry : FileEntry, path : String) : Nil
+    private def remove_stale(entry : FileEntry, path : String) : Bool
       info = File.info?(path, follow_symlinks: false)
-      return if info.nil? || info.directory?
+      return true if info.nil? || info.directory?
 
       File.delete(path) unless keep_replaced(entry, path)
-    rescue File::Error
+      true
+    rescue error : File::Error
+      raise error if error.same?(@backup_failure)
+
       @errors += 1
+      false
     end
 
     # The backup of a link or a special that a basis directory's copy replaces.
@@ -5425,7 +5516,7 @@ module OpenRsyncCrystalCore
                               digest : Checksum::Stream, what : String,
                               error : Exception) : Landing
       entry_failed(what, entry.name, error)
-      @failed_files << entry.name
+      mark_not_landed(entry.name)
       write_tokens(Discard.new, blocks, basis, digest, entry.name)
       @session.wire.read_bytes(@session.checksum_length)
       Landing::Failed
@@ -5521,7 +5612,7 @@ module OpenRsyncCrystalCore
         end
 
         if failure
-          @failed_files << entry.name
+          mark_not_landed(entry.name)
           entry_failed("rename failed:", entry.name, failure)
           return Landing::Failed
         end
@@ -6112,6 +6203,7 @@ module OpenRsyncCrystalCore
       rescue error : File::Error | Error
         raise error if error.same?(@backup_failure) || error.is_a?(Stopped)
 
+        mark_not_landed(entry.name)
         @errors += 1
         warn_delayed(entry.name, error)
       end
@@ -6882,13 +6974,15 @@ module OpenRsyncCrystalCore
         # A name cannot lead a group and follow it at once: linking it would
         # clear the leader's own path first and then fail on the link.
         next if follower == leader
+        # Both names are checked even when this pass will skip the link: a
+        # name below a link outside the sink is refused rather than silently
+        # left alone.
+        guard_parents!(follower)
+        guard_parents!(leader)
         # A leader that could not be written is not a file to link to, even when
         # the name still holds what an earlier run left there: rsync leaves the
         # follower as it was and counts the leader's failure alone.
         next if unlinkable?(follower, leader)
-
-        guard_parents!(follower)
-        guard_parents!(leader)
 
         follower_path = path_for_name(follower)
         leader_path = path_for_name(leader)

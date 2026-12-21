@@ -1031,6 +1031,27 @@ class ReceiverTest < Minitest::Test
     end
   end
 
+  # A leader whose answer never comes when the round closes is also an entry
+  # that did not land: its follower keeps the old bytes the sink held rather
+  # than being linked to the stale leader copy (issue 85).
+  def test_an_unanswered_leader_keeps_the_followers_old_destination_bytes
+    with_dest do |dest|
+      File.write(File.join(dest, "aaa.txt"), "oldA")
+      File.write(File.join(dest, "zzz.txt"), "oldB")
+
+      entries = [linked_entry("aaa.txt"), linked_entry("zzz.txt")]
+      owner, peer = scripted_pair(
+        receiver_options(hard_links: true), dest, entries)
+
+      run_scripted(owner, peer)
+
+      assert_equal 1, owner.errors
+      assert_equal "oldA", File.read(File.join(dest, "aaa.txt"))
+      assert_equal "oldB", File.read(File.join(dest, "zzz.txt")),
+        "the follower was linked to stale bytes the sender did not supply"
+    end
+  end
+
   # A follower whose leader never arrived must not have its own path removed:
   # the link cannot be made, so the name stays as the sink had it. A peer with
   # -H could otherwise erase any path it cared to call a follower, since the

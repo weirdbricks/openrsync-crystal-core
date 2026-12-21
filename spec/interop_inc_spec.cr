@@ -474,6 +474,73 @@ class InteropIncRecurseTest < Minitest::Test
     end
   end
 
+  # === several arguments folded onto one wire name ===
+
+  # A push of two dot-directory arguments (a/ b/) merges both roots into the
+  # transfer root's one chunk, so the peer receives both sources instead of the
+  # first source twice (issue 82). A pre-existing name from the second root is
+  # updated rather than deleted by --delete, and a stale name still goes.
+  def test_a_push_merges_multiple_source_arguments_with_one_wire_name
+    root = temp_tree("multi root push")
+    begin
+      source = File.join(root, "source")
+      dest = File.join(root, "dest")
+      Dir.mkdir_p(File.join(source, "a", "sub"))
+      Dir.mkdir_p(File.join(source, "b", "sub"))
+      File.write(File.join(source, "a", "from-a"), "A\n")
+      File.write(File.join(source, "b", "from-b"), "B\n")
+      File.write(File.join(source, "a", "same"), "from a\n")
+      File.write(File.join(source, "b", "same"), "from b\n")
+      File.write(File.join(source, "a", "sub", "as"), "AS\n")
+      File.write(File.join(source, "b", "sub", "bs"), "BS\n")
+      stamp_directories(source)
+      Dir.mkdir_p(dest)
+      File.write(File.join(dest, "from-b"), "old B\n")
+      File.write(File.join(dest, "stale.txt"), "old\n")
+
+      transfer = options(del: OpenRsyncCrystalCore::DeleteMode::During)
+      push_sources(source, dest, ["a/", "b/"], 31, transfer)
+
+      assert_equal ["from-a", "from-b", "same", "sub"], Dir.children(dest).sort
+      assert_equal "A\n", File.read(File.join(dest, "from-a"))
+      assert_equal "B\n", File.read(File.join(dest, "from-b"))
+      assert_equal "from a\n", File.read(File.join(dest, "same")),
+        "the first source's file must win the duplicate wire name"
+      assert_equal "AS\n", File.read(File.join(dest, "sub", "as"))
+      assert_equal "BS\n", File.read(File.join(dest, "sub", "bs"))
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # Same-basename directory arguments x/s and y/s fold to one wire directory s,
+  # and its chunk carries the contents of both local directories (issue 82).
+  def test_a_push_merges_same_basename_directory_arguments
+    root = temp_tree("same basename push")
+    begin
+      source = File.join(root, "source")
+      dest = File.join(root, "dest")
+      Dir.mkdir_p(File.join(source, "x", "s"))
+      Dir.mkdir_p(File.join(source, "y", "s"))
+      File.write(File.join(source, "x", "s", "from-x"), "X\n")
+      File.write(File.join(source, "y", "s", "from-y"), "Y\n")
+      File.write(File.join(source, "x", "s", "same"), "x\n")
+      File.write(File.join(source, "y", "s", "same"), "y\n")
+      stamp_directories(source)
+      Dir.mkdir_p(dest)
+
+      push_sources(source, dest, ["x/s", "y/s"], 31, options)
+
+      assert_equal ["s"], Dir.children(dest)
+      assert_equal "X\n", File.read(File.join(dest, "s", "from-x"))
+      assert_equal "Y\n", File.read(File.join(dest, "s", "from-y"))
+      assert_equal "x\n", File.read(File.join(dest, "s", "same")),
+        "the first source's file must win the duplicate wire name"
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
   # === a pathname one argument implies and another names ===
 
   # `rsync -aR dir/ dir/file` names one directory twice: `dir/` names it and

@@ -1246,8 +1246,8 @@ module OpenRsyncCrystalCore
       return unless options.preserve_acls
       return if entry.symlink?
 
-      entry.access_acl = Acls.read(wire, caches.access)
-      entry.default_acl = Acls.read(wire, caches.default) if entry.directory?
+      entry.access_acl = Acls.read(wire, caches.access, options)
+      entry.default_acl = Acls.read(wire, caches.default, options) if entry.directory?
     end
 
     # Whether this entry is a protocol-30 hard-link follower, which the list
