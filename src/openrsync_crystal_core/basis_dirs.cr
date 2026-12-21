@@ -98,6 +98,10 @@ module OpenRsyncCrystalCore
 
       # A symlink, whose target is the whole of what an entry describes.
       Symlink
+
+      # A directory, looked up only to know whether `-i` should stay quiet about
+      # one the basis already holds (issue 162).
+      Directory
     end
 
     # The first copy of `name` a search may use, or nil when no directory
@@ -107,6 +111,14 @@ module OpenRsyncCrystalCore
         path = candidate(dir, name, kind)
         return path if path
       end
+    end
+
+    # Whether any basis directory holds a real directory at `name`. Only the
+    # itemized report asks this: a directory the basis holds still gets made in
+    # the destination, but stock rsync prints no `cd+++++++++` line for it
+    # (issue 162).
+    def holds_directory?(name : String) : Bool
+      @entries.any? { |dir| !candidate(dir, name, Kind::Directory).nil? }
     end
 
     # The first copy of `name` that the block accepts, in the order the
@@ -139,6 +151,7 @@ module OpenRsyncCrystalCore
       info = File.info?(path, follow_symlinks: false)
       return unless info
       return path if kind.symlink? && info.symlink?
+      return path if kind.directory? && info.directory?
       return unless kind.regular? && info.file?
 
       # The last component is not a link, so what is left is a link in one of

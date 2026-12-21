@@ -556,10 +556,10 @@ class InteropServerIncRecurseTest < Minitest::Test
     with_big_tree { |source, dest, program| assert_listed_pull(source, dest, program, 31) }
   end
 
-  # A listing the server *reads*: the client's sender writes the chunks and this
-  # side is the receiving half, which prints nothing (a receiving server has no
-  # listing sink) and creates nothing. What matters is that the chunks are read
-  # and the run ends cleanly, which the counters and the empty sink say.
+  # A listing the server *reads*: the client's sender writes the chunks, this
+  # side is the receiving half and sends the lines back as info messages, and
+  # nothing is created. The client's output has to be stock's listing, and the
+  # counters and the empty sink say the chunks were read.
   def test_a_stock_client_push_lists_a_chunked_walk_at_protocol_30
     with_big_tree { |source, dest, program| assert_listed_push(source, dest, program, 30) }
   end
@@ -585,7 +585,7 @@ class InteropServerIncRecurseTest < Minitest::Test
 
   private def assert_listed_push(source : String, dest : String, program : String,
                                  protocol : Int32) : Nil
-    run_rsync(push_argv(source, dest, program,
+    output = run_rsync(push_argv(source, dest, program,
       ["--protocol=#{protocol}", "--list-only"]))
     stats = read_stats
 
@@ -594,6 +594,9 @@ class InteropServerIncRecurseTest < Minitest::Test
       "the listing did not arrive in chunks at #{protocol}"
     assert_equal big_tree_entries, stats["entries"].to_i
     assert_empty Dir.children(dest), "a listing created something at the destination"
+    assert_equal stock_listing(source, dest, program, protocol),
+      output.lines.map(&.chomp),
+      "the client's push listing differs from stock rsync's own at #{protocol}"
   end
 
   # What two stock rsync processes print for the same tree, through the same

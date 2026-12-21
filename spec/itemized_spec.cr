@@ -77,7 +77,6 @@ class ItemizedTest < Minitest::Test
     assert flags.changed?(FILE)
   end
 
-  # A symlink's own timestamp cannot be set either, so it is always T.
   # An access-time move fills the `u` slot and nothing else, and an
   # attributes-only line is worth printing for it alone. The slot is
   # rsync's own `-U` report, which no other test here names.
@@ -130,10 +129,12 @@ class ItemizedTest < Minitest::Test
     assert_equal ".d..T......", flags.render(DIR)
   end
 
-  def test_a_link_reports_its_time_as_unsupported
-    flags = OpenRsyncCrystalCore::Itemized.new(time: true)
+  def test_a_link_reports_its_time_like_any_other_name
+    kept = OpenRsyncCrystalCore::Itemized.new(time: true)
+    assert_equal ".L..t......", kept.render(LINK)
 
-    assert_equal ".L..T......", flags.render(LINK)
+    unkept = OpenRsyncCrystalCore::Itemized.new(time: true, preserving_times: false)
+    assert_equal ".L..T......", unkept.render(LINK)
   end
 
   def test_a_hard_link_is_its_own_action

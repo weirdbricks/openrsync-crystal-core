@@ -23,21 +23,14 @@ module OpenRsyncCrystalCore
     def self.build(list : FileList) : HardLinks
       groups = {} of {Int64, Int64} => Array(String)
       followers = {} of String => String
+      # The group leaders protocol 30 marked without an identity: a chunk can
+      # arrive with the leader alone, before any follower names it, and the
+      # election has to remember that group for the chunks that follow
+      # (issue 154).
+      marked_leaders = Set(String).new
 
       list.entries.each do |entry|
-        # From protocol 30 the group is not derived: the list names each
-        # follower's first entry, and the reader resolved it to a name.
-        if leader = entry.hard_link_leader
-          followers[entry.name] = leader unless entry.name == leader
-          next
-        end
-
-        next unless entry.regular?
-        # Below 30 the identity travels for every regular file, so a pair of
-        # zeros means the peer said nothing about grouping.
-        next if entry.device.zero? && entry.inode.zero?
-
-        (groups[{entry.device, entry.inode}] ||= [] of String) << entry.name
+        record_group_member(entry, groups, followers, marked_leaders)
       end
 
       groups.each_value do |names|
@@ -52,6 +45,7 @@ module OpenRsyncCrystalCore
       members = {} of String => Array(FileEntry)
       irregular = Set(String).new
       leaders = followers.values.to_set
+      marked_leaders.each { |name| leaders << name }
       list.entries.each do |entry|
         key = followers[entry.name]? || (leaders.includes?(entry.name) ? entry.name : nil)
         next unless key
@@ -64,6 +58,35 @@ module OpenRsyncCrystalCore
       end
 
       new(followers, members, irregular)
+    end
+
+    # Files one entry into the grouping tables `build` carries through the
+    # list: a follower names its leader, a protocol-30 group leader with no
+    # identity is marked by its own name, and below 30 a device and inode pair
+    # is the group key.
+    private def self.record_group_member(entry : FileEntry,
+                                         groups : Hash({Int64, Int64}, Array(String)),
+                                         followers : Hash(String, String),
+                                         marked_leaders : Set(String)) : Nil
+      # From protocol 30 the group is not derived: the list names each
+      # follower's first entry, and the reader resolved it to a name.
+      if leader = entry.hard_link_leader
+        followers[entry.name] = leader unless entry.name == leader
+        return
+      end
+
+      return unless entry.regular?
+      # Protocol 30 marks a group's first entry with HARDLINKED alone and
+      # sends no identity with it.
+      if entry.hard_linked? && entry.device.zero? && entry.inode.zero?
+        marked_leaders << entry.name
+        return
+      end
+      # Below 30 the identity travels for every regular file, so a pair of
+      # zeros means the peer said nothing about grouping.
+      return if entry.device.zero? && entry.inode.zero?
+
+      (groups[{entry.device, entry.inode}] ||= [] of String) << entry.name
     end
 
     def initialize(@followers : Hash(String, String),

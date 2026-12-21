@@ -349,7 +349,10 @@ connection changes, so it is the one to be careful with.
 - **Directory attributes go on when their chunk retires**, since the walk sends
   a directory's contents before anything a sibling holds
   (`Receiver#stamp_chunk_directory`), and again at the end with every other
-  directory.
+  directory. A directory this run created whose final mode lacks owner write or
+  search waits for the closing pass instead, so the hard links, delayed renames
+  and deletions that come after the last chunk can still reach inside it (issue
+  153).
 - **The one-entry case**: if the first chunk holds exactly one entry, the
   receiving side reads one more message before the transfer starts, which is
   either `NDX_FLIST_EOF` or the next chunk's marker. A single-file or
@@ -1680,9 +1683,13 @@ tree its runs leave behind — and each has a spec of its own in
   receiving side reads the list, prints it and creates nothing; the phases close
   the way an empty transfer's do (`Receiver#run_listing`), and the sink is never
   resolved. Stock rsync writes the option onto both command lines, and a *stock
-  client's* push prints its own listing and leaves the destination untouched
-  (measured: empty destination, exit 0), so a sending side only has to accept
-  the word. The listing is rsync's `list_file_entry()`: the ten permission
+  client's* push prints the listing its receiving peer sends back and leaves
+  the destination untouched (measured: empty destination, exit 0), so a sending
+  side only has to accept the word. A receiving server sends each listing line
+  to its peer as a `MSG_INFO` frame (`Receiver`'s `InfoLines` sink for a
+  server's `--list-only`, issue 164), which is what makes a stock client's push
+  print the same lines against this port's server as against stock's. The
+  listing is rsync's `list_file_entry()`: the ten permission
   characters, the size right-aligned in fourteen columns, `YYYY/MM/DD HH:MM:SS`
   and the name. A link's target is part of that line only when the run preserves
   links — `alink -> a.txt` under `-l`, the name alone without it, measured at 27,
@@ -1719,9 +1726,11 @@ tree its runs leave behind — and each has a spec of its own in
   does, and the end-of-walk marker settles a directory the walk never enters
   (`-d`, an implied parent), so every entry prints exactly once. Stock's client
   prints nothing itself on a push — its receiving peer prints and the lines
-  cross back as `MSG_INFO` frames, which stay in `Wire#peer_messages` and which
-  no role turns into output — so the local print is the only copy a caller
-  gets.
+  cross back as `MSG_INFO` frames — so a pushing client sees them only through
+  its peer's messages. This port's receiving server sends its listing the same
+  way, so a stock client pushing to it prints the lines, while a port's own
+  `Sender` still prints a local listing when its caller hands it a
+  `listing_io`.
 - **`--use-qsort` acts on nothing but is read, because it narrows the flag.**
   rsync's own sort is chosen at build time and only picks a routine over the
   same comparison, so the list is byte-identical either way; this port's list is
