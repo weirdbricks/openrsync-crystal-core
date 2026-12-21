@@ -417,6 +417,12 @@ class FilesFromTest < Minitest::Test
     assert_equal ["a\r\nb"], names.map(&.path)
   end
 
+  # Stock ends a list entry at a carriage return too: "a\rb" is two names, and
+  # the CR of a CRLF line leaves an empty piece that is no name at all.
+  def test_a_lone_carriage_return_ends_a_list_entry
+    assert_equal ["a", "b", "c", "\xe9"], FilesFrom.parse_all("a\rb\r\n\r\nc\r\xe9\n").map(&.path)
+  end
+
   # Writes `names` as a forwarded list and reads them back, framed or raw.
   private def forwarded(names : Array(FilesFrom::Name),
                         framed : Bool) : Array(FilesFrom::Name)

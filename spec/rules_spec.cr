@@ -84,6 +84,58 @@ class RulesTest < Minitest::Test
     assert_equal ["  #not a comment"], rules.rules.map(&.pattern)
   end
 
+  # Stock ends a rule-file line at a carriage return as well as a newline, so
+  # a CRLF file holds the patterns without their CR, and a lone CR splits a line.
+  def test_a_crlf_rule_file_holds_patterns_without_the_carriage_return
+    rules = Rules.new
+    rules.add_file("crlf.rules", RuleType::Exclude,
+      text: "pcrlf\r\n\r\n# note\r\npspace \r\npend\rp\xe9\r\n")
+
+    # The byte \xe9 is not UTF-8: the split compares bytes, so it passes through.
+    assert_equal ["pcrlf", "pspace ", "pend", "p\xe9"], rules.rules.map(&.pattern)
+    assert_equal(-1, rules.match("pcrlf", false, Side::Sender))
+    assert_equal(-1, rules.match("pspace ", false, Side::Sender))
+    assert_equal(-1, rules.match("pend", false, Side::Sender))
+    assert_equal 0, rules.match("pcrlf\r", false, Side::Sender)
+  end
+
+  def test_a_lone_carriage_return_ends_a_rule_file_line
+    rules = Rules.new
+    rules.add_file("lone.rules", RuleType::Exclude, text: "plone\rq\n")
+
+    assert_equal ["plone", "q"], rules.rules.map(&.pattern)
+  end
+
+  # Stock drops the rest of a line after a NUL, and reads the next line.
+  def test_a_nul_drops_the_rest_of_a_rule_file_line
+    rules = Rules.new
+    rules.add_file("nul-in-line.rules", RuleType::Exclude, text: "pa\0qb\npc\n")
+
+    assert_equal ["pa", "pc"], rules.rules.map(&.pattern)
+  end
+
+  # With `--from0` a rule file's bytes are the rules, so a CR is a byte of the
+  # pattern and a LF is too.
+  def test_a_from0_rule_file_keeps_the_carriage_return
+    rules = Rules.new
+    rules.add_file("nul.rules", RuleType::Exclude, delimiter: '\0',
+      text: "pz\r\0plone\rq\0")
+
+    assert_equal ["pz\r", "plone\rq"], rules.rules.map(&.pattern)
+    assert_equal(-1, rules.match("pz\r", false, Side::Sender))
+  end
+
+  # A CR is kept by a pattern given on the command line, as it is by one that
+  # arrives over the wire, since neither is read out of a file.
+  def test_a_command_line_pattern_keeps_its_carriage_return
+    rules = Rules.new
+    rules.add("pcl\r", RuleType::Exclude)
+
+    assert_equal ["pcl\r"], rules.rules.map(&.pattern)
+    assert_equal(-1, rules.match("pcl\r", false, Side::Sender))
+    assert_equal 0, rules.match("pcl", false, Side::Sender)
+  end
+
   # Only a rule file has comments. A pattern on the command line (or received
   # from the peer) that begins with `#` or `;` is a pattern, as stock reads it,
   # and a bare filter with no command is refused the same way a bare word is.

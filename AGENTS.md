@@ -2663,6 +2663,13 @@ used for everything else.
   is refused ("no rule command"), as stock refuses it. A word-split line
   (`w`, a `.cvsignore`, `CVSIGNORE`) has no comments: its words are rules.
 
+- **A carriage return ends a line of a newline-delimited file** (#178).
+  `Rules#add_file` and `FilesFrom.parse_all` share `FilesFrom.each_entry`, which
+  splits on CR as well as LF, as stock does: `plone\rq` is the rules `plone` and
+  `q`, and a CRLF line keeps no CR. A rule line also stops at a NUL, and the rest
+  of it is dropped. With `--from0` both bytes stay in the pattern or name, and a pattern from
+  the command line or the wire is never split, so keeps its CR.
+
 - **`--files-from` has no openrsync counterpart.** `fargs.c` and `flist.c`
   know nothing about it, so the behaviour follows stock rsync's documentation
   and `sanitize_path()`, measured: names stay relative to the source directory,

@@ -238,32 +238,42 @@ module OpenRsyncCrystalCore
     # carriage return is a line of its own for that test.
     def parse_all(text : String, delimiter : Char = '\n', comments : Bool = true) : Array(Name)
       names = [] of Name
-      each_entry(text.to_slice, delimiter) do |entry|
+      each_entry(text, delimiter) do |entry|
         name = parse(entry, comments)
         names << name if name
       end
       names
     end
 
-    # Yields each piece of `bytes` between delimiters as a String, copied byte
-    # for byte. Nothing here validates the encoding, so a name that is not
+    # Yields each entry of a name list or rule file (`Rules#add_file`), copied
+    # byte for byte. Nothing here validates the encoding, so an entry that is not
     # UTF-8 comes out as the bytes it was.
-    private def each_entry(bytes : Bytes, delimiter : Char, & : String ->) : Nil
+    #
+    # A newline-delimited file ends an entry at a newline or a carriage return,
+    # so a CRLF line leaves an empty piece behind it. A NUL ends one too when
+    # `nul_ends`, which is how a name list is read; a rule file drops the rest of
+    # the line instead (measured on 3.5.0, `a<NUL>b` is the pattern `a`). Any
+    # other delimiter (`--from0`) is the only byte that ends an entry.
+    def each_entry(text : String, delimiter : Char = '\n', nul_ends : Bool = true, & : String ->) : Nil
+      bytes = text.to_slice
       start = 0
-      bytes.each_with_index do |byte, index|
-        next unless delimits?(byte, delimiter)
-
-        yield String.new(bytes[start, index - start])
-        start = index + 1
+      while start <= bytes.size
+        rest = bytes[start..]
+        size = rest.index { |byte| delimits?(byte, delimiter, nul_ends) } || rest.size
+        entry = rest[0, size]
+        if delimiter == '\n' && (nul = entry.index(0_u8))
+          entry = entry[0, nul]
+        end
+        yield String.new(entry)
+        start += size + 1
       end
-      yield String.new(bytes[start, bytes.size - start])
     end
 
-    # Whether `byte` ends an entry of a list read with `delimiter`.
-    private def delimits?(byte : UInt8, delimiter : Char) : Bool
+    # Whether `byte` ends an entry of a file read with `delimiter`.
+    private def delimits?(byte : UInt8, delimiter : Char, nul_ends : Bool) : Bool
       return byte == delimiter.ord.to_u8 unless delimiter == '\n'
 
-      byte == 0x0a_u8 || byte == 0x0d_u8 || byte == 0x00_u8
+      byte == 0x0a_u8 || byte == 0x0d_u8 || (nul_ends && byte == 0x00_u8)
     end
 
     # Cleans one entry, or returns nil when it holds nothing to transfer: an

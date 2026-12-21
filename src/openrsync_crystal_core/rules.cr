@@ -175,7 +175,7 @@ module OpenRsyncCrystalCore
             end
           end
 
-        contents.split(delimiter).each do |line|
+        FilesFrom.each_entry(contents, delimiter, nul_ends: false) do |line|
           next if comment_line?(line, inherited)
 
           add(line, default_type, inherited, delimiter)
