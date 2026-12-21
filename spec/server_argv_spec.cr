@@ -627,6 +627,42 @@ class ServerArgvTest < Minitest::Test
     assert_equal OpenRsyncCrystalCore::DryRun::Full, invocation.options.dry_run
   end
 
+  # A later `--files-from=-` wins over an earlier file path, so the connection
+  # is read rather than the stale file.
+  def test_a_final_connection_list_clears_an_earlier_path
+    invocation = parse_words("--server --sender -r --files-from /var/lists/names --files-from=- . src/")
+
+    assert invocation.options.files_from
+    assert_nil invocation.options.files_from_path
+
+    reversed = parse_words("--server --sender -r --files-from=- --files-from /var/lists/names . src/")
+    assert_equal "/var/lists/names", reversed.options.files_from_path
+  end
+
+  # On a receiving side the stale path would have made a connection list look
+  # like a host file, which a receiving side is not allowed to read.
+  def test_a_final_connection_list_on_a_receiving_side_is_refused
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_words("--server -r --files-from /var/lists/names --files-from=- . dest/")
+    end
+    assert_includes error.message.to_s, "receiving side"
+  end
+
+  # A peer's unknown option name or short cluster is escaped before it reaches
+  # a diagnostic, so a control byte or newline cannot inject a second line.
+  def test_unknown_option_names_and_clusters_are_escaped
+    {"--bad\u0007name" => "\\#007", "--bad\nname" => "\\#012",
+     "-r\u0007" => "\\#007"}.each do |word, escaped|
+      error = assert_raises(OpenRsyncCrystalCore::Error, "for #{word.inspect}") do
+        OpenRsyncCrystalCore::ServerArgv.parse(["--server", word, ".", "dest/"])
+      end
+      assert_includes error.message.to_s, "unknown option", "for #{word.inspect}"
+      assert_includes error.message.to_s, escaped, "for #{word.inspect}"
+      refute_includes error.message.to_s, "\u0007", "for #{word.inspect}"
+      refute_includes error.message.to_s, "\n", "for #{word.inspect}"
+    end
+  end
+
   def test_files_from_is_the_connection_form_only
     invocation = parse_words("--server --sender -r --files-from=- --from0 . src/")
 

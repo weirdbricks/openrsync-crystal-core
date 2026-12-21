@@ -316,6 +316,14 @@ module OpenRsyncCrystalCore
           state.final_bytes
         end
       end
+
+      # Returns the library state when this stream is abandoned before its
+      # final digest, instead of waiting for the native wrapper's own GC pass.
+      def finalize : Nil
+        case state = @state
+        when LibXxhash::NativeXXH64 then state.free
+        end
+      end
     end
 
     # XXH3, in both the 64-bit and the 128-bit form: one state, and a final
@@ -362,22 +370,32 @@ module OpenRsyncCrystalCore
         state = @state
         case state
         when LibXxhash::NativeXXH3
-          if @algorithm.length == 8
-            value = state.digest64
+          begin
+            if @algorithm.length == 8
+              value = state.digest64
+              bytes = Bytes.new(8)
+              IO::ByteFormat::LittleEndian.encode(value, bytes)
+              bytes
+            else
+              low, high = state.digest128
+              bytes = Bytes.new(16)
+              IO::ByteFormat::LittleEndian.encode(low, bytes[0, 8])
+              IO::ByteFormat::LittleEndian.encode(high, bytes[8, 8])
+              bytes
+            end
+          ensure
             state.free
-            bytes = Bytes.new(8)
-            IO::ByteFormat::LittleEndian.encode(value, bytes)
-            bytes
-          else
-            low, high = state.digest128
-            state.free
-            bytes = Bytes.new(16)
-            IO::ByteFormat::LittleEndian.encode(low, bytes[0, 8])
-            IO::ByteFormat::LittleEndian.encode(high, bytes[8, 8])
-            bytes
           end
         else
           @algorithm.length == 8 ? state.digest64_bytes : state.digest128_bytes
+        end
+      end
+
+      # Returns the library state when this stream is abandoned before its
+      # final digest, instead of waiting for the native wrapper's own GC pass.
+      def finalize : Nil
+        case state = @state
+        when LibXxhash::NativeXXH3 then state.free
         end
       end
     end

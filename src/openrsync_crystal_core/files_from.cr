@@ -310,7 +310,7 @@ module OpenRsyncCrystalCore
         raise ProtocolError.new(
           "a forwarded name backtracks out of the transfer root: #{entry.inspect}")
       end
-      if path.includes?("//")
+      if entry.includes?("//")
         raise ProtocolError.new("a forwarded name holds a doubled slash: #{entry.inspect}")
       end
       raise ProtocolError.new("a forwarded name is too long") if path.bytesize > MAX_NAME

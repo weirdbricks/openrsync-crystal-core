@@ -640,7 +640,7 @@ module OpenRsyncCrystalCore
         end
 
         unless ACCEPTED_VALUES.includes?(name)
-          raise Error.new("unknown option --#{name}: this port cannot act on it")
+          raise Error.new("unknown option --#{LogFile.escaped(name)}: this port cannot act on it")
         end
         if separator.empty? || value.empty?
           raise Error.new("--#{name} needs a value: #{word.inspect}")
@@ -742,6 +742,7 @@ module OpenRsyncCrystalCore
       # --files-from sent to the server cannot specify a host").
       private def store_files_from(value : String) : Nil
         if value == "-"
+          @files_from_path = nil
           @values["files-from"] = value
           return
         end
@@ -792,7 +793,7 @@ module OpenRsyncCrystalCore
             rest = cluster[(index + 1)..]
             argument = rest.empty? ? next_word : rest
             if argument.nil? || argument.empty?
-              raise Error.new("-#{letter} needs a value: -#{cluster}")
+              raise Error.new("-#{letter} needs a value: -#{LogFile.escaped(cluster)}")
             end
 
             reject_control!("-#{letter} value", argument)
@@ -820,7 +821,7 @@ module OpenRsyncCrystalCore
           raise Error.new("refusing -#{letter}: #{reason}")
         end
         unless ACCEPTED_LETTERS.includes?(letter)
-          raise Error.new("unknown option -#{letter}: this port cannot act on it")
+          raise Error.new("unknown option -#{LogFile.escaped(letter.to_s)}: this port cannot act on it")
         end
         # `-s` is not a flag the roles read: it says the command line continued
         # over the connection, which is read once the words here are done.

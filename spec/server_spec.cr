@@ -56,6 +56,44 @@ class ServerTest < Minitest::Test
     assert_includes diagnostics.to_s, "27"
   end
 
+  # `-X` and `-A` are protocol-30 file-list blocks, so a peer that settles below
+  # 30 is refused with the version it settled on in both server roles rather
+  # than reaching a list layout this side cannot carry.
+  def test_attributes_and_acls_below_protocol_30_are_refused
+    ["-rX", "--xattrs", "-rA", "--acls"].each do |flag|
+      [%w[--server], %w[--server --sender]].each do |prefix|
+        peer = IO::Memory.new
+        peer.write_bytes(27, IO::ByteFormat::LittleEndian)
+        peer.rewind
+        diagnostics = IO::Memory.new
+        words = [*prefix, flag, "-r", ".", prefix.includes?("--sender") ? "src/" : "dest/"]
+
+        status = OpenRsyncCrystalCore::Server.run(words, peer, IO::Memory.new, diagnostics)
+
+        assert_equal OpenRsyncCrystalCore::Server::EXIT_SYNTAX, status, words.inspect
+        assert_includes diagnostics.to_s, "protocol 30", words.inspect
+        assert_includes diagnostics.to_s, "27", words.inspect
+        refute_includes diagnostics.to_s, "End of file", words.inspect
+      end
+    end
+  end
+
+  # An unknown option name from the peer cannot put a raw control byte or a
+  # newline into the server's diagnostics.
+  def test_unknown_option_diagnostics_escape_control_bytes
+    {"--frob\u0007nicate" => "\\#007", "--frob\nnicate" => "\\#012"}.each do |word, escaped|
+      diagnostics = IO::Memory.new
+      status = OpenRsyncCrystalCore::Server.run(["--server", "-r", word, ".", "dest/"],
+        IO::Memory.new, IO::Memory.new, diagnostics)
+
+      assert_equal OpenRsyncCrystalCore::Server::EXIT_SYNTAX, status, word.inspect
+      assert_includes diagnostics.to_s, "unknown option", word.inspect
+      assert_includes diagnostics.to_s, escaped, word.inspect
+      refute_includes diagnostics.to_s, "\u0007", word.inspect
+      assert_equal 1, diagnostics.to_s.count('\n'), word.inspect
+    end
+  end
+
   # The compression the command line names is the stream this side writes, with
   # nothing negotiated in between: the handshake announced no `v` capability, so
   # the method on the argv is the one the peer chose for itself. This is the

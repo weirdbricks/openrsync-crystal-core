@@ -199,6 +199,7 @@ module OpenRsyncCrystalCore
       apply_checksum(session, invocation)
       refuse_fuzzy(session, invocation)
       refuse_atimes(session, invocation)
+      refuse_attributes(session, invocation)
       session
     end
 
@@ -281,6 +282,25 @@ module OpenRsyncCrystalCore
 
       raise Error.new("refusing --atimes: access times need protocol 28 or " \
                       "higher, and this run settled on #{session.protocol}")
+    end
+
+    # `-X` and `-A` put attribute and ACL blocks in the file list, spelled with
+    # the byte-reduced integers protocol 30 added. The client builder refuses
+    # either below 30 before it spawns a peer, but a server cannot trust its
+    # peer to have done that, so the negotiated version decides here in both
+    # roles.
+    private def refuse_attributes(session : Session,
+                                  invocation : ServerArgv::Invocation) : Nil
+      return if session.protocol >= 30
+
+      if invocation.options.carries_attributes?
+        raise Error.new("refusing --xattrs: extended attributes need protocol " \
+                        "30 or higher, and this run settled on #{session.protocol}")
+      end
+      if invocation.options.acls
+        raise Error.new("refusing --acls: access control lists need protocol " \
+                        "30 or higher, and this run settled on #{session.protocol}")
+      end
     end
 
     # The compression the argv asked for, as the session's stream. A `-z` and a
@@ -399,10 +419,25 @@ module OpenRsyncCrystalCore
     end
 
     private def complain(message : String) : Nil
-      @diagnostics.puts("openrsync-crystal-core: #{message}")
+      @diagnostics.puts("openrsync-crystal-core: #{printable(message)}")
       @diagnostics.flush
     rescue IO::Error
       # A closed diagnostic stream is not worth failing the run twice over.
+    end
+
+    # A diagnostic is one line of text, so any raw control byte a message
+    # carries is written as `\#ooo` instead of reaching a terminal or
+    # injecting another line.
+    private def printable(message : String) : String
+      String.build do |io|
+        message.each_byte do |byte|
+          if byte < 0x20_u8 || byte == 0x7f_u8
+            io << "\\#" << byte.to_s(8).rjust(3, '0')
+          else
+            io.write_byte(byte)
+          end
+        end
+      end
     end
 
     # Tells the peer this side is stopping with `status`, ported from the
