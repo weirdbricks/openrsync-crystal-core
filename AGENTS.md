@@ -730,11 +730,12 @@ lists, and the block is `src/openrsync_crystal_core/xattrs.cr`.
   and 8 MiB per set are its own caps (rsync allows 128 MiB per answered value
   and has no per-set cap on the answer channel), and it asks only for values it
   would apply (rsync asks for every differing abbreviated value, including ones
-  a non-root receiver then drops). An answer replaces the entry's set with a
-  copy (`Xattrs::Answer`), where rsync rewrites the cached list in place and so
-  also rewrites every other entry pointing at that set. And the sending side has
-  no diagnostic sink, so a value that has gone since the walk is answered with a
-  zero length silently where rsync prints "failed to re-read xattr".
+  a non-root receiver then drops). An answer rewrites the cached set in place,
+  as rsync's `recv_xattr_request()` does, so every entry sharing that set sees
+  the resolved value and none asks for it again (issue 152). And the sending
+  side has no diagnostic sink, so a value that has gone since the walk is
+  answered with a zero length silently where rsync prints "failed to re-read
+  xattr".
 - **A symlink's own set cannot be exercised here.** Linux refuses every
   extended attribute on a symbolic link to an unprivileged process (`user.*`
   and `trusted.*` alike), so the interop suite covers a directory's long value
@@ -3370,8 +3371,11 @@ it did when every answer took the second pass.
   answer names, so `--backup`, `--copy-dest` and `--fuzzy` against this side's
   sender read the wrong file. A redo is restricted like the first pass; it asks
   with the destination as written so far, which the same rule covers. This port's
-  *receiver* does not set the basis byte for a basis directory or a fuzzy match,
-  so a stock sender restricts a pull more than it needs to (still correct).
+  *receiver* names the backup copy as the basis for an in-place `--backup`
+  transfer (the basis byte `0x82`, issue 166), so a stock sender offers every
+  block there too; it still does not set the basis byte for a basis directory
+  or a fuzzy match, so a stock sender restricts such a pull more than it needs
+  to (still correct).
 
 - **`--fuzzy` is the receiver's last resort for a basis.** When neither the
   destination, nor a `--partial-dir` copy, nor an alternate basis directory

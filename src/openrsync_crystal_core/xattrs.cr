@@ -751,15 +751,17 @@ module OpenRsyncCrystalCore
       wire.write_byte(0_u8)
     end
 
-    # Reads one entry's answer and returns the set with each digest replaced by
-    # the value that answered it, plus how many values arrived. The length the
-    # answer carries is the value's real one and may differ from the length the
-    # list described — the source can have changed since the walk — so the
-    # answered length is what the set goes on to apply and what counts against
-    # the per-set cap. A zero-length answer is legal: a value can be empty even
-    # when the list described forty bytes of it.
+    # Reads one entry's answer and puts each value in place of the digest it
+    # answered, plus how many values arrived. The set is updated in place, as
+    # rsync's own `recv_xattr_request()` rewrites the cached list: every entry
+    # that shares the cached set then holds the resolved value and no later
+    # request asks for it again (issue 152). The length the answer carries is
+    # the value's real one and may differ from the length the list described —
+    # the source can have changed since the walk — so the answered length is
+    # what the set goes on to apply and what counts against the per-set cap. A
+    # zero-length answer is legal: a value can be empty even when the list
+    # described forty bytes of it.
     def read_answer(wire : Wire, items : Array(Xattr)) : Answer
-      updated = items.dup
       total = 0_i64
       items.each { |item| total += item.datum_length }
       current = 0
@@ -775,7 +777,7 @@ module OpenRsyncCrystalCore
             "peer answered #{count} attribute values where the entry's set holds #{items.size}")
         end
         current = advance(current, step)
-        item = item_at(updated, current)
+        item = item_at(items, current)
         unless seen.add?(current)
           raise ProtocolError.new(
             "peer answered extended-attribute position #{current} twice")
@@ -793,9 +795,9 @@ module OpenRsyncCrystalCore
             "#{total} bytes of extended-attribute values is more than the #{MAX_BYTES} one entry may carry")
         end
 
-        updated[current - 1] = Xattr.value(item.name, value)
+        items[current - 1] = Xattr.value(item.name, value)
       end
-      Answer.new(updated, count)
+      Answer.new(items, count)
     end
 
     # The step from one position to the next. A step of zero is how the message
