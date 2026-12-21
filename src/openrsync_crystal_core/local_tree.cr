@@ -1182,7 +1182,10 @@ module OpenRsyncCrystalCore
         entries = [] of Node
         contents = Set(String).new
         @sources.each { |source| @named << wire_name(source, @relative) }
-        @missing.each { |source| @named << wire_name(source, @relative) }
+        @missing.each do |source|
+          name = wire_name(source, @relative)
+          @named << name unless name == "."
+        end
 
         @sources.each do |source|
           @rules.try(&.base = source) unless source.empty?
@@ -1297,6 +1300,16 @@ module OpenRsyncCrystalCore
       private def add_missing(entries : Array(Node), source : String) : Nil
         fold(entries)
         name = wire_name(source, @relative)
+        # A name that folds to the transfer root (`gone/.`, or `gone/./` under
+        # --relative) is not a missing argument: stock rsync fails its
+        # change_dir into the absent directory and sends nothing of it. The
+        # typeless entry would ask for the destination itself to be deleted,
+        # and a receiver refuses it as a non-directory root.
+        if name == "."
+          @errors.try(&.<<("#{source}: change_dir failed: No such file or directory"))
+          return
+        end
+
         entry = Node.new(FileEntry.new(name, missing: true), source)
         implied = begin
           @relative ? implied_dirs(source, name) : [] of Node

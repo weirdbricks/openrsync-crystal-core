@@ -740,6 +740,31 @@ class SenderChunkedTest < Minitest::Test
     end
   end
 
+  # An absent argument that folds to the transfer root (`gone/.`) is stock's
+  # failed change_dir, not a typeless entry for the root: the chunked walk has
+  # to drop it as the single-list walk does, or the receiver refuses it as a
+  # non-directory root.
+  def test_a_missing_argument_that_folds_to_the_transfer_root_is_not_sent
+    with_tree(dirs: 1, files: 2) do |source|
+      root = File.dirname(source)
+      Dir.cd(root) do
+        transfer = OpenRsyncCrystalCore::Options.new(recursive: true,
+          preserve_times: true, preserve_perms: true,
+          delete_missing_args: true)
+        with_transfer(source, options: transfer,
+          sources: ["gone/.", "source/d0/f0.txt", "source/d0/f1.txt"]) do |sender, _transfer, peer, done|
+          chunks = chunks_reader(transfer)
+          read = chunk_names(peer, chunks, done)
+
+          assert_equal [{nil, ["f0.txt", "f1.txt"]}], read
+          assert_entries_sit_in_their_directory(read)
+          assert chunks.entries.none?(&.mode_less?)
+          assert_equal 1_i64, sender.errors
+        end
+      end
+    end
+  end
+
   # Two arguments below one implied parent share it, and share its chunk: a
   # receiving side refuses a second chunk for a directory it has already read
   # one for ("refusing malicious duplicate flist").

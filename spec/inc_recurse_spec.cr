@@ -105,8 +105,9 @@ class IncRecurseTest < Minitest::Test
     io = IO::Memory.new
     peer = Wire.new(io)
     write_directory_entry(peer, ".")
+    write_directory_entry(peer, "sub")
     write_end(peer)
-    peer.write_ndx(Wire::NDX_FLIST_OFFSET, 31)
+    peer.write_ndx(Wire::NDX_FLIST_OFFSET - 1, 31)
     write_file_entry(peer, "sub/a.txt")
     write_file_entry(peer, "sub/b.txt")
     write_end(peer)
@@ -117,20 +118,61 @@ class IncRecurseTest < Minitest::Test
 
     assert_nil first.parent
     assert_equal 1, first.ndx_start
-    assert_equal 1, first.count
-    assert_equal 1, chunks.directories.size
+    assert_equal 2, first.count
+    assert_equal 2, chunks.directories.size
 
     marker = wire.read_ndx(31)
     assert Wire.flist_chunk?(marker)
-    assert_equal 0, Wire.flist_dir(marker)
+    assert_equal 1, Wire.flist_dir(marker)
 
     second = chunks.read_marked_chunk(wire, marker)
-    assert_equal 0, second.parent
+    assert_equal 1, second.parent
     # The one index between the chunks is rsync's own gap: a chunk starts one
     # past where the previous one ended, so indexes run 1, 2 then 4, 5.
-    assert_equal 3, second.ndx_start
-    assert_equal ["sub/a.txt", "sub/b.txt"], chunks.entries[1..].map(&.name)
-    assert_equal [3, 4], chunks.entries[1..].map(&.wire_index)
+    assert_equal 4, second.ndx_start
+    assert_equal ["sub/a.txt", "sub/b.txt"], chunks.entries[2..].map(&.name)
+    assert_equal [4, 5], chunks.entries[2..].map(&.wire_index)
+  end
+
+  # An entry has to sit in the directory the chunk belongs to: the reference
+  # refuses a name whose parent is not the chunk's directory (`flist.c`,
+  # "ABORTING due to invalid path from sender"). Without this check a peer
+  # could put `b/x` in the chunk of `a`, and per-chunk accounting and
+  # delete-during would act on an invariant that is not there.
+  def test_an_entry_outside_its_chunks_directory_is_refused
+    io = IO::Memory.new
+    peer = Wire.new(io)
+    write_directory_entry(peer, "a")
+    write_end(peer)
+    peer.write_ndx(Wire::NDX_FLIST_OFFSET, 31)
+    write_file_entry(peer, "b/x")
+    write_end(peer)
+
+    wire = rewind(io)
+    chunks = reader_for(wire)
+    chunks.read_chunk(wire)
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      chunks.read_marked_chunk(wire, wire.read_ndx(31))
+    end
+    assert_match(/invalid path from sender: b\/x/, error.message)
+    assert_match(/not in a/, error.message)
+  end
+
+  # The first chunk belongs to the transfer root, so a name that sits below a
+  # directory cannot travel in it either.
+  def test_a_first_chunk_entry_outside_the_transfer_root_is_refused
+    io = IO::Memory.new
+    peer = Wire.new(io)
+    write_file_entry(peer, "b/x")
+    write_end(peer)
+
+    wire = rewind(io)
+    chunks = reader_for(wire)
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      chunks.read_chunk(wire)
+    end
+    assert_match(/invalid path from sender: b\/x/, error.message)
+    assert_match(/the transfer root/, error.message)
   end
 
   # A chunk's entries are numbered in the order the *chunk is sorted into*, not
@@ -308,7 +350,7 @@ class IncRecurseTest < Minitest::Test
   def test_a_second_chunk_for_the_same_directory_is_refused
     io = IO::Memory.new
     peer = Wire.new(io)
-    write_directory_entry(peer, ".")
+    write_directory_entry(peer, "sub")
     write_end(peer)
     2.times do
       peer.write_ndx(Wire::NDX_FLIST_OFFSET, 31)
@@ -589,15 +631,15 @@ class IncRecurseTest < Minitest::Test
   def test_a_follower_of_an_earlier_chunk_carries_all_of_its_fields
     io = IO::Memory.new
     peer = Wire.new(io)
-    write_directory_entry(peer, ".")
+    write_directory_entry(peer, "sub")
     write_file_entry(peer, "a.txt", size: 9_i64)
     write_end(peer)
     peer.write_ndx(Wire::NDX_FLIST_OFFSET, 31)
     peer.write_short((OpenRsyncCrystalCore::FileList::NAME_LONG |
                       OpenRsyncCrystalCore::FileList::HARDLINKED |
                       OpenRsyncCrystalCore::FileList::EXTENDED_FLAGS).to_u16!)
-    peer.write_varint("later.txt".bytesize)
-    peer.write_bytes("later.txt".to_slice)
+    peer.write_varint("sub/later.txt".bytesize)
+    peer.write_bytes("sub/later.txt".to_slice)
     peer.write_varint(2) # the leader, "a.txt", in the chunk before this one
     peer.write_varlong(9_i64, 3)
     peer.write_varlong(1_600_000_001_i64, 4)
@@ -610,7 +652,7 @@ class IncRecurseTest < Minitest::Test
     chunks.read_marked_chunk(wire, wire.read_ndx(31))
 
     follower = chunks.entries.last
-    assert_equal "later.txt", follower.name
+    assert_equal "sub/later.txt", follower.name
     assert_equal 0o100600_u32, follower.mode
     assert_equal 1_600_000_001_u32, follower.mtime
     assert follower.hard_linked?
