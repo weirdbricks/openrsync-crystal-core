@@ -507,6 +507,45 @@ class ServerArgsTest < Minitest::Test
     end
   end
 
+  # An explicit `--compress-choice=none` is the absence of compression even
+  # beside `-z` or a level: stock writes the choice and no `-z`, and a level
+  # still travels beside it. The peer reads the same answer back, so neither
+  # side compresses.
+  def test_an_explicit_no_compression_choice_is_not_compression
+    none = OpenRsyncCrystalCore::Compression::None
+    refute Options.new(compress: true, compress_choice: none).compression?
+    refute Options.new(compress_level: 5, compress_choice: none).compression?
+
+    plain = Options.new(compress: true, compress_choice: none)
+    argv = ServerArgs.build(plain, :sender, sink: "/var/www", host: REMOTE, protocol: 31)
+    assert_includes argv, "--compress-choice=none"
+    refute_includes argv, "-z"
+    refute_includes argv, "--old-compress"
+    assert_equal none, OpenRsyncCrystalCore::ServerArgv.parse(remote_argv(argv)).compression
+
+    leveled = ServerArgs.build(Options.new(compress: true, compress_choice: none,
+      compress_level: 7), :sender, sink: "/var/www", host: REMOTE, protocol: 31)
+    assert_includes leveled, "--compress-choice=none"
+    assert_includes leveled, "--compress-level=7"
+    refute_includes leveled, "-z"
+    invocation = OpenRsyncCrystalCore::ServerArgv.parse(remote_argv(leveled))
+    assert_equal none, invocation.compression
+    assert_equal 7, invocation.compression_level_request
+
+    # Naming a digest leaves no list for the capability string to negotiate,
+    # so an explicit no-compression choice sends no `v` either.
+    named = ServerArgs.build(Options.new(compress: true, compress_choice: none,
+      checksum_choice: OpenRsyncCrystalCore::Checksum::Algorithm::MD5),
+      :sender, sink: "/var/www", host: REMOTE, protocol: 31)
+    assert_includes named, "--compress-choice=none"
+    refute named.any? { |word| word.starts_with?("-e") && word.includes?('v') }
+
+    # A choice to leave the stream plain is not compression below protocol 30.
+    older = ServerArgs.build(plain, :sender, sink: "/var/www", host: REMOTE, protocol: 29)
+    assert_includes older, "--compress-choice=none"
+    refute_includes older, "-z"
+  end
+
   # A level is forwarded, and only once there is compression for it to level:
   # rsync sends the number after the switch that turns compression on.
   def test_a_compress_level_travels_with_compression

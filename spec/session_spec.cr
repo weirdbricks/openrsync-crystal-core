@@ -282,6 +282,80 @@ class SessionTest < Minitest::Test
     peer.close
   end
 
+  # An explicit compression choice travels on the peer's command line and needs
+  # no name list, so it settles even when the peer announces no varint flag
+  # word: this port's server never does.
+  def test_an_explicit_compression_choice_applies_without_the_varint_flag
+    peer = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(peer)
+    wire.write_int(31)
+    wire.write_varint(OpenRsyncCrystalCore::CompatFlags::SAFE_FLIST.to_i32)
+    wire.write_int(0x1234)
+    peer.rewind
+
+    output = IO::Memory.new
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, output)),
+      local_version: 31, compression_choice: OpenRsyncCrystalCore::Compression::Zlib)
+    OpenRsyncCrystalCore::Handshake.client(session)
+
+    assert_equal OpenRsyncCrystalCore::Compression::Zlib, session.compression
+    assert session.compress?
+    # The version alone: the peer announced no flag word, so no name list was
+    # written or read.
+    assert_equal 4, output.to_slice.size
+    peer.close
+  end
+
+  # Compression is a protocol-30 feature here, so a peer that settles below 30
+  # is refused instead of silently leaving the requested stream off.
+  def test_a_compression_request_is_refused_when_the_peer_settles_below_30
+    choices = [nil, OpenRsyncCrystalCore::Compression::Zlib] of OpenRsyncCrystalCore::Compression?
+    choices.each do |choice|
+      peer = IO::Memory.new
+      peer.write_bytes(29_i32, IO::ByteFormat::LittleEndian)
+      peer.write_bytes(0x1234_i32, IO::ByteFormat::LittleEndian)
+      peer.rewind
+
+      session = OpenRsyncCrystalCore::Session.new(
+        OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, IO::Memory.new)),
+        local_version: 31, wants_compression: choice.nil?,
+        compression_choice: choice)
+      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+        OpenRsyncCrystalCore::Handshake.client(session)
+      end
+
+      assert_includes error.message.to_s, "protocol 30"
+      assert_includes error.message.to_s, "29"
+      refute session.compress?
+    end
+  end
+
+  # An explicit `--compress-choice=none` turns compression off even beside a
+  # `-z` request or a level, and is not refused as compression below protocol
+  # 30 because it asks for a plain stream.
+  def test_an_explicit_no_compression_choice_overrides_a_compression_request
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new), local_version: 31,
+      wants_compression: true,
+      compression_choice: OpenRsyncCrystalCore::Compression::None,
+      compression_level_request: 5)
+    refute session.wants_compression?
+    assert_equal OpenRsyncCrystalCore::Compression::None, session.compression
+
+    older = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new), local_version: 29,
+      wants_compression: true,
+      compression_choice: OpenRsyncCrystalCore::Compression::None)
+    refute older.wants_compression?
+    assert_equal OpenRsyncCrystalCore::Compression::None, older.compression
+
+    settled = settled_session(OpenRsyncCrystalCore::Compression::Zlib, 9)
+    settled.settle_compression(OpenRsyncCrystalCore::Compression::None, 5)
+    refute settled.wants_compression?
+    assert_equal OpenRsyncCrystalCore::Compression::None, settled.compression
+  end
+
   # Compression needs the negotiated strings, and a peer below 3.2 never sends
   # them: the refusal has to come before any file data is written.
   def test_a_peer_that_cannot_negotiate_is_refused_before_any_data

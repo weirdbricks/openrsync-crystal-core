@@ -620,12 +620,13 @@ module OpenRsyncCrystalCore
     whole_file : Bool = false do
     # Whether compression was asked for in any of the forms rsync accepts: the
     # flag, a method by name, or only a level, which turns compression on by
-    # itself.
+    # itself. An explicit `--compress-choice=none` wins over the flag and the
+    # level, so neither turns compression back on beside it.
     def compression? : Bool
-      return true if compress || !compress_level.nil?
-
       choice = compress_choice
-      !choice.nil? && !choice.none?
+      return !choice.none? unless choice.nil?
+
+      compress || !compress_level.nil?
     end
 
     # Whether permission bits are kept, which `-A` implies (rsync's
@@ -1758,7 +1759,9 @@ module OpenRsyncCrystalCore
     # expect. A named method skips the name lists entirely, which is why it
     # must be named here rather than negotiated. A level travels only once
     # there is compression to level, which is also rsync's condition: a number
-    # alone turns compression on, and is then forwarded along with it.
+    # alone turns compression on, and is then forwarded along with it. An
+    # explicit `--compress-choice=none` travels by name and asks for no `-z`,
+    # which is how stock rsync spells no compression beside `-z` or a level.
     private def append_compression(args : Array(String), options : Options, receiver : Bool) : Nil
       case options.compress_choice
       when Compression::Zlibx then args << "--new-compress"
@@ -1769,6 +1772,7 @@ module OpenRsyncCrystalCore
         args << "--old-compress"
       when Compression::Lz4  then args << "--compress-choice=lz4"
       when Compression::Zstd then args << "--compress-choice=zstd"
+      when Compression::None then args << "--compress-choice=none"
       else
         # `-z` asks for the name lists, and a level on its own asks for them
         # too: rsync reads a level with no method as compression at the zlib
@@ -1776,7 +1780,10 @@ module OpenRsyncCrystalCore
         args << "-z" if options.compression?
       end
 
-      if options.compression? && (level = options.compress_level)
+      # A level travels with any compression request, including an explicit
+      # `--compress-choice=none`, which stock rsync writes beside the level even
+      # though the choice itself leaves the stream plain.
+      if level = options.compress_level
         args << "--compress-level=#{level}"
       end
 
