@@ -99,21 +99,26 @@ module OpenRsyncCrystalCore
       "no-relative",
       "no-implied-dirs",
       "no-r",
+      "recursive",
+      "no-recursive",
       "partial",
       "inplace",
       "fsync",
       "preallocate",
       "open-noatime",
+      "no-open-noatime",
       "delay-updates",
       "no-delay-updates",
       "append",
       "append-verify",
+      "no-append",
       "from0",
       "msgs2stderr",
       "no-msgs2stderr",
       "stats",
       "acls",
       "atimes",
+      "no-atimes",
       "remove-source-files",
       "remove-sent-files",
       "executability",
@@ -319,13 +324,14 @@ module OpenRsyncCrystalCore
     # path at all, and the connection opens with `rsync\0.\0<path>\0\0` and
     # only then the version banner — at 27, 29, 30 and 31 alike, so there is no
     # version below which the words do not travel.
-    def parse(words : Array(String), arguments : IO? = nil) : Invocation
+    def parse(words : Array(String), arguments : IO? = nil,
+              protocol : Int32 = Session::SUPPORTED_MAX) : Invocation
       unless words.first? == SERVER
         raise Error.new("not a server command line: expected #{SERVER} first, " \
                         "got #{words.first?.inspect}")
       end
 
-      Parse.new(words, arguments).invocation
+      Parse.new(words, arguments, protocol).invocation
     end
 
     # One pass over the words. Kept as its own object so a parse is a little
@@ -364,15 +370,23 @@ module OpenRsyncCrystalCore
       # names arrive over the connection (the `-` form) or there is no list.
       @files_from_path : String?
 
-      # How many `--append` words the command line carried, and whether one of
-      # them was the explicit `--append-verify` spelling. rsync writes the
-      # former and counts it (one word is `--append`, two are
-      # `--append-verify`, `options.c`), so the count is what the mode is; the
-      # long spelling is read because a caller can pass one through `-M`.
-      @append_words : Int32
-      @append_verify : Bool
+      # The settled append mode, option-by-option in command-line order: two
+      # `--append` words are rsync's spelling of `--append-verify`, and a later
+      # word overrides an earlier one (`--append-verify --append` trusts).
+      @append_mode : AppendMode
 
-      def initialize(@words : Array(String), @arguments : IO? = nil)
+      # The settled relative-paths state, nil until one spelling names it, so
+      # `--files-from` still implies `-R` when neither `-R` nor `--no-relative`
+      # was given.
+      @relative : Bool?
+
+      # The explicit delete timing the words named, refused when two different
+      # ones appear. `@delete_bare` is the untimed `--delete`, which an explicit
+      # timing overrides whichever order they arrive in.
+      @delete_when : DeleteMode?
+
+      def initialize(@words : Array(String), @arguments : IO? = nil,
+                     @protocol : Int32 = Session::SUPPORTED_MAX)
         @sender = false
         @protect_args = false
         @letters = Hash(Char, Int32).new(0)
@@ -390,8 +404,19 @@ module OpenRsyncCrystalCore
         @max_alloc = nil
         @max_alloc_arg = nil
         @itemize_all = false
-        @append_words = 0
-        @append_verify = false
+        @append_mode = AppendMode::Off
+        @recursive = false
+        @relative = nil
+        @mkpath = false
+        @delay_updates = false
+        @super_user = false
+        @devices_enabled = false
+        @specials_enabled = false
+        @removal = 0
+        @delete_when = nil
+        @delete_bare = false
+        @atimes_count = 0
+        @open_noatime = false
       end
 
       # The invocation the words describe, once every one has been read.
@@ -489,7 +514,7 @@ module OpenRsyncCrystalCore
         if @sender
           # A sender with no source of its own walks the dot directory, which
           # is what rsync does for a recursive run.
-          @paths << DOT if @paths.empty? && letter?('r')
+          @paths << DOT if @paths.empty? && @recursive
           raise Error.new("a sender needs a source") if @paths.empty?
 
           refuse_files_from_sources if @values["files-from"]?
@@ -636,6 +661,7 @@ module OpenRsyncCrystalCore
           raise Error.new("--#{name} takes no value: #{word.inspect}") unless separator.empty?
 
           @switches << name
+          note_switch(name)
           return
         end
 
@@ -831,6 +857,22 @@ module OpenRsyncCrystalCore
         # reads it as "copy rsync's own attribute names as data too", which is
         # why it counts here and why it is refused beside `--fake-super`.
         @letters[letter] += 1
+
+        # Several flags have a long negation (`--no-r`, `--no-specials`, …),
+        # and stock rsync settles the last spelling on the command line. Keep
+        # the state as the words arrive rather than reading the sets at the
+        # end, where the order would be lost.
+        case letter
+        when 'r'
+          @recursive = true
+        when 'R'
+          @relative = true
+        when 'D'
+          @devices_enabled = true
+          @specials_enabled = true
+        when 'U'
+          note_atimes
+        end
       end
 
       # The compression options, which are a little state machine of their own:
@@ -880,12 +922,17 @@ module OpenRsyncCrystalCore
         when "append"
           raise Error.new("--append takes no value: #{word.inspect}") unless separator.empty?
 
-          @append_words += 1
+          @append_mode = @append_mode == AppendMode::Append ? AppendMode::Verify : AppendMode::Append
           true
         when "append-verify"
           raise Error.new("--append-verify takes no value: #{word.inspect}") unless separator.empty?
 
-          @append_verify = true
+          @append_mode = AppendMode::Verify
+          true
+        when "no-append"
+          raise Error.new("--no-append takes no value: #{word.inspect}") unless separator.empty?
+
+          @append_mode = AppendMode::Off
           true
         else
           false
@@ -1010,7 +1057,7 @@ module OpenRsyncCrystalCore
           raise Error.new("#{label} is not a number: #{value.inspect}")
         end
         unless Int32::MIN <= parsed <= Int32::MAX
-          raise Error.new("#{label} is out of range: #{value.inspect}")
+          raise Error.new("#{label} is out of range (number too large or too small): #{value.inspect}")
         end
 
         parsed.to_i32
@@ -1074,7 +1121,7 @@ module OpenRsyncCrystalCore
 
         parsed = number(value, "--checksum-seed")
         unless Int32::MIN <= parsed <= Int32::MAX
-          raise Error.new("--checksum-seed is out of range: #{value.inspect}")
+          raise Error.new("--checksum-seed is out of range (number too large or too small): #{value.inspect}")
         end
 
         parsed.to_i32
@@ -1085,7 +1132,7 @@ module OpenRsyncCrystalCore
         value = @values["timeout"]?
         return unless value
 
-        number(value, "--timeout").seconds
+        number32(value, "--timeout").seconds
       end
 
       private def number(value : String, label : String) : Int64
@@ -1093,6 +1140,19 @@ module OpenRsyncCrystalCore
         raise Error.new("#{label} is not a number: #{value.inspect}") unless parsed
 
         parsed
+      end
+
+      # Stock rsync's integer options (-t, --timeout, --max-delete,
+      # --checksum-seed) are 32-bit C ints, and a value outside that range is
+      # refused with "number too large or too small" rather than wrapped or
+      # handed on to an unchecked `to_i32`.
+      private def number32(value : String, label : String) : Int32
+        parsed = number(value, label)
+        unless Int32::MIN <= parsed <= Int32::MAX
+          raise Error.new("#{label} is out of range (number too large or too small): #{value.inspect}")
+        end
+
+        parsed.to_i32
       end
 
       # Whether a value-less long option was named.
@@ -1114,17 +1174,16 @@ module OpenRsyncCrystalCore
       # which is the word `ServerArgs` writes for exactly that case, since the
       # `--files-from` it wrote would otherwise turn the prefix back on here.
       private def relative? : Bool
-        return false if switch?("no-relative")
+        state = @relative
+        return state unless state.nil?
 
-        letter?('R') || switch?("relative") || !@values["files-from"]?.nil?
+        !@values["files-from"]?.nil?
       end
 
       # The options the roles run with. A stock client always empties
       # `--files-from` into the connection rather than naming a file this
       # side could read, which is what the flag is checked for.
       private def options : Options
-        devices = letter?('D')
-
         refuse_conflicts!
 
         # A pair of options that cannot both mean anything is refused here, the
@@ -1184,13 +1243,13 @@ module OpenRsyncCrystalCore
           # destination to make and no basis to look for. This side reads them
           # in both roles for the same reason: the flag is not dropped, it
           # simply has nothing to act on.
-          mkpath: switch?("mkpath") && !switch?("no-mkpath"),
+          mkpath: @mkpath,
           fuzzy: @letters['y'],
           partial: switch?("partial"),
           # `--delay-updates` is written only onto a receiving peer's command
           # line, which is the side that stages the files; a sending end keeps
           # the flag and has nothing to do with it, as with `--inplace`.
-          delay_updates: switch?("delay-updates") && !switch?("no-delay-updates"),
+          delay_updates: @delay_updates,
           # The two directories the receiving side builds its scratch and
           # partial copies in. A stock client only writes them for a push,
           # where this side is the receiver; a client that wrote them for a
@@ -1222,8 +1281,8 @@ module OpenRsyncCrystalCore
           out_format: @values["out-format"]?,
           itemize_all: @itemize_all,
           preallocate: switch?("preallocate"),
-          open_noatime: switch?("open-noatime"),
-          append: append_mode,
+          open_noatime: @open_noatime,
+          append: @append_mode,
           preserve_gids: letter?('g'),
           preserve_links: letter?('l'),
           preserve_perms: letter?('p'),
@@ -1255,7 +1314,7 @@ module OpenRsyncCrystalCore
           # client that is root or that asked for it, and `--no-super` is how a
           # super-user turns it back off. It is read in either role and acted on
           # by the receiving one alone.
-          super_user: switch?("super") && !switch?("no-super"),
+          super_user: @super_user,
           # The two id maps travel to a receiving peer as one word each, and are
           # applied there — which is here when this side is the receiver.
           usermap: @values["usermap"]?,
@@ -1267,19 +1326,20 @@ module OpenRsyncCrystalCore
           # which is rsync's own encoding: the two differ in what a sending
           # side is told about a file the sink already held, so the value has
           # to survive the trip.
-          remove_source_files: removal,
-          # `-U` is counted, because a doubled `-UU` is a different request
-          # (`--open-noatime`, which this side refuses). A stock client writes
-          # the letter in both directions, since the field travels in every
-          # entry either way, so both roles read it here.
-          atimes: @letters['U'],
-          recursive: letter?('r'),
+          remove_source_files: @removal,
+          # `-U` is counted, and a repeated request sets `--open-noatime`, which
+          # is the normalization stock rsync documents for `-UU` and
+          # `--atimes --atimes`. A stock client writes the letter in both
+          # directions, since the field travels in every entry either way, so
+          # both roles read it here.
+          atimes: @atimes_count,
+          recursive: @recursive,
           relative: relative?,
           safe_links: switch?("safe-links"),
           size_only: switch?("size-only"),
           sparse: letter?('S'),
-          devices: devices,
-          specials: specials?(devices),
+          devices: @devices_enabled,
+          specials: @specials_enabled,
           update: letter?('u'),
           whole_file: letter?('W'),
         )
@@ -1314,7 +1374,7 @@ module OpenRsyncCrystalCore
         delete_missing_args: Bool,
         force_delete: Bool)
         {
-          dirs:                (letter?('d') || switch?("dirs")) && !letter?('r'),
+          dirs:                (letter?('d') || switch?("dirs")) && !@recursive,
           prune_empty:         letter?('m') || switch?("prune-empty-dirs"),
           cvs_exclude:         letter?('C') || switch?("cvs-exclude"),
           list_only:           switch?("list-only"),
@@ -1325,32 +1385,73 @@ module OpenRsyncCrystalCore
         }
       end
 
-      # The append mode the words name: one `--append` is the trusting form,
-      # two are the verifying one (which is how rsync spells `--append-verify`
-      # on a peer's command line), and the named form is the verifying one
-      # outright.
-      private def append_mode : AppendMode
-        return AppendMode::Verify if @append_verify
-        return AppendMode::Verify if @append_words > 1
-        return AppendMode::Append if @append_words > 0
-
-        AppendMode::Off
+      # Several options are a switch with a long negation, and stock rsync
+      # keeps whichever of the two came last. The parse visits words in order,
+      # and letters inside a cluster in order, so keeping the state here makes
+      # `--no-r -r` and `-r --no-r` mean what they say (issue 114).
+      private def note_switch(name : String) : Nil
+        note_list_switch(name)
+        note_metadata_switch(name)
+        note_mode_switch(name)
       end
 
-      # Whether special files travel. `-D` is `--devices --specials` in one
-      # letter, and the two long forms adjust it either way.
-      private def specials?(devices : Bool) : Bool
-        return false if switch?("no-specials")
-
-        switch?("specials") || devices
+      private def note_list_switch(name : String) : Nil
+        case name
+        when "recursive"            then @recursive = true
+        when "no-r", "no-recursive" then @recursive = false
+        when "relative"             then @relative = true
+        when "no-relative"          then @relative = false
+        when "mkpath"               then @mkpath = true
+        when "no-mkpath"            then @mkpath = false
+        when "delay-updates"        then @delay_updates = true
+        when "no-delay-updates"     then @delay_updates = false
+        end
       end
 
-      # `--remove-source-files` and its deprecated spelling, as rsync's own
-      # parser numbers them.
-      private def removal : Int32
-        return 2 if switch?("remove-sent-files")
+      private def note_metadata_switch(name : String) : Nil
+        case name
+        when "super"           then @super_user = true
+        when "no-super"        then @super_user = false
+        when "specials"        then @specials_enabled = true
+        when "no-specials"     then @specials_enabled = false
+        when "atimes"          then note_atimes
+        when "no-atimes"       then @atimes_count = 0
+        when "open-noatime"    then @open_noatime = true
+        when "no-open-noatime" then @open_noatime = false
+        end
+      end
 
-        switch?("remove-source-files") ? 1 : 0
+      private def note_mode_switch(name : String) : Nil
+        case name
+        when "remove-source-files" then @removal = 1
+        when "remove-sent-files"   then @removal = 2
+        when "delete"              then @delete_bare = true
+        when "delete-before"       then note_delete_when(DeleteMode::Before)
+        when "delete-during"       then note_delete_when(DeleteMode::During)
+        when "delete-delay"        then note_delete_when(DeleteMode::Delay)
+        when "delete-after"        then note_delete_when(DeleteMode::After)
+        end
+      end
+
+      # `-U`/`--atimes` counts, and the second occurrence also asks for
+      # `--open-noatime`, which is what stock rsync's manual promises for a
+      # repeated `-U`. `--no-atimes` clears the count but leaves the explicit
+      # noatime flag alone, as stock's parser does.
+      private def note_atimes : Nil
+        @atimes_count += 1
+        @open_noatime = true if @atimes_count > 1
+      end
+
+      # Two different explicit delete timings are a syntax error in stock
+      # rsync ("You may not combine multiple --delete-WHEN options."); the
+      # same word repeated is harmless, as is a bare `--delete` beside one.
+      private def note_delete_when(mode : DeleteMode) : Nil
+        existing = @delete_when
+        if existing && existing != mode
+          raise Error.new("You may not combine multiple --delete-WHEN options.")
+        end
+
+        @delete_when = mode
       end
 
       # The pairs of options this side cannot give one meaning. They are refused
@@ -1365,7 +1466,7 @@ module OpenRsyncCrystalCore
         if switch?("fake-super") && @letters['X'] > 1
           raise Error.new("--fake-super conflicts with -XX")
         end
-        if switch?("super") && !switch?("no-super") && switch?("fake-super")
+        if @super_user && switch?("fake-super")
           raise Error.new("--super conflicts with --fake-super: one applies " \
                           "privileged metadata, the other keeps it in attributes")
         end
@@ -1377,22 +1478,25 @@ module OpenRsyncCrystalCore
       # is a before-run or a during-run (`DeleteMode#settled`), which is what
       # rsync's server does with the same word.
       private def delete_mode : DeleteMode
-        return DeleteMode::After if switch?("delete-after")
-        return DeleteMode::Delay if switch?("delete-delay")
-        return DeleteMode::During if switch?("delete-during")
-        return DeleteMode::Before if switch?("delete-before")
-        return DeleteMode::Unspecified if switch?("delete")
+        if timing = @delete_when
+          return timing
+        end
+        return DeleteMode::Unspecified if @delete_bare
 
         DeleteMode::None
       end
 
       # `--bwlimit` travels in KiB per second, the unit rsync writes; the
-      # roles pace themselves in bytes.
+      # roles pace themselves in bytes. Its default suffix is KiB, so a bare
+      # number is multiplied by 1024, and an explicit suffix (`1m`, `1K`) is
+      # read by the same grammar rsync uses. The size parser checks the range
+      # before scaling, so a huge value is refused with "too large" rather
+      # than raising an unhandled `OverflowError` out of `Server.run`.
       private def bwlimit : Int64
         value = @values["bwlimit"]?
         return 0_i64 unless value
 
-        number(value, "--bwlimit") * 1024
+        SizeArg.parse_size(value, "bwlimit", 0_i64, 'K')
       end
 
       # `--max-size` or `--min-size` in bytes, -1 when absent. A stock client
@@ -1404,12 +1508,30 @@ module OpenRsyncCrystalCore
         SizeArg.parse_size(value, "--#{name}", 0_i64)
       end
 
-      # `-B`, in its long spelling.
+      # `-B`, in its long spelling, read through rsync's size grammar so
+      # `1K`, `1m` and fractions work and a negative value is refused here.
+      # The ceiling is the protocol's, 128 KiB from 30 and 512 MiB below it
+      # (issue 113); `Server` passes the version it announces, and a standalone
+      # parse uses the newest, as stock rsync's server does before a handshake.
       private def block_size : Int64
         value = @values["block-size"]?
         return 0_i64 unless value
 
-        number(value, "--block-size")
+        ceiling = BlockBuilder.max_block_size(@protocol)
+        text = BlockBuilder.max_block_size_text(@protocol)
+        parsed = begin
+          SizeArg.parse_size(value, "block-size", 0_i64)
+        rescue error : Error
+          message = error.message.to_s
+          if message.includes?(" is too large") && !message.includes?("max:")
+            raise Error.new("#{message} (max: #{text})")
+          end
+          raise error
+        end
+        if parsed > ceiling
+          raise Error.new("--block-size=#{value} is too large (max: #{text})")
+        end
+        parsed
       end
 
       # `--max-delete`: absent is no limit, and rsync spells "delete nothing"
@@ -1419,8 +1541,8 @@ module OpenRsyncCrystalCore
         value = @values["max-delete"]?
         return unless value
 
-        limit = number(value, "--max-delete")
-        limit < 0 ? 0_i64 : limit
+        limit = number32(value, "--max-delete")
+        limit < 0 ? 0_i64 : limit.to_i64
       end
 
       # Rejects a control byte before it reaches a path call or a diagnostic.

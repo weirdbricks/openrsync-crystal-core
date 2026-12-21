@@ -4419,6 +4419,14 @@ module OpenRsyncCrystalCore
     # A basis with no blocks at all - an empty file - keeps the zeroed
     # prologue that means "nothing to offer", which is what an empty image
     # produced.
+    # `Options#block_size` is an `Int64` so a caller can name any size the
+    # command line accepts; the block builder's argument is a 32-bit length.
+    # The command-line parsers bound it, and this keeps a caller-built Options
+    # from raising `OverflowError` in an unchecked `to_i32`.
+    private def block_size_param : Int32
+      @options.block_size.clamp(0_i64, Int32::MAX.to_i64).to_i32
+    end
+
     private def basis_blocks(entry : FileEntry, csum : Int32) : BlkSet
       path, known = basis_path(entry, path_for(entry))
       # A link is not a copy to offer either: the token that copied it back
@@ -4429,7 +4437,7 @@ module OpenRsyncCrystalCore
       return empty_blocks unless copy
 
       blocks = BlkSet.build_file(path, @session.block_seed,
-        block_size: @options.block_size.to_i32, csum: csum,
+        block_size: block_size_param, csum: csum,
         algorithm: checksum_algorithm, protocol: @session.protocol,
         seed_first: @session.block_seed_first?)
       blocks.blksz.zero? ? empty_blocks : blocks
@@ -4470,7 +4478,7 @@ module OpenRsyncCrystalCore
     private def append_head(entry : FileEntry, path : String) : BlkSet
       info = File.info?(path, follow_symlinks: false)
       length = info && info.file? ? info.size : 0_i64
-      BlkSet.append_head(length, @options.block_size.to_i32, PHASE_CSUM_SIZE,
+      BlkSet.append_head(length, block_size_param, PHASE_CSUM_SIZE,
         @session.protocol)
     end
 

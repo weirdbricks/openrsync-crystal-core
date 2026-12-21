@@ -941,13 +941,13 @@ module OpenRsyncCrystalCore
       args << "--server"
       args << "--sender" if receiver
 
-      append_delete(args, options, protocol)
+      append_delete(args, options, protocol, receiver)
       append_transfer_flags(args, options, receiver)
       append_attribute_flags(args, options, receiver)
       append_verbosity(args, verbose)
-      append_limits(args, options)
+      append_limits(args, options, receiver)
       append_update_flags(args, options, receiver)
-      append_size_flags(args, options)
+      append_size_flags(args, options, receiver)
       append_wire_flags(args, options, receiver, verbose)
       append_file_writing(args, options, receiver)
       # `v` asks for the negotiated strings, so it travels whenever this side
@@ -1228,7 +1228,12 @@ module OpenRsyncCrystalCore
     # as one, `options.c`), and its timing is the untimed one, so it is
     # settled the same way rather than left to the peer.
     private def append_delete(args : Array(String), options : Options,
-                              protocol : Int32) : Nil
+                              protocol : Int32, receiver : Bool) : Nil
+      # A pull's peer sends and never deletes: the receiving side is this side,
+      # which already holds the delete options, so stock rsync writes no
+      # timing word onto a sending server's command line (issue 112).
+      return if receiver
+
       case options.delete_timing.settled(protocol)
       when DeleteMode::After
         args << "--delete-after"
@@ -1255,7 +1260,7 @@ module OpenRsyncCrystalCore
     # implies is settled by the peer's own parser.
     private def append_transfer_flags(args : Array(String), options : Options, receiver : Bool) : Nil
       args << "-c" if options.checksum
-      args << "--delete-excluded" if options.del_excl
+      append_delete_excluded(args, options, receiver)
       # `--inplace` is the one receiving-side option that travels in both
       # directions. Stock rsync 3.5.0 writes it whichever end it is on (measured
       # with a logging stand-in for ssh: a pull's sender is started as
@@ -1272,6 +1277,13 @@ module OpenRsyncCrystalCore
       args << "--partial" if options.partial && !receiver
       append_partial_dir(args, options) unless receiver
       args << "--delay-updates" if options.delay_updates && !receiver
+    end
+
+    # `--delete-excluded` is the receiving side's to act on, so a pull keeps it
+    # here and sends no word to its peer's sender.
+    private def append_delete_excluded(args : Array(String), options : Options,
+                                       receiver : Bool) : Nil
+      args << "--delete-excluded" if options.del_excl && !receiver
     end
 
     # Where a received file is written, in rsync's own spelling: `--append`
@@ -1336,7 +1348,9 @@ module OpenRsyncCrystalCore
       append_dirs_flag(args, options)
       args << "-t" if options.preserve_times
       append_atimes(args, options)
-      args << "-O" if options.omit_dir_times
+      # Directory attributes belong to the side that writes the destination,
+      # so `-O` is a push's word and never a sending server's (issue 112).
+      args << "-O" if options.omit_dir_times && !receiver
       args << "-S" if options.sparse
       args << "-H" if options.hard_links
       append_attribute_data(args, options)
@@ -1394,11 +1408,16 @@ module OpenRsyncCrystalCore
 
     # Transfer limits: how many deletes, whole-file mode and the backup
     # scheme.
-    private def append_limits(args : Array(String), options : Options) : Nil
+    private def append_limits(args : Array(String), options : Options,
+                              receiver : Bool) : Nil
+      # `--max-delete` governs the receiver's delete scan, so a pull's sending
+      # peer has no use for it and stock omits the word there (issue 112).
       if limit = options.max_delete
-        # Stock rsync spells "delete nothing" as -1 on a peer's command line
-        # (measured for 0, -1 and -3), never as 0.
-        args << "--max-delete=#{limit > 0 ? limit : -1}"
+        unless receiver
+          # Stock rsync spells "delete nothing" as -1 on a peer's command line
+          # (measured for 0, -1 and -3), never as 0.
+          args << "--max-delete=#{limit > 0 ? limit : -1}"
+        end
       end
       args << "-W" if options.whole_file
       args << "--backup" if options.backup
@@ -1426,8 +1445,7 @@ module OpenRsyncCrystalCore
     # stay on one file system, and the `--specials`/`--devices` pairing.
     private def append_update_flags(args : Array(String), options : Options,
                                     receiver : Bool) : Nil
-      args << "--ignore-existing" if options.ignore_existing
-      args << "--ignore-non-existing" if options.ignore_non_existing
+      append_existing_flags(args, options, receiver)
 
       # Two `-x` flags mean the doubled one-file-system.
       args << "-x" if options.one_file_system > 1
@@ -1458,11 +1476,27 @@ module OpenRsyncCrystalCore
       args << "--no-specials" if !options.specials && options.devices
     end
 
+    # Both skip rules are applied by the side holding the destination, which
+    # for a pull is this side; stock writes neither onto a sending server's
+    # command line (issue 112).
+    private def append_existing_flags(args : Array(String), options : Options,
+                                      receiver : Bool) : Nil
+      args << "--ignore-existing" if options.ignore_existing && !receiver
+      args << "--ignore-non-existing" if options.ignore_non_existing && !receiver
+    end
+
     # Size bounds and name handling: relative paths, implied directories,
     # unsafe and safe symlinks.
-    private def append_size_flags(args : Array(String), options : Options) : Nil
-      args << "--max-size=#{options.max_size}" if options.max_size >= 0
-      args << "--min-size=#{options.min_size}" if options.min_size >= 0
+    private def append_size_flags(args : Array(String), options : Options,
+                                  receiver : Bool) : Nil
+      # A size limit is applied by the receiving side against the entries it
+      # receives. Stock keeps it off a pull's sending server (whose list is not
+      # filtered) and sends it to a push's receiver, whose peer is the one that
+      # writes the files (issue 95).
+      unless receiver
+        args << "--max-size=#{options.max_size}" if options.max_size >= 0
+        args << "--min-size=#{options.min_size}" if options.min_size >= 0
+      end
       args << "--relative" if options.relative
       args << "--no-implied-dirs" if options.noimpdirs
       args << "--copy-unsafe-links" if options.copy_unsafe_links
@@ -1510,6 +1544,8 @@ module OpenRsyncCrystalCore
     # connecting. Kept out of `build` so that method stays one screen of words
     # in order.
     private def validate!(options : Options, protocol : Int32) : Nil
+      validate_suffix_and_block_size!(options, protocol)
+
       # Compression only exists over the protocol-30 negotiation (or a named
       # method only a protocol-30 rsync knows), so a run below 30 would tell the
       # peer to compress and then have no way to agree on a stream both ends
@@ -1562,6 +1598,24 @@ module OpenRsyncCrystalCore
       validate_ipf!(options)
 
       options.refuse_inplace_conflicts!
+    end
+
+    # An empty backup suffix names a backup copy at the file's own name, which
+    # is only meaningful inside a `--backup-dir`; stock refuses the empty
+    # suffix without one (issue 117). A block size is bounded by the protocol's
+    # ceiling: rsync refuses one above 128 KiB from protocol 30 and above
+    # 512 MiB below it, and a negative size is refused as too large (issue 113).
+    private def validate_suffix_and_block_size!(options : Options,
+                                                protocol : Int32) : Nil
+      if (suffix = options.backup_suffix) && suffix.empty? && options.backup_dir.nil?
+        raise Error.new("--suffix cannot be empty without a --backup-dir")
+      end
+
+      if options.block_size < 0 ||
+         options.block_size > BlockBuilder.max_block_size(protocol).to_i64
+        raise Error.new("--block-size=#{options.block_size} is too large " \
+                        "(max: #{BlockBuilder.max_block_size_text(protocol)})")
+      end
     end
 
     # The options that describe how a received file is written: whether it is
