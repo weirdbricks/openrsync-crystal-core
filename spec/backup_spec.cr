@@ -169,6 +169,33 @@ class BackupTest < Minitest::Test
     refute File.exists?(path("~~"))
   end
 
+  # A suffix with wildcard characters is a glob in stock's `P *<suffix>` rule, so
+  # the scan keeps the names the glob matches, not only the names that end in the
+  # suffix's own spelling (issue 169).
+  def test_a_suffix_with_wildcards_protects_what_its_glob_matches
+    backup = Backup.new(@sink, nil, "*.b")
+    assert backup.delete_protected?("keep.b")
+    assert backup.delete_protected?("sub/keep.b")
+    refute backup.delete_protected?("keep.bak")
+    refute Backup.new(@sink, nil, "~").delete_protected?("keep.b")
+  end
+
+  # The rule a client sender adds to its list for the copies it keeps, in the
+  # spelling the port sends: `-r` from protocol 29, which is stock's protect
+  # spelling, and a plain exclude below it, since the protect letter needs 29
+  # (issue 169). Nothing is added when no copy is asked for.
+  def test_a_client_sender_adds_the_copy_rule_to_its_list
+    {31 => "-r *~", 30 => "-r *~", 29 => "-r *~", 28 => "- *~", 27 => "- *~"}.each do |protocol, spelled|
+      bytes = IO::Memory.new
+      Rules.new.write(Wire.new(bytes), Side::Sender, protocol, false, "~")
+      assert_equal spelled, bytes.to_s.gsub(/[^ -~]+/, "|").strip('|'), "at protocol #{protocol}"
+    end
+
+    bytes = IO::Memory.new
+    Rules.new.write(Wire.new(bytes), Side::Sender, 31)
+    assert_equal "", bytes.to_s.gsub(/[^ -~]+/, "|").strip('|')
+  end
+
   # A backup leaf the sink already holds may be a symlink a peer planted. The
   # copy replaces that name without following it, and neither item leaves the
   # victim's bytes, mode or stamp changed (issue 84).

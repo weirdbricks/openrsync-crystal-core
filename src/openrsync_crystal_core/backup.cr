@@ -131,15 +131,20 @@ module OpenRsyncCrystalCore
     # Whether a delete scan must keep *name* because it is covered by rsync's
     # auto-added `P *<suffix>` protection. The rule is a glob ending in the
     # suffix, so unlike #copy_of_backup? it covers a name equal to the suffix
-    # as well as one longer than it (issue 126). Nothing under a backup
-    # directory is protected this way, since that form writes no suffix into
-    # the sink.
+    # as well as one longer than it (issue 126), and a suffix with wildcard
+    # characters (`--suffix='*.b'`) is matched as a wildcard, as rsync matches
+    # the rule it sends. The literal test stays beside it: for a suffix with no
+    # wildcard the two agree, and it is what the scan answered before. Nothing
+    # under a backup directory is protected this way, since that form writes no
+    # suffix into the sink.
     def delete_protected?(name : String) : Bool
       suffix = @suffix
       return false if @dir || suffix.empty?
 
       base = name.rpartition('/')[2]
-      base.bytesize >= suffix.bytesize && base.ends_with?(suffix)
+      return true if base.bytesize >= suffix.bytesize && base.ends_with?(suffix)
+
+      RMatch.matches?("*#{suffix}", base)
     end
 
     # Moves the sink's copy of *name*, which lives at *path*, aside, and

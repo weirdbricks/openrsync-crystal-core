@@ -3162,9 +3162,17 @@ used for everything else.
   `--backup`. A directory is never copied, an in-place name that already ends in
   the suffix is removed rather than copied twice, and `--delete` grows rsync's
   `P *<suffix>` protection only for the in-place form and not under
-  `--delete-excluded`. Four divergences: the protection is applied inside the
-  delete scan instead of being added to the filter list (a receiver-side rule is
-  never forwarded, and `P` cannot be spelled below protocol 29); the scan runs
+  `--delete-excluded`. The sender puts that rule on the list it sends a stock
+  receiver when it pushes: `-r *<suffix>` from protocol 29, and below it the plain
+  exclude `- *<suffix>`, which has the same result as stock's bare pattern (issue
+  169; `Sender#copy_protection`, `Rules#copy_protection_line`). The receiving side
+  also applies it in its own delete scan (`Backup#delete_protected?`), which a
+  pull needs, since a stock client receiver never sends the rule; the suffix is a
+  glob there, as the rule is, so a wildcard suffix matches as rsync matches it.
+  Divergences: that scan check answers before the rules, so a user `R` (or `+r`)
+  rule ahead of the copy rule does not unprotect a copy here as it does in stock
+  (`--filter='R *~'` with `-b --delete` deletes `x~` in stock; a pull here, and a
+  stock client pushing to this server, keep it; not fixed in #169); the scan runs
   before anything this side creates, so a copy the same run makes is not a
   delete candidate; the copy of a replaced name is taken just before the rename
   into place, so the destination is still the delta basis and a failed transfer

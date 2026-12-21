@@ -325,6 +325,81 @@ class InteropBackupTest < Minitest::Test
     end
   end
 
+  # This side as the sending client, against a stock receiver. The receiver
+  # deletes by the list this side sends, and stock's sender puts `P *<suffix>`
+  # on that list for an in-place `-b --delete`, so the copy an earlier run kept
+  # survives here as it does with a stock sender (issue 169). Every protocol the
+  # rule can travel at, with the plain suffix and with a wildcard one.
+  def test_a_push_from_this_side_keeps_the_copies_a_stock_receiver_would
+    {"~" => "earlier.txt~", "*.b" => "earlier.b"}.each do |suffix, earlier|
+      [27, 29, 30, 31].each do |protocol|
+        with_pair do |source, dest, reference|
+          [dest, reference].each { |root| File.write(File.join(root, earlier), "earlier copy\n") }
+
+          push_from_here(options(backup: true, backup_suffix: suffix, del: DeleteMode::Before),
+            source, dest, protocol)
+          stock(source, reference, ["-b", "--suffix=#{suffix}", "--delete-before"])
+
+          assert_equal tree(reference), tree(dest), "#{suffix} at protocol #{protocol}"
+          assert_equal "earlier copy\n", File.read(File.join(dest, earlier))
+        end
+      end
+    end
+  end
+
+  # The same push with the copies under a backup directory: stock's sender puts
+  # no copy rule on its list there, so nothing in the sink is protected and the
+  # earlier copy moves away with the rest.
+  def test_a_push_from_this_side_with_a_backup_directory_protects_nothing
+    [27, 31].each do |protocol|
+      with_pair do |source, dest, reference, root|
+        bak = File.join(root, "bak")
+        refbak = File.join(root, "refbak")
+        [dest, reference].each { |tree_root| File.write(File.join(tree_root, "earlier.txt~"), "earlier copy\n") }
+
+        push_from_here(options(backup_dir: bak, del: DeleteMode::Before), source, dest, protocol)
+        stock(source, reference, ["-b", "--backup-dir", refbak, "--delete-before"])
+
+        assert_equal tree(reference), tree(dest), "at protocol #{protocol}"
+        assert_equal tree(refbak), tree(bak), "the copies, at protocol #{protocol}"
+        refute File.exists?(File.join(dest, "earlier.txt~"))
+      end
+    end
+  end
+
+  # A pull with a wildcard suffix: stock's `P *.b` is a glob, so `kept.b` in the
+  # sink survives the run, and this side's receiver has to keep it too.
+  def test_a_pull_with_a_wildcard_suffix_keeps_the_copies_stock_keeps
+    [27, 31].each do |protocol|
+      with_pair do |source, dest, reference|
+        [dest, reference].each { |root| File.write(File.join(root, "kept.b"), "kept\n") }
+
+        pull(options(backup: true, backup_suffix: "*.b", del: DeleteMode::Before),
+          source, dest, protocol)
+        stock(source, reference, ["-b", "--suffix=*.b", "--delete-before"])
+
+        assert_equal tree(reference), tree(dest), "at protocol #{protocol}"
+        assert_equal "kept\n", File.read(File.join(dest, "kept.b"))
+      end
+    end
+  end
+
+  # A client sender's run against a stock `rsync --server` receiver, over the
+  # seam a transport shard uses: this side's sender writes the list.
+  private def push_from_here(options : Options, source : String, dest : String,
+                             protocol : Int32) : Nil
+    argv = ServerArgs.build(options, :sender, sources: ["#{source}/"], sink: dest,
+      protocol: protocol)
+    child = Transport::Child.new(argv)
+    session = Session.new(Wire.new(child), local_version: protocol)
+    Handshake.client(session)
+    Sender.new(session, options, ["#{source}/"]).run
+    child.close_write
+    stderr = child.stderr.gets_to_end
+    status = child.wait(30.seconds)
+    assert [0, 23].includes?(status), "rsync exited #{status}: #{stderr}"
+  end
+
   private def options(backup : Bool = false, backup_dir : String? = nil,
                       backup_suffix : String? = nil,
                       del : DeleteMode = DeleteMode::None,

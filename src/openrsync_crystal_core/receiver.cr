@@ -2020,11 +2020,13 @@ module OpenRsyncCrystalCore
     # rsync adds a `P *<suffix>` rule to the end of the filter list for an
     # in-place scheme, and only for a run that deletes and does not say
     # `--delete-excluded`; a `--backup-dir` writes no suffix into the sink and
-    # so needs no rule. The rule is not sent to the peer: rsync's own sender
-    # drops a receiver-side rule from the list it forwards, and this port's
-    # client receiver writes its list to the peer, where a rule only a modern
-    # protocol could spell would break a 27 run. Protection is what the scan
-    # below needs, so that is where it lives.
+    # so needs no rule. A receiver does not send the rule: a stock client
+    # receiver's list never carries it (measured on pulls), and this port's
+    # client receiver writes its list the same way. A client sender that pushes
+    # does put it on its own list for a stock receiver (`Sender#copy_protection`,
+    # issue 169), and the receiver that gets that list applies it as any other
+    # rule. Protection is what the scan below needs, so the scan applies it
+    # itself, whichever side sent the list.
     private def backup_protect : Backup?
       return unless deleting?
       return if @options.del_excl

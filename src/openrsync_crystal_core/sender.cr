@@ -822,7 +822,24 @@ module OpenRsyncCrystalCore
         return
       end
 
-      @rules.write(@session.wire, Side::Sender, @session.protocol, @options.del_excl)
+      @rules.write(@session.wire, Side::Sender, @session.protocol, @options.del_excl,
+        copy_protection)
+    end
+
+    # The suffix a stock client protects its in-place copies with, or nil when
+    # it adds no such rule. Stock appends `P *<suffix>` to the list it sends when
+    # `--delete` runs without `--delete-excluded` and the copies go beside the
+    # names, so a receiving peer does not delete the copy an earlier run kept.
+    # Not added under `--backup-dir` (the copies live elsewhere) nor under
+    # `--delete-excluded`, the same two cases the receiving side's own
+    # protection leaves out. The rule goes on the wire here, not into this
+    # side's own rules, which a sender does not act on.
+    private def copy_protection : String?
+      return if @options.del == DeleteMode::None || @options.del_excl
+      return unless @options.backups? && @options.backup_dir.nil?
+
+      suffix = @options.backup_suffix_effective
+      suffix.empty? ? nil : suffix
     end
 
     # Whether the receiving peer asked for a filter list, which is rsync's

@@ -483,9 +483,10 @@ module OpenRsyncCrystalCore
     # rule still does, the names an exclude hides go too), and a copy the
     # sink's backup scheme already made under the suffix. rsync spells the
     # second as a `P *<suffix>` rule at the end of the filter list; this asks
-    # the scheme directly, since the rule would have to travel over the wire to
-    # mean anything to a peer and a receiver-side rule is not something rsync
-    # forwards. A directory either of them hides is not walked into either.
+    # the scheme directly as well, because a pull's receiver has no such rule
+    # in its own list (a stock client receiver never sends one; only a sender
+    # that pushes puts it on its list, issue 169). A directory either of them
+    # hides is not walked into either.
     private def protected?(name : String, info : File::Info, rules : Rules,
                            options : Options, perishing : Bool,
                            backup : Backup?) : Bool

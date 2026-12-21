@@ -694,10 +694,12 @@ module OpenRsyncCrystalCore
     # older peers would not know how to read it, and one that would not be
     # sent at all still fails the transfer: on this side the sender's copy of
     # such a directive is quietly dropped from the wire, so the check runs
-    # over the whole list before anything is written.
+    # over the whole list before anything is written. A sender that pushes names
+    # the in-place copy suffix in `copy_suffix` and gets the copy rule appended
+    # after its own rules (`#copy_protection_line`).
     def write(wire : Wire, side : Side, protocol : Int32,
-              delta_excluded : Bool = false) : Nil
-      lines = wire_lines(side, protocol, delta_excluded)
+              delta_excluded : Bool = false, copy_suffix : String? = nil) : Nil
+      lines = wire_lines(side, protocol, delta_excluded, copy_suffix)
       if protocol < 29
         # What would be sent is what is judged: a per-directory rule that does
         # not travel (the `:C` of `-C`, or `:-` under --delete-excluded) is
@@ -737,7 +739,8 @@ module OpenRsyncCrystalCore
     # `+s`, and under `--delete-excluded` an exclude or include that names no
     # side is spelled the same way, because this side is not to protect by it.
     private def wire_lines(side : Side, protocol : Int32,
-                           delta_excluded : Bool) : Array({String, FilterRule})
+                           delta_excluded : Bool,
+                           copy_suffix : String?) : Array({String, FilterRule})
       lines = [] of {String, FilterRule}
       @rules.each_with_index do |rule, index|
         next if cleared?(index)
@@ -746,7 +749,21 @@ module OpenRsyncCrystalCore
         command = wire_spelling(rule, index, side, protocol, delta_excluded)
         lines << {command, rule} if command
       end
+      lines << copy_protection_line(protocol, copy_suffix) if side.sender? && copy_suffix
       lines
+    end
+
+    # The rule a sender appends for the copies a stock client keeps beside
+    # each name (`P *<suffix>`, see `Sender#copy_protection`): `-r` from protocol
+    # 29, which is a protect (an exclude the receiver alone acts on), and below
+    # it a plain exclude, `- ` with the pattern. Stock writes that exclude as
+    # the bare pattern, which an old peer reads the same way; the port's own
+    # plain excludes are spelled `- ` too. It has no modifiers below 29, since
+    # `too_modern?` would refuse the receiving letter there.
+    private def copy_protection_line(protocol : Int32, suffix : String) : {String, FilterRule}
+      modifiers = protocol >= 29 ? RuleModifier::Receiving : RuleModifier::None
+      rule = FilterRule.build(RuleType::Exclude, "*#{suffix}", modifiers)
+      {rule.wire_command(protocol >= 30), rule}
     end
 
     # How one rule is written, or nil when it is not.
