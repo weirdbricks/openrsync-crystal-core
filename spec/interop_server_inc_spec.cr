@@ -467,6 +467,80 @@ class InteropServerIncRecurseTest < Minitest::Test
     end
   end
 
+  # A stock client pulling several sources from this side's sending server:
+  # `host:source/a/ host:source/b/` fold onto the transfer root phrase ".", and
+  # the server sends both roots' contents rather than the first one twice
+  # (issue 82). A name the second root holds is kept under --delete, not deleted.
+  def test_a_stock_client_pull_merges_multiple_sources_with_one_wire_name
+    PROTOCOLS.each do |protocol|
+      root = temp_tree("multi root pull")
+      begin
+        source = File.join(root, "source")
+        dest = make_dest(root)
+        program = make_program(root)
+        Dir.mkdir_p(File.join(source, "a", "sub"))
+        Dir.mkdir_p(File.join(source, "b", "sub"))
+        File.write(File.join(source, "a", "from-a"), "A\n")
+        File.write(File.join(source, "b", "from-b"), "B\n")
+        File.write(File.join(source, "a", "same"), "from a\n")
+        File.write(File.join(source, "b", "same"), "from b\n")
+        File.write(File.join(source, "a", "sub", "as"), "AS\n")
+        File.write(File.join(source, "b", "sub", "bs"), "BS\n")
+        stamp_directories(source)
+        File.write(File.join(dest, "from-b"), "old B\n")
+        File.write(File.join(dest, "stale.txt"), "old\n")
+
+        run_rsync(["-a", "--delete-during", "--protocol=#{protocol}",
+                   "-e", program, "--rsync-path=#{server_binary}",
+                   "host:#{source}/a/", "host:#{source}/b/", "#{dest}/"])
+
+        assert_equal ["from-a", "from-b", "same", "sub"], Dir.children(dest).sort,
+          "at protocol #{protocol}"
+        assert_equal "A\n", File.read(File.join(dest, "from-a"))
+        assert_equal "B\n", File.read(File.join(dest, "from-b"))
+        assert_equal "from a\n", File.read(File.join(dest, "same")),
+          "the first source's file must win the duplicate wire name"
+        assert_equal "AS\n", File.read(File.join(dest, "sub", "as"))
+        assert_equal "BS\n", File.read(File.join(dest, "sub", "bs"))
+      ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+  end
+
+  # Same-basename directory arguments x/s and y/s in the stock-client pull
+  # direction: both contents must arrive under the one wire directory s, and a
+  # duplicate name is the first source's (issue 82).
+  def test_a_stock_client_pull_merges_same_basename_directory_arguments
+    PROTOCOLS.each do |protocol|
+      root = temp_tree("same basename pull")
+      begin
+        source = File.join(root, "source")
+        dest = make_dest(root)
+        program = make_program(root)
+        Dir.mkdir_p(File.join(source, "x", "s"))
+        Dir.mkdir_p(File.join(source, "y", "s"))
+        File.write(File.join(source, "x", "s", "from-x"), "X\n")
+        File.write(File.join(source, "y", "s", "from-y"), "Y\n")
+        File.write(File.join(source, "x", "s", "same"), "x\n")
+        File.write(File.join(source, "y", "s", "same"), "y\n")
+        stamp_directories(source)
+
+        run_rsync(["-a", "--protocol=#{protocol}",
+                   "-e", program, "--rsync-path=#{server_binary}",
+                   "host:#{source}/x/s", "host:#{source}/y/s", "#{dest}/"])
+
+        assert_equal ["s"], Dir.children(dest), "at protocol #{protocol}"
+        assert_equal "X\n", File.read(File.join(dest, "s", "from-x"))
+        assert_equal "Y\n", File.read(File.join(dest, "s", "from-y"))
+        assert_equal "x\n", File.read(File.join(dest, "s", "same")),
+          "the first source's file must win the duplicate wire name"
+      ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+  end
+
   # === `--list-only` ===
 
   # A listing the server *writes*: the client asks with the letter, this side

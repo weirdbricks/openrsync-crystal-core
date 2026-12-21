@@ -555,6 +555,55 @@ module ShapeRunner
     list
   end
 
+  # A delayed update whose leader rename fails (its destination directory is
+  # read-only and kept out of the list by --no-implied-dirs, so the receiver
+  # does not open it for writing) must not link the follower to the old bytes
+  # already at the leader's name (issue 85). The staged and temporary copies
+  # live in the writable auxiliary directory, so only the final rename fails.
+  private def delay_leader_shapes : Array(Shape)
+    list = [] of Shape
+    list << Shape.new("followers of a leader whose delay-update rename failed",
+      ->(s : String, d : String, x : String) {
+        put(File.join(s, "ro", "f"), "new\n")
+        Dir.mkdir_p(File.join(s, "zz"))
+        File.link(File.join(s, "ro", "f"), File.join(s, "zz", "f"))
+        put(File.join(d, "ro", "f"), "oldA\n", old: true)
+        put(File.join(d, "zz", "f"), "oldB\n", old: true)
+        Dir.mkdir_p(x)
+        File.chmod(File.join(d, "ro"), 0o555)
+      },
+      ["-aRH", "--no-implied-dirs", "--delay-updates",
+       "--partial-dir=@AUX@", "--temp-dir=@AUX@"],
+      ["@SRC@/./ro/f", "@SRC@/./zz/f"],
+      ->(x : String) {
+        base.copy_with(relative: true, noimpdirs: true, hard_links: true,
+          delay_updates: true, partial_dir: x, temp_dir: x)
+      }, single: false)
+    list
+  end
+
+  # A --compare-dest removal the sink refuses (read-only directory kept out of
+  # the list by --relative --no-implied-dirs) must not be treated as settled:
+  # no success is reported, so --remove-source-files keeps the source and the
+  # ordinary transfer path is tried instead (issue 86).
+  private def compare_removal_shapes : Array(Shape)
+    list = [] of Shape
+    list << Shape.new("--compare-dest removal fails beside --remove-source-files",
+      ->(s : String, d : String, x : String) {
+        put(File.join(s, "ro", "f"), "new\n", old: true)
+        put(File.join(d, "ro", "f"), "old longer\n")
+        put(File.join(x, "ro", "f"), "new\n", old: true)
+        File.chmod(File.join(d, "ro"), 0o555)
+      },
+      ["-aR", "--no-implied-dirs", "--remove-source-files", "--compare-dest=@AUX@"],
+      ["@SRC@/./ro/f"],
+      ->(x : String) {
+        base.copy_with(relative: true, noimpdirs: true, remove_source_files: 1,
+          basedir: [x], alt_base_mode: BaseMode::Compare)
+      }, single: false)
+    list
+  end
+
   private def run_shapes(shapes : Array(Shape)) : Nil
     problems = [] of String
     shapes.each do |shape|
@@ -883,6 +932,17 @@ class InteropLocalErrorsTest < Minitest::Test
 
   def test_a_local_failure_is_counted_and_the_run_carries_on
     run_shapes(local_error_shapes)
+  end
+
+  # A delayed-update rename that failed leaves the hard-link follower alone
+  # instead of linking it to the stale leader bytes (issue 85).
+  def test_a_failed_delay_update_leader_rename_leaves_the_follower_alone
+    run_shapes(delay_leader_shapes)
+  end
+
+  # A failed --compare-dest removal is never confirmed as landed (issue 86).
+  def test_a_failed_compare_dest_removal_keeps_the_source
+    run_shapes(compare_removal_shapes)
   end
 
   # Stock keeps the mode of a link or a fifo for a file that lands on it

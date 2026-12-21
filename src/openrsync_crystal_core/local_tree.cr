@@ -1017,22 +1017,42 @@ module OpenRsyncCrystalCore
     class Walk
       include Steps
 
-      # One directory the walk is inside of.
-      #
-      # A frame is a directory whose chunk has already been written, with the
-      # subdirectories it found still to walk — or, while #pending is nil, a
-      # directory whose own contents are the next chunk. The run of frames from
-      # #roots up to the top of #stack is the path a chunk is listed inside:
-      # every one of them contributed its own rule file, and every one of them
-      # is an ancestor a link may not lead back into.
-      private class Frame
-        getter node : Node
+      # One local directory feeding a wire directory. Several arguments can map
+      # to one wire name (a/ and b/ both fold to ".", x/s and y/s both to "s"),
+      # and their contents belong in that one chunk. The local source carries
+      # what the chunk's listing needs: the real path and wire prefix, the
+      # offset its rule files are measured from, the stat identity that keeps a
+      # link from spiralling, the filesystem -x stays on, the depth ceiling, and
+      # the chain of local directories from the argument down that contributes
+      # this directory's rules (issue 82).
+      private class Origin
         getter path : String
         getter prefix : String
         getter strip : Int32
         getter identity : {Int64, Int64}
         getter device : Int64?
         getter depth : Int32
+        getter chain : Array({String, Int32})
+        getter lineage : Array({Int64, Int64})
+
+        def initialize(@path : String, @prefix : String, @strip : Int32,
+                       @identity : {Int64, Int64}, @device : Int64?,
+                       @depth : Int32, @chain : Array({String, Int32}),
+                       @lineage : Array({Int64, Int64}))
+        end
+      end
+
+      # One wire directory the walk is inside of.
+      #
+      # A frame is a directory whose chunk has already been written, with the
+      # subdirectories it found still to walk - or, while #pending is nil, a
+      # directory whose own contents are the next chunk. A frame folds every
+      # local source that names its wire directory into one chunk, rather than
+      # one local path standing in for all of them (issue 82).
+      private class Frame
+        getter node : Node
+        getter prefix : String
+        getter origins : Array(Origin)
 
         # Whether this directory's own contents travel in its chunk. An implied
         # parent's chunk carries the names the arguments left below it and
@@ -1044,16 +1064,25 @@ module OpenRsyncCrystalCore
         # The subdirectories of this directory the walk still has to enter, in
         # the order they were numbered in, or nil until its contents have been
         # listed.
-        property pending : Array(Node)?
+        property pending : Array(Frame)?
 
         # How many of #pending the walk has entered.
         property index : Int32
 
-        def initialize(@node : Node, @path : String, @prefix : String,
-                       @strip : Int32, @identity : {Int64, Int64},
-                       @device : Int64?, @depth : Int32, @content : Bool = true)
+        def initialize(@node : Node, @prefix : String, origin : Origin,
+                       @content : Bool = true)
+          @origins = [origin]
           @pending = nil
           @index = 0
+        end
+
+        # Adds one local directory to the wire directory this frame stands for.
+        # The same local directory reached twice contributes its contents once.
+        def add_origin(origin : Origin) : Bool
+          return false if @origins.any? { |seen| seen.identity == origin.identity }
+
+          @origins << origin
+          true
         end
 
         # Whether this directory's contents have been listed.
@@ -1062,8 +1091,8 @@ module OpenRsyncCrystalCore
         end
 
         # The subdirectories still to enter.
-        def remaining : Array(Node)
-          @pending || [] of Node
+        def remaining : Array(Frame)
+          @pending || [] of Frame
         end
       end
 
@@ -1206,14 +1235,20 @@ module OpenRsyncCrystalCore
           unless frame.listed?
             # An implied parent's chunk carries what the arguments left below it
             # and no listing of its own.
-            listing = frame.content? ? list_within(@stack) : Listing.new([] of Node, [] of Node)
-            frame.pending = sorted_dirs(listing.dirs)
-            return Step.new(frame.node, merge(frame.node, listing.entries))
+            if frame.content?
+              listed, children = list_origins(frame, frame.origins)
+              frame.pending = [] of Frame
+              merge_pending(frame, children)
+              return Step.new(frame.node, merge(frame.node, listed))
+            end
+
+            frame.pending = [] of Frame
+            return Step.new(frame.node, merge(frame.node, [] of Node))
           end
 
           if child = frame.remaining[frame.index]?
             frame.index += 1
-            descend(frame, child)
+            descend(child)
             next
           end
 
@@ -1306,10 +1341,13 @@ module OpenRsyncCrystalCore
       # is not recursive.
       private def open_argument(entries : Array(Node), entry : Node, source : String,
                                 name : String, root : Bool) : Nil
+        prefix = name == "." ? "" : name
         if bare_directories?
-          if root && (frame = open(entry, source, name == "." ? "" : name,
-               walk_device(entry)))
-            list_root(frame, entries)
+          if root
+            if origin = argument_origin(entry, source, prefix)
+              listing = list_origin(origin, prefix)
+              entries.concat(listing.entries)
+            end
           else
             entry.entry.implied_dir = true unless root
           end
@@ -1318,14 +1356,21 @@ module OpenRsyncCrystalCore
 
         # A directory the arguments imply may already have its frame; the
         # argument is what says its contents travel, so the frame stays and
-        # gains the listing.
-        frame = @frames[entry.entry.name]? ||
-                open(entry, source, name == "." ? "" : name, walk_device(entry))
-        return unless frame
+        # gains the local source and its listing. Two arguments with one wire
+        # name share the frame and merge their contents instead of the second
+        # listing the first source a second time (issue 82).
+        origin = argument_origin(entry, source, prefix)
+        return unless origin
 
-        frame.content = true
-        @frames[entry.entry.name] = frame
-        list_root(frame, entries) if root
+        if frame = @frames[entry.entry.name]?
+          added = frame.add_origin(origin)
+          frame.content = true
+          list_root(frame, entries, [origin]) if root && added
+        else
+          frame = Frame.new(entry, prefix, origin)
+          @frames[entry.entry.name] = frame
+          list_root(frame, entries, [origin]) if root
+        end
         @roots << frame unless @roots.includes?(frame)
       end
 
@@ -1449,8 +1494,12 @@ module OpenRsyncCrystalCore
 
           existing = @frames[node.entry.name]?
           if existing
-            # A directory the walk has already listed — or will — is the same
-            # chunk; nothing here may give it a second one.
+            # A directory the walk has already listed - or will - is the same
+            # chunk; nothing here may give it a second one. A second local
+            # source for it still belongs to the one frame.
+            if origin = implied_origin(node)
+              existing.add_origin(origin)
+            end
             next
           end
 
@@ -1462,12 +1511,29 @@ module OpenRsyncCrystalCore
         end
       end
 
+      # The local source an implied parent contributes to its wire directory.
+      private def implied_origin(node : Node) : Origin?
+        prefix = node.entry.name
+        path = node.path
+        strip = path.bytesize - prefix.bytesize
+        identity = identity_of(node)
+        parent_name = prefix.includes?('/') ? prefix.rpartition('/')[0] : ""
+        parent = parent_name.empty? ? nil : @frames[parent_name]?
+        chain = parent ? parent.origins.first.chain.dup : [] of {String, Int32}
+        lineage = parent ? parent.origins.first.lineage.dup : [] of {Int64, Int64}
+        chain << {path, strip}
+        lineage << identity
+        Origin.new(path, prefix, strip, identity, @walk_device,
+          prefix.count('/'), chain, lineage)
+      end
+
       # The frame for one implied parent: a directory whose chunk carries the
       # names the arguments left below it rather than its own contents.
       private def open_implied(node : Node) : Frame?
-        Frame.new(node, node.path, node.entry.name,
-          node.path.bytesize - node.entry.name.bytesize, identity_of(node),
-          @walk_device, node.entry.name.count('/'), content: false)
+        origin = implied_origin(node)
+        return unless origin
+
+        Frame.new(node, node.entry.name, origin, content: false)
       end
 
       # Adds one name to the chunk of the directory it sits in. Two arguments
@@ -1492,13 +1558,33 @@ module OpenRsyncCrystalCore
         end
       end
 
-      # Lists a dot directory's contents into the first chunk, which is that
-      # argument's contribution to it, and remembers the subdirectories for the
-      # chunks after it.
-      private def list_root(frame : Frame, entries : Array(Node)) : Nil
-        listing = list_within([frame])
-        frame.pending = sorted_dirs(listing.dirs)
-        entries.concat(listing.entries)
+      # Lists the local sources of a dot directory into the first chunk, which
+      # is that argument's contribution to it, and remembers the subdirectories
+      # for the chunks after it. Each listed name is merged by its wire name, so
+      # a second argument adding a root whose name the first already contributed
+      # adds the second's other names and merges the subdirectories rather than
+      # listing either source twice (issue 82).
+      private def list_root(frame : Frame, entries : Array(Node),
+                            origins : Array(Origin) = frame.origins) : Nil
+        listed, children = list_origins(frame, origins)
+        listed.each do |node|
+          entries << node if @placed.add?(node.entry.name)
+        end
+        merge_pending(frame, children)
+      end
+
+      # Adds the subdirectories one listing found to a frame's pending list,
+      # keeping one entry per wire name. A directory two local sources both
+      # hold has one frame with both sources, so its chunk is listed once with
+      # the contents of both (issue 82).
+      private def merge_pending(frame : Frame, children : Array(Frame)) : Nil
+        pending = frame.pending || [] of Frame
+        children.each do |child|
+          next if pending.any? { |seen| seen.node.entry.name == child.node.entry.name }
+
+          pending << child
+        end
+        frame.pending = sorted_frames(pending)
       end
 
       # The filesystem the walk stays on under -x, or nil when -x is off, read
@@ -1516,57 +1602,117 @@ module OpenRsyncCrystalCore
         {node.entry.device, node.entry.inode}
       end
 
-      # The frame for one directory, or nil when the walk must not enter it: a
-      # directory already on the way here, or one deeper than the ceiling.
-      private def open(entry : Node, path : String, prefix : String,
-                       device : Int64?, depth : Int32 = 0) : Frame?
-        if depth >= @max_depth
+      # The local source one directory argument contributes: a directory whose
+      # wire prefix is *prefix*, measured from its own real path.
+      private def argument_origin(entry : Node, path : String,
+                                  prefix : String) : Origin?
+        if 0 >= @max_depth
           raise Error.new("#{path}: directory nesting is deeper than the " \
                           "#{@max_depth} levels a walk descends")
         end
 
         identity = identity_of(entry)
-        return if @stack.any? { |frame| frame.identity == identity }
-
         # A --relative source keeps the trailing slash it was named with, which
         # the wire prefix drops; measuring the strip against the path without
         # it keeps the offset from landing one separator short.
         base = prefix.empty? ? path : path.chomp('/')
-        Frame.new(entry, path, prefix, base.bytesize - prefix.bytesize, identity,
-          device, depth)
+        strip = base.bytesize - prefix.bytesize
+        Origin.new(path, prefix, strip, identity, walk_device(entry), 0,
+          [{path, strip}], [identity])
       end
 
-      # Enters one of a frame's subdirectories, if the walk may go in. A
-      # directory the arguments had already queued through an implied parent is
-      # the same frame, and its chunk is this one: the walk lists its contents
-      # here, so it carries them and is not visited a second time.
-      private def descend(parent : Frame, child : Node) : Nil
-        if known = @frames[child.entry.name]?
-          known.content = true
-          @roots.delete(known)
-          @stack << known
-          return
+      # The local source one subdirectory contributes to its wire frame, under
+      # the parent source that found it. A directory already on this source's
+      # way here is not entered again, and one deeper than the ceiling raises.
+      private def child_origin(node : Node, parent : Origin,
+                               prefix : String) : Origin?
+        identity = identity_of(node)
+        return if parent.lineage.includes?(identity)
+
+        depth = parent.depth + 1
+        if depth >= @max_depth
+          raise Error.new("#{node.path}: directory nesting is deeper than the " \
+                          "#{@max_depth} levels a walk descends")
         end
 
-        frame = open(child, child.path, child.entry.name, parent.device,
-          parent.depth + 1)
-        return unless frame
-
-        @frames[child.entry.name] = frame
-        @stack << frame
+        base = prefix.empty? ? node.path : node.path.chomp('/')
+        strip = base.bytesize - prefix.bytesize
+        chain = parent.chain.dup
+        chain << {node.path, strip}
+        lineage = parent.lineage.dup
+        lineage << identity
+        Origin.new(node.path, prefix, strip, identity, parent.device, depth,
+          chain, lineage)
       end
 
-      # Lists the contents of the deepest frame of `chain`, inside every rule
-      # file the chain contributed: a directory's rules apply to the names
-      # below it, whichever chunk those arrive in.
-      private def list_within(chain : Array(Frame)) : Listing
-        chain.each { |frame| @rules.try(&.dir_push(frame.path, frame.strip)) }
-        leaf = chain.last
+      # The frame a listed subdirectory belongs to, creating it or adding this
+      # local directory to the one already keyed by the wire name.
+      private def child_frame(node : Node, parent : Origin) : Frame?
+        prefix = node.entry.name
+        origin = child_origin(node, parent, prefix)
+        return unless origin
+
+        if existing = @frames[prefix]?
+          existing.add_origin(origin)
+          return existing
+        end
+
+        frame = Frame.new(node, prefix, origin)
+        @frames[prefix] = frame
+        frame
+      end
+
+      # Counts one frame's local sources, merging duplicate wire names so the
+      # first source wins for an entry's attributes and a directory two sources
+      # both hold has both collected into its frame.
+      private def list_origins(frame : Frame,
+                               origins : Array(Origin)) : {Array(Node), Array(Frame)}
+        entries = [] of Node
+        seen = Set(String).new
+        children = [] of Frame
+        child_names = Set(String).new
+
+        origins.each do |origin|
+          listing = list_origin(origin, frame.prefix)
+          listing.entries.each do |node|
+            entries << node if seen.add?(node.entry.name)
+          end
+          listing.dirs.each do |node|
+            child = child_frame(node, origin)
+            next unless child
+            next unless child_names.add?(node.entry.name)
+
+            children << child
+          end
+        end
+        {entries, children}
+      end
+
+      # Lists one local source under its own chain of rule files: a directory's
+      # rules apply to the names below it, whichever chunk those arrive in.
+      private def list_origin(origin : Origin, prefix : String) : Listing
+        origin.chain.each do |frame|
+          path, strip = frame
+          @rules.try(&.dir_push(path, strip))
+        end
         begin
-          list(leaf.path, leaf.prefix, leaf.device)
+          list(origin.path, prefix, origin.device)
         ensure
-          chain.reverse_each { |frame| @rules.try(&.dir_pop(frame.path, frame.strip)) }
+          origin.chain.reverse_each do |frame|
+            path, strip = frame
+            @rules.try(&.dir_pop(path, strip))
+          end
         end
+      end
+
+      # Enters one of a frame's subdirectories. A directory the arguments had
+      # already queued through an implied parent is the same frame, and its
+      # chunk is this one: the walk lists its contents here, so it carries them
+      # and is not visited a second time.
+      private def descend(child : Frame) : Nil
+        child.content = true
+        @roots.delete(child)
+        @stack << child
       end
 
       # The children of one directory, one level deep: every entry a chunk
@@ -1614,8 +1760,8 @@ module OpenRsyncCrystalCore
       # their entries were numbered in: the receiving side sorts a chunk the
       # moment it is complete, so a chunk's directories are numbered sorted
       # within the chunk, and the markers name them in that order.
-      private def sorted_dirs(dirs : Array(Node)) : Array(Node)
-        dirs.sort! { |a, b| FileList.compare_entries(a.entry, b.entry, @protocol) }
+      private def sorted_frames(frames : Array(Frame)) : Array(Frame)
+        frames.sort! { |a, b| FileList.compare_entries(a.node.entry, b.node.entry, @protocol) }
       end
     end
   end

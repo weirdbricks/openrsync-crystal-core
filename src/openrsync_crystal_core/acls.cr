@@ -247,9 +247,9 @@ module OpenRsyncCrystalCore
     # sides count ACLs in the same order, so a peer that names one that does
     # not exist has lost track of the stream and every later entry would be
     # read out of the wrong one.
-    def read(wire : Wire, cache : Cache) : Acl
+    def read(wire : Wire, cache : Cache, options : FileList::Options? = nil) : Acl
       reference = read_varint(wire, "access control list index")
-      return read_literal(wire, cache) if reference.zero?
+      return read_literal(wire, cache, options) if reference.zero?
 
       index = reference - 1
       if index >= cache.size
@@ -793,7 +793,8 @@ module OpenRsyncCrystalCore
     # A literal ACL: the flag byte, the permissions it names in the order its
     # bits are set in (the four arguments below are evaluated in that order, so
     # the reads follow the wire), and then the named entries.
-    private def read_literal(wire : Wire, cache : Cache) : Acl
+    private def read_literal(wire : Wire, cache : Cache,
+                             options : FileList::Options? = nil) : Acl
       flags = wire.read_byte
       unless (flags & ~Acl::KNOWN_FLAGS).zero?
         raise ProtocolError.new(
@@ -806,7 +807,7 @@ module OpenRsyncCrystalCore
         mask_obj: (flags & Acl::MASK_OBJ).zero? ? nil : read_perm(wire, "mask permissions"),
         other_obj: (flags & Acl::OTHER_OBJ).zero? ? nil : read_perm(wire, "other permissions"),
       )
-      acl.names = read_names(wire) unless (flags & Acl::NAME_LIST).zero?
+      acl.names = read_names(wire, options) unless (flags & Acl::NAME_LIST).zero?
       cache.add(acl)
       acl
     end
@@ -831,7 +832,8 @@ module OpenRsyncCrystalCore
     # works. `Idents.resolve_name` is that lookup, and a name this host does not
     # know, an empty one and one with no name at all all leave the number that
     # was sent, which is what an id left out of an id list leaves it with too.
-    private def read_names(wire : Wire) : Array(Acl::Named)
+    private def read_names(wire : Wire,
+                           options : FileList::Options? = nil) : Array(Acl::Named)
       count = read_bounded(wire, "access control list name count", MAX_NAMES)
       names = Array(Acl::Named).new(count)
       count.times do
@@ -848,7 +850,7 @@ module OpenRsyncCrystalCore
         flags = value & (XFLAG_NAME_FOLLOWS | XFLAG_NAME_IS_USER)
         user = (flags & XFLAG_NAME_IS_USER) != 0
         if (flags & XFLAG_NAME_FOLLOWS) != 0
-          id = resolve_inline_name(wire, id, is_gid: !user)
+          id = resolve_inline_name(wire, id, is_gid: !user, options: options)
         end
 
         names << Acl::Named.new(id, (value >> 2).to_u8, user)
@@ -856,21 +858,39 @@ module OpenRsyncCrystalCore
       names
     end
 
-    # One named entry's inline name — a byte of length and then the name — and
+    # One named entry's inline name: a byte of length and then the name, and
     # the id it has here. The length is a single byte, so nothing longer than
     # 255 can arrive and nothing has to be bounded beyond it; an empty name and a
     # name this host does not know both leave the id the sender sent. A name
     # carrying a NUL is refused rather than looked up, which is what an owner's
     # inline name does: the bytes are handed to the system's user and group
     # tables, and a C string ends at the first NUL.
-    private def resolve_inline_name(wire : Wire, id : UInt32, is_gid : Bool) : UInt32
+    #
+    # A chunked list carries no id lists, so like an owner's inline name this
+    # one is resolved where it is read. The id map comes first, then this
+    # host's name lookup, then the sender's number (issue 87); `inline_ids`
+    # keeps a single list from applying the map here as well as in
+    # `FileList#assign_idents`, where the map is applied once for that shape.
+    private def resolve_inline_name(wire : Wire, id : UInt32, is_gid : Bool,
+                                    options : FileList::Options? = nil) : UInt32
       length = wire.read_byte
-      return id if length.zero?
-
-      bytes = wire.read_bytes(length)
+      bytes = length.zero? ? Bytes.empty : wire.read_bytes(length)
       raise ProtocolError.new("an access control list name contains a NUL byte") if bytes.index(0_u8)
+      name = String.new(bytes)
+      unless options
+        return id if name.empty?
 
-      Idents.resolve_name(String.new(bytes), is_gid: is_gid) || id
+        return Idents.resolve_name(name, is_gid: is_gid) || id
+      end
+      return id unless options.inline_ids
+
+      map = is_gid ? options.group_map : options.user_map
+      mapped = map.try(&.map(id, name))
+      return mapped if mapped
+      return id unless options.numeric_ids.off?
+      return id if name.empty?
+
+      Idents.resolve_name(name, is_gid: is_gid) || id
     end
 
     # A set of named entries this side is about to write, held to the same
