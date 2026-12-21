@@ -278,6 +278,75 @@ class ReceiverFixTest < Minitest::Test
     assert_equal "abcdefghij", File.read(target)
   end
 
+  # A hostile peer names `p` twice, once as a symlink to a directory outside the
+  # destination and once as a directory with a file below it, and sends the two
+  # in either order. Stock keeps the directory (`settle_repeat`), so the symlink
+  # is emptied and never created: the directory is made, and nothing is written
+  # outside the destination. The peer then goes away, which ends the transfer
+  # wherever it stands; what is asserted is what was made before that.
+  class HostileNameSender
+    def initialize(@wire : OpenRsyncCrystalCore::Wire,
+                   @entries : Array(OpenRsyncCrystalCore::FileEntry),
+                   @options : OpenRsyncCrystalCore::FileList::Options)
+    end
+
+    def run : Nil
+      @wire.read_int
+      OpenRsyncCrystalCore::FileList.new(@entries).write(@wire, @options)
+      @wire.write_int(0)
+      @wire.flush
+    end
+  end
+
+  def test_a_hostile_symlink_and_directory_of_one_name_write_nothing_outside
+    [:link_first, :dir_first].each do |order|
+      root = File.join(Dir.tempdir, "openrsync-fix-#{Random::Secure.hex(6)}")
+      outside = File.join(root, "outside")
+      dest = File.join(root, "dest")
+      Dir.mkdir_p(outside)
+      Dir.mkdir_p(dest)
+
+      link = OpenRsyncCrystalCore::FileEntry.new("p", mode: 0o120777_u32, link: outside)
+      dir = OpenRsyncCrystalCore::FileEntry.new("p", size: 40_i64,
+        mtime: 1_600_000_000_u32, mode: 0o040755_u32)
+      file = OpenRsyncCrystalCore::FileEntry.new("p/f", size: 4_i64,
+        mtime: 1_600_000_000_u32, mode: 0o100644_u32)
+      named = order == :link_first ? [link, dir] : [dir, link]
+
+      options = OpenRsyncCrystalCore::Options.new(recursive: true, preserve_links: true,
+        preserve_times: true, preserve_perms: true)
+      seed = 0x1234_5678
+      ours_in, peer_out = IO.pipe
+      peer_in, ours_out = IO.pipe
+      session = OpenRsyncCrystalCore::Session.new(
+        OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(ours_in, ours_out)))
+      session.negotiate(27, seed)
+      receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: nil)
+      peer = HostileNameSender.new(
+        OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer_in, peer_out)),
+        named + [file], options.flist_options)
+
+      spawn do
+        peer.run
+      rescue
+        # The receiver's end is what the spec asserts on.
+      ensure
+        peer_out.close rescue nil
+      end
+
+      begin
+        receiver.run
+      rescue OpenRsyncCrystalCore::Error | IO::Error
+        # The peer left the stream before the transfer could finish.
+      end
+
+      assert File.directory?(File.join(dest, "p")), "the directory is made, #{order}"
+      refute File.symlink?(File.join(dest, "p")), "the symlink is not made, #{order}"
+      assert_empty Dir.children(outside), "nothing is written outside the destination, #{order}"
+      FileUtils.rm_rf(root)
+    end
+  end
+
   # A deletion the filesystem refuses is a warning, not the end of the run:
   # the entries after it still go, and the report names only what went.
   def test_a_deletion_that_is_refused_carries_on

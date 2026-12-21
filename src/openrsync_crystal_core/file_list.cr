@@ -183,7 +183,7 @@ module OpenRsyncCrystalCore
     # chunk after it starts where the peer said it does, and a request names a
     # position rather than a name. Nothing is written, dressed or deleted
     # because of a folded entry, and a peer that names its index is answered
-    # with the copy that survived (`FileChunks#fold`, `FileList.fold_repeat`).
+    # with the copy that survived (`FileChunks#fold`, `FileList.settle_repeat`).
     property? folded : Bool = false
 
     # The mode the sink held for this name *before* this run touched it, or nil
@@ -1111,8 +1111,8 @@ module OpenRsyncCrystalCore
     # connection's `--max-alloc` unless *ceiling* says otherwise (a spec's
     # small one). A name the peer sends twice is one entry named twice — a
     # stock sender writes that when one `--relative` argument implies a
-    # directory another one names — and the repeat is folded into the copy that
-    # arrived first (`fold_repeat`) rather than refused.
+    # directory another one names — and the repeat is settled against the copy
+    # that holds the name (`settle_repeat`) rather than refused.
     def self.read(wire : Wire, options : Options = Options.new,
                   ceiling : Int64? = nil) : FileList
       list = new
@@ -1143,7 +1143,7 @@ module OpenRsyncCrystalCore
         entry = read_entry(wire, flag, state, options, list, xattrs, acls, budget)
         list.entries << entry
         if survivor = seen[entry.name]?
-          fold_repeat(entry, survivor)
+          seen[entry.name] = settle_repeat(survivor, entry)
         else
           seen[entry.name] = entry
         end
@@ -1154,39 +1154,42 @@ module OpenRsyncCrystalCore
       list
     end
 
-    # Folds a second copy of a name the list already holds into the copy that
-    # arrived first, which is what stock rsync's `flist_sort_and_clean()` does
-    # with one name written twice: one of the two keeps the name and the other
-    # is emptied, so the sink is told about one entry and not two. It is the
-    # same fold `FileChunks#fold` makes of a repeat inside one chunk.
+    # Settles a second copy of a name the list already holds against the copy
+    # that holds it, and returns the copy that keeps the name; the other is
+    # emptied (`FileEntry#folded?`), so the sink is told about one entry and not
+    # two. This is what stock rsync's `flist_sort_and_clean()` does with one name
+    # written twice, and `FileChunks#fold` makes the same decision inside a
+    # chunk.
     #
-    # The copy that arrived first keeps the name. Two directories fold with the
-    # marks of both, since a name the command line gave is one the transfer has
-    # content for whichever order the two copies were written in — measured:
-    # stock rsync 3.5.0 gives the destination directory the source's mode and
-    # stamp for `-aR dir/ dir/file` and for the same two arguments reversed. The
-    # emptied copy keeps its place in the list, because a request names a
+    # Two copies of one type: the copy that arrived first keeps the name, and
+    # the emptied copy keeps its place in the list, because a request names a
     # position in the sorted list and the peer's own list keeps the slot
-    # (measured: its stats count both copies, and its own receiving side asks
-    # for the first slot of the run). `FileEntry#folded?` is what keeps every
-    # step that writes, dresses or deletes a name away from it, and
-    # `sort_by_name!` puts the survivor in the slot the peer answers from.
+    # (`sort_by_name!` puts the survivor in the slot the peer answers from).
+    # Two directories fold with the marks of both, since a name the command line
+    # gave is one the transfer has content for whichever order the two copies
+    # came in (measured: stock gives the destination directory the source's mode
+    # and stamp for `-aR dir/ dir/file` in both orders).
     #
-    # A repeat that changes what the name is — a directory where the first copy
-    # is a file, or the other way round — is refused, as it is in a chunk: a
-    # peer may not change what a path holds while naming it twice. Stock keeps
-    # the directory there and makes it (measured: `-aR link link/sub/f`, where
-    # `link` is a symlink, leaves a directory).
-    private def self.fold_repeat(entry : FileEntry, survivor : FileEntry) : Nil
-      if survivor.directory? != entry.directory?
-        raise ProtocolError.new(
-          "#{entry.name}: the peer named one path twice, once as a directory " \
-          "and once as something else")
-      end
+    # A directory and something else: the directory keeps the name whichever
+    # copy came first, and the other is emptied and never created. Measured on
+    # stock 3.5.0: `rsync -a p q/ DEST/` with the file `p` and the directory
+    # `q/p` leaves the directory, and the same with a symlink, a fifo or a
+    # device in place of the file, in both argument orders, at protocols 27 to
+    # 31. A peer may not change what a path holds while naming it twice, and a
+    # symlink that is never created cannot be written through: the files below
+    # the directory land in a real directory.
+    def self.settle_repeat(survivor : FileEntry, repeat : FileEntry) : FileEntry
+      keeper, emptied =
+        if repeat.directory? && !survivor.directory?
+          {repeat, survivor}
+        else
+          {survivor, repeat}
+        end
 
-      entry.folded = true
-      survivor.top_level = true if entry.top_level?
-      survivor.implied_dir = false unless entry.implied_dir?
+      emptied.folded = true
+      keeper.top_level = true if emptied.top_level?
+      keeper.implied_dir = false unless emptied.implied_dir?
+      keeper
     end
 
     # The flag word of one entry, or the byte that ends the list. From protocol

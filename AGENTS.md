@@ -515,7 +515,7 @@ here.
   index space, resolves the inline owners, resolves a follower whose leader
   arrived in an earlier chunk, and refuses a marker naming a directory this side
   never read, a second chunk for one directory, an index that is not a chunk
-  marker and the three duplicate-pathname shapes a fold cannot take (see "A
+  marker and the two duplicate-pathname shapes a fold cannot take (see "A
   pathname named twice is folded") — the same refusals a client's pull makes.
   `--delete-during` is the timing that cleans per chunk
   (`Receiver#delete_chunk_directory`), and an untimed `--delete` is that same
@@ -2806,15 +2806,26 @@ used for everything else.
   at 27, 30 and 31 with one list (below 30, or from 30 under `-m`,
   `--delete-before`, `--delete-after` or `--delay-updates`), in both
   directions — a stock client's push into this side's *receiving server* is the
-  same reader and is not interop-tested here. Three shapes stay refusals for a
-  chunked list — a repeat of an entry from an *earlier* chunk (a walk this side
-  has already written, and no stock sender splits one name over two chunks), a
-  repeat that changes what the name is, and a chunk marker naming a directory a
-  fold emptied — and the type disagreement is a refusal in one list too (stock
-  keeps the directory there and makes it — `-aR link link/sub/f`, where `link`
-  is a symlink, leaves a directory — and a peer may not change what a path
-  holds while naming it twice). A single list has no earlier chunk to guard and
-  no marker, so those two have no counterpart there. Neither listing shape
+  same reader and is not interop-tested here. Two shapes stay refusals for a
+  chunked list: a repeat of an entry from an *earlier* chunk (a walk this side
+  has already written, and no stock sender splits one name over two chunks),
+  and a chunk marker naming a directory a fold emptied. A single list has no
+  earlier chunk to guard and no marker, so neither has a counterpart there.
+
+  A directory and a non-directory of one name are one name, and the directory
+  keeps it whichever copy came first (`FileList.settle_repeat`). Stock 3.5.0
+  does not refuse this: it sends both copies and keeps the
+  directory: `rsync -a p q/` with a file `p` and a directory `q/p`, the same
+  with a symlink or a fifo in the file's place, in both argument orders, in one
+  list and chunked, at 27, 29, 30 and 31, with and without `-D`, `--delete`,
+  `-n` and `-H`; `-aR link link/sub/f` with `link` a symlink does the same. The
+  emptied copy is never created, so nothing is written through a symlink a peer
+  names beside a directory. A hard-link follower of an emptied copy takes that
+  copy's fields and is not linked (`HardLinks.build` links only to a name a
+  regular, kept entry holds), which is what stock does. The chunked sender
+  admits one copy of each kind per name (`LocalTree::Walk#admit?`), so both
+  copies travel as stock's do, and `--list-only` prints the directory alone
+  (`Sender#listing_shadowed`, as stock does). Neither listing shape
   prints the repeat: `Listing.write` skips a folded copy, so
   `-aR dir/ dir/file` at 27 prints the entry once, as stock does, while stock's
   own stats still count both copies. This port's own *chunked* sending walk describes

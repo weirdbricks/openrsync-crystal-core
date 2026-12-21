@@ -209,6 +209,9 @@ module OpenRsyncCrystalCore
     # over the chunks rather than the order they were written in
     # (#advance_listing).
     @listing_frames : Array({FlistWriter::Chunk, Int32})
+    # The entries a directory of the same name keeps from the `--list-only`
+    # listing, as the chunks written so far show them (#listing_shadowed).
+    @listing_shadowed : Set(FileEntry)
 
     # The chunk the listing has not reached yet, as a position in the chunks
     # written so far. Asking whether the entry being printed owns that chunk is
@@ -243,6 +246,7 @@ module OpenRsyncCrystalCore
       @confirmed_indexes = Set(Int32).new
       @batch = nil
       @listing_frames = [] of {FlistWriter::Chunk, Int32}
+      @listing_shadowed = Set(FileEntry).new
       @listing_next = 0
       @literal_buffer = nil
       @token_sink = nil
@@ -366,10 +370,14 @@ module OpenRsyncCrystalCore
         # A name two arguments both describe arrives once in the list the peer
         # folds, so it earns one line rather than a duplicate. The chunked
         # listing already skips the copy a fold emptied; a one-piece list has
-        # no fold marker yet, so the first copy wins here as it does there.
+        # no fold marker yet, so the first copy wins here as it does there, and
+        # a directory keeps its name against a non-directory beside it
+        # (`listing_shadowed`).
         listed = Set(String).new
+        shadowed = listing_shadowed(nodes.map(&.entry))
         nodes.each do |node|
           entry = node.entry
+          next if shadowed.includes?(entry)
           next unless listed.add?(entry.name)
 
           Listing.write(io, entry, @options.preserve_links)
@@ -664,6 +672,8 @@ module OpenRsyncCrystalCore
     private def add_listed_chunk(chunk : FlistWriter::Chunk) : Nil
       return unless @listing_io
 
+      listing_shadowed(chunk.nodes.map(&.entry)).each { |entry| @listing_shadowed << entry }
+
       # The first chunk belongs to no directory, so it is where the walk
       # starts: everything else is reached from it.
       if @listing_frames.empty? && @listing_next.zero?
@@ -745,7 +755,25 @@ module OpenRsyncCrystalCore
     # One line. A name a fold emptied keeps its place in the list the transfer
     # indexes into but is not a second name, so it is not a second line either.
     private def print_listed_entry(io : IO, entry : FileEntry) : Nil
-      Listing.write(io, entry, @options.preserve_links) unless entry.folded?
+      return if entry.folded? || @listing_shadowed.includes?(entry)
+
+      Listing.write(io, entry, @options.preserve_links)
+    end
+
+    # The entries of one list that a directory of the same name keeps from
+    # being printed: a non-directory beside a directory of its name is the copy
+    # the receiving side empties (`FileList.settle_repeat`), and stock's own
+    # listing prints the directory alone (measured: `rsync -a --list-only p
+    # q/` with a file `p` and a directory `q/p` prints the directory).
+    private def listing_shadowed(entries : Array(FileEntry)) : Set(FileEntry)
+      directories = entries.select(&.directory?).map(&.name).to_set
+      shadowed = Set(FileEntry).new
+      return shadowed if directories.empty?
+
+      entries.each do |entry|
+        shadowed << entry if !entry.directory? && directories.includes?(entry.name)
+      end
+      shadowed
     end
 
     # The two file-list times a receiving peer reads back in the closing

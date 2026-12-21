@@ -40,10 +40,11 @@ module OpenRsyncCrystalCore
   #   resets between chunks.
   #
   # A name a chunk writes twice is one entry named twice, and the reference
-  # folds the repeat away (`flist.c`, `flist_sort_and_clean()`): the copy that
-  # arrived first keeps the name and the other is emptied. #fold does the same,
-  # and the emptied copy keeps its place in the index space, because that is
-  # what a request and a hard-link reference are numbered by.
+  # folds the repeat away (`flist.c`, `flist_sort_and_clean()`): a directory
+  # keeps the name over a non-directory of it, and otherwise the copy that
+  # arrived first keeps it; the other is emptied. #fold does the same, and the
+  # emptied copy keeps its place in the index space, because that is what a
+  # request and a hard-link reference are numbered by.
   class FileChunks
     include LeaderLookup
 
@@ -412,26 +413,20 @@ module OpenRsyncCrystalCore
     end
 
     # Folds a second copy of a name the chunk already holds into the copy that
-    # is already there, which is what stock rsync's `flist_sort_and_clean()`
-    # does with one name written twice: one of the two keeps the name and the
-    # other is emptied, so the sink is told about one entry and not two.
-    #
-    # The copy that arrived first keeps the name, because that is the one rsync's
-    # sort leaves where it was. Two directories fold with the marks of both: a
-    # name the command line gave is one the transfer has content for, whichever
-    # order the two copies were written in. The emptied copy keeps its place in
-    # the chunk — the index space is the one the peer numbered, and
+    # keeps it, which is what stock rsync's `flist_sort_and_clean()` does with
+    # one name written twice: one of the two keeps the name and the other is
+    # emptied, so the sink is told about one entry and not two. The decision is
+    # `FileList.settle_repeat`'s: two copies of one type keep the copy that
+    # arrived first, and a directory keeps its name against a file, symlink or
+    # other non-directory whichever came first. The emptied copy keeps its place
+    # in the chunk: the index space is the one the peer numbered, and
     # `FileEntry#folded?` is what keeps every step that writes, dresses or
     # deletes a name away from it.
     #
-    # Two shapes stay refusals. A repeat of an entry of an *earlier* chunk names
-    # a walk this side has already written, and no stock sender splits one name
-    # over two chunks. A repeat that changes what the name is — a directory
-    # where the first copy is a file, or the other way round — would let a peer
-    # change what a name holds while naming it twice; stock keeps the directory
-    # there (measured: `rsync -a -R link link/sub/f`, where `link` is a symlink
-    # named outright and implied as a parent, leaves a directory), and this side
-    # refuses instead.
+    # A repeat of an entry of an *earlier* chunk names a walk this side has
+    # already written, and no stock sender splits one name over two chunks (a
+    # chunk's names must sit in the directory it belongs to), so it stays a
+    # refusal.
     private def fold(chunk : Chunk, entry : FileEntry) : Nil
       survivor = @names[entry.name]?
       # A chunk's indexes all sit above the ones before it, so an entry whose
@@ -441,24 +436,18 @@ module OpenRsyncCrystalCore
         raise ProtocolError.new("duplicate pathname #{entry.name}")
       end
 
-      if survivor.directory? != entry.directory?
-        raise ProtocolError.new(
-          "#{entry.name}: the peer named one path twice, once as a directory " \
-          "and once as something else")
+      keeper = FileList.settle_repeat(survivor, entry)
+      if keeper.same?(survivor)
+        # A hard-link reference numbered at the repeat's arrival position means
+        # the copy that kept the name. Across a kind, the reference keeps the
+        # copy that was emptied: a follower of it takes that copy's fields and
+        # is not linked, as stock does (`HardLinks.build`).
+        chunk.arrival[chunk.count - 1] = survivor if entry.directory? == survivor.directory?
+        chunk.drops << {entry, survivor}
+      else
+        @names[entry.name] = keeper
+        chunk.drops << {survivor, keeper}
       end
-
-      entry.folded = true
-      survivor.top_level = true if entry.top_level?
-      # A name the command line gave is one the transfer has content for, so
-      # the merged copy is never left implied: measured, stock gives the sink
-      # the source's mode and stamp for `-aR dir/file dir/` as well as for the
-      # other order, and keeping the first copy's implied mark leaves the
-      # reversed order's directory holding the sink's own attributes.
-      survivor.implied_dir = false unless entry.implied_dir?
-      # A hard-link reference numbered at the repeat's arrival position means
-      # the copy that kept the name.
-      chunk.arrival[chunk.count - 1] = survivor
-      chunk.drops << {entry, survivor}
     end
 
     # Adds an I/O error count that closed a chunk to the transfer's own, which

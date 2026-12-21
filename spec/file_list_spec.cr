@@ -1057,23 +1057,31 @@ class FileListTest < Minitest::Test
       top_level: true, implied_dir: true)
   end
 
-  # A repeat that changes what the name *is* cannot be folded: a peer may not
-  # change what a path holds while naming it twice. Stock keeps the directory
-  # there and makes it (measured: `-aR link link/sub/f`, with `link` a symlink,
-  # leaves a directory), and this side refuses instead.
-  def test_a_repeat_that_changes_what_the_name_is_is_refused
-    [0o100644_u32, 0o040755_u32].each do |first|
-      io = IO::Memory.new
-      wire = OpenRsyncCrystalCore::Wire.new(io)
-      write_plain(wire, "node", first)
-      write_plain(wire, "node", first == 0o040755_u32 ? 0o100644_u32 : 0o040755_u32)
-      io.rewind
+  # A directory and something else of one name are one name, and the directory
+  # keeps it whichever copy came first: stock keeps the directory there and makes
+  # it (measured: `rsync -a p q/` with a file `p` and a directory `q/p` leaves
+  # the directory, in both orders, and a fifo in the file's place does the same).
+  # The other copy is emptied and never created, so nothing can be written
+  # through a name a peer gave as something else.
+  def test_a_directory_keeps_its_name_against_a_file_of_the_same_name
+    [0o100644_u32].each do |other|
+      [[other, 0o040755_u32], [0o040755_u32, other]].each do |pair|
+        first, second = pair
+        io = IO::Memory.new
+        wire = OpenRsyncCrystalCore::Wire.new(io)
+        write_plain(wire, "node", first)
+        write_plain(wire, "node", second)
+        wire.write_byte(0_u8)
+        io.rewind
 
-      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
-        OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io),
+        list = OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io),
           options_numeric)
+        kept = list.entries.reject(&.folded?)
+        assert_equal 1, kept.size, "one name is one entry, at #{first.to_s(8)} then #{second.to_s(8)}"
+        assert kept.first.directory?, "the directory keeps the name, at #{first.to_s(8)} then #{second.to_s(8)}"
+        assert_same kept.first, list.entries.find!(&.directory?)
+        assert_equal 2, list.entries.size, "the emptied copy keeps its place in the list"
       end
-      assert_match(/named one path twice/, error.message)
     end
   end
 

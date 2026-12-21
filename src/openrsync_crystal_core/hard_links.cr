@@ -31,9 +31,17 @@ module OpenRsyncCrystalCore
       # election has to remember that group for the chunks that follow
       # (issue 154).
       marked_leaders = Set(String).new
+      # The names this list emptied and keeps no regular copy of. A copy a fold
+      # emptied is never created, so a follower of such a name (a file a
+      # directory took the name from) is not linked. A leader this list never
+      # saw (an earlier chunk) is not in the set, so its follower stays linked.
+      kept = list.entries.select { |entry| entry.regular? && !entry.folded? }.map(&.name).to_set
+      emptied = list.entries.select(&.folded?).map(&.name).to_set - kept
 
       list.entries.each do |entry|
-        record_group_member(entry, groups, followers, marked_leaders)
+        next if entry.folded?
+
+        record_group_member(entry, groups, followers, marked_leaders, emptied)
       end
 
       groups.each_value do |names|
@@ -50,6 +58,8 @@ module OpenRsyncCrystalCore
       leaders = followers.values.to_set
       marked_leaders.each { |name| leaders << name }
       list.entries.each do |entry|
+        next if entry.folded?
+
         key = followers[entry.name]? || (leaders.includes?(entry.name) ? entry.name : nil)
         next unless key
 
@@ -70,11 +80,13 @@ module OpenRsyncCrystalCore
     private def self.record_group_member(entry : FileEntry,
                                          groups : Hash({Int64, Int64}, Array(String)),
                                          followers : Hash(String, String),
-                                         marked_leaders : Set(String)) : Nil
+                                         marked_leaders : Set(String),
+                                         emptied : Set(String)) : Nil
       # From protocol 30 the group is not derived: the list names each
-      # follower's first entry, and the reader resolved it to a name.
+      # follower's first entry, and the reader resolved it to a name. A name
+      # this list emptied leaves the follower alone.
       if leader = entry.hard_link_leader
-        followers[entry.name] = leader unless entry.name == leader
+        followers[entry.name] = leader unless emptied.includes?(leader) || entry.name == leader
         return
       end
 

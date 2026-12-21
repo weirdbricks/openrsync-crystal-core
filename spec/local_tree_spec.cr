@@ -988,6 +988,28 @@ class LocalTreeTest < Minitest::Test
     Dir.cd(@root) { yield }
   end
 
+  # A file and a directory of one name, named by two arguments: stock sends both
+  # copies in the first chunk, in either argument order, and the receiving side
+  # keeps the directory. The walk therefore keeps the directory beside the file,
+  # so the chunk of the directory's contents has a directory to belong to. A
+  # walk that dropped the directory would name a directory the list never
+  # listed, which the chunked writer refuses.
+  def test_a_directory_is_named_beside_a_file_of_its_name_in_either_order
+    Dir.mkdir_p(File.join(@root, "s", "q", "p"))
+    File.write(File.join(@root, "s", "p"), "x")
+    File.write(File.join(@root, "s", "q", "p", "f"), "y")
+
+    [["#{@root}/s/p", "#{@root}/s/q/"], ["#{@root}/s/q/", "#{@root}/s/p"]].each do |sources|
+      chunks = walk_chunks(sources, relative: false)
+      copies = chunks.first.entries.select { |node| node.entry.name == "p" }
+      kinds = copies.map { |node| node.entry.directory? ? 1 : 0 }.sort!
+      assert_equal [0, 1], kinds, "both copies of p are in the first chunk"
+
+      assert chunks.any? { |chunk| (parent = chunk.parent) && parent.entry.name == "p" && parent.entry.directory? },
+        "the directory's own contents chunk is written for it"
+    end
+  end
+
   # One chunk of a walk: the directory whose contents it holds, or nil for the
   # first chunk, which belongs to no directory the list names before it.
   record WalkChunk,

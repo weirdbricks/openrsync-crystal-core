@@ -272,7 +272,7 @@ module OpenRsyncCrystalCore
       # nothing else about them, so the mark is what tells the sink to leave
       # their attributes alone and to leave them out of `--delete`'s reach.
       private def add_implied_dirs(nodes : Array(Node), source : String, name : String) : Nil
-        seen = nodes.map(&.entry.name).to_set
+        seen = nodes.select(&.entry.directory?).map(&.entry.name).to_set
         implied_dirs(source, name).each do |entry|
           next unless seen.add?(entry.entry.name)
 
@@ -676,11 +676,15 @@ module OpenRsyncCrystalCore
       end
 
       if entry = node(name, source, stat)
-        # An argument's entry wins over an implied description of the same
-        # name, whichever order the two arguments are given in: the argument is
-        # what the caller asked for, and the implied copy is a parent that only
-        # happens to be there.
-        nodes.reject! { |node| node.entry.name == entry.entry.name && node.entry.implied_dir? }
+        # A directory argument's entry wins over an implied description of the
+        # same name, whichever order the two arguments are given in: the argument
+        # is what the caller asked for, and the implied copy is a parent that
+        # only happens to be there. A non-directory argument does not displace
+        # the implied directory: the directory keeps the name against it
+        # (`FileList.settle_repeat`).
+        if entry.entry.directory?
+          nodes.reject! { |node| node.entry.name == entry.entry.name && node.entry.implied_dir? }
+        end
         nodes << entry
       end
       contents << name if root
@@ -832,7 +836,7 @@ module OpenRsyncCrystalCore
                   diagnostics : IO? = nil) : Array(Node)
       problems = Problems.new(errors, failures, vanished, follow, diagnostics)
       nodes = [] of Node
-      seen = Set(String).new
+      seen = Set({String, Bool}).new
       walked = Set(String).new
       contents = Set(String).new
       device = listed_device(root, follow, one_file_system, walk_device, errors)
@@ -852,7 +856,7 @@ module OpenRsyncCrystalCore
     # One name of a `--files-from` list: the entry it becomes, the
     # directories it hangs off, and the walk into it when it is a directory.
     # A name the rules hide is left out with its parents.
-    private def add_listed_name(nodes : Array(Node), seen : Set(String),
+    private def add_listed_name(nodes : Array(Node), seen : Set({String, Bool}),
                                 walked : Set(String), contents : Set(String),
                                 root : String, name : FilesFrom::Name,
                                 recursive : Bool, rules : Rules?,
@@ -873,8 +877,8 @@ module OpenRsyncCrystalCore
       # order it comes in: an implied copy of the same name described only
       # the path through it, and the explicit name is what says whether its
       # contents or its top-dir bit are the caller's.
-      replace_implied(nodes, seen, wire)
-      if seen.add?(wire) && (entry = node(wire, path, stat))
+      replace_implied(nodes, seen, wire, stat.directory?)
+      if seen.add?({wire, stat.directory?}) && (entry = node(wire, path, stat))
         nodes << entry
       end
 
@@ -920,14 +924,14 @@ module OpenRsyncCrystalCore
     # as having no content of its own. A receiver then puts the source root's
     # stamp on the destination root (issue 167), and a delete scan leaves the
     # root's siblings alone (issue 149).
-    private def add_listed_root(nodes : Array(Node), seen : Set(String),
+    private def add_listed_root(nodes : Array(Node), seen : Set({String, Bool}),
                                 root : String, rules : Rules?,
                                 follow : Follow) : Bool
       stat = resolved(root, ".", follow, rules)
       return false if hidden?(rules, ".", stat)
       return false unless stat.directory?
 
-      if seen.add?(".") && (entry = node(".", root, stat))
+      if seen.add?({".", true}) && (entry = node(".", root, stat))
         mark_implied([entry])
         nodes << entry
       end
@@ -937,13 +941,18 @@ module OpenRsyncCrystalCore
     # Drops an implied copy of `wire` before the list's own entry for it is
     # added, so a later explicit name is not shadowed by a parent an earlier
     # name only reached through.
-    private def replace_implied(nodes : Array(Node), seen : Set(String),
-                                wire : String) : Nil
+    private def replace_implied(nodes : Array(Node), seen : Set({String, Bool}),
+                                wire : String, directory : Bool) : Nil
+      # Only a directory the list spells out displaces the implied one: a file,
+      # symlink or other non-directory of the same name is named beside it, and
+      # the directory keeps the name (`FileList.settle_repeat`).
+      return unless directory
+
       index = nodes.index { |node| node.entry.name == wire && node.entry.implied_dir? }
       return unless index
 
       nodes.delete_at(index)
-      seen.delete(wire)
+      seen.delete({wire, true})
     end
 
     # Adds the directories `path` hangs off, outermost first, and reports
@@ -952,7 +961,7 @@ module OpenRsyncCrystalCore
     # carrying no content of its own so a receiver's delete scan does not
     # treat the siblings a `--files-from` run never mentioned as extraneous
     # (issue 150).
-    private def add_parents(nodes : Array(Node), seen : Set(String), root : String,
+    private def add_parents(nodes : Array(Node), seen : Set({String, Bool}), root : String,
                             path : String, rules : Rules?, follow : Follow) : Bool
       return true if path.empty?
 
@@ -962,10 +971,13 @@ module OpenRsyncCrystalCore
 
         parent = parent.empty? ? part : "#{parent}/#{part}"
         local = File.join(root, parent)
-        stat = resolved(local, parent, follow, rules)
+        # A parent the name passes through is the directory it leads to, even
+        # when it is a link here: stock stats the path below it, as
+        # `implied_dirs` does on the scan path.
+        stat = resolved(local, parent, Follow.new(links: true), rules)
         return false if hidden?(rules, parent, stat)
 
-        if seen.add?(parent) && (entry = node(parent, local, stat))
+        if seen.add?({parent, stat.directory?}) && (entry = node(parent, local, stat))
           mark_implied([entry])
           nodes << entry
         end
@@ -1282,8 +1294,12 @@ module OpenRsyncCrystalCore
       # Every name the arguments have placed, so that two arguments below one
       # implied parent describe that parent once — the reference sends such a
       # parent twice and has its own receiving side clear the repeat, which a
-      # list written here does not need to reproduce.
-      @placed : Set(String)
+      # list written here does not need to reproduce. Kept apart by kind: a
+      # name may be placed once as a directory and once as something else
+      # (#admit?), since stock sends both copies and the receiving side keeps
+      # the directory (`FileList.settle_repeat`).
+      @placed_dirs : Set(String)
+      @placed_others : Set(String)
 
       # The names the command line names outright. An implied directory of one
       # argument that another names itself is described once, by the argument:
@@ -1310,7 +1326,8 @@ module OpenRsyncCrystalCore
         @stack = [] of Frame
         @deferred = Hash(String, Array(Node)).new
         @frames = Hash(String, Frame).new
-        @placed = Set(String).new
+        @placed_dirs = Set(String).new
+        @placed_others = Set(String).new
         @named = Set(String).new
         @folded = 0
         @started = false
@@ -1418,8 +1435,8 @@ module OpenRsyncCrystalCore
         waiting = @deferred.delete(node.entry.name)
         return entries unless waiting
 
-        seen = entries.map(&.entry.name).to_set
-        entries + waiting.reject { |entry| seen.includes?(entry.entry.name) }
+        seen = entries.map { |listed| {listed.entry.name, listed.entry.directory?} }.to_set
+        entries + waiting.reject { |entry| seen.includes?({entry.entry.name, entry.entry.directory?}) }
       end
 
       # One command-line argument: the entry it becomes, the directories
@@ -1483,7 +1500,7 @@ module OpenRsyncCrystalCore
         end
 
         if implied.empty?
-          entries << entry if @placed.add?(entry.entry.name)
+          entries << entry if admit?(entry)
         else
           imply(entries, implied, entry)
         end
@@ -1569,7 +1586,7 @@ module OpenRsyncCrystalCore
         return unless entry
 
         if root
-          entries << entry if @placed.add?(entry.entry.name)
+          entries << entry if admit?(entry)
           contents << name
           return entry
         end
@@ -1578,7 +1595,7 @@ module OpenRsyncCrystalCore
         if implied.empty?
           # A name in the transfer root hangs off nothing, so it belongs to the
           # chunk the command line makes up.
-          entries << entry if @placed.add?(entry.entry.name)
+          entries << entry if admit?(entry)
         else
           imply(entries, implied, entry)
         end
@@ -1624,7 +1641,7 @@ module OpenRsyncCrystalCore
         implied.each do |node|
           next if node.entry.name.includes?('/')
 
-          entries << node if @placed.add?(node.entry.name)
+          entries << node if admit?(node)
         end
         imply_frames(implied)
 
@@ -1632,7 +1649,7 @@ module OpenRsyncCrystalCore
           # A name under the transfer root itself is in the first chunk, which
           # is the chunk the root belongs to.
           if parent.entry.name == "."
-            entries << child if @placed.add?(child.entry.name)
+            entries << child if admit?(child)
           else
             queue(parent, child)
           end
@@ -1700,7 +1717,7 @@ module OpenRsyncCrystalCore
       # is already placed — an implied parent one argument implies and another
       # names outright — is not placed twice.
       private def queue(parent : Node, child : Node) : Nil
-        return unless @placed.add?(child.entry.name)
+        return unless admit?(child)
 
         waiting = @deferred[parent.entry.name]? || [] of Node
         waiting << child
@@ -1711,9 +1728,20 @@ module OpenRsyncCrystalCore
       # that #placed answers for all of them.
       private def fold(entries : Array(Node)) : Nil
         while @folded < entries.size
-          @placed << entries[@folded].entry.name
+          entry = entries[@folded].entry
+          (entry.directory? ? @placed_dirs : @placed_others) << entry.name
           @folded += 1
         end
+      end
+
+      # Whether a node takes its name in the list being built. One copy of each
+      # kind may take a name: a directory beside a file, symlink or other
+      # non-directory of its name is named too, and the receiving side keeps
+      # the directory (`FileList.settle_repeat`). A second copy of one kind is
+      # the same entry described twice, and is left out.
+      private def admit?(node : Node) : Bool
+        kinds = node.entry.directory? ? @placed_dirs : @placed_others
+        kinds.add?(node.entry.name) ? true : false
       end
 
       # Lists the local sources of a dot directory into the first chunk, which
@@ -1726,7 +1754,7 @@ module OpenRsyncCrystalCore
                             origins : Array(Origin) = frame.origins) : Nil
         listed, children = list_origins(frame, origins)
         listed.each do |node|
-          entries << node if @placed.add?(node.entry.name)
+          entries << node if admit?(node)
         end
         merge_pending(frame, children)
       end
@@ -1826,14 +1854,14 @@ module OpenRsyncCrystalCore
       private def list_origins(frame : Frame,
                                origins : Array(Origin)) : {Array(Node), Array(Frame)}
         entries = [] of Node
-        seen = Set(String).new
+        seen = Set({String, Bool}).new
         children = [] of Frame
         child_names = Set(String).new
 
         origins.each do |origin|
           listing = list_origin(origin, frame.prefix)
           listing.entries.each do |node|
-            entries << node if seen.add?(node.entry.name)
+            entries << node if seen.add?({node.entry.name, node.entry.directory?})
           end
           listing.dirs.each do |node|
             child = child_frame(node, origin)

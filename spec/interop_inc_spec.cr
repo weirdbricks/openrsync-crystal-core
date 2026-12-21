@@ -640,44 +640,31 @@ class InteropIncRecurseTest < Minitest::Test
     end
   end
 
-  # What a repeated name is not: two copies that disagree about the file *type*.
-  # Stock rsync keeps the directory there and makes it (measured: `rsync -aR
-  # link link/sub/f` leaves `link` a directory); this side refuses, so a peer
-  # cannot change what a name is while naming it twice.
-  def test_a_relative_pull_refuses_a_repeat_that_changes_the_file_type
-    root = temp_tree("folded type")
-    begin
-      source = File.join(root, "source")
-      Dir.mkdir_p(File.join(source, "real", "sub"))
-      File.write(File.join(source, "real", "sub", "f"), "hi\n")
-      File.symlink("real", File.join(source, "link"))
-      dest = File.join(root, "dest")
-      Dir.mkdir_p(dest)
+  # A symlink and the directory it is also implied as, one name twice: stock
+  # keeps the directory and makes it (measured: `rsync -aR link link/sub/f`,
+  # with `link` a symlink, leaves a directory), and so does this side, at 27 and
+  # at 31. The symlink is emptied and never created, so the file below the
+  # directory lands in a real directory and nowhere else.
+  def test_a_relative_pull_keeps_the_directory_over_a_symlink_of_its_name
+    [27, 31].each do |protocol|
+      root = temp_tree("folded type")
+      begin
+        source = File.join(root, "source")
+        Dir.mkdir_p(File.join(source, "real", "sub"))
+        File.write(File.join(source, "real", "sub", "f"), "hi\n")
+        File.symlink("real", File.join(source, "link"))
+        dest = File.join(root, "dest")
+        Dir.mkdir_p(dest)
 
-      transfer = relative_options
-      error = Dir.cd(source) do
-        argv = OpenRsyncCrystalCore::ServerArgs.build(transfer, :receiver,
-          sources: ["link", "link/sub/f"], protocol: 31, inc_recurse: true)
-        child = OpenRsyncCrystalCore::Transport::Child.new(argv)
-        session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
-          local_version: 31, inc_recurse_requested: true)
-        OpenRsyncCrystalCore::Handshake.client(session)
-        receiver = OpenRsyncCrystalCore::Receiver.new(session, transfer, dest, sources: ["link", "link/sub/f"])
-        begin
-          assert_raises(OpenRsyncCrystalCore::ProtocolError) { receiver.run }
-        ensure
-          # The peer is a stock rsync left mid-transfer by a list this side would
-          # not read, so it reports the stream as broken. What matters here is
-          # the refusal, not what it cost the peer.
-          child.close_write
-          child.stderr.gets_to_end
-          child.wait(60.seconds)
-        end
+        pull_sources(source, dest, ["link", "link/sub/f"], protocol)
+
+        link = File.join(dest, "link")
+        refute File.symlink?(link), "the symlink is not made, at #{protocol}"
+        assert File.directory?(link), "the directory is, at #{protocol}"
+        assert_equal "hi\n", File.read(File.join(link, "sub", "f")), "at #{protocol}"
+      ensure
+        FileUtils.rm_rf(root)
       end
-
-      assert_match(/named one path twice/, error.message)
-    ensure
-      FileUtils.rm_rf(root)
     end
   end
 

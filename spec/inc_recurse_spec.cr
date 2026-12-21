@@ -526,10 +526,12 @@ class IncRecurseTest < Minitest::Test
     assert survivor.top_level?, "and the name the other copy gave it is kept too"
   end
 
-  # A repeat that changes what the name *is* is not one entry described twice:
-  # stock keeps the directory there, and this side refuses rather than let a
-  # peer change what a path holds while naming it twice.
-  def test_a_repeat_that_changes_what_the_name_is_refused
+  # A directory and a non-directory of one name, in one chunk, are one name and
+  # the directory keeps it whichever copy the chunk gave first: stock keeps the
+  # directory there (measured: `rsync -a p q/` in both orders, and the symlink
+  # and fifo versions), and the emptied copy is never created, so a symlink a
+  # peer names beside a directory can never be written through.
+  def test_a_directory_keeps_its_name_against_a_non_directory_in_one_chunk
     [%w[file dir], %w[dir file]].each do |kinds|
       io = IO::Memory.new
       peer = Wire.new(io)
@@ -544,10 +546,12 @@ class IncRecurseTest < Minitest::Test
 
       wire = rewind(io)
       chunks = reader_for(wire)
-      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
-        chunks.read_chunk(wire)
-      end
-      assert_match(/named one path twice/, error.message)
+      chunks.read_chunk(wire)
+      survivor = chunks.entries.find! { |entry| !entry.folded? }
+      assert survivor.directory?, "the directory keeps the name, in #{kinds.join(" then ")}"
+      assert_equal 2, chunks.entries.size
+      assert_same survivor, chunks.entry_at(1)
+      assert_same survivor, chunks.entry_at(2)
     end
   end
 
