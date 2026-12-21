@@ -653,7 +653,7 @@ module OpenRsyncCrystalCore
     private def list_one(nodes : Array(Node), path : String, prefix : String,
                          rules : Rules?, follow : Follow, problems : Problems?) : Nil
       strip = (prefix.empty? ? path : path.chomp('/')).bytesize - prefix.bytesize
-      rules.try(&.dir_push(path, strip))
+      rules.try { |ruleset| ruleset.dir_push(path, strip, ignore_directory: true) }
       begin
         collect(nodes, path, prefix, false, rules, follow, Ancestors.new, nil,
           0, MAX_DEPTH, problems)
@@ -871,7 +871,7 @@ module OpenRsyncCrystalCore
       # it keeps the offset from landing one separator short.
       base = prefix.empty? ? path : path.chomp('/')
       strip = base.bytesize - prefix.bytesize
-      rules.try(&.dir_push(path, strip))
+      rules.try { |ruleset| ruleset.dir_push(path, strip, ignore_directory: true) }
       ancestors << identity
       begin
         collect(nodes, path, prefix, recursive, rules, follow, ancestors, device,
@@ -1724,7 +1724,7 @@ module OpenRsyncCrystalCore
       private def list_origin(origin : Origin, prefix : String) : Listing
         origin.chain.each do |frame|
           path, strip = frame
-          @rules.try(&.dir_push(path, strip))
+          @rules.try { |ruleset| ruleset.dir_push(path, strip, ignore_directory: true) }
         end
         begin
           list(origin.path, prefix, origin.device)

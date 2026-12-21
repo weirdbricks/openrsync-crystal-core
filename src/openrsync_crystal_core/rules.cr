@@ -624,15 +624,22 @@ module OpenRsyncCrystalCore
     # Loads the rule file each dir-merge directive names inside `path`, ported
     # from `rules_dir_push`. A directive anywhere in the merged lists counts,
     # so a file can add a directive of its own for deeper directories.
+    #
+    # A sending walk treats a directory named like the rule file as a directory
+    # with no rules of its own, which is what stock rsync does (#157), and asks
+    # for that with `ignore_directory`; a delete scan keeps the refusal of a
+    # rule file that is not a regular file.
     def dir_push(path : String, strip_dir : Int32 = 0,
-                 delimiter : Char = '\n') : Nil
+                 delimiter : Char = '\n', *,
+                 ignore_directory : Bool = false) : Nil
       @state.depth += 1
 
       begin
         walk(RuleType::DirMerge, post_order: false) do |ruleset, rule, index|
           next Iteration::Skip if ruleset.cleared?(index)
 
-          ruleset.dir_push_rule(rule, index, path, strip_dir, delimiter)
+          ruleset.dir_push_rule(rule, index, path, strip_dir, delimiter,
+            ignore_directory)
           Iteration::Continue
         end
       rescue error
@@ -830,9 +837,10 @@ module OpenRsyncCrystalCore
     # an openrsync peer sends this directive at all, and only to a sender it
     # expects to read the same file. A `dir-merge` stays, because a
     # per-directory rule file sits in the tree being walked on both ends, and
-    # `dir_push_rule` confines the name to the directory being walked; an
-    # absolute pattern, one with a `..` component and "-" (which `add_file`
-    # maps to our own standard input) are refused before anything is read. A
+    # `dir_push_rule` confines the name to the directory being walked; a
+    # pattern with a `..` component and "-" (which `add_file` maps to our own
+    # standard input) are refused before anything is read, while a leading '/'
+    # anchor marker is read as a per-directory rule (#155). A
     # directive the sender believes is active but that this side silently
     # dropped would leave the two ends filtering differently, so it is better
     # to fail the transfer than to pretend. The path a local caller supplies
@@ -893,7 +901,12 @@ module OpenRsyncCrystalCore
       end
       return unless type.dir_merge?
 
-      escapes = pattern == "-" || pattern.starts_with?('/') ||
+      # A leading slash in a dir-merge pattern is the anchor marker a stock
+      # client writes for `-F` (`: /.rsync-filter`), not a path leaving the
+      # directory; the name after it is still confined by `dir_push_rule`.
+      # This side treats it as a per-directory rule without the parent scan
+      # stock does, rather than refusing the whole run (#155).
+      escapes = pattern == "-" ||
                 pattern.includes?('\0') || pattern.split('/').includes?("..")
       raise ProtocolError.new("peer sent a dir-merge rule this side will not read") if escapes
     end
@@ -1052,7 +1065,8 @@ module OpenRsyncCrystalCore
     # resolved, because a name that stays inside as a spelling can leave as a
     # link. See #confined_rule_file.
     protected def dir_push_rule(rule : FilterRule, index : Int32, path : String,
-                                strip_dir : Int32, delimiter : Char) : Nil
+                                strip_dir : Int32, delimiter : Char,
+                                ignore_directory : Bool = false) : Nil
       key = File.expand_path(File.join(path, rule.pattern))
       canonical = rule_file_key(key)
       return if rule_file_blocked?(canonical)
@@ -1072,7 +1086,7 @@ module OpenRsyncCrystalCore
       if text.nil?
         begin
           file = confined_rule_file(path, rule.pattern)
-          return unless rule_file_present?(file, key, snapshot)
+          return unless rule_file_present?(file, key, snapshot, ignore_directory)
 
           text = remember(key, snapshot) { read_rule_text(file) } if snapshot
         rescue error : FilterError
@@ -1096,10 +1110,16 @@ module OpenRsyncCrystalCore
 
     # A directory without the rule file is normal; anything else stat reports is
     # the caller's problem, as `rule_dir_push` has it in the C. A file that is
-    # not there is remembered as such while a snapshot is on.
+    # not there is remembered as such while a snapshot is on. A sending walk
+    # takes a directory named like the rule file as no rules of its own, as
+    # stock rsync does (#157), by asking `rule_file_present?` to report it
+    # absent.
     private def rule_file_present?(file : String, key : String,
-                                   snapshot : Hash(String, String?)?) : Bool
-      File.info(file)
+                                   snapshot : Hash(String, String?)?,
+                                   ignore_directory : Bool = false) : Bool
+      info = File.info(file)
+      return false if ignore_directory && info.directory?
+
       true
     rescue error : File::NotFoundError
       unless error.os_error == Errno::ENOENT
