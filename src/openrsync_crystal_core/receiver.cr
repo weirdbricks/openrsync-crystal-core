@@ -151,8 +151,14 @@ module OpenRsyncCrystalCore
     @marker_seen : Bool
 
     # The indexes a replay already took data answers for ahead of its own
-    # requests (#consume_answer); each is good for one.
+    # requests (#consume_answer, #collect_answers); each is good for one.
     @replayed : Set(Int32)
+
+    # The chunks whose directories a replayed recording's ahead answers have
+    # already prepared. A stock recording can place a later chunk's file
+    # answers before that chunk is walked, and the file needs its parent
+    # directories made before it can land.
+    @prepared_chunks : Int32
 
     # Whether this side is the server half of the connection, which is what
     # rsync's `am_server` decides for a receiver: only a client sends its
@@ -437,6 +443,7 @@ module OpenRsyncCrystalCore
       @wire_io_seen = 0
       @marker_seen = false
       @replayed = Set(Int32).new
+      @prepared_chunks = 0
       @xattr_values_received = 0
       @in_place_backups = Set(String).new
       @forwarded_framed = true
@@ -1345,6 +1352,7 @@ module OpenRsyncCrystalCore
         raise ProtocolError.new("peer answered #{entry.name} twice")
       end
 
+      prepare_replayed_entry(entry)
       failed << index if receive_file(entry, index).redo?
     end
 
@@ -2346,9 +2354,7 @@ module OpenRsyncCrystalCore
         unless entry.regular?
           raise ProtocolError.new("peer answered #{entry.name}, which is not a regular file")
         end
-        unless requests.answered?(index)
-          raise ProtocolError.new("peer answered #{entry.name}, which was not asked for")
-        end
+        claim_answer(entry, index, requests)
 
         case receive_file(entry, index)
         in .landed? then report_success(index, entry)
@@ -2356,6 +2362,24 @@ module OpenRsyncCrystalCore
         in .failed? then nil
         end
       end
+    end
+
+    # Claims one data answer for a pending request, or for an index a replayed
+    # recording's generator answered ahead of the request. A live peer's answer
+    # for something this side did not ask for is refused, and a batch answer
+    # that arrives twice is refused as well.
+    private def claim_answer(entry : FileEntry, index : Int32,
+                             requests : Requests) : Nil
+      asked = requests.answered?(index)
+      unless @session.batch?
+        return if asked
+
+        raise ProtocolError.new("peer answered #{entry.name}, which was not asked for")
+      end
+      unless @replayed.add?(index)
+        raise ProtocolError.new("peer answered #{entry.name} twice")
+      end
+      prepare_replayed_entry(entry) unless asked
     end
 
     # Whether an entry is still owed its attribute values: a report-only
@@ -2917,11 +2941,42 @@ module OpenRsyncCrystalCore
         return if marker == Wire::NDX_DONE
 
         reports += 1
-        if reports > entry_limit + 1 || @wire_items.empty? || marker < 0
+        # A replayed recording may carry a report the recording's own generator
+        # asked for, even though this replay asked for nothing, so a batch
+        # session accepts it before the marker as a live one accepts the echo
+        # of its own request.
+        if reports > entry_limit + 1 || marker < 0 ||
+           (@wire_items.empty? && !@session.batch?)
           raise ProtocolError.new("expected #{what} to end, got #{marker}")
         end
         consume_answer(marker, [] of Int32)
       end
+    end
+
+    # Prepares the directories of every chunk read so far when a replayed
+    # recording hands this side a file answer before its chunk is walked.
+    # Stock's generator runs ahead of its own markers, so a later chunk's
+    # answer can arrive while the parent directory exists only as a list entry;
+    # making it now lets the file land where the recording expects.
+    private def prepare_replayed_entry(entry : FileEntry) : Nil
+      chunks = @chunks
+      return unless chunks
+
+      from = @prepared_chunks
+      return if from >= chunks.chunks.size
+
+      entries = [] of FileEntry
+      index = from
+      while index < chunks.chunks.size
+        entries.concat(chunk_entries(chunks, chunks.chunks[index]))
+        index += 1
+      end
+      @prepared_chunks = index
+
+      view = FileList.new(entries)
+      open_directories(view)
+      create_implied_dirs(view)
+      prepare_directories(view)
     end
 
     # Makes every directory the sender offered, in list order so a parent
@@ -3737,7 +3792,10 @@ module OpenRsyncCrystalCore
       guard_parents!(entry.name)
 
       if entry.regular?
-        request_file(index, entry, requests)
+        # A replayed recording holds one answer per file: one its generator ran
+        # ahead with has already landed this entry, so asking again would wait
+        # for an answer the file does not hold.
+        request_file(index, entry, requests) unless @replayed.includes?(index)
       else
         report_placed(index, entry)
         request_entry_xattrs(index, entry, requests)
