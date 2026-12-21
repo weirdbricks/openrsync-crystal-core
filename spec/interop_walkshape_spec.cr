@@ -802,6 +802,30 @@ class WalkShapeInteropTest < Minitest::Test
     end
   end
 
+  # `--filter=-C` is not the `C` letter: a stock client sends the rule `-C` to
+  # its sender (below 29 it sends the names instead), so a server sender has to
+  # expand the rule itself. Pulled from this port's server, a stock client gets
+  # the tree a stock server gives: the built-in names are gone, and the
+  # `.cvsignore` names are not, because a rule `-C` has no per-directory half
+  # (#200).
+  def test_a_stock_client_pulling_a_cvs_rule_from_this_ports_server
+    [29, 30, 31].each do |protocol|
+      with_trees do |source, dest|
+        reference = sibling_of(dest, "reference")
+        ours = stock_run(source, dest, protocol, ["-a", "--filter=-C"], served: true, push: false)
+        theirs = stock_run(source, reference, protocol, ["-a", "--filter=-C"], served: false, push: false)
+
+        assert ours.status.success?, "protocol #{protocol}: #{ours.diagnostics}"
+        assert theirs.status.success?, "protocol #{protocol}: #{theirs.diagnostics}"
+        assert_equal names(reference), names(dest), "protocol #{protocol}"
+        refute File.exists?(File.join(dest, "compiled.o")),
+          "protocol #{protocol}: an ignored name was sent"
+        assert File.file?(File.join(dest, "sub", "local.txt")),
+          "protocol #{protocol}: a rule -C has no .cvsignore half"
+      end
+    end
+  end
+
   # --- the harness ---------------------------------------------------------
 
   # The options of a run in the client role. `-r` is what every run carries
@@ -985,6 +1009,32 @@ class WalkShapeInteropTest < Minitest::Test
     argv = flags + ["--protocol=#{protocol}", "-e", stand_in,
                     "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"]
     run_rsync(argv)
+  end
+
+  # A stock client's transfer through the stand-in for ssh, with this port's
+  # server as the far end when *served* is set and stock rsync otherwise. A pull
+  # takes the source from the far end and writes *dest*; a push does the reverse.
+  #
+  # `--protocol` comes before the flags: stock rsync 3.5.0 refuses a push whose
+  # `--filter=-C` is read before the protocol, at 27 and 29 ("filter rules are
+  # too modern for remote rsync"), and accepts it the other way round (#200).
+  private def stock_run(source : String, dest : String, protocol : Int32,
+                        flags : Array(String), served : Bool, push : Bool) : RunOutcome
+    argv = ["--protocol=#{protocol}"] + flags + ["-e", stand_in]
+    argv << "--rsync-path=#{server_binary}" if served
+    if push
+      argv += ["#{source}/", "host:#{dest}/"]
+    else
+      argv += ["host:#{source}/", "#{dest}/"]
+    end
+    run_rsync(argv)
+  end
+
+  # A directory beside *path*, made empty, for the stock run to compare with.
+  private def sibling_of(path : String, name : String) : String
+    sibling = File.join(File.dirname(path), name)
+    Dir.mkdir_p(sibling)
+    sibling
   end
 
   private record RunOutcome, status : Process::Status, stdout : String, diagnostics : String

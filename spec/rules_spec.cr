@@ -729,6 +729,46 @@ class RulesTest < Minitest::Test
     assert_equal -1, old.match("core", false, Side::Receiver, true, protections_only: true)
   end
 
+  # `--filter=-C` reaches a sending server as the rule `-C` with no pattern,
+  # where `--cvs-exclude` sends its `C` letter instead. The rule expands where
+  # it arrives to the built-in names alone: a rule `-C` has no per-directory
+  # `.cvsignore` half, which stock measures at 29, 30 and 31 (#200).
+  def test_a_received_cvs_rule_expands_to_the_built_in_names_alone
+    [29, 30, 31].each do |protocol|
+      rules = read_rule("-C ", protocol)
+
+      assert_equal -1, rules.match("core", false, Side::Sender)
+      assert_equal -1, rules.match("x.o", false, Side::Sender)
+      assert_equal -1, rules.match("CVS", true, Side::Sender)
+      assert_equal 0, rules.match("kept.txt", false, Side::Sender)
+      assert_equal 0, rules.match("local.txt", false, Side::Sender),
+        "a received -C has no .cvsignore half at protocol #{protocol}"
+      refute rules.rules.any?(&.type.dir_merge?)
+    end
+  end
+
+  # The rule's place in the list is the peer's: a `+ core` sent before the `-C`
+  # keeps `core`, and one sent after it does not, as stock's server judges them.
+  def test_a_received_cvs_rule_is_judged_where_the_peer_put_it
+    io = IO::Memory.new
+    wire = Wire.new(io)
+    ["+ core", "-C "].each do |line|
+      wire.write_int(line.bytesize)
+      wire.write_bytes(line.to_slice)
+    end
+    wire.write_int(0)
+    io.rewind
+
+    rules = Rules.new
+    rules.read(Wire.new(io), 31)
+    assert_equal 1, rules.match("core", false, Side::Sender)
+    assert_equal -1, rules.match("x.o", false, Side::Sender)
+
+    after = read_rule("-C ", 31)
+    after.add("+ core")
+    assert_equal -1, after.match("core", false, Side::Sender)
+  end
+
   private def round_trip(rules : Rules, side : Side, protocol : Int32,
                          delta_excluded : Bool = false) : Rules
     io = IO::Memory.new

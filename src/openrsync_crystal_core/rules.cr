@@ -58,8 +58,10 @@ module OpenRsyncCrystalCore
 
     # Where the rules `-C` stands for begin in the list, and which of them is
     # the `-C` exclude that carries the built-in names: a stock client never
-    # writes the marker, and a pulling client writes none of them (the `C` on
-    # the command line has the sender expand for itself).
+    # writes the marker, and a pulling client writes none of them for
+    # `--cvs-exclude` (the `C` on the command line has the sender expand for
+    # itself); for `--filter=-C` it writes the rule `-C`, which `Rules#read`
+    # expands on the sending side (#200).
     @cvs_start : Int32?
     @cvs_marker : Int32?
     @cvs_directive : Int32?
@@ -919,6 +921,14 @@ module OpenRsyncCrystalCore
           # directive's modifiers, so the frame is parsed as a rule of its own.
           if type.dir_merge? && protocol >= 29
             add(received, delimiter: '\0')
+          elsif type.exclude? && modifiers.cvs_exclude? && pattern.empty?
+            # The `-C` a stock client sends for `--filter=-C` (for
+            # `--cvs-exclude` it sends its `C` letter instead, and this side
+            # expands that after the list). It has no pattern, so `add` would
+            # add nothing. It takes the built-in names alone, where the peer
+            # put it: a rule `-C` has no per-directory `.cvsignore` half, as
+            # `apply_directive` says and stock measures (#200).
+            add_cvsignore_list
           else
             add(pattern, type, modifiers, delimiter: '\0')
           end

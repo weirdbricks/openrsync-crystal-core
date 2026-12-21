@@ -808,9 +808,13 @@ lists, and the block is `src/openrsync_crystal_core/xattrs.cr`.
   `+r`, `R`, refused under `--delete-excluded` even when no list is asked for;
   `-p` and a per-directory rule that travels (`: .f`, and `:- .f` without
   `--delete-excluded`) are refused (#54; measured pushing at 27).
-- **`-C` in a sending server and the perishable list** (#51, #53): a stock
-  pulling client writes no `-C` rules, so `Sender` expands them for itself
-  (after the list it read, at every protocol, the `:C` directive included).
+- **`-C` in a sending server and the perishable list** (#51, #53): for
+  `--cvs-exclude` a stock pulling client writes no `-C` rule (it sends the `C`
+  letter), so `Sender` expands them for itself (after the list it read, at
+  every protocol, the `:C` directive included). For `--filter=-C` the stock
+  client sends the rule `-C ` (no letter, and no per-directory half: measured
+  at 29, 30 and 31), which `Rules#read` expands where it arrives, with the
+  built-in names alone (#200).
   The built-in list is stock's (`.nse_depinfo`, `.git/ .hg/ .bzr/`) and is
   perishable from protocol 30 only, so it does not protect a name inside a
   directory being deleted.
@@ -1673,9 +1677,11 @@ tree its runs leave behind — and each has a spec of its own in
   `.cvsignore` files it finds and exits 0, also with `--delete-excluded`);
   each end's own expansion is what carries the same names there (measured:
   stock rsync excludes identically at 27 in either direction). A client receiver and a sending server add the list for
-  their own tree but do not write it (stock's pulling client sends none); a
-  client sender adds the whole thing, because its rules only travel when the
-  peer asked for a list at all. The names a client receiver adds are
+  their own tree but do not write it for `--cvs-exclude` (stock's pulling
+  client sends none; `--filter=-C` reaches the wire as the rule `-C `, which
+  stock's client writes alone and this port's client writes with the names
+  it expands, measured at 29 to 31); a client sender adds the whole thing,
+  because its rules only travel when the peer asked for a list at all. The names a client receiver adds are
   protections under `--delete-excluded` (a pull keeps `core` and `x.o`, #193),
   which is `add_cvs_exclude(..., protects_deletions:)` and
   `Rules#protected_cvs_name?`; a receiving server's names and a peer's are

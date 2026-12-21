@@ -277,12 +277,14 @@ module OpenRsyncCrystalCore
       # below 29 meets the existing refusal for a dir-merge on the wire, which
       # is the same answer openrsync gives).
       #
-      # A server sender gets none from the client: a stock pulling client
-      # writes an empty list whatever `-C` says (measured at 27, 29, 30 and
-      # 31), and expands for itself only the rules it applies to its own tree.
-      # So this side expands too, after the list it read, which is the order
-      # stock's server has (`-f '+ s.o' -C` sends `s.o`, `-C -f '+ s.o'`
-      # does as well: the user's rules come first either way).
+      # A server sender gets no CVS rule from the client for `--cvs-exclude`:
+      # a stock pulling client writes an empty list there (measured at 27, 29,
+      # 30 and 31), and the `C` letter on its command line asks this side for
+      # the list. For `--filter=-C` the client sends a `-C` rule instead, which
+      # `Rules#read` expands where it arrives (#200). The letter's expansion
+      # comes after the list read, which is the order stock's server has
+      # (`-f '+ s.o' -C` sends `s.o`, `-C -f '+ s.o'` does as well: the user's
+      # rules come first either way).
       # Both halves are added at every protocol: nothing a server sender adds
       # goes on the wire, and stock's own sending server applies the per-
       # directory `.cvsignore` files at 27 too (measured).
