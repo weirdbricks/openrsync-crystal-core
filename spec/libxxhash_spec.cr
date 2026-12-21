@@ -144,6 +144,91 @@ class LibXxhashTest < Minitest::Test
     stream.free
   end
 
+  # A finalized native XXH64 state has already released its storage, so a
+  # reset must be refused rather than dereference the null pointer.
+  def test_resetting_a_finalized_native_xxh64_is_refused
+    stream = OpenRsyncCrystalCore::LibXxhash.xxh64_stream(0_u64)
+    return unless stream.is_a?(OpenRsyncCrystalCore::LibXxhash::NativeXXH64)
+
+    stream.update(pattern(64))
+    stream.final
+    assert_raises(OpenRsyncCrystalCore::FinalizedError) { stream.reset(0_u64) }
+  end
+
+  # The XXH3 state is freed separately from taking a digest; after it is gone
+  # a reset must be refused, not silently leave the next update to fail.
+  def test_resetting_a_freed_native_xxh3_is_refused
+    [64, 128].each do |bits|
+      stream = OpenRsyncCrystalCore::LibXxhash.xxh3_stream(0_u64, bits)
+      return unless stream.is_a?(OpenRsyncCrystalCore::LibXxhash::NativeXXH3)
+
+      stream.update(pattern(64))
+      stream.free
+      assert_raises(OpenRsyncCrystalCore::FinalizedError) { stream.reset(0_u64) }
+    end
+  end
+
+  # A reset before finalization still reseeds the native state in place.
+  def test_resetting_an_active_native_stream_reseeds_it
+    data = pattern(300)
+    xxh64 = OpenRsyncCrystalCore::LibXxhash.xxh64_stream(0_u64)
+    if xxh64.is_a?(OpenRsyncCrystalCore::LibXxhash::NativeXXH64)
+      xxh64.update(pattern(100))
+      xxh64.reset(0_u64)
+      xxh64.update(data)
+      assert_equal OpenRsyncCrystalCore::XXHash::XXH64.digest(data, 0_u64), xxh64.final
+    end
+
+    {64, 128}.each do |bits|
+      xxh3 = OpenRsyncCrystalCore::LibXxhash.xxh3_stream(0_u64, bits)
+      next unless xxh3.is_a?(OpenRsyncCrystalCore::LibXxhash::NativeXXH3)
+
+      xxh3.update(pattern(100))
+      xxh3.reset(0_u64)
+      xxh3.update(data)
+      expected = if bits == 64
+                   OpenRsyncCrystalCore::XXHash::XXH3.digest64(data, 0_u64)
+                 else
+                   OpenRsyncCrystalCore::XXHash::XXH3.digest128(data, 0_u64)
+                 end
+      actual = bits == 64 ? xxh3.digest64 : xxh3.digest128
+      assert_equal expected, actual
+      xxh3.free
+    end
+  end
+
+  # Both native wrappers and the higher-level streams release a state that is
+  # dropped without a final digest when collected.
+  def test_native_and_stream_wrappers_release_their_state_early
+    xxh64 = OpenRsyncCrystalCore::LibXxhash.xxh64_stream(0_u64)
+    if xxh64.is_a?(OpenRsyncCrystalCore::LibXxhash::NativeXXH64)
+      xxh64.update(pattern(64))
+      xxh64.finalize
+      assert xxh64.finalized?
+      xxh64.finalize
+    end
+
+    {64, 128}.each do |bits|
+      xxh3 = OpenRsyncCrystalCore::LibXxhash.xxh3_stream(0_u64, bits)
+      next unless xxh3.is_a?(OpenRsyncCrystalCore::LibXxhash::NativeXXH3)
+
+      xxh3.update(pattern(64))
+      xxh3.finalize
+      assert xxh3.finalized?
+      xxh3.finalize
+    end
+
+    [Checksum::Algorithm::XXH64, Checksum::Algorithm::XXH3,
+     Checksum::Algorithm::XXH128].each do |algorithm|
+      stream = Checksum.stream(algorithm, 0, true)
+      stream.update(pattern(64))
+      case stream
+      when Checksum::XXH64Stream, Checksum::XXH3Stream
+        stream.finalize
+      end
+    end
+  end
+
   private def pattern(size : Int32) : Bytes
     Bytes.new(size) { |i| ((i * 37 + 11) & 0xff).to_u8 }
   end

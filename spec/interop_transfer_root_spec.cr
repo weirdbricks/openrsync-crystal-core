@@ -142,7 +142,11 @@ class InteropTransferRootTest < Minitest::Test
       File.symlink(x, d)
     }
     # The shape's destination is the link; what it names is what is compared.
-    [shape("a root that is a link to a directory", through, ["-a"])]
+    [
+      shape("a root that is a link to a directory", through, ["-a"]),
+      shape("a root that is a link to a directory reports as a directory",
+        through, ["-ai"], itemized: true, protocols: [30, 31]),
+    ]
   end
 
   # The root's group, and its extended attributes, which `-X` replaces.

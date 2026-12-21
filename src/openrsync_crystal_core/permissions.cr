@@ -1,7 +1,7 @@
 # Crystal's own bindings declare no `getgroups` or `getegid`, which are what say
 # whether a group is one this process may give a file to.
 lib LibC
-  fun getgroups(size : SizeT, list : GidT*) : Int
+  fun getgroups(size : Int, list : GidT*) : Int
   fun getegid : GidT
 end
 
@@ -155,7 +155,7 @@ module OpenRsyncCrystalCore
       return Slice(LibC::GidT).empty if count <= 0
 
       list = Slice(LibC::GidT).new(count)
-      return Slice(LibC::GidT).empty unless LibC.getgroups(count.to_u64, list.to_unsafe) == count
+      return Slice(LibC::GidT).empty unless LibC.getgroups(count, list.to_unsafe) == count
 
       list
     end

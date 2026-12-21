@@ -126,25 +126,30 @@ module OpenRsyncCrystalCore
         entry.call(@state, data.to_unsafe, data.size.to_u64)
       end
 
-      # Re-seeds this state in place, so a finalized state is reusable without
-      # a create/free pair. The reset entry always exists here: the wrapper
-      # is only built when `xxh64_stream` resolved it.
+      # Re-seeds this state in place, through the entry for the form it was
+      # created in. A state that has been finalized or freed has no library
+      # storage left, so it is refused like `#update` rather than dereferenced.
       def reset(seed : UInt64) : Nil
+        raise FinalizedError.new("xxh64 digest is already finalized") if @state.null?
+
         entry = LibXxhash.xxh64_reset
         raise Error.new("the xxh64 digest needs libxxhash, which could not be loaded") if entry.nil?
 
-        entry.call(@state, seed)
+        status = entry.call(@state, seed)
+        raise Error.new("the xxh64 digest could not be reset") unless status == 0
       end
 
       def final : UInt64
         raise FinalizedError.new("xxh64 digest is already finalized") if @state.null?
 
-        entry = LibXxhash.xxh64_digest
-        raise Error.new("the xxh64 digest needs libxxhash, which could not be loaded") if entry.nil?
+        begin
+          entry = LibXxhash.xxh64_digest
+          raise Error.new("the xxh64 digest needs libxxhash, which could not be loaded") if entry.nil?
 
-        value = entry.call(@state)
-        free
-        value
+          entry.call(@state)
+        ensure
+          free
+        end
       end
 
       # Whether `#final` (or an explicit release) has already given the
@@ -161,6 +166,12 @@ module OpenRsyncCrystalCore
         entry = LibXxhash.xxh64_free
         entry.call(@state) if entry
         @state = Pointer(Void).null
+      end
+
+      # Returns the library's state when this wrapper is collected without a
+      # final digest or an explicit `#free`.
+      def finalize : Nil
+        free
       end
     end
 
@@ -185,12 +196,16 @@ module OpenRsyncCrystalCore
       end
 
       # Re-seeds this state in place, through the entry for the form it was
-      # created in, so a reused stream needs no create/free pair.
+      # created in. A state that has been freed has no library storage left,
+      # so it is refused like `#update` rather than handed a null pointer.
       def reset(seed : UInt64) : Nil
+        raise FinalizedError.new("#{@bits == 128 ? "xxh128" : "xxh3"} digest is already finalized") if @state.null?
+
         entry = @bits == 128 ? LibXxhash.xxh3_128_reset : LibXxhash.xxh3_64_reset
         raise Error.new("the xxh3 digest needs libxxhash, which could not be loaded") if entry.nil?
 
-        entry.call(@state, seed)
+        status = entry.call(@state, seed)
+        raise Error.new("the xxh3 digest could not be reset") unless status == 0
       end
 
       def digest64 : UInt64
@@ -226,6 +241,12 @@ module OpenRsyncCrystalCore
         entry = LibXxhash.xxh3_free
         entry.call(@state) if entry
         @state = Pointer(Void).null
+      end
+
+      # Returns the library's state when this wrapper is collected without a
+      # final digest or an explicit `#free`.
+      def finalize : Nil
+        free
       end
     end
 

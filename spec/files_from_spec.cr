@@ -230,6 +230,8 @@ class FilesFromTest < Minitest::Test
       "a/../../up"  => "backtracks",
       ".."          => "backtracks",
       "a//b"        => "doubled slash",
+      "a//"         => "doubled slash",
+      "sub//"       => "doubled slash",
     }.each do |name, expected|
       error = assert_raises(ProtocolError, "for #{name.inspect}") do
         FilesFrom.parse_connection(name)

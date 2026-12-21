@@ -73,6 +73,14 @@ class SuperTest < Minitest::Test
       "a group nobody is a member of was reported as one of ours"
   end
 
+  # `getgroups(2)` takes a C `int` count, not a `size_t`: the declaration in
+  # `permissions.cr` used `SizeT`, which only happens to work on x86-64 because
+  # the low word of the register is read.
+  def test_getgroups_is_declared_with_a_c_int_count
+    assert {{ LibC.methods.find { |entry| entry.name == "getgroups" }.stringify.includes?("size : Int") }},
+      "LibC.getgroups must take a C int count"
+  end
+
   # The group this process runs as, which is one it may give a file to.
   private def own_group : UInt32
     output = IO::Memory.new

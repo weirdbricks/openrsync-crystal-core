@@ -78,6 +78,10 @@ module OpenRsyncCrystalCore
     private def earned_item(entry : FileEntry, links : HardLinks?,
                             unchanged : Bool = false) : {Itemized, String?}?
       path = path_for(entry)
+      # The transfer root is the destination the caller named, and a link to a
+      # directory there is followed for its attributes as `apply_one_directory`
+      # follows it, so its line describes the directory rather than the link.
+      path = root_path(path) if entry.name == "."
       stat = replaced_below?(entry.name) ? nil : File.info?(path, follow_symlinks: false)
       # A follower of a hard-link group has no data of its own to move: the
       # name is linked to its leader at the end, which is what `h` says.
