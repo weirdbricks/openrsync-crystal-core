@@ -2311,10 +2311,16 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
 27, 30 and 31, one list and chunked, a pull and a receiving server).
 
 - **One entry fails, the run goes on and ends in 23.** `Receiver#entry_failed`
-  counts it in `#errors`, keeps a line in `#problems` (capped at
-  `MAX_PROBLEMS`; names are escaped as `\#ooo` and cut at
-  `MAX_PROBLEM_TEXT`) and writes it to `#diagnostics` (the server role hands
-  over its own stream). The sites: a directory (`make_directory`; its name goes
+  counts it in `#errors`, describes it and keeps the line in `#problems` (only
+  the first `MAX_PROBLEMS` are kept; stock describes every failure, so every one
+  is still said, measured at 1100). The line is rsync's own words, with the
+  `rsync: [generator]` or `rsync: [receiver]` prefix of its `rsyserr()` and the
+  strerror and errno in brackets; names are quoted as stock quotes them (the
+  full path, measured), escaped as `\#ooo` and cut at `MAX_PROBLEM_TEXT`. A
+  server sends it to its client as a transfer error (stderr there; a client
+  role writes it to `#diagnostics`). The lines stock sends as info, such as
+  `skipping non-regular file "p"`, go to stdout (`report_info`, `#info_output`
+  on a client). The sites: a directory (`make_directory`; its name goes
   into `@failed_dirs` and everything below it is skipped with rsync's one
   "Skipping any contents from this failed directory" line), implied
   directories, symlinks, specials, a basis copy (`settle_from_basis`: the file
@@ -2397,7 +2403,7 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   does after exit 11. Deletions at protocol 27 and `--delete-before` run before
   the directories are opened, as stock's do, and fail there.
 - **Deletions that fail are counted** (`Delete::Counts#failed`, told to the
-  caller through the receiver's `diagnostics` as "could not delete"): a name the
+  caller as an `rsync: [generator] delete_file: ... failed` line): a name the
   filesystem refuses ends the run in 23 at every timing, and, measured, does
   not count against `--max-delete` (three refused names under
   `--max-delete=1` are all tried, none is a skip). A name that is already gone

@@ -122,6 +122,11 @@ module OpenRsyncCrystalCore
     # over its own diagnostics stream.
     property diagnostics : IO?
 
+    # Where a client role writes the lines stock prints as info, such as
+    # "skipping non-regular file": stock's stdout. Nil (the default) writes them
+    # nowhere, as the itemized output is not the place for them.
+    property info_output : IO?
+
     # The first lines #report_problem produced, and the notices about alternate
     # basis directories this run left out, so a caller that has no stream for
     # them can still show what went wrong. Capped (MAX_PROBLEMS) for the first
@@ -304,10 +309,11 @@ module OpenRsyncCrystalCore
     # the file anyone asked for.
     HOLDING_DIR_MODE = 0o700
 
-    # How many lines about failed entries are kept in #problems and written to
-    # #diagnostics; the failures after that are still counted, and one line
-    # says so. Stock rsync prints every one, but a hostile peer chooses how
-    # many entries there are.
+    # How many lines about failed entries are kept in #problems. Every line is
+    # still described (written to #diagnostics, or sent to the peer), as stock
+    # rsync does, so a run with more failures than this describes all of them
+    # and keeps only the first MAX_PROBLEMS: a hostile peer chooses how many
+    # entries there are, so what is kept is bounded.
     MAX_PROBLEMS = 1000
 
     # The longest name or system message a line carries. A name is at most a
@@ -396,10 +402,6 @@ module OpenRsyncCrystalCore
     # never put in place.
     @failed_files : Set(String)
 
-    # How many failed entries have been put into words so far, past which only
-    # the count moves (see MAX_PROBLEMS).
-    @problem_lines : Int32
-
     # The one backup failure that has been raised, so a rescue meant for "this
     # entry could not be written" can tell it from a failure that is the run's
     # (#keep_backup).
@@ -478,7 +480,6 @@ module OpenRsyncCrystalCore
       @group_leaders = {} of String => String
       @wire_items = {} of String => {UInt16, String?}
       @failed_files = Set(String).new
-      @problem_lines = 0
       @backup_failure = nil
       @opened_dirs = {} of String => UInt32
       @landed_files = Set(String).new
@@ -1709,10 +1710,13 @@ module OpenRsyncCrystalCore
     # the name (never what a rule file held).
     private def delete_trouble : Delete::Trouble
       ->(what : String, name : String, error : Exception) do
-        if what == Delete::READ_FAILED || what == Delete::LOOK_FAILED
-          @scan_failures << name
+        @scan_failures << name if what == Delete::READ_FAILED || what == Delete::LOOK_FAILED
+        path = path_for_name(name)
+        if what == Delete::READ_FAILED
+          entry_failed("generator", %(opendir "#{problem_text(path)}" failed), error)
+        else
+          entry_failed("generator", %(recv_generator: failed to stat "#{problem_text(path)}"), error)
         end
-        entry_failed(what, name, error)
       end
     end
 
@@ -1824,7 +1828,8 @@ module OpenRsyncCrystalCore
         options = options.copy_with(max_delete: Math.max(limit - @deleted_total, 0_i64))
       end
       refused = ->(candidate : Delete::Candidate, error : File::Error) do
-        entry_failed("could not delete", candidate.name, error)
+        call = candidate.directory? ? "rmdir" : "unlink"
+        entry_failed("generator", %(delete_file: #{call}("#{problem_text(candidate.path)}") failed), error)
       end
       report = @itemize_io
       if @server && @session.protocol < 29
@@ -3184,7 +3189,7 @@ module OpenRsyncCrystalCore
         name = entry_at(index).try(&.name) || index.to_s
         mark_not_landed(name)
         @errors += 1
-        report_problem("#{problem_text(name)} failed verification -- update discarded")
+        report_problem("ERROR: #{problem_text(name)} failed verification -- update discarded.")
       end
 
       held_reports_flush
@@ -3584,7 +3589,7 @@ module OpenRsyncCrystalCore
       end
       true
     rescue error : File::Error
-      entry_failed("mkdir failed:", entry.name, error)
+      entry_failed("generator", %(recv_generator: mkdir "#{problem_text(path)}" failed), error)
       @failed_dirs << entry.name
       report_problem("*** Skipping any contents from this failed directory ***")
       false
@@ -3671,7 +3676,7 @@ module OpenRsyncCrystalCore
       begin
         Permissions.chmod_directory(path, held | 0o700_u32)
       rescue error : File::Error
-        entry_failed("failed to set permissions on", entry.name, error)
+        entry_failed("generator", %(failed to set permissions on "#{problem_text(path)}"), error)
         return
       end
       @opened_dirs[entry.name] = held
@@ -3699,7 +3704,7 @@ module OpenRsyncCrystalCore
         Permissions.chmod_directory(path, original)
       end
     rescue error : File::Error
-      entry_failed("failed to set permissions on", entry.name, error)
+      entry_failed("generator", %(failed to set permissions on "#{problem_text(path)}"), error)
     end
 
     # `--relative --no-implied-dirs` leaves the directories a name hangs off
@@ -3713,26 +3718,48 @@ module OpenRsyncCrystalCore
       return unless @options.dry_run.disabled?
       return unless @options.relative && @options.noimpdirs
 
+      carried = listed_directories(list)
       list.entries.each do |entry|
         next if entry.name == "."
         next if undescribed?(entry)
         next unless wanted?(entry)
         next if under_failed_dir?(entry.name)
+        next if carried_parent?(carried, entry.name)
 
-        guard_parents!(entry.name)
-        parent = File.dirname(path_for(entry))
-        next if parent == @sink || parent == "."
-        # Nothing outside the sink is ours to create.
-        next unless parent.starts_with?("#{@sink}/")
-
-        begin
-          Dir.mkdir_p(parent)
-        rescue error : File::Error
-          # The name below it is then refused for want of a directory, and
-          # counted again on its own, which is what rsync's receiver does.
-          entry_failed("mkdir failed:", File.dirname(entry.name), error)
-        end
+        make_implied_parent(entry)
       end
+    end
+
+    # Makes the directories above one name, when they are not there and lie in the
+    # sink. A failure is said here, and the name below it is refused for want of a
+    # directory and counted again on its own, which is what rsync's receiver does.
+    private def make_implied_parent(entry : FileEntry) : Nil
+      guard_parents!(entry.name)
+      parent = File.dirname(path_for(entry))
+      return if parent == @sink || parent == "."
+      # Nothing outside the sink is ours to create.
+      return unless parent.starts_with?("#{@sink}/")
+
+      begin
+        Dir.mkdir_p(parent)
+      rescue error : File::Error
+        entry_failed("generator", %(recv_generator: mkdir "#{problem_text(path_for_name(File.dirname(entry.name)))}" failed), error)
+      end
+    end
+
+    # The directories the list carries, by name.
+    private def listed_directories(list : FileList) : Hash(String, FileEntry)
+      carried = {} of String => FileEntry
+      list.entries.each { |entry| carried[entry.name] = entry if entry.directory? }
+      carried
+    end
+
+    # Whether the parent of *name* is a directory the list carries and will make.
+    # It is made in its own turn, where a failure is said once and the names below
+    # it are skipped; making it here too would say the same failure twice.
+    private def carried_parent?(carried : Hash(String, FileEntry), name : String) : Bool
+      parent = carried[File.dirname(name)]?
+      !parent.nil? && wanted?(parent)
     end
 
     # `-K` keeps a destination symlink that points at a directory, ported from
@@ -3894,13 +3921,19 @@ module OpenRsyncCrystalCore
 
     private def prepare_links(list : FileList, linked : Set(String)) : Nil
       return unless @options.dry_run.disabled?
-      return unless @options.preserve_links
 
       list.entries.each do |entry|
         next unless entry.symlink?
         next if undescribed?(entry)
         next if under_failed_dir?(entry.name)
         next if linked.includes?(entry.name)
+
+        # Without -l a link is a non-regular file to this side, and the reference
+        # says so as it does for a special it does not carry, then goes on.
+        unless @options.preserve_links
+          report_info(%(skipping non-regular file "#{problem_text(entry.name)}"))
+          next
+        end
         target = entry.link
         raise ProtocolError.new("#{entry.name}: symlink without a target") unless target
 
@@ -3956,7 +3989,7 @@ module OpenRsyncCrystalCore
 
 
     rescue error : File::Error
-      entry_failed("symlink failed:", entry.name, error)
+      entry_failed("generator", %(symlink "#{problem_text(path_for_name(entry.name))}" -> "#{problem_text(target)}" failed), error)
     end
 
     # Puts the link at its name. A directory standing there is replaced only
@@ -4125,7 +4158,7 @@ module OpenRsyncCrystalCore
         # this side does not have. It is a notice and not an error: stock still
         # exits 0 (measured), and the itemized report has no line for it.
         if skipped_special?(entry)
-          report_problem("skipping non-regular file #{problem_text(entry.name)}")
+          report_info(%(skipping non-regular file "#{problem_text(entry.name)}"))
           next
         end
 
@@ -4214,15 +4247,18 @@ module OpenRsyncCrystalCore
         info = nil
       end
 
-      unless info || create_special(entry, path)
-        @errors += 1
-        report_problem("mknod failed: #{problem_text(entry.name)}")
-        return
+      unless info
+        begin
+          create_special(entry, path)
+        rescue error : File::Error
+          entry_failed("generator", %(mknod "#{problem_text(path)}" failed), error)
+          return
+        end
       end
 
       apply_metadata(entry, path)
     rescue error : File::Error
-      entry_failed("special file failed:", entry.name, error)
+      entry_failed("generator", %(recv_generator: failed to stat "#{problem_text(path_for(entry))}"), error)
     end
 
     # What the alternate basis directories make of one fifo, socket or device
@@ -4365,19 +4401,25 @@ module OpenRsyncCrystalCore
     # entry exists, because `mkfifo()` answers to the umask. A device number
     # the peer sent as a negative int is taken as the bits it carries rather
     # than raising where a node is what was asked for.
-    private def create_special(entry : FileEntry, path : String) : Bool
+    private def create_special(entry : FileEntry, path : String) : Nil
       # A fake-super sink cannot have the fifo, the socket or the node itself —
       # or at least cannot dress it — so it keeps an empty regular file with
       # the described stat beside it, and the sender reads the kind back out of
       # that attribute. Stock rsync 3.5.0 leaves a regular file of the
       # described access permissions behind for every one of them.
-      return write_placeholder(path, "") if @options.fake_super
+      if @options.fake_super
+        raise File::Error.from_errno("mknod", file: path) unless write_placeholder(path, "")
+        return
+      end
 
-      return LibC.mkfifo(path, (entry.mode & 0o7777).to_u).zero? if entry.fifo?
+      if entry.fifo?
+        raise File::Error.from_errno("mknod", file: path) unless LibC.mkfifo(path, (entry.mode & 0o7777).to_u).zero?
+        return
+      end
 
       kind = LibC::ModeT.new(entry.mode & FileEntry::FORMAT_MASK)
       device = LibC::DevT.new(entry.rdev.unsafe_as(UInt32))
-      LibC.mknod(path, kind | (entry.mode & 0o7777).to_u, device).zero?
+      raise File::Error.from_errno("mknod", file: path) unless LibC.mknod(path, kind | (entry.mode & 0o7777).to_u, device).zero?
     end
 
     # Asks for every regular file of one batch that is missing or differs, and
@@ -4548,7 +4590,7 @@ module OpenRsyncCrystalCore
       return if @unreachable.includes?(name)
 
       @unreachable << name
-      entry_failed("failed to examine", name, error)
+      entry_failed("generator", %(recv_generator: failed to stat "#{problem_text(path_for_name(name))}"), error)
     end
 
     # Whether `--existing` and `--ignore-existing` leave this name to the run:
@@ -4812,7 +4854,7 @@ module OpenRsyncCrystalCore
       report_problem("could not make way for new #{noun || way_noun(entry)}: #{problem_text(entry.name)}")
       false
     rescue error : File::Error
-      entry_failed("could not make way for new #{noun || way_noun(entry)}:", entry.name, error)
+      entry_failed("generator", "could not make way for new #{noun || way_noun(entry)}: #{problem_text(entry.name)}", error)
       false
     end
 
@@ -5700,7 +5742,7 @@ module OpenRsyncCrystalCore
       # A copy that could not be made (an unreadable basis file, no room for a
       # temporary one) is counted, and the sender is asked for the file as if
       # no basis had held it: that is what rsync's generator falls back to.
-      entry_failed("failed to copy", entry.name, error)
+      entry_failed("generator", %(failed to copy "#{problem_text(path)}"), error)
       BasisSettlement::NotSettled
     end
 
@@ -6354,9 +6396,9 @@ module OpenRsyncCrystalCore
     # basis when the answer points at one, because a compressed stream is only
     # readable when the history is rebuilt from them.
     private def refuse_answer(entry : FileEntry, blocks : BlkSet, basis : Basis,
-                              digest : Checksum::Stream, what : String,
-                              error : Exception) : Landing
-      entry_failed(what, entry.name, error)
+                              digest : Checksum::Stream, who : String,
+                              what : String, error : Exception) : Landing
+      entry_failed(who, what, error)
       mark_not_landed(entry.name)
       write_tokens(Discard.new, blocks, basis, digest, entry.name)
       @session.wire.read_bytes(@session.checksum_length)
@@ -6383,7 +6425,8 @@ module OpenRsyncCrystalCore
         rescue error : File::Error
           # No temporary copy, so nowhere to put the bytes: they are read and
           # dropped, and this file is the one that failed.
-          return refuse_answer(entry, blocks, basis, digest, "mkstemp failed:", error)
+          return refuse_answer(entry, blocks, basis, digest, "receiver",
+            %(mkstemp "#{problem_text(error.file.to_s)}" failed), error)
         end
         # What became of the temp file, for the settling below: `landed` says
         # the rename already put it in place, and `redo` that its bytes were
@@ -6455,7 +6498,7 @@ module OpenRsyncCrystalCore
 
         if failure
           mark_not_landed(entry.name)
-          entry_failed("rename failed:", entry.name, failure)
+          entry_failed("receiver", %(rename "#{problem_text(temp)}" -> "#{problem_text(path)}" failed), failure)
           return Landing::Failed
         end
 
@@ -6520,11 +6563,11 @@ module OpenRsyncCrystalCore
 
       basis = Basis.new(source, blocks, @options.open_noatime, vetted, entry.offered_size)
       begin
-        return refuse_answer(entry, blocks, basis, digest, "open failed:", cleared) if cleared
+        return refuse_answer(entry, blocks, basis, digest, "receiver", open_failed(path), cleared) if cleared
         begin
           file = open_in_place(entry, path)
         rescue error : File::Error
-          return refuse_answer(entry, blocks, basis, digest, "open failed:", error)
+          return refuse_answer(entry, blocks, basis, digest, "receiver", open_failed(path), error)
         end
         begin
           # A zero run is written out rather than seeked over: the destination
@@ -6619,11 +6662,11 @@ module OpenRsyncCrystalCore
       # literals — so the basis is opened for its guard alone.
       basis = Basis.new(path, blocks, offered: entry.offered_size)
       begin
-        return refuse_answer(entry, blocks, basis, digest, "open failed:", cleared) if cleared
+        return refuse_answer(entry, blocks, basis, digest, "receiver", open_failed(path), cleared) if cleared
         begin
           file = open_in_place(entry, path)
         rescue error : File::Error
-          return refuse_answer(entry, blocks, basis, digest, "open failed:", error)
+          return refuse_answer(entry, blocks, basis, digest, "receiver", open_failed(path), error)
         end
         begin
           reserve_length(file, entry, current: in_place_length(file))
@@ -7054,8 +7097,7 @@ module OpenRsyncCrystalCore
         raise error if error.same?(@backup_failure) || error.is_a?(Stopped)
 
         mark_not_landed(entry.name)
-        @errors += 1
-        warn_delayed(entry.name, error)
+        warn_delayed(path, copy, error)
       end
     end
 
@@ -7076,8 +7118,8 @@ module OpenRsyncCrystalCore
     # Reports a rename that could not be made, which is a file that did not
     # land rather than a transfer that stopped: rsync's `handle_delayed_updates`
     # prints it and carries on (`"rename failed for %s (from %s)"`).
-    private def warn_delayed(name : String, error : Exception) : Nil
-      report_problem("rename failed for #{name}: #{error.message}")
+    private def warn_delayed(path : String, copy : String, error : Exception) : Nil
+      entry_failed("receiver", %(rename failed for "#{problem_text(path)}" (from "#{problem_text(copy)}")), error)
     end
 
     # One entry this side could not make or write: counted, put in words, and
@@ -7091,24 +7133,66 @@ module OpenRsyncCrystalCore
     # that could not be kept. The last of those travels as a `File::Error` like
     # the entry failures do, so #keep_backup marks the one it raised and this
     # puts it back.
-    private def entry_failed(what : String, name : String, error : Exception) : Nil
+    private def entry_failed(who : String, what : String, error : Exception) : Nil
       raise error if error.same?(@backup_failure) || error.is_a?(WriteFailure)
 
       @errors += 1
-      report_problem("#{what} #{problem_text(name)}: #{error.message.try { |text| problem_text(text) }}")
+      report_problem("rsync: [#{who}] #{what}: #{system_message(error)}")
     end
 
-    # Keeps one line about a failed entry, until MAX_PROBLEMS of them have been
-    # kept; the one after the last says the rest are only counted.
-    private def report_problem(line : String) : Nil
-      return if @problem_lines > MAX_PROBLEMS
+    # The reason a failed call gives, written the way rsync's `rsyserr()` writes
+    # it: the system message and the errno in brackets.
+    private def system_message(error : Exception) : String
+      if error.is_a?(IO::Error) && (os = error.os_error)
+        "#{os.message} (#{os.value})"
+      else
+        problem_text(error.message || "")
+      end
+    end
 
-      @problem_lines += 1
-      line = "further failures are counted but not described" if @problem_lines > MAX_PROBLEMS
-      @problems << line
-      @diagnostics.try(&.puts("rsync: #{line}"))
+    # The message of a file that could not be opened for the update, which is
+    # the same whether a basis copy or the file itself was refused.
+    private def open_failed(path : String) : String
+      %(open "#{problem_text(path)}" failed)
+    end
+
+    # Describes one line about a failed entry, as stock's FERROR_XFER does: every
+    # one is said, with no prefix of its own (the line carries rsync's `rsync: [who]`
+    # where stock has one). A server sends it to its client as a transfer error,
+    # which stock's client prints on stderr; a client writes it to its diagnostics.
+    private def report_problem(line : String) : Nil
+      keep_problem(line)
+      if @server && @session.wire.multiplex_writes?
+        @session.wire.write_bytes("#{line}\n".to_slice, IOTag::ErrorXfer)
+      else
+        describe(line)
+      end
+    end
+
+    # Says one line that stock prints as info (FINFO), such as "skipping
+    # non-regular file": stdout on the client, which a server sends as an info
+    # message. It is not an error and is not counted.
+    private def report_info(line : String) : Nil
+      keep_problem(line)
+      if @server
+        return unless @session.wire.multiplex_writes?
+
+        @session.wire.write_bytes("#{line}\n".to_slice, IOTag::Info)
+      else
+        @info_output.try(&.puts(line))
+      end
+    end
+
+    # Keeps one line about a failed entry, while MAX_PROBLEMS of them are kept.
+    private def keep_problem(line : String) : Nil
+      @problems << line if @problems.size < MAX_PROBLEMS
+    end
+
+    # Writes one line to the diagnostics stream of a client role. A stream nobody
+    # reads is not a reason to stop the transfer.
+    private def describe(line : String) : Nil
+      @diagnostics.try(&.puts(line))
     rescue IO::Error
-      # A stream nobody reads is not a reason to stop the transfer.
     end
 
     # A name or a system message as it goes into a line: control bytes are
@@ -7270,7 +7354,7 @@ module OpenRsyncCrystalCore
       error = File::Error.from_errno("Unable to set times", file: path)
       return if link && error.os_error.in?(Errno::EOPNOTSUPP, Errno::ENOSYS)
 
-      entry_failed("failed to set times on", entry.name, error)
+      entry_failed("generator", %(failed to set times on "#{problem_text(path)}"), error)
     end
 
     # Whether the modification time this run would write is a change at all.
@@ -7399,7 +7483,7 @@ module OpenRsyncCrystalCore
     private def change_mode(entry : FileEntry, path : String, mode : UInt32) : Nil
       File.chmod(path, mode.to_i)
     rescue error : File::Error
-      entry_failed("failed to set permissions on", entry.name, error)
+      entry_failed("receiver", %(failed to set permissions on "#{problem_text(path)}"), error)
     end
 
     # A landed name's own mode, in the four-digit form, or nil when it is not
@@ -7966,7 +8050,7 @@ module OpenRsyncCrystalCore
           # A follower that cannot be linked (a non-empty directory in its way,
           # a directory this side may not write to) is one failed entry, not a
           # reason to end the transfer.
-          entry_failed("hard link failed:", follower, error)
+          entry_failed("generator", %(link "#{problem_text(follower_path)}" => "#{problem_text(leader_path)}" failed), error)
         end
       end
     end
@@ -8001,7 +8085,7 @@ module OpenRsyncCrystalCore
         make_link(entry, target)
       elsif special?(entry)
         if skipped_special?(entry)
-          report_problem("skipping non-regular file #{problem_text(entry.name)}")
+          report_info(%(skipping non-regular file "#{problem_text(entry.name)}"))
         else
           make_special(entry)
         end
@@ -8062,7 +8146,7 @@ module OpenRsyncCrystalCore
         info = File.info?(path, follow_symlinks: false)
         make_way_for_follower(links, follower, path, info)
       rescue error : File::Error
-        entry_failed("failed to examine", follower, error)
+        entry_failed("generator", %(recv_generator: failed to stat "#{problem_text(path_for_name(follower))}"), error)
       end
     end
 

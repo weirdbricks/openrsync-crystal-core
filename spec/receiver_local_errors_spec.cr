@@ -115,7 +115,7 @@ class ReceiverLocalErrorsTest < Minitest::Test
         assert_equal 0, receiver.stats.files_transferred
         assert_empty Dir.children(dest)
         assert_equal 2, receiver.problems.size
-        assert_match(/mkstemp failed: a: /, receiver.problems.first)
+        assert_match(/\Arsync: \[receiver\] mkstemp ".*" failed: /, receiver.problems.first)
       end
     end
 
@@ -168,7 +168,7 @@ class ReceiverLocalErrorsTest < Minitest::Test
 
         assert_equal 1, receiver.errors
         assert_equal %w[z], peer.requests
-        assert_match(/mkdir failed: ro\/sub: /, receiver.problems.first)
+        assert_match(/\Arsync: \[generator\] recv_generator: mkdir ".*\/ro\/sub" failed: /, receiver.problems.first)
         assert_includes receiver.problems.last, "Skipping any contents"
         refute File.exists?(File.join(dest, "ro", "sub"))
       end

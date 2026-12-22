@@ -513,7 +513,7 @@ class ReceiverFixTest < Minitest::Test
 
       refute File.exists?(File.join(sink, "pipe"))
       assert_equal 0, receiver.errors
-      assert_equal ["skipping non-regular file pipe"], receiver.problems
+      assert_equal [%(skipping non-regular file "pipe")], receiver.problems
       assert_empty lines.to_s
     end
   end
@@ -533,7 +533,7 @@ class ReceiverFixTest < Minitest::Test
 
       refute File.exists?(File.join(sink, "dev"))
       assert_equal 0, receiver.errors
-      assert_equal ["skipping non-regular file dev"], receiver.problems
+      assert_equal [%(skipping non-regular file "dev")], receiver.problems
       assert_empty lines.to_s
     end
   end
