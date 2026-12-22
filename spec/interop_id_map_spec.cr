@@ -19,6 +19,12 @@ class InteropIdMapTest < Minitest::Test
 
   PROTOCOLS = [27, 30, 31]
 
+  # The sink's `sub` before a run, by its mode (`nil`: not there), and the modes
+  # the sender gives its `sub`. The sender can read and search each of them, so
+  # what fails is the sink's own (issue 252).
+  SUPER_SINK_MODES   = [nil, 0o755, 0o555, 0o600, 0o500]
+  SUPER_SENDER_MODES = [0o755, 0o555, 0o500]
+
   # The sender's stamp for the trees the time tests build (issue 241).
   OLD_TIME = 1_600_000_000_i64
 
@@ -561,6 +567,317 @@ class InteropIdMapTest < Minitest::Test
         end
       end
     end
+  end
+
+  # `--super` never adds the owner's write or search bit to a directory (issue
+  # 252). A directory takes its final attributes first, the owner and under `-p`
+  # the sender's mode, and the run then works in whatever mode it has. Measured
+  # with stock 3.5.0 as a non-root user, push and pull, protocols 27 to 31: a
+  # directory that cannot be written or searched in that state is left empty and
+  # the run ends in 23. The expectations below are the stock outcome, checked
+  # against stock as well.
+  def test_super_push_works_in_a_directory_as_stock_does
+    [27, 29, 30, 31].each do |protocol|
+      [["-rlpt"], ["-rlt"]].each do |flags|
+        SUPER_SINK_MODES.each do |held|
+          SUPER_SENDER_MODES.each do |sub_mode|
+            with_pair(->(root : String) { build_super_tree(root, sub_mode) }) do |source, dest, reference|
+              prepare_super_sink(dest, held)
+              prepare_super_sink(reference, held)
+              label = "#{flags.join(" ")} sink #{held.try(&.to_s(8)) || "new"} sub #{sub_mode.to_s(8)} at protocol #{protocol}"
+              begin
+                args = flags + ["--super"]
+                status, output = push_flags(args, source, dest, protocol)
+                stock_status, stock_output = stock_push_flags(args, twin_of(dest), reference, protocol)
+
+                assert_equal stock_status, status, "the exit status differs from stock (#{label})"
+                assert_equal super_expected_status(held, sub_mode, flags), status,
+                  "stock's outcome is not the premise of this test (#{label})"
+                assert_equal full_shape_of(reference), full_shape_of(dest),
+                  "the tree differs from stock (#{label})"
+                assert_equal said_lines(stock_output, reference).sort, said_lines(output, dest).sort,
+                  "the lines said differ from stock (#{label})"
+              ensure
+                [source, twin_of(dest), dest, reference].each { |root| reopen_sink(root) }
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  # The update and deletion options in a read-only directory: `--delete` at each
+  # timing, `--delay-updates`, `--inplace`, `--backup` with and without a
+  # directory of its own, `-O`, and a dry run. Each is compared with stock.
+  def test_super_update_and_delete_options_work_in_a_directory_as_stock_does
+    [27, 29, 30, 31].each do |protocol|
+      option_sets = [["--delete-before"], ["--delete-during"], ["--delete-after"],
+                     ["--delay-updates"], ["--inplace"], ["--backup", "--suffix=.x"],
+                     ["--backup", "--backup-dir=bk"], ["-n"]]
+      option_sets << ["--delete-delay"] if protocol >= 30
+      option_sets.each do |extra|
+        flags = ["-rlpt"]
+        [0o755, 0o555].each do |sub_mode|
+          # A sink that cannot be searched (`600`) makes the deletion scan fail
+          # with lines stock words differently (`readlink_stat`, and no skip
+          # line); the push test covers that mode without a deletion.
+          [nil, 0o755, 0o555, 0o500].each do |held|
+            with_pair(->(root : String) { build_super_tree(root, sub_mode) }) do |source, dest, reference|
+              prepare_super_sink(dest, held)
+              prepare_super_sink(reference, held)
+              label = "#{extra.join(" ")} sink #{held.try(&.to_s(8)) || "new"} sub #{sub_mode.to_s(8)} at protocol #{protocol}"
+              begin
+                args = flags + extra + ["--super"]
+                status, output = push_flags(args, source, dest, protocol)
+                stock_status, stock_output = stock_push_flags(args, twin_of(dest), reference, protocol)
+
+                assert_equal stock_status, status, "the exit status differs from stock (#{label})"
+                backup_dir = extra.any?(&.starts_with?("--backup-dir"))
+                assert_equal full_shape_of(reference, !backup_dir), full_shape_of(dest, !backup_dir),
+                  "the tree differs from stock (#{label})"
+                assert_equal without_deletions(said_lines(stock_output, reference)),
+                  without_deletions(said_lines(output, dest)),
+                  "the lines said differ from stock (#{label})"
+              ensure
+                [source, twin_of(dest), dest, reference].each { |root| reopen_sink(root) }
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  # A pull is the same rule with this side as the receiver: its own options
+  # decide it, and stock's sender is the reference (issue 252).
+  def test_super_pull_works_in_a_directory_as_stock_does
+    [27, 29, 30, 31].each do |protocol|
+      [true, false].each do |perms|
+        SUPER_SINK_MODES.each do |held|
+          SUPER_SENDER_MODES.each do |sub_mode|
+            with_pair(->(root : String) { build_super_tree(root, sub_mode) }) do |source, dest, reference|
+              prepare_super_sink(dest, held)
+              prepare_super_sink(reference, held)
+              flags = perms ? ["-rlpt"] : ["-rlt"]
+              label = "#{flags.join(" ")} sink #{held.try(&.to_s(8)) || "new"} sub #{sub_mode.to_s(8)} at protocol #{protocol}"
+              begin
+                options = Options.new(recursive: true, preserve_times: true,
+                  preserve_perms: perms, preserve_links: true, super_user: true)
+                errors, problems = pull_outcome(options, source, dest, protocol,
+                  inc_recurse: protocol >= 30)
+                stock_args = flags + ["--super", "--protocol=#{protocol}", "-e", stand_in]
+                stock_status, stock_output = run_rsync_output(stock_args + ["host:#{source}/", "#{reference}/"])
+
+                assert_equal stock_status, errors.zero? ? 0 : 23,
+                  "the exit status differs from stock (#{label})"
+                assert_equal full_shape_of(reference), full_shape_of(dest),
+                  "the pulled tree differs from stock (#{label})"
+                assert_equal said_lines(stock_output, reference).sort,
+                  problems.map { |line| normalize_said(line.lchop("rsync: "), dest) }.sort!,
+                  "the lines said differ from stock (#{label})"
+              ensure
+                [source, twin_of(dest), dest, reference].each { |root| reopen_sink(root) }
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  # The transfer root takes its own mode before anything inside it is made, as
+  # a directory does (issue 252): a read-only root that the sender gives `755`
+  # under `-p` is filled, and one that keeps its mode is not.
+  def test_super_transfer_root_works_in_its_mode_as_stock_does
+    [27, 31].each do |protocol|
+      [["-rlpt"], ["-rlt"]].each do |flags|
+        [0o755, 0o555].each do |root_mode|
+          [0o755, 0o555].each do |sink_mode|
+            with_pair(->(root : String) { build_super_tree(root, 0o755) }) do |source, dest, reference|
+              File.chmod(source, root_mode)
+              File.chmod(twin_of(dest), root_mode)
+              File.chmod(dest, sink_mode)
+              File.chmod(reference, sink_mode)
+              label = "#{flags.join(" ")} root #{root_mode.to_s(8)} sink #{sink_mode.to_s(8)} at protocol #{protocol}"
+              begin
+                args = flags + ["--super"]
+                status, output = push_flags(args, source, dest, protocol)
+                stock_status, stock_output = stock_push_flags(args, twin_of(dest), reference, protocol)
+
+                assert_equal stock_status, status, "the exit status differs from stock (#{label})"
+                assert_equal full_shape_of(reference), full_shape_of(dest),
+                  "the tree differs from stock (#{label})"
+                assert_equal said_lines(stock_output, reference).sort, said_lines(output, dest).sort,
+                  "the lines said differ from stock (#{label})"
+              ensure
+                [source, twin_of(dest), dest, reference].each do |root|
+                  File.chmod(root, 0o755)
+                  reopen_sink(root)
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  # Without `--super` nothing changes: a read-only directory the run owns is
+  # opened as before, so stock's outcome (filled, exit 0) is the one it gets.
+  def test_without_super_a_read_only_directory_is_still_opened
+    [27, 31].each do |protocol|
+      with_pair(->(root : String) { build_super_tree(root, 0o755) }) do |source, dest, reference|
+        prepare_super_sink(dest, 0o555)
+        prepare_super_sink(reference, 0o555)
+        begin
+          status, output = push_flags(["-rlpt"], source, dest, protocol)
+          stock_status, stock_output = stock_push_flags(["-rlpt"], twin_of(dest), reference, protocol)
+
+          assert_equal 0, stock_status, "stock does not fill a read-only directory without --super"
+          assert_equal stock_status, status, "the exit status differs from stock at protocol #{protocol}"
+          assert_equal full_shape_of(reference), full_shape_of(dest),
+            "the tree differs from stock at protocol #{protocol}"
+          assert_equal said_lines(stock_output, reference), said_lines(output, dest),
+            "the lines said differ from stock at protocol #{protocol}"
+        ensure
+          [source, twin_of(dest), dest, reference].each { |root| reopen_sink(root) }
+        end
+      end
+    end
+  end
+
+  # Stock's exit status for a `--super` push of the family above. A directory is
+  # worked in with the mode it has while it is filled: the sender's mode for a
+  # new one and, under `-p`, for an existing one; the sink's own otherwise.
+  # Anything inside needs owner write and search (`0300`).
+  private def super_expected_status(held : Int32?, sub_mode : Int32, flags : Array(String)) : Int32
+    working = held.nil? || flags.includes?("-rlpt") ? sub_mode : held
+    (working & 0o300) == 0o300 ? 0 : 23
+  end
+
+  # The source of the `--super` family: `sub` with the mode `sub_mode`, a file
+  # and a nested directory with a file, all with fixed times, built the same way
+  # in the source and in the stock twin (issue 252).
+  private def build_super_tree(root : String, sub_mode : Int32) : Nil
+    sub = File.join(root, "sub")
+    deep = File.join(sub, "deep")
+    Dir.mkdir_p(deep)
+    File.write(File.join(sub, "b"), "b\n")
+    File.write(File.join(deep, "h"), "h\n")
+    old = Time.unix(OLD_TIME)
+    [File.join(sub, "b"), File.join(deep, "h"), deep, sub, root].each do |path|
+      File.utime(old, old, path)
+    end
+    File.chmod(sub, sub_mode)
+  end
+
+  # The destination's `sub` as a run finds it: not there (`nil`), or there with
+  # the mode `held`. When it is there it holds an old `b` that needs an update
+  # and an extra `x` for `--delete`.
+  private def prepare_super_sink(root : String, held : Int32?) : Nil
+    return unless held
+
+    sub = File.join(root, "sub")
+    Dir.mkdir(sub)
+    old = Time.unix(OLD_TIME - 100_000)
+    %w[b x].each do |name|
+      path = File.join(sub, name)
+      File.write(path, "#{name}\n")
+      File.utime(old, old, path)
+    end
+    File.chmod(sub, held)
+  end
+
+  # The stock twin of a destination: the same tree built for the reference run.
+  private def twin_of(dest : String) : String
+    File.join(File.dirname(dest), "twin")
+  end
+
+  # A push of `source` into this side's server with the given options (no `-p`
+  # or `-g` is added here: the flags are the whole of the command).
+  private def push_flags(flags : Array(String), source : String, dest : String,
+                         protocol : Int32) : {Int32, String}
+    run_rsync_output(flags + ["--protocol=#{protocol}", "-e", stand_in,
+                              "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+  end
+
+  # The same push by stock rsync, the reference.
+  private def stock_push_flags(flags : Array(String), source : String, dest : String,
+                               protocol : Int32) : {Int32, String}
+    run_rsync_output(flags + ["--protocol=#{protocol}", "-e", stand_in,
+                              "#{source}/", "host:#{dest}/"])
+  end
+
+  # A pull into this side's receiver from stock's sender: the error count and the
+  # lines the receiver kept, in the order it said them.
+  private def pull_outcome(options : Options, source : String, dest : String,
+                           protocol : Int32, inc_recurse : Bool = false) : {Int64, Array(String)}
+    argv = ServerArgs.build(options, :receiver, sources: ["#{source}/"],
+      protocol: protocol, inc_recurse: inc_recurse)
+    child = Transport::Child.new(argv)
+    begin
+      session = Session.new(Wire.new(child), local_version: protocol,
+        inc_recurse_requested: inc_recurse)
+      Handshake.client(session)
+      receiver = Receiver.new(session, options, dest, sources: ["#{source}/"])
+      perform { receiver.run }
+      child.close_write
+      child.stderr.gets_to_end
+      child.wait(30.seconds)
+      {receiver.errors, receiver.problems}
+    ensure
+      child.close
+    end
+  end
+
+  # Every entry under `root` as its kind, mode, group, size and time: a time is
+  # the sender's or another one, since the run's own time is not reproducible.
+  # The root itself is included.
+  #
+  # `root_time` is off where a backup directory is made in the root: stock keeps
+  # the time that creation gives the root and this side keeps the sender's, with
+  # or without `--super` (a divergence of its own, not this family's).
+  private def full_shape_of(root : String, root_time : Bool = true) : Array(String)
+    paths = [root] + Dir.glob(File.join(root, "**", "*")).sort!
+    paths.map do |path|
+      name = path == root ? "." : path[(root.size + 1)..]
+      begin
+        info = File.info(path, follow_symlinks: false)
+        size = info.directory? ? "-" : info.size.to_s
+        stamp = path == root && !root_time ? "-" : (mtime_of(path) == OLD_TIME ? "sender" : "other")
+        "#{name} #{info.type} #{mode_of(path).to_s(8)} #{group_of(path)} #{size} #{stamp}"
+      rescue File::Error
+        # Inside a directory that cannot be searched a name is listed but not
+        # statted; both trees show that the same way.
+        "#{name} unreadable"
+      end
+    end
+  end
+
+  # The lines stock says about a run that could not make something: its
+  # `rsync: ` prefix is taken off, and the rest goes through #normalize_said.
+  # The summary line is left out, since the receiver keeps it apart.
+  private def said_lines(text : String, root : String) : Array(String)
+    text.lines.reject { |line| line.starts_with?("rsync error:") || line.empty? }
+      .map { |line| normalize_said(line.lchop("rsync: "), root) }
+  end
+
+  # The lines without a failed removal. Stock names the removal as `unlink(NAME)`
+  # with the name the sink knows it by, and this side writes `unlink("PATH")`,
+  # and a non-`--super` run prints no such line at all: a divergence in the
+  # deletion messages that is not the one this family is about, so those lines
+  # are left out of the comparison here.
+  private def without_deletions(lines : Array(String)) : Array(String)
+    lines.reject(&.includes?("delete_file:"))
+  end
+
+  # One line with the tree's own path as ROOT, and a temporary file's name as
+  # TMP (stock's random `.NAME.XXXXXX`, this side's `NAME.openrsync.HEX`).
+  private def normalize_said(line : String, root : String) : String
+    line.gsub(root, "ROOT")
+      .gsub(/\/\.([^\/"]+)\.[A-Za-z0-9]{6}"/, "/\\1.TMP\"")
+      .gsub(/\/([^\/"]+)\.openrsync\.[0-9a-f]+"/, "/\\1.TMP\"")
   end
 
   # The sink as stock leaves it before a run: `sub` is a directory the owner may

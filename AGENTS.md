@@ -1234,6 +1234,27 @@ rules below are all `am_root` tests upstream.
   transfer root, the directories the run makes and an existing one with the
   sender's time (issue 241), but not a file's or a symlink's, which keep the
   time the run gave them.
+- **Under `--super` a directory is worked in as stock works in it (issue 252).**
+  Stock never adds the owner's write or search bit to a directory under
+  `--super` (`directory_final_mode` adds none here, `super_directory?`). It gives
+  a directory its final attributes first, the owner and under `-p` the sender's
+  mode, and then works in whatever mode it has. The port does the same: an
+  existing directory is handed to `settle_super_directory` when it is reached
+  (no `chmod` to `rwx` as for an ordinary owner), and a new one takes its sent
+  mode when its owner is accepted (`settle_made_owner`) as well as when it is
+  refused. Measured with stock 3.5.0 as a non-root user at protocols 27 to 31: a push
+  to the port server (`-rlpt`, `-rlt`, `-rlt -O`, `-rlptog`, `-n`, `--delete`
+  at every timing, `--delay-updates`, `--inplace`, `--backup` with a suffix or a
+  backup dir, incremental and single lists, new and existing sinks, a nested
+  directory, the transfer root) and a push with `--chmod=D700` to the port
+  server. A pull's receiver is the library one, which the specs drive, because
+  `port-cli` takes neither `--super` nor `--chmod`: a pull through it is only
+  measured without them. The rule that
+  came out: a directory the run works in with owner write and search is filled,
+  and any other is left empty with exit 23, each thing that cannot be made in it
+  being one error. `600`, `300` and `200` keep the sent mode, `500` too. Without
+  `--super`, and with `--fake-super`, nothing here applies. A process that really
+  is root keeps the old path (`super_directory?` is false for it).
 - **`--super` and `--fake-super` together are refused by name.** They are one
   value upstream, so a command line carrying both means whichever came last
   (measured: `--super --fake-super` lands a stored mode, `--fake-super --super`
@@ -2522,7 +2543,11 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   when the mode cannot go back the descriptor is closed and the file refused,
   so nothing is left writable. A file that is not ours keeps the old refusal
   (exit 23, "open failed"). Not measured: a file owned by someone else (a
-  normal user cannot make one).
+  normal user cannot make one). Under `--super` only, a name that is not there at
+  all, where the create is refused, is reported as stock reports it: stock's second open,
+  without `O_CREAT`, gives ENOENT (strace at 3.5.0; `--inplace --super` into a
+  new `555` directory says "open ... failed: No such file or directory", where
+  EACCES was said before; issue 252, `plain_open_refusal`).
 - **A file whose redo fails its checksum again** is counted, its old
   destination is kept, and the run goes on; each such file is counted.
 - **Still ends the run** (stock agrees where it was measured): every
@@ -2539,7 +2564,8 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
 - **Read-only directories.** A directory this process owns whose mode lacks
   `rwx` for the owner is given `rwx` before anything inside it is read
   (`open_directories`, via `fchmodat(AT_SYMLINK_NOFOLLOW)`; never for a
-  dry run, a symlink, a `--no-implied-dirs` parent, or as root) and put back in
+  dry run, a symlink, a `--no-implied-dirs` parent, as root, or under `--super`
+  as a non-root process) and put back in
   the closing pass, children before parents. But not when an owner change is
   asked for and refused: then it is left as it is, read-only and empty, and
   nothing new is made in it (issue 250, `open_for_transfer?`; measured
@@ -2549,10 +2575,8 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   nested directory and the transfer root). The owner is asked for in
   `open_directory`, and its answer kept in `@owner_settled` for the closing
   pass. An accepted owner, or none asked for, opens the directory as before.
-  Known (issue 252): with `--super` stock acts as root and never opens a
-  directory, refused owner or not, so as a normal user it leaves a read-only one
-  as it is and exits 23, where this port still fills it when the owner is
-  accepted. A
+  Under `--super`, as a process that is not root, nothing is opened (issue 252,
+  `super_directory?`, `settle_super_directory`; see "`--super`" below). A
   refused owner's lines are said at the end of the run (#244's order), so they
   come after the failure lines of the entries in the same run, where stock
   says them first. Under `-p` that is the sender's
@@ -2561,7 +2585,7 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   (measured: `0300` ends `0700`). A new directory whose sent mode gives the
   owner write ends `| 0700` the same way, under `-p` and without it, from a
   sender that could not read it (issue 214: `644` ends `744`, `200` `700`);
-  `receiver.cr`'s `directory_final_mode`. The chunked pull holds every opened directory
+  `receiver.cr`'s `directory_final_mode` (not under `--super`, issue 252). The chunked pull holds every opened directory
   to the closing pass (later chunks reach through it, and deletions, delayed
   renames and links come last). A run that raises leaves them open, as stock
   does after exit 11. Deletions at protocol 27 and `--delete-before` run before

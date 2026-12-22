@@ -3757,9 +3757,15 @@ module OpenRsyncCrystalCore
     # directory takes the mode stock gives it at once: its contents are then
     # made under that mode, so a read-only directory holds no new child, where
     # a directory left with the default mode until the end of the run filled
-    # up. An owner that is set leaves the mode to the closing pass as before.
+    # up. An owner that is set leaves the mode to the closing pass as before,
+    # except under `--super`, where the sent mode is set now (#super_directory?).
     private def settle_made_owner(entry : FileEntry, path : String) : Nil
-      return if apply_owner(entry, path)
+      if apply_owner(entry, path)
+        # Under `--super` the sent mode is set before anything is made in it: a
+        # new `555` directory stays empty, as stock's (measured).
+        apply_mode(entry, path) if super_directory?
+        return
+      end
 
       apply_made_mode(entry, path)
     end
@@ -3838,6 +3844,7 @@ module OpenRsyncCrystalCore
       # A fake-super directory describes itself through its stored stat, and
       # stock's generator takes the mode from there.
       remember_sink_mode(entry, path, info)
+      return settle_super_directory(entry, path) if super_directory?
       return if (held & 0o700_u32) == 0o700_u32
       return unless open_for_transfer?(entry, path)
 
@@ -3862,6 +3869,28 @@ module OpenRsyncCrystalCore
       return false unless FileStat.of(path).uid == LibC.geteuid
 
       @owner_settled[entry.name] = apply_owner(entry, path)
+    end
+
+    # Whether this run acts as the superuser for its directories without being
+    # root: `--super` in a process whose uid is not zero. Measured with stock
+    # 3.5.0 as a non-root user, protocols 27 to 31: stock never adds the owner's
+    # write or search bit to a directory it works in, so each directory keeps
+    # the mode it is given, and what cannot be made in it is an error.
+    private def super_directory? : Bool
+      @options.super_user && !Permissions.root?
+    end
+
+    # Under `--super` a directory takes its final attributes before anything
+    # inside it is made, and is then worked in with the mode it has (#open_directory
+    # does not open it). Its owner is asked for here and the answer is kept for the
+    # closing pass; under `-p` an accepted owner gets the sender's mode now, as
+    # stock's generator sets it. A refused owner leaves the mode as it is, as
+    # stock does. Measured: a `555` directory that takes `755` from the source is
+    # filled, one that keeps `555` is left empty with exit 23.
+    private def settle_super_directory(entry : FileEntry, path : String) : Nil
+      owned = apply_owner(entry, path)
+      @owner_settled[entry.name] = owned
+      apply_mode(entry, path) if owned
     end
 
     # Puts a directory back as the transfer leaves it, once nothing is left to
@@ -7100,6 +7129,12 @@ module OpenRsyncCrystalCore
       rescue File::Error
         nil
       end
+      # Under `--super` a name that is not there is refused as stock refuses it:
+      # the message is that of stock's second open, without `O_CREAT` (measured
+      # with strace at 3.5.0: `O_WRONLY|O_CREAT` gives EACCES, then `O_WRONLY`
+      # gives ENOENT, and the message is the second one's). Without `--super` the
+      # refusal stays EACCES, as it was, a difference that is not this issue's.
+      return plain_open_refusal(path) if !info && super_directory?
       return refused_open unless info && info.type.file? && info.uid == LibC.geteuid
       return refused_open unless (info.permissions & 0o200_u32).zero?
       return refused_open unless chmod_regular(path, info.permissions | 0o200_u32)
@@ -7124,6 +7159,20 @@ module OpenRsyncCrystalCore
     private def refused_open : Int32
       Errno.value = Errno::EACCES
       -1
+    end
+
+    # The refusal of a name that was not there when the creating open was
+    # refused: the open stock makes next, `O_WRONLY` with no `O_CREAT`, which
+    # reports what that name lacks (ENOENT for a missing name, EACCES when the
+    # directory cannot be searched). A name that appeared in the meantime is
+    # refused as it was before.
+    private def plain_open_refusal(path : String) : Int32
+      fd = Chunks.open_descriptor(path, LibC::O_WRONLY | LibC::O_NOFOLLOW | LibC::O_NONBLOCK,
+        0o600, @options.open_noatime)
+      return fd if fd < 0
+
+      LibC.close(fd)
+      refused_open
     end
 
     # Whether a descriptor is the file a stat described.
@@ -7700,6 +7749,10 @@ module OpenRsyncCrystalCore
     # `200` `700`). A mode without owner write is left as sent (`500`, `400`,
     # `100` and `000` stay as they are). Only the owner's bits are added.
     private def directory_final_mode(mode : UInt32) : UInt32
+      # Under `--super` stock adds nothing (measured: `600`, `300` and `200` stay
+      # as sent), so the sender's mode is the final one there too.
+      return mode if super_directory?
+
       (mode & 0o200_u32).zero? ? mode : mode | 0o700_u32
     end
 
