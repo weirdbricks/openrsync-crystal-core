@@ -155,7 +155,7 @@ class InteropServerItemizeTest < Minitest::Test
       names_source(s, nested: true)
       put(File.join(d, "old", "x"))
       put(File.join(d, "z"))
-      source_dirs = [s, File.join(s, "f"), File.join(s, "f", "g")]
+      source_dirs = [s, File.join(s, "f"), File.join(s, "f", "g"), File.join(s, "l1")]
       source_dirs.each { |dir| File.utime(Time.unix(1_577_836_800), Time.unix(1_577_836_800), dir) }
       [d, File.join(d, "old")].each { |dir| File.utime(Time.unix(1_609_459_200), Time.unix(1_609_459_200), dir) }
     }
