@@ -48,6 +48,10 @@ class InteropServerItemizeTest < Minitest::Test
       File.utime(stamp + 100.seconds, stamp + 100.seconds, File.join(d, "ftime"))
       put(File.join(s, "fsize"), "longer\n")
       put(File.join(d, "fsize"), "short\n")
+      # One stamp on both sides: written at "now", the pair differs in time
+      # whenever the clock ticks over between them.
+      File.utime(stamp, stamp, File.join(s, "fsize"))
+      File.utime(stamp, stamp, File.join(d, "fsize"))
       put(File.join(s, "fperm"), "perm\n")
       put(File.join(d, "fperm"), "perm\n")
       File.chmod(File.join(s, "fperm"), 0o755)
