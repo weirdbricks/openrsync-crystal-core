@@ -2051,8 +2051,11 @@ Three things a *sender* does with the rules, which the filter half copies:
 an argument named explicitly **is** filtered (`--exclude=a1.txt` drops
 `a1.txt` from `host:a1.txt host:a2.txt`); the implied parents of an argument
 are **not** (`--exclude=a` still sends `a` for `-R a/b`), but they go with an
-argument that is excluded; and a typeless entry is not filtered either. The
-receiver is stricter than the sender here: stock's client refuses an implied
+argument that is excluded; and a typeless entry is not filtered either, except
+one below the first chunk of an incremental list, which stock's sender leaves
+out when its rules exclude the name (issue 236, measured at 30 and 31 with
+`-R`, `- gone` and `-s gone`; the walk does it in `LocalTree::Walk#add_missing`).
+The receiver is stricter than the sender here: stock's client refuses an implied
 parent that its own rules exclude ("rejecting excluded file-list name: a", with
 `--exclude=/a/`, `a/`, `a`, `*/`, `a*`, `--include=c/ --include=f --exclude=*`,
 or an inner `b/` or `a/b/`), at protocols 27, 29, 30 and 31, with and without

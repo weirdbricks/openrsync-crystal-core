@@ -1604,8 +1604,25 @@ module OpenRsyncCrystalCore
         if implied.empty?
           entries << entry if admit?(entry)
         else
-          imply(entries, implied, entry)
+          # Below the first chunk, stock's sender leaves a typeless name its
+          # rules exclude out of the list altogether ("hiding file ... because
+          # of pattern", measured with inc-recursive at 30 and 31 for `-` and
+          # `-s` rules). In the first chunk it sends the name whatever the
+          # rules say, and the receiving side refuses it. The implied parents
+          # are sent either way.
+          below = implied.last.entry.name != "."
+          hidden = below && missing_excluded?(name)
+          imply(entries, implied, hidden ? nil : entry)
         end
+      end
+
+      # Whether the sender's rules exclude a typeless name, which has no type
+      # for the rules to look at (the question stock's sender asks of it).
+      private def missing_excluded?(name : String) : Bool
+        rules = @rules
+        return false unless rules
+
+        rules.sender_excludes?(name, false)
       end
 
       # The frame one directory argument is listed from, and the chunk its
@@ -1714,8 +1731,10 @@ module OpenRsyncCrystalCore
       # from sender"). `send_implied_dirs()` writes the outermost parent and
       # remembers the rest of the path as a `relname` of the directory above it,
       # which `send1extra()` turns into entries when that directory's chunk is
-      # written; this is the same split, made before any of it is written.
-      private def imply(entries : Array(Node), implied : Array(Node), entry : Node) : Nil
+      # written; this is the same split, made before any of it is written. A nil
+      # *entry* is one the sender's rules leave out: its parents are placed all
+      # the same.
+      private def imply(entries : Array(Node), implied : Array(Node), entry : Node?) : Nil
         # An implied parent carries no content of its own, and both flags are
         # what say so: `NO_CONTENT_DIR` for "no listing of its own", and
         # `TOP_LEVEL` because a receiving side reads the pair as rsync's
@@ -1747,7 +1766,8 @@ module OpenRsyncCrystalCore
         end
         imply_frames(implied)
 
-        (implied + [entry]).each_cons(2) do |(parent, child)|
+        chain = entry ? implied + [entry] : implied
+        chain.each_cons(2) do |(parent, child)|
           # A name under the transfer root itself is in the first chunk, which
           # is the chunk the root belongs to.
           if parent.entry.name == "."

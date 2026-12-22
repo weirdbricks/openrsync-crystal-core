@@ -871,6 +871,47 @@ class LocalTreeTest < Minitest::Test
     assert_includes errors.first, "change_dir failed"
   end
 
+  # Below the first chunk, stock's sender leaves a typeless name its rules
+  # exclude out of the list (issue 236: `sub/gone` under `-R` with `- gone` or
+  # `-s gone`, at protocols 30 and 31 with inc-recursive). The implied parent
+  # is still sent, and in the first chunk the name is sent whatever the rules
+  # say, which the receiving side then refuses.
+  def test_a_chunked_walk_leaves_an_excluded_missing_name_out_of_a_segment
+    gone = File.join(@root, ".", "sub", "gone")
+    top = File.join(@root, ".", "gone")
+    ["- gone", "-s gone"].each do |line|
+      rules = Rules.new
+      rules.add(line)
+      walk = LocalTree::Walk.new([] of String, true, relative: true, rules: rules,
+        missing: [gone, top])
+
+      first = walk.start
+      segments = [] of String
+      while step = walk.next_chunk
+        segments.concat(names(step.entries))
+      end
+
+      assert_equal ["gone", "sub"], names(first), "first chunk with #{line}"
+      refute_includes segments, "sub/gone", "segment with #{line}"
+    end
+  end
+
+  # The same walk with no rule keeps the name in its parent's segment, where
+  # stock's sender writes it.
+  def test_a_chunked_walk_keeps_a_missing_name_in_its_segment_without_a_rule
+    gone = File.join(@root, ".", "sub", "gone")
+    walk = LocalTree::Walk.new([] of String, true, relative: true, missing: [gone])
+
+    first = walk.start
+    segments = [] of String
+    while step = walk.next_chunk
+      segments.concat(names(step.entries))
+    end
+
+    assert_equal ["sub"], names(first)
+    assert_equal ["sub/gone"], segments
+  end
+
   def test_normalise_strips_the_path_noise
     assert_equal "a/b", LocalTree.normalise("./a//b/")
     assert_equal "b", LocalTree.normalise("a/./../b")
