@@ -350,6 +350,47 @@ class LocalTreeTest < Minitest::Test
     refute_includes names(nodes), "sub/back/a.txt"
   end
 
+  # Stock descends such a loop until the kernel refuses the path, then fails
+  # the opendir. The walk does not descend, but it fails the same way: the
+  # line is announced in stock's words and counted, so the run ends in 23 and
+  # deletions stop, instead of the loop vanishing with exit 0 (issue 225).
+  def test_a_link_back_at_an_ancestor_is_announced_and_counted
+    File.symlink("..", File.join(@root, "sub", "back"))
+    failures = [] of String
+    diagnostics = IO::Memory.new
+
+    LocalTree.scan(["#{@root}/"], recursive: true,
+      follow: LocalTree::Follow.new(links: true), failures: failures,
+      diagnostics: diagnostics)
+
+    line = %(rsync: [sender] opendir "#{@root}/sub/back" failed: Too many levels of symbolic links (40))
+    assert_equal [line], failures
+    assert_equal "#{line}\n", diagnostics.to_s
+  end
+
+  # The chunked walk, which a sender uses under incremental recursion, lists
+  # the loop's entry and sends it an empty chunk: stock's receiver expects a
+  # chunk for each directory it is sent, and the loop's contents never come.
+  def test_a_chunked_walk_sends_a_link_back_as_an_empty_chunk
+    File.symlink("..", File.join(@root, "sub", "back"))
+    failures = [] of String
+
+    walk = LocalTree::Walk.new(["#{@root}/"], true,
+      follow: LocalTree::Follow.new(links: true), failures: failures)
+    listed = [] of String
+    listed.concat(names(walk.start))
+    loop_sizes = [] of Int32
+    while step = walk.next_chunk
+      listed.concat(names(step.entries))
+      loop_sizes << step.entries.size if step.parent.entry.name == "sub/back"
+    end
+
+    assert_includes listed, "sub/back"
+    refute_includes listed, "sub/back/a.txt"
+    assert_equal [0], loop_sizes
+    assert_equal 1, failures.size
+  end
+
   # -x lists a mount point but does not enter it. A device other than the
   # source's stands in for a mount boundary a test cannot create.
   def test_one_file_system_lists_a_mount_point_without_entering_it

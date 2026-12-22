@@ -1904,6 +1904,17 @@ tree its runs leave behind — and each has a spec of its own in
   `--copy-unsafe-links` alone it is hidden as a file only. `-k` and a safe link
   under `--copy-unsafe-links` keep a dangling link as a link, and `-n` and
   `--safe-links` change nothing.
+- **A walked directory that loops back at an ancestor is a failure (issue 225).**
+  Under `-k`, `-L` or `--copy-unsafe-links`, a directory already on the walk's
+  way (the source's root included) is listed as an empty directory and not
+  entered again. Its line is stock's failed opendir, `rsync: [sender] opendir
+  "PATH" failed: Too many levels of symbolic links (40)`, counted, so exit 23
+  and deletions stop (`Problems#loop`). Its chunk is empty, which the receiving
+  side needs under incremental recursion. Deliberate: stock descends such a
+  loop about 40 levels, to the kernel's ELOOP, and with two links to an
+  ancestor in one directory it roughly doubles per level (measured: 230k
+  entries in 10 s and not finished), so the walk stops at the first return
+  to an ancestor.
 - **`--ignore-missing-args` and `--delete-missing-args` are the sender's, and
   only the second changes the wire.** A named source that does not exist is a
   skip with no error under the first (rsync's exit 23 becomes 0), and an entry

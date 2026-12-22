@@ -88,6 +88,19 @@ module OpenRsyncCrystalCore
           else
             %(rsync: [sender] readlink_stat("#{path}") failed: #{reason})
           end
+        announce(line)
+      end
+
+      # A walked directory that is its own ancestor through a link. Stock
+      # descends such a loop until the kernel refuses the path with ELOOP and
+      # fails that opendir; the walk does not descend (see `Walk#walk`), so it
+      # counts the same failure here, in the same words, and the run ends in 23.
+      def loop(path : String) : Nil
+        announce(%(rsync: [sender] opendir "#{path}" failed: #{Errno::ELOOP.message} (#{Errno::ELOOP.value})))
+      end
+
+      # Records one failure line on the error and failure lists and announces it.
+      private def announce(line : String) : Nil
         @errors.try(&.<<(line))
         @failures.try(&.<<(line))
         @diagnostics.try(&.puts(LogFile.escaped(line)))
@@ -1035,8 +1048,9 @@ module OpenRsyncCrystalCore
 
     # Walks a directory, loading its own rule file while inside it. A
     # directory already on the way here is not entered again, which is what
-    # stops a link pointing back at its own ancestor, and a descent past
-    # `max_depth` levels raises instead of exhausting the fiber stack.
+    # stops a link pointing back at its own ancestor (the loop is reported as
+    # a failure, see Problems#loop), and a descent past `max_depth` levels
+    # raises instead of exhausting the fiber stack.
     # *identity* is the device and inode the caller's own stat described the
     # directory from, which is what the guard compares.
     private def walk(nodes : Array(Node), path : String, prefix : String,
@@ -1049,7 +1063,10 @@ module OpenRsyncCrystalCore
                         "#{max_depth} levels a walk descends")
       end
 
-      return if ancestors.includes?(identity)
+      if ancestors.includes?(identity)
+        problems.try(&.loop(path))
+        return
+      end
 
       # A --relative source keeps the trailing slash it was named with, which
       # the wire prefix drops; measuring the strip against the path without
@@ -1271,8 +1288,14 @@ module OpenRsyncCrystalCore
         # How many of #pending the walk has entered.
         property index : Int32
 
+        # Whether this directory closes a loop of links: an ancestor of it on
+        # the walk's way here. Its entry travels with an empty chunk and its
+        # contents never do, even when the walk enters it (#descend): the walk
+        # does not go round a loop again.
+        getter? closes_loop : Bool
+
         def initialize(@node : Node, @prefix : String, origin : Origin,
-                       @content : Bool = true)
+                       @content : Bool = true, @closes_loop : Bool = false)
           @origins = [origin]
           @pending = nil
           @index = 0
@@ -1855,13 +1878,11 @@ module OpenRsyncCrystalCore
       end
 
       # The local source one subdirectory contributes to its wire frame, under
-      # the parent source that found it. A directory already on this source's
-      # way here is not entered again, and one deeper than the ceiling raises.
+      # the parent source that found it. One deeper than the ceiling raises.
+      # Whether it closes a loop is the caller's to tell (see #child_frame).
       private def child_origin(node : Node, parent : Origin,
-                               prefix : String) : Origin?
+                               prefix : String) : Origin
         identity = identity_of(node)
-        return if parent.lineage.includes?(identity)
-
         depth = parent.depth + 1
         if depth >= @max_depth
           raise Error.new("#{node.path}: directory nesting is deeper than the " \
@@ -1879,18 +1900,23 @@ module OpenRsyncCrystalCore
       end
 
       # The frame a listed subdirectory belongs to, creating it or adding this
-      # local directory to the one already keyed by the wire name.
+      # local directory to the one already keyed by the wire name. A directory
+      # already on this source's way here closes a loop of links: it is a
+      # frame whose entry travels with an empty chunk, which is what the
+      # receiving side expects for each directory it is sent, and it is never
+      # listed (see Frame#closes_loop?).
       private def child_frame(node : Node, parent : Origin) : Frame?
         prefix = node.entry.name
         origin = child_origin(node, parent, prefix)
-        return unless origin
+        looped = parent.lineage.includes?(origin.identity)
+        @problems.loop(node.path) if looped
 
         if existing = @frames[prefix]?
-          existing.add_origin(origin)
+          existing.add_origin(origin) unless looped
           return existing
         end
 
-        frame = Frame.new(node, prefix, origin)
+        frame = Frame.new(node, prefix, origin, content: !looped, closes_loop: looped)
         @frames[prefix] = frame
         frame
       end
@@ -1943,7 +1969,7 @@ module OpenRsyncCrystalCore
       # chunk is this one: the walk lists its contents here, so it carries them
       # and is not visited a second time.
       private def descend(child : Frame) : Nil
-        child.content = true
+        child.content = true unless child.closes_loop?
         @roots.delete(child)
         @stack << child
       end
