@@ -1180,14 +1180,40 @@ rules below are all `am_root` tests upstream.
 - **A chown that was attempted and refused fails the file and the run.**
   Measured with `--super` and `--usermap=*:root` as a non-root user: the file
   keeps the temporary mode `0600` and the stamp it was created with, and the
-  status is 23. `apply_owner` returns false and `apply_metadata` stops there,
-  which is rsync's `goto cleanup` after a failed `lchown`. A removal of the old
-  behaviour: this port used to swallow `EPERM` and go on to set the mode and
-  the times. The line is stock's, `chown "PATH" failed: Operation not permitted
-  (1)` with PATH in full, once per name, and `chgrp` when the uid is not being
-  changed (issue 231). A directory this run makes keeps the mode stock gives it
-  although its owner was refused (issue 237, `Receiver#apply_made_mode`): stock
-  makes it with the sender's mode before the chown (`mkdirat`, then
+  status is 23. `apply_owner` returns false and the rest of the file's metadata
+  (`apply_metadata`) stops there, which is rsync's `goto cleanup` after a failed
+  `lchown`. A removal of the old behaviour: this port used to swallow `EPERM`
+  and go on to set the mode and the times. The line is stock's, `chown "PATH"
+  failed: Operation not permitted (1)` with PATH in full, once per name, and
+  `chgrp` when the uid is not being changed (issue 231). PATH is the name the
+  chown was really tried on (issue 244, measured with `--super` at protocols 27,
+  29, 30 and 31, with and without incremental recursion, and with
+  `--inplace`, `--delay-updates`, `--partial-dir`, `--backup`, `--copy-dest`,
+  `--link-dest`, `-n`, and with symlinks and fifos under `-D`). A received file
+  is chowned as its temporary file, before the rename, so the line names
+  `NAME.openrsync.HEX` in the destination (or in `--temp-dir`, `--partial-dir`,
+  or the holding name under `--delay-updates`), and `apply_metadata` takes that
+  answer (`@owner_settled`). Stock names its temporary file too, with its own
+  format (`.NAME.XXXXXX`), which this port does not copy. A file written in
+  place (`--inplace`), one that was up to date and only changed owner, a link, a
+  special, a directory and the transfer root (`PATH/.`) keep their own name.
+  The lines are said in stock's order, and the port holds them until the
+  transfer has finished (`Receiver#flush_owner_lines`, at most `MAX_OWNER_LINES`
+  at a time), because the port reaches its directories and files in another
+  order, and with incremental recursion in segments. The order is the generator's
+  lines first, each group in the walk of the list: the transfer root first, a
+  directory's files before its subdirectories, and a directory sorted as its
+  name with a `/` after it, so `sib-x` comes before `sib` (`owner_line_key`).
+  From protocol 29 the walk is depth first; at 27 it is the whole name, so
+  `sib/sub3/z` comes before `sib/x`. Then the receiver's lines, in the same
+  walk. Stock's order holds for a small run; a larger one interleaves its
+  receiver lines with the generator's, and a receiver line can come early in a
+  run whatever the size (measured, and it changes between runs under load). The
+  transfer root's owner is asked for when the generator begins its list, as
+  stock does (`settle_root_owner`), and the closing pass uses that answer. A
+  directory this run makes keeps the mode stock gives it although its owner was
+  refused (issue 237, `Receiver#apply_made_mode`): stock makes it with the
+  sender's mode before the chown (`mkdirat`, then
   `fchownat`), and a refused owner does not take it back. The port sets that
   mode when it makes the directory (`settle_made_owner`, issue 242), so the
   contents are made under it: a read-only directory holds no new child, where

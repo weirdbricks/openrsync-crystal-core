@@ -316,6 +316,11 @@ module OpenRsyncCrystalCore
     # entries there are, so what is kept is bounded.
     MAX_PROBLEMS = 1000
 
+    # How many refused owners are held for their lines (#flush_owner_lines)
+    # before they are said. A run that reaches it says what it holds, in order,
+    # and carries on, so the lines of a huge run are kept bounded.
+    MAX_OWNER_LINES = 1000
+
     # The longest name or system message a line carries. A name is at most a
     # path long; a line is not made longer by a peer that picks long ones.
     MAX_PROBLEM_TEXT = 1024
@@ -328,6 +333,11 @@ module OpenRsyncCrystalCore
       Redo
       Failed
     end
+
+    # A refused owner's line, kept until the run's lines are said (see
+    # #flush_owner_lines). `role` is 0 for the generator and 1 for the receiver,
+    # and `key` orders the line within its role (#owner_line_key).
+    private record OwnerLine, role : Int32, key : Array(String), line : String
 
     # What an alternate basis directory did with one regular file: settled it
     # (removed, copied or linked it as the family asked), did not settle it
@@ -475,6 +485,8 @@ module OpenRsyncCrystalCore
       @failed_dirs = Set(String).new
       @held_dirs = Set(String).new
       @owner_refusals = Set(String).new
+      @owner_lines = [] of OwnerLine
+      @owner_settled = {} of String => Bool
       @made_dirs = Set(String).new
       @wanted = {} of String => Bool
       @unreachable = Set(String).new
@@ -685,6 +697,12 @@ module OpenRsyncCrystalCore
       # decompressor is reset between files), so it is released here rather
       # than per file.
       @token_reader.try(&.close)
+      # A run that ends badly still says the refusals it made (close_transfer
+      # says them on a good end); a peer that is gone cannot be told.
+      begin
+        flush_owner_lines
+      rescue IO::Error
+      end
       # Every line was flushed as it was written, so this is the descriptor
       # rather than the log: a run that ends badly still leaves a whole file.
       @log.try(&.close)
@@ -2044,6 +2062,7 @@ module OpenRsyncCrystalCore
     # and 31 the deletion round; the marker after the last of them is the
     # goodbye, which the sender reads and leaves unanswered.
     private def close_transfer(before_final : Proc(Nil)? = nil) : Nil
+      flush_owner_lines
       delay_phase if @session.protocol >= 29
       # Only a server sender reports its totals (`handle_stats()` writes them
       # for `am_server && am_sender`), so only a client receiver has anything
@@ -3614,6 +3633,9 @@ module OpenRsyncCrystalCore
           next unless make_directory(entry, path)
         end
 
+        # The transfer root's owner is asked for first, as stock's generator asks
+        # for it before anything else (issue 244), so its refusal is the first line.
+        settle_root_owner(entry) if entry.name == "."
         # Before any child is created, because a child inherits it.
         apply_dir_default_acl(entry, path)
       end
@@ -6621,6 +6643,11 @@ module OpenRsyncCrystalCore
               # the peer planted there could be followed instead.
               apply_temp_xattrs(entry, file, path)
               apply_temp_acls(entry, file)
+              # The owner goes on the temporary file before the rename, as stock's
+              # `set_file_attrs()` puts it, so a refusal names the file the chown
+              # was tried on (issue 244). The rest of the metadata follows the
+              # rename, in apply_metadata, which takes this answer.
+              @owner_settled[entry.name] = apply_owner(entry, temp, "receiver")
               if @options.delay_updates
                 # The copy goes to the holding directory and waits there: the
                 # destination keeps its old bytes until every file this run owes
@@ -6649,6 +6676,7 @@ module OpenRsyncCrystalCore
           file.close
         ensure
           close_spent(file)
+          @owner_settled.delete(entry.name) unless landed
           settle_temp(temp, entry, path, landed: landed, discard: redo)
         end
 
@@ -7470,7 +7498,10 @@ module OpenRsyncCrystalCore
                                who : String = "generator") : Nil
       return unless @options.dry_run.disabled?
 
-      return unless apply_owner(entry, path, who)
+      # A received file's owner was set on its temporary file, before the rename
+      # (see #receive_by_rename); a refused one stops the rest here, as it does
+      # when this call makes the attempt.
+      return unless owner_settled_or_asked(entry, path, who)
 
       # The ACL goes on before the chmod and never after it: setting an access
       # ACL also sets the mode's group bits to the ACL's mask, so a chmod that
@@ -7955,7 +7986,52 @@ module OpenRsyncCrystalCore
       full = shown.starts_with?('/') ? shown : File.join(Dir.current, shown)
       return unless @owner_refusals.add?(full)
 
-      entry_failed(who, %(#{what} "#{problem_text(full)}" failed), error)
+      # Counted now; the line is said with the run's others (#flush_owner_lines).
+      @errors += 1
+      key = owner_line_key(entry)
+      role = who == "receiver" ? 1 : 0
+      said = %(#{what} "#{problem_text(full)}" failed)
+      @owner_lines << OwnerLine.new(role, key, "rsync: [#{who}] #{said}: #{system_message(error)}")
+      flush_owner_lines if @owner_lines.size >= MAX_OWNER_LINES
+    end
+
+    # The sort key of a name in the lines #flush_owner_lines says. The root is
+    # first. Before protocol 29 stock sorts its list by the whole name, and the
+    # name is the key (measured at 27: `sib/sub3/z` comes before `sib/x`). From
+    # 29 the key is the walk, one component per part of the name: a directory's
+    # files come first, sorted by name, then its directories, each sorted as its
+    # name with a `/` after it (so `sib-x` comes before `sib`), each followed by
+    # its own contents. Measured at 29, 30 and 31, with and without incremental
+    # recursion.
+    private def owner_line_key(entry : FileEntry) : Array(String)
+      return [] of String if entry.name == "."
+      return [entry.name] if @session.protocol < 29
+
+      parts = entry.name.split('/')
+      parts.map_with_index do |part, index|
+        if index == parts.size - 1 && !entry.directory?
+          "0#{part}"
+        else
+          "1#{part}/"
+        end
+      end
+    end
+
+    # Says the refused owners the run has queued, in the order stock says them
+    # (issue 244): the generator's lines first, then the receiver's, each group
+    # in the walk of the names (#OwnerLine), so the transfer root (`.`, the empty
+    # key) comes first and a directory comes before what is below it. Stock makes
+    # each line as it goes, so a quick run has its generator lines in that walk
+    # before any receiver line (measured at protocols 27 to 31, with and without
+    # incremental recursion). This port reaches its directories and files in
+    # another order, so the lines are said together, once the transfer has
+    # finished (or when #MAX_OWNER_LINES of them are held).
+    private def flush_owner_lines : Nil
+      return if @owner_lines.empty?
+
+      lines = @owner_lines.sort { |a, b| {a.role, a.key} <=> {b.role, b.key} }
+      @owner_lines.clear
+      lines.each { |owner| report_problem(owner.line) }
     end
 
     # Whether the name already holds every id this run may attempt: a `NO_ID`
@@ -8037,7 +8113,7 @@ module OpenRsyncCrystalCore
       # it leaves a file's and a symlink's time alone (`apply_metadata`). The
       # directory still has to be closed.
       if root
-        owned = apply_owner(entry, path)
+        owned = owner_settled_or_asked(entry, path)
         if owned
           keep = @options.preserve_perms? ? nil : @opened_dirs[entry.name]? || sink_mode(path)
           apply_acls(entry, path, keep)
@@ -8059,6 +8135,25 @@ module OpenRsyncCrystalCore
       close_directory(entry, path, restore: !owned)
       apply_fake_stat(entry, path) if owned
       stamp_directory(entry, path)
+    end
+
+    # Whether the owner of an entry is set. The answer asked for earlier stands
+    # (#settle_root_owner, #receive_by_rename); the owner is asked for here only
+    # when no answer was kept (`@owner_settled`, taken once).
+    private def owner_settled_or_asked(entry : FileEntry, path : String,
+                                       who : String = "generator") : Bool
+      settled = @owner_settled.delete(entry.name)
+      settled.nil? ? apply_owner(entry, path, who) : settled
+    end
+
+    # The transfer root's owner, asked for when the generator begins its list,
+    # as stock does, so that its line is said before the others (issue 244). The
+    # answer is kept for #apply_one_directory, which does not ask again.
+    private def settle_root_owner(entry : FileEntry) : Nil
+      path = root_path(path_for(entry))
+      return unless File.directory?(path)
+
+      @owner_settled[entry.name] = apply_owner(entry, path)
     end
 
     # The mode of a directory this run made whose owner was refused (issues 237

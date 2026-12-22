@@ -497,11 +497,117 @@ class InteropIdMapTest < Minitest::Test
     end
   end
 
+  # The refused owners are said in stock's order, not only as a set (issue 244):
+  # the generator's lines first, the transfer root before anything, then each
+  # directory in the walk; then the receiver's, each file in the walk. The walk
+  # puts a directory's files before its subdirectories, and sorts a directory
+  # as its name with a `/` after it (`sib-x` before `sib`). At protocol 27 the
+  # walk is the whole name, so `sib/sub3/z` comes before `sib/x`. Measured with
+  # stock at 27, 29, 30 and 31, with and without incremental recursion.
+  def test_refused_owners_are_said_in_stocks_order
+    [27, 29, 30, 31].each do |protocol|
+      [false, true].each do |no_inc|
+        with_pair(->build_walk(String)) do |source, dest, reference|
+          status, output = if no_inc
+                             push_into_server_output(source, dest, protocol,
+                               "--super", "--usermap=*:root", "--no-inc-recursive")
+                           else
+                             push_into_server_output(source, dest, protocol,
+                               "--super", "--usermap=*:root")
+                           end
+          stock_status, stock_output = if no_inc
+                                         stock_push_output(reference,
+                                           ["--super", "--usermap=*:root", "--no-inc-recursive"], protocol)
+                                       else
+                                         stock_push_output(reference,
+                                           ["--super", "--usermap=*:root"], protocol)
+                                       end
+          ours = refused_owner_lines(output, dest)
+          theirs = refused_owner_lines(stock_output, reference)
+          label = "at protocol #{protocol}#{no_inc ? " without incremental recursion" : ""}"
+
+          assert_equal stock_status, status, "the exit status differs from stock #{label}"
+          assert_equal 23, status, "a refused chown is not a clean run #{label}"
+          refute_empty theirs, "stock described no refused chown #{label}"
+          assert_equal theirs, ours, "the refused chowns are said in another order than stock's #{label}"
+          assert_equal walk_state(reference), walk_state(dest), "the tree differs from stock's #{label}"
+        end
+      end
+    end
+  end
+
+  # The port as the receiving client refuses the same owners, and says them in
+  # stock's order too (issue 244), compared with a stock pull of the same tree
+  # as a single list. Under incremental recursion stock's client writes its
+  # receiver's lines among its generator's at random (measured), so there is no
+  # order to match there.
+  def test_a_pull_says_refused_owners_in_stocks_order
+    [27, 29, 30, 31].each do |protocol|
+      with_pair(->build_walk(String)) do |source, dest, reference|
+        ours = refused_owner_lines(
+          pull_problems(options(super_user: true, usermap: "*:root"), source, dest, protocol).join("\n"),
+          dest)
+        stock_status, stock_output = run_rsync_output(["-rltpg", "--super", "--usermap=*:root",
+                                                       "--no-inc-recursive",
+                                                       "--protocol=#{protocol}", "-e", stand_in,
+                                                       "host:#{source}/", "#{reference}/"])
+        theirs = refused_owner_lines(stock_output, reference)
+
+        assert_equal 23, stock_status, "stock did not refuse the owners at protocol #{protocol}"
+        refute_empty theirs, "stock described no refused chown at protocol #{protocol}"
+        assert_equal theirs, ours, "the pull's refused chowns are said in another order than stock's at protocol #{protocol}"
+        assert_equal walk_state(reference), walk_state(dest), "the pull's tree differs from stock's at protocol #{protocol}"
+      end
+    end
+  end
+
+  # More refused owners than the run holds for its lines at once (MAX_OWNER_LINES)
+  # are all said, each once, and the transfer root is still the first (issue 244).
+  # The order of a run this large is not stock's to match: stock's receiving
+  # lines interleave with its generator's, so only the root's place and the
+  # count are compared, and the set of lines.
+  def test_a_run_past_the_owner_line_cap_says_each_refusal_once_and_the_root_first
+    with_pair(->build_many(String)) do |source, dest, reference|
+      status, output = push_into_server_output(source, dest, 31, "--super", "--usermap=*:root")
+      stock_status, stock_output = stock_push_output(reference, ["--super", "--usermap=*:root"], 31)
+      ours = refused_owner_lines(output, dest)
+      theirs = refused_owner_lines(stock_output, reference)
+
+      assert_equal stock_status, status, "the exit status differs from stock"
+      assert_equal 23, status
+      assert_equal theirs.size, ours.size, "a refusal was said more or fewer times than stock says it"
+      assert_equal theirs.sort, ours.sort, "the refused chowns differ from stock's"
+      assert_equal theirs.first, ours.first, "the transfer root is not said first"
+    end
+  end
+
   private def options(groupmap : String? = nil, numeric_ids : NumericIds = NumericIds::Off,
-                      usermap : String? = nil) : Options
+                      usermap : String? = nil, super_user : Bool = false) : Options
     Options.new(recursive: true, preserve_times: true, preserve_perms: true,
       preserve_links: true, groupmap: groupmap, usermap: usermap,
-      numeric_ids: numeric_ids)
+      numeric_ids: numeric_ids, super_user: super_user)
+  end
+
+  # A pull whose receiving side is this one, for a run that refuses owners: it
+  # is not expected to finish clean, so its status is not asserted. The lines it
+  # kept are returned in the order it said them (issue 244).
+  private def pull_problems(options : Options, source : String, dest : String,
+                            protocol : Int32) : Array(String)
+    argv = ServerArgs.build(options, :receiver, sources: ["#{source}/"],
+      protocol: protocol)
+    child = Transport::Child.new(argv)
+    begin
+      session = Session.new(Wire.new(child), local_version: protocol)
+      Handshake.client(session)
+      receiver = Receiver.new(session, options, dest, sources: ["#{source}/"])
+      perform { receiver.run }
+      child.close_write
+      child.stderr.gets_to_end
+      child.wait(30.seconds)
+      receiver.problems
+    ensure
+      child.close
+    end
   end
 
   private def pull(options : Options, source : String, dest : String,
@@ -546,12 +652,16 @@ class InteropIdMapTest < Minitest::Test
 
   # The lines a run printed about a chown or chgrp it could not make, whole,
   # with the prefix and the role's tag as stock prints them. Only the tree's
-  # own path (as `ROOT`) and a file's random temporary name are taken out, so
-  # that a missing prefix or tag still shows.
+  # own path (as `ROOT`) is taken out, and a temporary file's name is written as
+  # `NAME.TMP`: stock's random `.NAME.XXXXXX` and this side's `NAME.openrsync.HEX`
+  # alike (issue 244). A final name stays as it is, so a line that names the
+  # file where it is written in place still shows.
   private def refused_owner_lines(text : String, root : String) : Array(String)
     text.lines.select { |line| line.includes?("chown \"") || line.includes?("chgrp \"") }
       .map do |line|
-        line.gsub(root, "ROOT").gsub(/\/\.([^\/"]+)\.[A-Za-z0-9]{6}"/, "/\\1\"")
+        line.gsub(root, "ROOT")
+          .gsub(/\/\.([^\/"]+)\.[A-Za-z0-9]{6}"/, "/\\1.TMP\"")
+          .gsub(/\/([^\/"]+)\.openrsync\.[0-9a-f]+"/, "/\\1.TMP\"")
       end
   end
 
@@ -659,7 +769,7 @@ class InteropIdMapTest < Minitest::Test
     end
   end
 
-  private def with_pair(&)
+  private def with_pair(shape : Proc(String, Nil)? = nil, &)
     root = File.join(Dir.tempdir, "openrsync-idmap-#{Random::Secure.hex(6)}")
     Dir.mkdir_p(root)
     source = File.join(root, "source")
@@ -667,13 +777,59 @@ class InteropIdMapTest < Minitest::Test
     dest = File.join(root, "dest")
     reference = File.join(root, "reference")
     begin
-      build_source(source)
-      build_source(twin)
+      build = shape || ->build_source(String)
+      build.call(source)
+      build.call(twin)
       Dir.mkdir_p(dest)
       Dir.mkdir_p(reference)
       yield source, dest, reference
     ensure
       FileUtils.rm_rf(root)
+    end
+  end
+
+  # Thirty directories of forty files, each file a refusal: more than the run
+  # holds at once (issue 244).
+  private def build_many(root : String) : Nil
+    old = Time.unix(1_600_000_000)
+    30.times do |dir|
+      name = File.join(root, "g#{dir + 1}")
+      Dir.mkdir_p(name)
+      40.times do |file|
+        path = File.join(name, "f#{file + 1}")
+        File.write(path, "x\n")
+        File.utime(old, old, path)
+      end
+      File.utime(old, old, name)
+    end
+    File.utime(old, old, root)
+  end
+
+  WALK_DIRS  = %w[sub sub/deep sib sib/sub3 sib2 sib-x sib-x/q aa]
+  WALK_FILES = %w[a zz sub/b sub/deep/c sib/x sib/w2 sib/sub3/z sib2/y sib-x/q/f aa/t]
+
+  # A tree several levels deep, with siblings whose names sort between one
+  # another's (`sib`, `sib-x`, `sib2`) and a file that sorts after a directory,
+  # so the walk the lines follow shows. Every entry has the same fixed time
+  # (issue 244).
+  private def build_walk(root : String) : Nil
+    WALK_DIRS.each { |dir| Dir.mkdir_p(File.join(root, dir)) }
+    WALK_FILES.each { |name| File.write(File.join(root, name), "#{name[0]}\n") }
+    old = Time.unix(1_600_000_000)
+    (WALK_DIRS + WALK_FILES).each { |name| File.utime(old, old, File.join(root, name)) }
+    File.utime(old, old, root)
+  end
+
+  # What a refused-owner run leaves of the walk: the type and mode of every
+  # entry, and the stamp of each directory (a directory is stamped whatever its
+  # owner, issue 241). A refused file keeps the stamp it was created with, in
+  # stock and here alike, so files are compared without theirs.
+  private def walk_state(root : String) : Array(String)
+    (["."] + WALK_DIRS + WALK_FILES).map do |name|
+      path = File.join(root, name)
+      info = File.info(path, follow_symlinks: false)
+      stamp = info.directory? ? mtime_of(path).to_s : "-"
+      "#{name} #{info.type} #{mode_of(path).to_s(8)} #{stamp}"
     end
   end
 
