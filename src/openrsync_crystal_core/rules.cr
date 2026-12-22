@@ -49,8 +49,16 @@ module OpenRsyncCrystalCore
     # keeps `rule_base_cwdend` so a later relative root reuses it.
     @cwd_end : Int32?
 
-    # Index of the newest clear rule, or -1 when the list has none.
-    @clear_index : Int32
+    # The clears in the list, each as the first rule it retires and the index
+    # of the clear itself. A clear retires the rules before it from its start:
+    # a clear written by the user starts at 0, and one a CVS list writes starts
+    # where that list's names begin, so the `!` of CVSIGNORE leaves the
+    # directives and rules before the `-C` alone, as stock does (#201).
+    @clears : Array({Int32, Int32})
+
+    # Where the names of the CVS list being added begin; a clear it writes
+    # retires from here.
+    @cvs_list_start : Int32 = 0
 
     # The lists each dir-merge rule has pulled in so far, by rule index, in
     # the order the directories were walked.
@@ -89,7 +97,7 @@ module OpenRsyncCrystalCore
 
     def initialize(@state : RulesState = RulesState.new)
       @rules = [] of FilterRule
-      @clear_index = -1
+      @clears = [] of {Int32, Int32}
       @base = ""
       @cwd_end = nil
       @chains = {} of Int32 => Array(MergeRule)
@@ -128,14 +136,24 @@ module OpenRsyncCrystalCore
     # received from the peer may begin with `#` or `;`. The whole-line comments
     # of a rule file are skipped by #add_file, which is the only caller that
     # reads lines out of a file.
+    #
+    # With `literal` the whole line is one pattern of `default_type`, with no
+    # command and no word split: a pattern a peer sent is already split off its
+    # command, so `- !` on the wire is the name `!`, not a clear (#201).
     def add(line : String, default_type : RuleType = RuleType::None,
             inherited : RuleModifier = RuleModifier::None,
-            delimiter : Char = '\n') : Nil
-      word_split = inherited.merge_word_split?
+            delimiter : Char = '\n', literal : Bool = false) : Nil
+      word_split = !literal && inherited.merge_word_split?
+      # A CVS list (`:C`, `-C`, CVSIGNORE) is word-split and takes every word
+      # as a pattern: `- plain` is the patterns `-` and `plain`. Only its bare
+      # `!` word is a command, the clear. A `-` or `+` directive is the same
+      # except that its `!` is a pattern.
+      cvs_words = word_split && inherited.merge_cvs_compat?
       # A file a `-` or `+` directive reads holds patterns and nothing else
       # (measured: with `:- .f`, a line `- *.o` is the pattern "- *.o", where
       # an `--exclude-from` file would read it as an exclude of `*.o`).
-      patterns_only = inherited.merge_exclude? || inherited.merge_include?
+      patterns_only = literal || cvs_words || inherited.merge_exclude? ||
+                      inherited.merge_include?
       inherited &= ~FilterRule::MERGE_MASK
 
       pos = 0
@@ -143,8 +161,11 @@ module OpenRsyncCrystalCore
         pos = skip_blanks(line, pos) if word_split
         return if pos >= line.bytesize
 
-        rule, pos = parse_one(line, pos, default_type, inherited, word_split, patterns_only)
-        @clear_index = @rules.size if rule.type.clear?
+        rule, pos = parse_one(line, pos, default_type, inherited, word_split,
+          patterns_only, cvs_words)
+        if rule.type.clear?
+          @clears << {cvs_words ? @cvs_list_start : 0, @rules.size}
+        end
         @state.saw_xattr_filter = true if rule.original_modifiers.xattr?
         @rules << rule
 
@@ -417,7 +438,8 @@ module OpenRsyncCrystalCore
     # would read as well. There is no part of a rule that reaches this path,
     # and a home without the file is normal, so a missing one is not an error.
     private def add_cvsignore_rules : Nil
-      words = RuleModifier::MergeWordSplit
+      @cvs_list_start = @rules.size
+      words = RuleModifier::MergeWordSplit | RuleModifier::MergeCvsCompat
       words |= RuleModifier::Perishable if @cvs_perishable
       add(CVSIGNORE, RuleType::Exclude, words)
 
@@ -436,10 +458,11 @@ module OpenRsyncCrystalCore
     # one begins.
     private def parse_one(line : String, pos : Int32, default_type : RuleType,
                           inherited : RuleModifier, word_split : Bool,
-                          patterns_only : Bool = false) : Tuple(FilterRule, Int32)
+                          patterns_only : Bool = false,
+                          cvs_words : Bool = false) : Tuple(FilterRule, Int32)
       field = field_end(line, pos)
       type, modifiers, pattern_start =
-        parse_prefix(line, pos, field, default_type, patterns_only)
+        parse_command_at(line, pos, field, default_type, patterns_only, cvs_words)
 
       # 'C' sets both spellings of the CVS modifier; the kind of rule decides
       # which one stays, ported from the untangling in `parse_rule_impl`.
@@ -538,6 +561,18 @@ module OpenRsyncCrystalCore
         raise FilterError.new(
           "an xattr rule's pattern holds the control byte 0x#{shown}, " \
           "which no attribute name is written with")
+      end
+    end
+
+    # The command of the rule at `pos`: in a CVS list a bare `!` word is the
+    # clear, and every other word goes through `parse_prefix`.
+    private def parse_command_at(line : String, pos : Int32, field : Int32,
+                                 default_type : RuleType, patterns_only : Bool,
+                                 cvs_words : Bool) : Tuple(RuleType, RuleModifier, Int32)
+      if cvs_words && bare_bang?(line, pos)
+        {RuleType::Clear, RuleModifier::None, pos + 1}
+      else
+        parse_prefix(line, pos, field, default_type, patterns_only)
       end
     end
 
@@ -930,7 +965,7 @@ module OpenRsyncCrystalCore
             # `apply_directive` says and stock measures (#200).
             add_cvsignore_list
           else
-            add(pattern, type, modifiers, delimiter: '\0')
+            add(pattern, type, modifiers, delimiter: '\0', literal: true)
           end
         rescue FilterError
           raise ProtocolError.new("peer sent a rule this side cannot parse")
@@ -1109,7 +1144,7 @@ module OpenRsyncCrystalCore
     # Whether the rule at `index` was retired by a later clear rule. Protected
     # because the walk calls it through another instance's merged lists.
     protected def cleared?(index : Int32) : Bool
-      @clear_index >= 0 && index < @clear_index
+      @clears.any? { |start, stop| index >= start && index < stop }
     end
 
     # Loads one dir-merge file for the directory being walked. A directory
@@ -1487,6 +1522,13 @@ module OpenRsyncCrystalCore
         pos += 1
       end
       pos
+    end
+
+    # Whether the word at `pos` is exactly `!`, the clear of a CVS list. A
+    # `!` with more text after it (`!foo`) is a pattern.
+    private def bare_bang?(line : String, pos : Int32) : Bool
+      return false if pos >= line.bytesize || line.byte_at(pos) != '!'.ord
+      pos + 1 == line.bytesize || blank?(line.byte_at(pos + 1))
     end
 
     # Offset of the next blank, which ends a word-split rule.

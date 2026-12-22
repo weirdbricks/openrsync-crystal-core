@@ -186,6 +186,59 @@ class RulesTest < Minitest::Test
     assert_equal(-1, rules.match("b.c", false, Side::Sender))
   end
 
+  # A CVS list (a `:C` file, `-C`, CVSIGNORE) takes every word as a pattern, so
+  # `- plain` is two patterns, and a word that is exactly `!` clears the rules
+  # before it wherever it stands (measured with `:C` and with CVSIGNORE).
+  def test_a_bare_bang_word_in_a_cvs_list_clears_wherever_it_stands
+    rules = Rules.new
+    rules.add_file("cvs", RuleType::Exclude,
+      inherited: RuleModifier::MergeWordSplit | RuleModifier::MergeCvsCompat,
+      text: "z ! plain\n")
+    assert_equal 0, rules.match("z", false, Side::Sender)
+    assert_equal(-1, rules.match("plain", false, Side::Sender))
+
+    rules = Rules.new
+    rules.add_file("cvs", RuleType::Exclude,
+      inherited: RuleModifier::MergeWordSplit | RuleModifier::MergeCvsCompat,
+      text: "- plain\n!plain\n")
+    assert_equal(-1, rules.match("-", false, Side::Sender))
+    assert_equal(-1, rules.match("plain", false, Side::Sender))
+    assert_equal(-1, rules.match("!plain", false, Side::Sender))
+    assert_equal 0, rules.match("core", false, Side::Sender)
+  end
+
+  # A `!` in CVSIGNORE clears the CVS list's own names before it, and nothing
+  # the list does not hold: `--exclude=foo -C` keeps excluding `foo` with
+  # CVSIGNORE='!' (measured with stock 3.5.0, and the same for a `:C` file's
+  # per-directory rules, #201).
+  def test_a_bang_in_cvsignore_clears_only_the_cvs_names
+    saved = ENV["CVSIGNORE"]?
+    begin
+      ENV["CVSIGNORE"] = "plain !"
+      rules = Rules.new
+      rules.add("foo", RuleType::Exclude)
+      rules.add_cvs_exclude(31, false)
+
+      assert_equal(-1, rules.match("foo", false, Side::Sender))
+      assert_equal 0, rules.match("core", false, Side::Sender)
+      assert_equal 0, rules.match("plain", false, Side::Sender)
+    ensure
+      saved ? (ENV["CVSIGNORE"] = saved) : ENV.delete("CVSIGNORE")
+    end
+  end
+
+  # A `-`/`+` merge reads the same words as patterns with no clear in them: a
+  # `!` word is an exclude of the name `!` (measured with `.w-` and `:w-`).
+  def test_a_bang_word_in_a_patterns_only_merge_is_a_pattern
+    rules = Rules.new
+    rules.add_file("words", RuleType::Exclude,
+      inherited: RuleModifier::MergeWordSplit | RuleModifier::MergeExclude,
+      text: "z ! plain\n")
+    assert_equal(-1, rules.match("z", false, Side::Sender))
+    assert_equal(-1, rules.match("!", false, Side::Sender))
+    assert_equal(-1, rules.match("plain", false, Side::Sender))
+  end
+
   def test_a_missing_merge_file_is_an_error
     rules = Rules.new
     assert_raises(FilterError) { rules.add("merge,- /nonexistent/rules") }
@@ -367,22 +420,20 @@ class RulesTest < Minitest::Test
     assert_empty round_trip(sent, Side::Receiver, 27).rules
   end
 
-  # The receiving parser re-probes a pattern that begins with `- ` or `+ `,
-  # or equals `!`, because `parse_rule_impl` in the C does the same whenever
-  # a default type is set, and `recv_rules` always sets one. So an exclude of
-  # `- foo` arrives as an exclude of `foo`, an exclude of `+ b` arrives as an
-  # include of `b`, and an exclude of `!` arrives as a clear rule. That is
-  # faithful, not a bug to fix: escaping the pattern here would make this end
-  # speak a grammar the peer's parser does not.
-  def test_a_pattern_that_opens_like_a_command_is_reread_as_one
+  # The text after the command on the wire is the pattern, whatever it opens
+  # with: an exclude of `- foo` arrives as an exclude of `- foo`, an exclude
+  # of `+ b` as an exclude of `+ b`, and an exclude of `!` as an exclude of the
+  # name `!`, not a clear. Measured with stock 3.5.0 pulling at 29, 30 and 31
+  # (`--filter='- - foo'` excludes the name `- foo`; `- !` keeps `z` out, #201).
+  def test_a_pattern_that_opens_like_a_command_is_read_as_one
     sent = Rules.new
     ["- - foo", "- + b", "- !"].each { |line| sent.add(line) }
     assert_equal ["- foo", "+ b", "!"], sent.rules.map(&.pattern)
 
     received = round_trip(sent, Side::Receiver, 29)
 
-    assert_equal ["foo", "b", ""], received.rules.map(&.pattern)
-    assert_equal [RuleType::Exclude, RuleType::Include, RuleType::Clear],
+    assert_equal ["- foo", "+ b", "!"], received.rules.map(&.pattern)
+    assert_equal [RuleType::Exclude, RuleType::Exclude, RuleType::Exclude],
       received.rules.map(&.type)
   end
 
@@ -767,6 +818,30 @@ class RulesTest < Minitest::Test
     after = read_rule("-C ", 31)
     after.add("+ core")
     assert_equal -1, after.match("core", false, Side::Sender)
+  end
+
+  # A `.w-` merge that a stock client expands reaches a sending server as the
+  # exclude `- !`, the name `!`, not a clear (issue #201: the clear emptied
+  # the list and let `z` through, and stock's receiver then refused it). A
+  # pattern that starts with `- ` or `+ ` is a pattern too (`- - foo`).
+  def test_a_received_bang_pattern_is_an_exclude_not_a_clear
+    io = IO::Memory.new
+    wire = Wire.new(io)
+    ["- z", "- !", "- - foo", "+ + bar"].each do |line|
+      wire.write_int(line.bytesize)
+      wire.write_bytes(line.to_slice)
+    end
+    wire.write_int(0)
+    io.rewind
+
+    rules = Rules.new
+    rules.read(Wire.new(io), 31)
+    assert_equal ["z", "!", "- foo", "+ bar"], rules.rules.map(&.pattern)
+    assert_equal [RuleType::Exclude, RuleType::Exclude, RuleType::Exclude, RuleType::Include],
+      rules.rules.map(&.type)
+    assert_equal(-1, rules.match("z", false, Side::Sender))
+    assert_equal(-1, rules.match("!", false, Side::Sender))
+    assert_equal(-1, rules.match("- foo", false, Side::Sender))
   end
 
   private def round_trip(rules : Rules, side : Side, protocol : Int32,

@@ -2742,14 +2742,12 @@ used for everything else.
   the receiving parser ignores an empty line, so both openrsync and this port
   drop it in transit. That is faithful, not a bug to fix.
 
-- **A pattern that opens like a command is re-read as one on the wire.** The
-  receiving parser re-probes a pattern that begins with `- ` or `+ `, or
-  equals `!`, exactly as `parse_rule_impl` in the C does whenever a default
-  type is set (and `recv_rules` always sets one), so an exclude of `- foo`
-  arrives as an exclude of `foo` and an exclude of `!` arrives as a clear
-  rule. That is faithful, not a bug to fix: escaping the pattern on this end
-  would speak a grammar the peer's parser does not. The round trip is pinned
-  in the specs.
+- **A pattern that opens like a command is one pattern on the wire** (#201).
+  The text after a rule's command is the pattern whatever it opens with: an
+  exclude of `- foo` arrives as an exclude of `- foo`, and an exclude of `!`
+  (a `.w-` merge's `!` word, sent as `- !`) arrives as an exclude of the name
+  `!`, not a clear. Measured with stock pulling at 29, 30 and 31. `Rules#read`
+  adds such a pattern with `literal: true`, which skips the command probe.
 
 - **Only a rule file has comments** (#168). `Rules#add_file` skips a whole
   line that starts with `#` or `;` (`comment_line?`), as stock's
@@ -2758,6 +2756,12 @@ used for everything else.
   or `;` is a pattern (`--exclude='#*#'`), and `--filter='#x'` with no command
   is refused ("no rule command"), as stock refuses it. A word-split line
   (`w`, a `.cvsignore`, `CVSIGNORE`) has no comments: its words are rules.
+  The words of a CVS list (`:C`, `-C`, `CVSIGNORE`) are patterns, so `- plain`
+  is the patterns `-` and `plain`, and a word that is exactly `!` is the clear
+  (#201, measured). A `-`/`+` merge's words are patterns too, but its `!` is a
+  pattern: `.w- FILE` with `z ! plain` keeps `z` out. A clear in a CVS list
+  retires only that list's names before it (`Rules#cleared?`): `--exclude=foo -C`
+  still excludes `foo` with CVSIGNORE='!', and a `.cvsignore` still applies.
 
 - **A carriage return ends a line of a newline-delimited file** (#178).
   `Rules#add_file` and `FilesFrom.parse_all` share `FilesFrom.each_entry`, which
