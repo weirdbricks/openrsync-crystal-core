@@ -57,7 +57,26 @@ class InteropExistingTest < Minitest::Test
       put(File.join(d, "k1"), "oldk\n", old: true)
       put(File.join(d, "k2"), "oldk2\n", old: true)
       put(File.join(d, "m2"), "oldm2\n", old: true)
+      # The existing link and fifo get fixed, different times on each side:
+      # left with the time they were made, both sides usually share a second
+      # and nothing reports a `t`, but a second boundary between them made
+      # stock's run report one and this port's not, at random.
+      {File.join(s, "l_exist") => SOURCE_TIME, File.join(s, "p_exist") => SOURCE_TIME,
+       File.join(d, "l_exist") => SINK_TIME, File.join(d, "p_exist") => SINK_TIME}.each do |path, time|
+        stamp_own(path, time)
+      end
     }
+  end
+
+  SOURCE_TIME = Time.unix(1_000_000_000)
+  SINK_TIME   = Time.unix(900_000_000)
+
+  # Stamps a name's own times, a link's rather than its target's.
+  private def stamp_own(path : String, at : Time) : Nil
+    times = uninitialized LibC::Timespec[2]
+    times[0] = LibC::Timespec.new(tv_sec: at.to_unix, tv_nsec: 0)
+    times[1] = times[0]
+    LibC.utimensat(LibC::AT_FDCWD, path, times, LibC::AT_SYMLINK_NOFOLLOW)
   end
 
   private def full(**extra) : Options
