@@ -3371,14 +3371,19 @@ used for everything else.
   also applies it in its own delete scan (`Backup#delete_protected?`), which a
   pull needs, since a stock client receiver never sends the rule; the suffix is a
   glob there, as the rule is, so a wildcard suffix matches as rsync matches it.
-  Divergences: that scan check answers before the rules, so a user `R` (or `+r`)
-  rule ahead of the copy rule does not unprotect a copy here as it does in stock
-  (`--filter='R *~'` with `-b --delete` deletes `x~` in stock; a pull here, and a
-  stock client pushing to this server, keep it; not fixed in #169); the scan runs
-  before anything this side creates, so a copy the same run makes is not a
-  delete candidate; the copy of a replaced name is taken just before the rename
-  into place, so the destination is still the delta basis and a failed transfer
-  moves nothing; and a backup that straddles filesystems is copied for a file
+  The copy rule is last, so the scan asks the user's rules first: the first one
+  that matches decides (`R`, `+r` or `--include` lifts the protection, as
+  `--filter='R *~'` does in stock), and the copy rule answers only for a name no
+  rule matches (issue 197; measured at 27, 29, 30 and 31, push and pull, and
+  under all four timings at 31). Divergences: the scan runs before anything
+  this side creates, so a copy the same run makes is not a delete candidate,
+  and under `--delete-after` with a rule that lifts the protection
+  (`--filter='R *~'` with `-b`, a copy of a changed `a` made as `a~`) stock
+  removes that copy at the end while this side keeps it (measured at 31, pull
+  and push to a server; not fixed); the copy of a replaced name is taken just
+  before the rename into place, so the destination is still the delta basis
+  and a failed transfer moves nothing; and a backup that straddles filesystems
+  is copied for a file
   and recreated for a link rather than refused; that copy keeps the old stamp
   without `-t`, where stock stamps it with the time of the run (issue 184; the
   `--inplace` copy does follow `-t`, see `Backup#copy_across`).

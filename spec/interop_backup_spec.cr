@@ -481,6 +481,48 @@ class InteropBackupTest < Minitest::Test
     end
   end
 
+  # A user rule ahead of the copy rule decides (issue 197). `R k~` lifts the
+  # protection of the copy `k~`, as stock does, and `j~`, which no rule names,
+  # keeps the copy rule's protection. Checked as a pull (this side's receiver
+  # against a stock sender, which gets the rule from this side) and as a push
+  # to this side's server (a stock client, whose list carries the rule), at
+  # protocols 27 and 31.
+  def test_a_risk_rule_ahead_of_the_copy_rule_lifts_its_protection
+    [27, 31].each do |protocol|
+      with_pair do |source, dest, reference|
+        [dest, reference].each do |root|
+          File.write(File.join(root, "k~"), "old copy\n")
+          File.write(File.join(root, "j~"), "kept copy\n")
+        end
+        stock(source, reference, ["-b", "--delete-before", "--filter=R k~"])
+
+        rules = Rules.new
+        rules.base = source
+        rules.add("R k~")
+        pull(options(backup: true, del: DeleteMode::Before), source, dest, protocol, rules)
+
+        assert_equal tree(reference), tree(dest), "a pull at protocol #{protocol}"
+        refute File.exists?(File.join(dest, "k~"))
+        assert_equal "kept copy\n", File.read(File.join(dest, "j~"))
+      end
+
+      with_pair do |source, dest, reference|
+        [dest, reference].each do |root|
+          File.write(File.join(root, "k~"), "old copy\n")
+          File.write(File.join(root, "j~"), "kept copy\n")
+        end
+        stock(source, reference, ["-b", "--delete-before", "--filter=R k~"])
+
+        run_rsync(push_argv(source, dest, ["-b", "--delete-before", "--filter=R k~",
+                                           "--protocol=#{protocol}"]))
+
+        assert_equal tree(reference), tree(dest), "a push at protocol #{protocol}"
+        refute File.exists?(File.join(dest, "k~"))
+        assert_equal "kept copy\n", File.read(File.join(dest, "j~"))
+      end
+    end
+  end
+
   # A client sender's run against a stock `rsync --server` receiver, over the
   # seam a transport shard uses: this side's sender writes the list.
   private def push_from_here(options : Options, source : String, dest : String,
@@ -523,13 +565,14 @@ class InteropBackupTest < Minitest::Test
   # A pull: this side's receiver against a stock rsync sender, over the same
   # seam a transport shard uses.
   private def pull(options : Options, source : String, dest : String,
-                   protocol : Int32 = Session::DEFAULT_PROTOCOL) : Nil
+                   protocol : Int32 = Session::DEFAULT_PROTOCOL,
+                   rules : Rules = Rules.new) : Nil
     argv = ServerArgs.build(options, :receiver, sources: ["#{source}/"],
       protocol: protocol)
     child = Transport::Child.new(argv)
     session = Session.new(Wire.new(child), local_version: protocol)
     Handshake.client(session)
-    Receiver.new(session, options, dest, sources: ["#{source}/"]).run
+    Receiver.new(session, options, dest, rules, sources: ["#{source}/"]).run
     child.close_write
     stderr = child.stderr.gets_to_end
     status = child.wait(30.seconds)

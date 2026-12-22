@@ -498,18 +498,22 @@ module OpenRsyncCrystalCore
     # keep it: a rule that hides it (with `--delete-excluded` only a protect
     # rule still does, the names an exclude hides go too), and a copy the
     # sink's backup scheme already made under the suffix. rsync spells the
-    # second as a `P *<suffix>` rule at the end of the filter list; this asks
-    # the scheme directly as well, because a pull's receiver has no such rule
-    # in its own list (a stock client receiver never sends one; only a sender
-    # that pushes puts it on its list, issue 169). A directory either of them
-    # hides is not walked into either.
+    # second as a `P *<suffix>` rule at the end of the filter list, so the
+    # first rule of the user's that matches decides, and the copy rule answers
+    # only for a name none of them matches (an `R` or `--include` ahead of it
+    # lifts the protection, issue 197). This asks the scheme directly as well,
+    # because a pull's receiver has no such rule in its own list (a stock
+    # client receiver never sends one; only a sender that pushes puts it on its
+    # list, issue 169). A directory either of them hides is not walked into
+    # either.
     private def protected?(name : String, info : File::Info, rules : Rules,
                            options : Options, perishing : Bool,
                            backup : Backup?) : Bool
-      return true if backup.try(&.delete_protected?(name))
+      verdict = rules.match(name, info.directory?, Side::Receiver, perishing,
+        protections_only: options.del_excl)
+      return verdict == -1 unless backup.try(&.delete_protected?(name))
 
-      rules.match(name, info.directory?, Side::Receiver, perishing,
-        protections_only: options.del_excl) == -1
+      verdict != 1
     end
 
     # Whether the list's entry describes a name this scan should know about.
