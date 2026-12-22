@@ -982,16 +982,18 @@ module OpenRsyncCrystalCore
       # against the sink it settles on.
       resolve_destination(list)
       settle_rules_base
+      # The backup scheme is settled first, for the same reason and so that
+      # one this side cannot run is refused before the first name is written
+      # rather than at the first file that would need a copy. The removals
+      # below keep copies through it, so it has to be set before they run (as
+      # it is for a chunked list, which builds it before #settle_list too).
+      @backup = build_backup
       # The entries the list does not describe as names to write: a missing
       # argument the peer asks this side to delete, and the directories
       # `--prune-empty-dirs` takes back out. Both are settled before anything is
       # created or removed, because they decide what this side creates and what
       # it takes away.
       settle_list(list)
-      # The backup scheme is settled here too, for the same reason and so that
-      # one this side cannot run is refused before the first name is written
-      # rather than at the first file that would need a copy.
-      @backup = build_backup
       # The alternate basis directories are resolved here for the same reason.
       # One that is not there is reported now and left out of the search, as
       # stock rsync does, rather than found missing at the first file.
@@ -2052,13 +2054,26 @@ module OpenRsyncCrystalCore
           next
         end
 
-        File.delete(path) if @options.dry_run.disabled?
+        remove_missing(entry.name, path) if @options.dry_run.disabled?
         report_deletion(entry, false)
-      rescue File::Error
+      rescue error : File::Error
+        raise error if error.same?(@backup_failure)
+
         # A name that would not go is a counted error, which is how every other
         # removal here reports one.
         @errors += 1
       end
+    end
+
+    # Removes a file or a link a missing argument names, after the copy `--backup`
+    # keeps of it, which is what `Delete.apply` does for each name it removes: a
+    # copy of a copy goes without another copy, and a name the scheme cannot keep
+    # is not removed.
+    private def remove_missing(name : String, path : String) : Nil
+      backup = @backup
+      return if backup && !backup.copy_of_backup?(name) && keep_backup(name, path)
+
+      File.delete(path)
     end
 
     # Removes a directory and everything below it, which `--force` or a delete
@@ -2067,7 +2082,8 @@ module OpenRsyncCrystalCore
     # directory itself is reported with its trailing slash — stock rsync 3.5.0
     # prints the whole tree it removed, in that order (`*deleting gone/inner/`,
     # then `*deleting gone/`). A dry run walks the same tree and reports what
-    # would go without removing anything.
+    # would go without removing anything. A file below is backed up as it is
+    # removed; a directory is not copied, as in `Delete.apply`.
     private def remove_tree(name : String, path : String) : Nil
       children = begin
         Dir.children(path)
@@ -2087,9 +2103,11 @@ module OpenRsyncCrystalCore
           report_deletion_name(child_name)
         else
           begin
-            File.delete(child_path)
+            remove_missing(child_name, child_path)
             report_deletion_name(child_name)
-          rescue File::Error
+          rescue error : File::Error
+            raise error if error.same?(@backup_failure)
+
             @errors += 1
           end
         end
@@ -2102,8 +2120,15 @@ module OpenRsyncCrystalCore
       begin
         Dir.delete(path)
         report_deletion_name(name, true)
-      rescue File::Error
-        @errors += 1
+      rescue error : File::Error
+        # A protected name, or a copy `--backup` left in it, keeps the directory
+        # alive: stock says so in the same words as for a directory it never
+        # tried, and does not count it as a failure (issue 161).
+        if error.os_error == Errno::ENOTEMPTY
+          tell_peer("cannot delete non-empty directory: #{name}")
+        else
+          @errors += 1
+        end
       end
     end
 

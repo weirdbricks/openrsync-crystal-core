@@ -1912,7 +1912,9 @@ tree its runs leave behind — and each has a spec of its own in
   `--delete-missing-args` goes on both command lines (measured). A receiving
   side refuses a typeless entry unless its own options asked for one. The
   deletion honours rsync's own limits: a non-empty directory goes only under
-  `--force` or a delete timing, and a dry run removes nothing.
+  `--force` or a delete timing, and a dry run removes nothing. A file it removes
+  is kept as a backup first under `-b` (issue 224), through `Backup#keep` as
+  `Delete.apply` does; the removal reuses `remove_missing` in `receiver.cr`.
   **The writing half is carried in both roles and both list shapes.** A push's
   typeless entry is the one stock rsync's receiving server reads as a deletion
   request, and the two things it needs are the option on the peer's *command

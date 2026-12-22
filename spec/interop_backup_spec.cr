@@ -494,6 +494,105 @@ class InteropBackupTest < Minitest::Test
     end
   end
 
+  # `--delete-missing-args` removes the destination's copy of a name the sender
+  # does not have, and `-b` keeps a copy of it first, as stock does (issue 224).
+  # Measured against stock rsync 3.5.0 at protocols 27 to 31: the copy is `name~`
+  # beside the original, a link's copy is the link, and a copy under a backup
+  # directory sits at the same relative path there.
+  def test_a_pull_keeps_a_backup_of_a_missing_argument
+    [27, 29, 30, 31].each do |protocol|
+      with_pair do |source, dest|
+        File.write(File.join(dest, "vanished.txt"), "old\n")
+
+        pull(options(backup: true, delete_missing_args: true), source, dest, protocol,
+          sources: ["#{source}/vanished.txt"])
+
+        refute File.exists?(File.join(dest, "vanished.txt")),
+          "the pull left the missing argument at #{protocol}"
+        assert_equal "old\n", File.read(File.join(dest, "vanished.txt~")),
+          "the pull removed the missing argument without its backup at #{protocol}"
+      end
+    end
+  end
+
+  # A missing directory argument under `--force` keeps a copy of each file in
+  # it; the directory stays, since the copies are in it, and stock reports it
+  # with exit 0 rather than as a failure.
+  def test_a_pull_keeps_the_backups_of_a_missing_directory_under_force
+    [27, 29, 30, 31].each do |protocol|
+      with_pair do |source, dest|
+        Dir.mkdir_p(File.join(dest, "dd"))
+        File.write(File.join(dest, "dd", "in"), "old\n")
+
+        pull(options(backup: true, delete_missing_args: true, force_delete: true),
+          source, dest, protocol, sources: ["#{source}/dd"])
+
+        refute File.exists?(File.join(dest, "dd", "in")),
+          "the pull left a file of the missing directory at #{protocol}"
+        assert_equal "old\n", File.read(File.join(dest, "dd", "in~")),
+          "the file of the missing directory went without its backup at #{protocol}"
+        assert File.directory?(File.join(dest, "dd")),
+          "the directory holding the backup was removed at #{protocol}"
+      end
+    end
+  end
+
+  # A backup directory takes the copy of a missing argument at the same
+  # relative path under it, the way it takes any other copy.
+  def test_a_pull_keeps_a_missing_argument_under_a_backup_directory
+    with_pair do |source, dest|
+      File.write(File.join(dest, "vanished.txt"), "old\n")
+
+      pull(options(backup: true, backup_dir: "bak", delete_missing_args: true),
+        source, dest, 31, sources: ["#{source}/vanished.txt"])
+
+      refute File.exists?(File.join(dest, "vanished.txt"))
+      assert_equal "old\n", File.read(File.join(dest, "bak", "vanished.txt"))
+    end
+  end
+
+  # A dry run keeps nothing and removes nothing, backups included.
+  def test_a_dry_run_keeps_nothing_for_a_missing_argument
+    with_pair do |source, dest|
+      File.write(File.join(dest, "vanished.txt"), "old\n")
+
+      pull(options(backup: true, delete_missing_args: true, dry_run: DryRun::Full),
+        source, dest, 31, sources: ["#{source}/vanished.txt"])
+
+      assert_equal "old\n", File.read(File.join(dest, "vanished.txt"))
+      refute File.exists?(File.join(dest, "vanished.txt~"))
+    end
+  end
+
+  # A copy this side made is not copied again when a missing argument names it:
+  # `name~` goes without a `name~~`, as stock removes it.
+  def test_a_missing_argument_that_is_a_copy_is_removed_without_another_copy
+    with_pair do |source, dest|
+      File.write(File.join(dest, "vanished.txt~"), "older\n")
+
+      pull(options(backup: true, delete_missing_args: true), source, dest, 31,
+        sources: ["#{source}/vanished.txt~"])
+
+      refute File.exists?(File.join(dest, "vanished.txt~"))
+      refute File.exists?(File.join(dest, "vanished.txt~~"))
+    end
+  end
+
+  # The server role: a stock client's `--delete-missing-args` with `-b`, against
+  # this side's server, keeps the copy the same way.
+  def test_a_stock_push_keeps_a_backup_of_a_missing_argument_on_our_server
+    with_pair do |source, dest|
+      File.write(File.join(dest, "vanished.txt"), "old\n")
+
+      run_rsync(["-a", "-b", "--delete-missing-args", "--protocol=31", "-e", stand_in,
+                 "--rsync-path=#{server_binary}", "#{source}/vanished.txt",
+                 "#{source}/hello.txt", "host:#{dest}/"])
+
+      refute File.exists?(File.join(dest, "vanished.txt"))
+      assert_equal "old\n", File.read(File.join(dest, "vanished.txt~"))
+    end
+  end
+
   # A stock client's `--suffix`, in its own spelling on the remote command line.
   def test_a_stock_push_with_a_suffix_keeps_the_copies_this_side_would
     with_pair do |source, dest, reference|
@@ -678,7 +777,9 @@ class InteropBackupTest < Minitest::Test
                       del_excl : Bool = false,
                       dry_run : DryRun = DryRun::Disabled,
                       preserve_times : Bool = true,
-                      inplace : Bool = false) : Options
+                      inplace : Bool = false,
+                      delete_missing_args : Bool = false,
+                      force_delete : Bool = false) : Options
     Options.new(
       recursive: true,
       preserve_times: preserve_times,
@@ -692,20 +793,25 @@ class InteropBackupTest < Minitest::Test
       backup_dir: backup_dir,
       backup_suffix: backup_suffix,
       backup_suffix_given: !backup_suffix.nil?,
+      delete_missing_args: delete_missing_args,
+      force_delete: force_delete,
     )
   end
 
   # A pull: this side's receiver against a stock rsync sender, over the same
-  # seam a transport shard uses.
+  # seam a transport shard uses. *sources* names what the sender is asked for,
+  # which is the whole source tree unless a test names a missing argument.
   private def pull(options : Options, source : String, dest : String,
                    protocol : Int32 = Session::DEFAULT_PROTOCOL,
-                   rules : Rules = Rules.new) : Nil
-    argv = ServerArgs.build(options, :receiver, sources: ["#{source}/"],
+                   rules : Rules = Rules.new,
+                   sources : Array(String)? = nil) : Nil
+    sources ||= ["#{source}/"]
+    argv = ServerArgs.build(options, :receiver, sources: sources,
       protocol: protocol)
     child = Transport::Child.new(argv)
     session = Session.new(Wire.new(child), local_version: protocol)
     Handshake.client(session)
-    Receiver.new(session, options, dest, rules, sources: ["#{source}/"]).run
+    Receiver.new(session, options, dest, rules, sources: sources).run
     child.close_write
     stderr = child.stderr.gets_to_end
     status = child.wait(30.seconds)
