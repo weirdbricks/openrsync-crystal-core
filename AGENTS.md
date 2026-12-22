@@ -2396,7 +2396,19 @@ chunked, all four roles; `spec/interop_changing_source_spec.cr`).
   (`@unlinked_followers`). A follower whose *leader* is not wanted is a file of
   its own: it is asked for like any other (stock does the same, measured with a
   leader `--existing` skips and a follower the sink holds). The leader is asked
-  about by name, because a follower can come first in a list.
+  about by name, because a follower can come first in a list. A hard-link group
+  stock leaves unmade as a whole (`group_left_alone?`, issue 192; measured with
+  `-aH --ignore-existing` and a kept symlink to a directory outside, list runs):
+  when its last member in list order lies below a directory the run keeps. The
+  list is the sender's order, and from 29 a directory's files come before its
+  subdirectories. Otherwise the members outside the kept directory are made, as
+  the group is, and a follower of a leader below the kept directory is a file of
+  its own (`link_leader`). The link pass does not walk the parents of a name
+  below a kept directory (`guard_linked_parents!`), where the walk would end the
+  run. A chunked run elects a group's leader in the first chunk that holds one of
+  its members, so it can leave a name unmade that a list run makes (stock hangs
+  on that run and is not compared). Stock writes through a kept link inside the
+  destination; this port does not.
 - **A link's owner and group** are applied with `lchown` (never following the
   link) in `apply_symlink_times`, and a directory's in `apply_one_directory`,
   under the rule of every other name: a group only when this process is a

@@ -82,6 +82,84 @@ class InteropHardLeaderTest < Minitest::Test
     end
   end
 
+  # The names a group leaves unmade are stock's, measured with 3.5.0 in list runs
+  # (`-aH --ignore-existing`, a kept symlink to a directory outside the
+  # destination, the group's `k/f` below it, the other members as named). The
+  # group is left unmade when the last member in list order lies below the kept
+  # link, and the list order is the sender's: from 29 a directory's files come
+  # before its subdirectories. `made_through` is the last protocol at which the
+  # other members are made (0 for none). The run goes on either way and exits 23.
+  GROUPS = [
+    {others: ["top"], made_through: 28},
+    {others: ["aa"], made_through: 0},
+    {others: ["top", "a/x"], made_through: 28},
+    {others: ["a/x"], made_through: 0},
+    {others: ["sub/x"], made_through: 31},
+    {others: ["top", "sub/x"], made_through: 31},
+  ]
+
+  def test_a_kept_symlink_above_a_hard_linked_group_leaves_it_unmade_as_stock_does
+    {"inside" => "..", "outside" => "../../aux/outside"}.each do |where, target|
+      GROUPS.each do |group|
+        others = group[:others]
+        dirs = others.compact_map { |other| other.includes?('/') ? other.split('/')[0] : nil }
+        dirs.uniq!
+        [27, 28, 29, 30, 31].each do |protocol|
+          [false, true].each do |chunked|
+            next if chunked && protocol < 30
+
+            shape = Shape.new("a kept link #{where} the destination above a group with #{others.join(", ")}, at #{protocol}",
+              ->(s : String, d : String, x : String) {
+                Dir.mkdir_p(File.join(s, "k"))
+                put(File.join(s, "k", "f"), "one\n", old: true)
+                others.each do |other|
+                  path = File.join(s, other)
+                  Dir.mkdir_p(File.dirname(path))
+                  File.link(File.join(s, "k", "f"), path)
+                end
+                Dir.mkdir_p(d)
+                File.symlink(target, File.join(d, "k"))
+                put(File.join(x, "outside", "victim"), "keep\n", old: true)
+              },
+              ["-aH", "--ignore-existing"], ["@SRC@/"],
+              ->(x : String) { parsed(["-aH", "--ignore-existing"], x) })
+            made = others.select { protocol <= group[:made_through] }
+            expected = (["k"] + dirs + made).sort!
+            ["pull", "push"].each do |mode|
+              with_roots(shape) do |source, dest, aux, program|
+                where_run = "#{mode}, #{where}, #{others.join(", ")}, protocol #{protocol}, chunked #{chunked}"
+                status = run(mode, shape, source, dest, aux, program, protocol, chunked)
+                victim = File.join(aux, "outside", "victim")
+
+                assert_equal PARTIAL, status, "exit status, #{where_run}"
+                kept = File.join(dest, "k")
+                assert(File.symlink?(kept), "the link is kept, #{where_run}")
+                assert_equal target, File.readlink(kept), "the link is unchanged, #{where_run}"
+                # A chunk knows only the group members that arrived, and stock hangs
+                # on a chunked run that keeps a directory, so the names made are
+                # compared in list runs only; nothing else is written in either.
+                assert_empty paths_under(dest) - (["k"] + dirs + others),
+                  "nothing is written through the link, #{where_run}"
+                unless chunked
+                  assert_equal expected, paths_under(dest), "the names made, #{where_run}"
+                  made.each do |other|
+                    assert_equal "one\n", File.read(File.join(dest, other)), "#{other} lands, #{where_run}"
+                  end
+                end
+                assert_equal "keep\n", File.read(victim),
+                  "the file beyond the link is not written, #{where_run}"
+                assert_equal Time.unix(1_600_000_000), File.info(victim).modification_time,
+                  "the file beyond the link is not re-stamped, #{where_run}"
+                assert_equal ["victim"], Dir.children(File.join(aux, "outside")),
+                  "nothing appears beyond the link, #{where_run}"
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
   # A name whose group arrives in a later chunk is no follower when it is left
   # alone, and the links made at the end must still leave it alone.
   def test_a_name_an_option_keeps_is_not_linked_over_later
@@ -159,6 +237,22 @@ class InteropHardLeaderTest < Minitest::Test
   end
 
   # One file as `c`, `d/a` and `d/x`: `c` alone is in the first chunk.
+  # Every path under a root, relative and sorted; a symlink is listed, not followed.
+  private def paths_under(root : String) : Array(String)
+    paths = [] of String
+    collect_paths_under(root, "", paths)
+    paths.sort!
+  end
+
+  private def collect_paths_under(dir : String, prefix : String, paths : Array(String)) : Nil
+    Dir.children(dir).each do |child|
+      rel = prefix.empty? ? child : "#{prefix}/#{child}"
+      path = File.join(dir, child)
+      paths << rel
+      collect_paths_under(path, rel, paths) if File.directory?(path) && !File.symlink?(path)
+    end
+  end
+
   private def apart(label : String, words : Array(String), held : String?, stamp : Int32) : Shape
     shape(label, words, NONE, ->(s : String, d : String, _x : String) {
       FileUtils.rm_rf(s)

@@ -366,6 +366,11 @@ module OpenRsyncCrystalCore
     # options leave alone, or one whose leader is not coming and which is asked
     # for on its own.
     @unlinked_followers : Set(String)
+    # The leaders of hard-link groups left unmade whole (issue 192).
+    @spoiled_groups : Set(String)
+    # The members of each hard-link group by name, for the list `@group_index_for` names.
+    @group_index : Hash(String, Array(FileEntry)) = {} of String => Array(FileEntry)
+    @group_index_for : HardLinks? = nil
 
     # Whether an option leaves a regular file as the sink holds it, by name, as
     # it was before the run touched anything (see #left_alone?).
@@ -463,6 +468,7 @@ module OpenRsyncCrystalCore
       @unreachable = Set(String).new
       @quiet = false
       @unlinked_followers = Set(String).new
+      @spoiled_groups = Set(String).new
       @left_alone = {} of String => Bool
       @held_at_start = {} of String => Bool
       @group_leaders = {} of String => String
@@ -4123,7 +4129,7 @@ module OpenRsyncCrystalCore
     private def request_entry(index : Int32, entry : FileEntry, links : HardLinks?,
                               requests : Requests) : Nil
       return if undescribed?(entry)
-      return if skipped_below_failed?(entry)
+      return if skipped_below_failed?(entry, links)
       # Asked before this file can land, which is when its answer is true.
       wanted?(entry)
       # With -H even a name with no group yet: the rest of its group may come in
@@ -4160,8 +4166,9 @@ module OpenRsyncCrystalCore
 
     # Whether the entry is below a directory that was not made, which skips it;
     # a name `--ignore-existing` left below something it kept is also a failure.
-    private def skipped_below_failed?(entry : FileEntry) : Bool
-      return false unless under_failed_dir?(entry.name)
+    # A name of a hard-link group left unmade as a whole is skipped too (issue 192).
+    private def skipped_below_failed?(entry : FileEntry, links : HardLinks?) : Bool
+      return spoiled_group?(entry.name, links) unless under_failed_dir?(entry.name)
 
       held_child_failed(entry) if !@held_dirs.empty? && held_child?(entry.name) && wanted?(entry)
       true
@@ -4326,6 +4333,43 @@ module OpenRsyncCrystalCore
       names
     end
 
+    # Whether the hard-link group of *name* is left unmade as a whole, which
+    # records its leader for the link pass (issue 192).
+    private def spoiled_group?(name : String, links : HardLinks?) : Bool
+      return false unless links && group_left_alone?(name, links)
+
+      @spoiled_groups << (links.followers[name]? || name)
+      true
+    end
+
+    # Whether the hard-link group *name* is in is left unmade as a whole, as stock
+    # leaves it (measured with 3.5.0, list runs, `-aH --ignore-existing`, a kept
+    # symlink to a directory outside the destination, issue 192): when the last
+    # member in list order lies below a directory the run keeps. The list is the
+    # sender's order, which is the order stock reads it in (from 29 a directory's
+    # files come before its subdirectories), so the last member is stock's.
+    private def group_left_alone?(name : String, links : HardLinks) : Bool
+      return false if @held_dirs.empty?
+
+      last = group_of(name, links).try(&.last?)
+      return false unless last
+
+      below_held_dir?(last.name)
+    end
+
+    # The members of the hard-link group *name* is in. `HardLinks#members` is
+    # keyed by the first name of a group, not by its elected leader, so the index
+    # is built once for each list (or chunk) that is asked about.
+    private def group_of(name : String, links : HardLinks) : Array(FileEntry)?
+      unless @group_index_for.try &.same?(links)
+        index = {} of String => Array(FileEntry)
+        links.members.each_value { |members| members.each { |member| index[member.name] = members } }
+        @group_index = index
+        @group_index_for = links
+      end
+      @group_index[name]?
+    end
+
     # The leader a hard-link follower is to be linked to, when it is to be
     # linked at all: the follower and its leader are both wanted. A follower
     # whose leader is skipped is a file of its own (stock asks for it, measured),
@@ -4337,6 +4381,10 @@ module OpenRsyncCrystalCore
       # `--max-size` and `--min-size` leave the whole group alone: its members
       # are one file of one size.
       return if outside_size_limits?(entry)
+      # A leader below a directory this run keeps is no leader: nothing is
+      # written there, so a group that is made has a follower that is a file of
+      # its own (issue 192).
+      return if below_held_dir?(leader)
       return leader unless @options.ignore_existing || @options.ignore_non_existing
 
       # The leader is asked about by name: a follower can come before it in the
@@ -6775,6 +6823,19 @@ module OpenRsyncCrystalCore
       end.scrub
     end
 
+    # Whether *name* lies below a directory this run kept in place of a
+    # directory the list names (`@held_dirs`): nothing is written below it.
+    private def below_held_dir?(name : String) : Bool
+      return false if @held_dirs.empty?
+
+      start = 0
+      while at = name.byte_index(SLASH_BYTE, start)
+        return true if @held_dirs.includes?(name.byte_slice(0, at))
+        start = at + 1
+      end
+      false
+    end
+
     # Whether a name lies below a directory this side failed to make.
     private def under_failed_dir?(name : String) : Bool
       return false if @failed_dirs.empty?
@@ -7506,7 +7567,21 @@ module OpenRsyncCrystalCore
       return true if @left_alone[follower]?
 
       @failed_files.includes?(leader) || @unlinked_followers.includes?(follower) ||
+        @spoiled_groups.includes?(leader) ||
         under_failed_dir?(follower) || under_failed_dir?(leader)
+    end
+
+    # The parents of both names of a hard-link group, as `guard_parents!` checks
+    # them before a link is made. A name below a directory this run kept
+    # (`--ignore-existing` over a link, say) is not walked: it is counted where
+    # it is asked for (`skipped_below_failed?`) and nothing is linked below that
+    # directory, and the walk would end the whole run where a regular name below
+    # the same directory fails alone and the rest goes on (issue 192).
+    private def guard_linked_parents!(follower : String, leader : String) : Nil
+      return if below_held_dir?(follower) || below_held_dir?(leader)
+
+      guard_parents!(follower)
+      guard_parents!(leader)
     end
 
     # Turns every follower of a hard-link group into a link to its leader.
@@ -7530,8 +7605,7 @@ module OpenRsyncCrystalCore
         # Both names are checked even when this pass will skip the link: a
         # name below a link outside the sink is refused rather than silently
         # left alone.
-        guard_parents!(follower)
-        guard_parents!(leader)
+        guard_linked_parents!(follower, leader)
         # A leader that could not be written is not a file to link to, even when
         # the name still holds what an earlier run left there: rsync leaves the
         # follower as it was and counts the leader's failure alone.
