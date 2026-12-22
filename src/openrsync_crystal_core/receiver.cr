@@ -409,8 +409,12 @@ module OpenRsyncCrystalCore
     @held_deletions : Array({Array(Delete::Candidate), Bool})
 
     # What a receiving server sends its sender about each name for `-i`: the
-    # change flags and, for a hard link, the leader's name (#collect_wire_items).
+    # change flags and, for a hard link, the leader's name (#wire_item_for).
     @wire_items : Hash(String, {UInt16, String?})
+
+    # The names whose way a removal refused in this run (#make_way! and
+    # #make_special): a name a pending report line waits on (issue 247).
+    @refused_ways : Set(String)
 
     # The leader elected for each hard-link group, by the name the list gave its
     # leader (see #elect_leaders).
@@ -502,6 +506,7 @@ module OpenRsyncCrystalCore
       @held_at_start = {} of String => Bool
       @group_leaders = {} of String => String
       @wire_items = {} of String => {UInt16, String?}
+      @refused_ways = Set(String).new
       @failed_files = Set(String).new
       @backup_failure = nil
       @opened_dirs = {} of String => UInt32
@@ -1127,11 +1132,11 @@ module OpenRsyncCrystalCore
       open_directories(list) if timing.deletes_first?
       create_implied_dirs(list)
       count_created(list.entries, links)
-      report_items(list, links)
-      report_names_below_29(list, links)
+      rest = report_ready(survey_items(list, links))
       prepare_directories(list)
       prepare_ways(list, links)
       check_follower_ways(links) if links
+      report_settled(rest)
 
       failed = exchange_requests do |requests|
         request_files(list, links, requests)
@@ -1485,16 +1490,17 @@ module OpenRsyncCrystalCore
       # that. Stock compares first, removes, and then says the line, so the
       # lines are printed after the removals (measured: `*deleting` first, then
       # `.d..t ./` where the root's time really differs).
-      lines = examine_items(view, links)
+      slots = survey_items(view, links)
       delete_chunk_directory(chunks, chunk, entries, position)
       return if entries.empty?
 
       create_implied_dirs(view)
       count_created(view.entries, links)
-      print_items(lines)
+      rest = report_ready(slots)
       prepare_directories(view)
       prepare_ways(view, links)
       check_follower_ways(links) if links
+      report_settled(rest)
       entries.each_slice(WINDOW) do |window|
         request_window(window.to_a, links, failed)
       end
@@ -4418,6 +4424,7 @@ module OpenRsyncCrystalCore
 
       if info && !same_special?(entry, info, path)
         unless clear_for_special(entry, path, info)
+          @refused_ways << entry.name
           @errors += 1
           report_problem("could not make way for new special file: #{problem_text(entry.name)}")
           return
@@ -5027,11 +5034,13 @@ module OpenRsyncCrystalCore
       return true if keep_dirlink?(path)
       return true if clear_replaced_directory(entry.name, path)
 
+      @refused_ways << entry.name
       tell_peer("cannot delete non-empty directory: #{entry.name}")
       @errors += 1
       report_problem("could not make way for new #{noun || way_noun(entry)}: #{problem_text(entry.name)}")
       false
     rescue error : File::Error
+      @refused_ways << entry.name
       entry_failed("generator", "could not make way for new #{noun || way_noun(entry)}: #{problem_text(entry.name)}", error)
       false
     end
@@ -5567,7 +5576,7 @@ module OpenRsyncCrystalCore
 
     # The change flags of a request, and the leader's name that follows them
     # when the entry is a hard link. A receiving server also says what changed,
-    # so its client can print it (#collect_wire_items).
+    # so its client can print it (#wire_item_for).
     private def request_flags(entry : FileEntry, transfer : Bool,
                               report_xattrs : Bool) : {UInt16, String?}
       flags = transfer ? ITEM_TRANSFER : 0_u16
@@ -6535,6 +6544,9 @@ module OpenRsyncCrystalCore
       return if @server
 
       entries.each do |entry|
+        # A name a removal may refuse is counted once the removal is tried (#settle_item).
+        next if pending_way?(entry, links)
+
         @stats.count_created(entry) if created_by_this_run?(entry, links)
       rescue File::Error
         # A name that cannot be looked at is not counted; the run reports it.

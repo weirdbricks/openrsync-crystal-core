@@ -1959,7 +1959,26 @@ tree its runs leave behind — and each has a spec of its own in
   counts one error and is left alone, with stock's "cannot delete non-empty
   directory: x" line to the client, and such a name is not itemized either
   (`#way_refused?`, issue 228: nothing is made beside it, so the parent keeps
-  its time). Otherwise a link is made beside its name first and
+  its time). Under `--delete` or `--force` the removal is tried first, so a
+  symlink, fifo, socket or device whose removal is refused (`-b`,
+  `--max-delete=0`, a protected name inside the directory, `--force -b`) earns
+  no `-i` line, no `--stats` created count and no wire item, as stock's do
+  (issue 247: `#survey_items` keeps what a pending name says, `#report_settled`
+  decides once `#prepare_ways` has tried it, and `#settle_item` drops a refused
+  one). The lines before the first such name are printed at once, as before.
+  A name that is cleared keeps its line and count. A pulling client now prints
+  that line after its `*deleting` lines, as stock does (measured: stock prints
+  `*deleting n/i` then `cL+++++++++ n -> x`; the port printed the line first).
+  A link or special hard-link follower whose leader is refused is read as a
+  link of its own, `cL+++++++++ b -> x`, and counted as one name (measured with
+  3.5.0 under `--no-inc-recursive`, pushing and pulling: stock prints no line
+  for the leader). A regular follower of such a leader is refused with it and
+  earns no line or count, as stock does (issue 228 shape). Still read before the
+  removal, and so still itemized and counted when the removal refuses it: a
+  regular file a pull receives (`>f+++`), and a follower whose own name holds a
+  directory the link removes (`hf+++`), whose refusal comes at its link after
+  the transfer. Stock prints neither there.
+  Otherwise a link is made beside its name first and
   moved in once the directory is gone (`link_beside`), and a directory that
   replaces a file moves the file aside first (`make_directory_over`), so a
   failure loses only one of the two. A deletion pass that finds a name below

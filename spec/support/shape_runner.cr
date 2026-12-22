@@ -48,7 +48,8 @@ module ShapeRunner
     tail : String = "", ordered : Bool = false,
     filters : Array(String) = [] of String, links : Bool = false,
     chunked : Bool = true, lines_chunked : Bool = true, push_lines : Bool = false,
-    counts : Bool = false, messages : Bool = false, in_order : Bool = false
+    counts : Bool = false, messages : Bool = false, in_order : Bool = false,
+    stats : Bool = false, lines_only : Bool = false
 
   # A fixture file with an old stamp, so a rewrite shows in the tree.
   private def put(path : String, text : String = "x\n", old : Bool = false) : Nil
@@ -114,6 +115,53 @@ module ShapeRunner
         },
         ["-aiH"], ["@SRC@/"], ->(_x : String) { base(hard_links: true) },
         itemized: true, links: true, chunked: false, push_lines: pushing, messages: true)
+    end
+
+    # Issue 247: a run that deletes makes its removal only when it reaches the
+    # name, so a name the removal refuses earns no created line and no created
+    # name, as stock's do. A name the removal clears keeps its line and its count.
+    [false, true].each do |pushing|
+      list << Shape.new("a symlink where a non-empty directory is, deleted with a backup, itemized",
+        ->(s : String, d : String, _x : String) {
+          File.symlink("target", File.join(s, "a_link"))
+          put(File.join(d, "a_link", "inner"))
+        },
+        ["-rli", "--delete", "-b", "--stats"], ["@SRC@/"],
+        ->(_x : String) { base(preserve_times: false, del: DeleteMode::Unspecified, backup: true) },
+        itemized: true, root: true, push_lines: pushing, messages: true, stats: true)
+
+      # Stock prints no `cL` line for a name it clears below protocol 29.
+      list << Shape.new("a symlink where a non-empty directory is, deleted, itemized",
+        ->(s : String, d : String, _x : String) {
+          File.symlink("target", File.join(s, "a_link"))
+          put(File.join(d, "a_link", "inner"))
+        },
+        ["-rli", "--delete", "--stats"], ["@SRC@/"],
+        ->(_x : String) { base(preserve_times: false, del: DeleteMode::Unspecified) },
+        status: 0, protocols: [29, 30, 31],
+        itemized: true, root: true, push_lines: pushing, messages: true, stats: true)
+
+      list << Shape.new("a fifo where a non-empty directory is, deleted with a backup, itemized",
+        ->(s : String, d : String, _x : String) {
+          LibC.mkfifo(File.join(s, "ff"), 0o644)
+          put(File.join(d, "ff", "inner"))
+        },
+        ["-rlDi", "--delete", "-b", "--stats"], ["@SRC@/"],
+        ->(_x : String) { base(preserve_times: false, specials: true, del: DeleteMode::Unspecified, backup: true) },
+        itemized: true, root: true, push_lines: pushing, messages: true, stats: true)
+
+      # Stock hangs on this shape under incremental recursion, so it runs
+      # without it. A follower whose leader's name is refused is a link of its
+      # own in stock's lines and count, not a hard link.
+      list << Shape.new("a hard link whose leader is a symlink where a non-empty directory is, deleted with a backup, itemized",
+        ->(s : String, d : String, _x : String) {
+          File.symlink("target", File.join(s, "a"))
+          File.link(File.join(s, "a"), File.join(s, "b"))
+          put(File.join(d, "a", "inner"))
+        },
+        ["-aiH", "--delete", "-b", "--stats"], ["@SRC@/"],
+        ->(_x : String) { base(hard_links: true, del: DeleteMode::Unspecified, backup: true) },
+        itemized: true, links: true, chunked: false, push_lines: pushing, lines_only: true, stats: true)
     end
 
     list << Shape.new("a temporary directory nobody can write",
@@ -737,6 +785,7 @@ module ShapeRunner
                     problems : Array(String)) : Nil
     verdicts = {} of String => Tuple(Int32, Hash(String, String), Hash(String, String), Array(String))
     raised = {} of String => String
+    created = {} of String => Int64?
     @tree_times = shape.times
     @tree_groups = shape.groups
     @tree_root = shape.root
@@ -746,6 +795,7 @@ module ShapeRunner
     {"control", "pull", "push"}.each do |mode|
       with_roots(shape) do |source, dest, aux, program|
         @report = IO::Memory.new
+        @pulled_created = nil
         status = begin
           run(mode, shape, source, dest, aux, program, protocol, chunked)
         rescue File::Error
@@ -755,6 +805,7 @@ module ShapeRunner
           -1
         end
         verdicts[mode] = {status, tree_of(dest), tree(source), report_lines(shape)}
+        created[mode] = created_count(mode)
       end
     end
 
@@ -765,23 +816,48 @@ module ShapeRunner
       problems << "stock itself exited #{control[0]}, expected #{shape.status}: #{where}"
     end
     {"pull", "push"}.each do |mode|
-      unless same_status?(shape.status, verdicts[mode][0], control[0])
-        problems << "#{mode} status #{verdicts[mode][0]}, stock #{control[0]}: #{where}#{raised[mode]?}"
-      end
-      unless control[2] == verdicts[mode][2]
-        problems << "#{mode} source differs: #{where}\n  stock #{control[2]}\n  ours  #{verdicts[mode][2]}"
-      end
-      unless control[1] == verdicts[mode][1]
-        problems << "#{mode} tree differs: #{where}\n  stock #{control[1]}\n  ours  #{verdicts[mode][1]}"
-      end
-      # A receiving server's lines travel back through the peer, which this
-      # spec does not read; only the pulling client's own are compared.
-      # Stock prints the lines of a hard link only from protocol 29.
-      # A receiving server's lines are the stock client's own output.
-      if lines_compared?(shape, mode, protocol, chunked) && control[3] != verdicts[mode][3]
-        problems << "#{mode} itemized output differs: #{where}\n  stock #{control[3]}\n  ours  #{verdicts[mode][3]}"
-      end
+      compare_run(shape, mode, protocol, chunked, where, verdicts, created, raised[mode]?, problems)
     end
+    problems << "stock printed no created count: #{where}" if shape.stats && protocol >= 29 && created["control"].nil?
+  end
+
+  # One run of this port against stock's run of the same shape: status, source,
+  # tree, the lines compared, and the created count.
+  private def compare_run(shape : Shape, mode : String, protocol : Int32, chunked : Bool,
+                          where : String,
+                          verdicts : Hash(String, Tuple(Int32, Hash(String, String), Hash(String, String), Array(String))),
+                          created : Hash(String, Int64?), raised_note : String?,
+                          problems : Array(String)) : Nil
+    control = verdicts["control"]
+    ours = verdicts[mode]
+    unless same_status?(shape.status, ours[0], control[0])
+      problems << "#{mode} status #{ours[0]}, stock #{control[0]}: #{where}#{raised_note}"
+    end
+    unless control[2] == ours[2]
+      problems << "#{mode} source differs: #{where}\n  stock #{control[2]}\n  ours  #{ours[2]}"
+    end
+    unless control[1] == ours[1]
+      problems << "#{mode} tree differs: #{where}\n  stock #{control[1]}\n  ours  #{ours[1]}"
+    end
+    # A receiving server's lines travel back through the peer, which this
+    # spec does not read; only the pulling client's own are compared, and a
+    # receiving server's lines are the stock client's own output.
+    # Stock prints the lines of a hard link only from protocol 29.
+    if lines_compared?(shape, mode, protocol, chunked) && control[3] != ours[3]
+      problems << "#{mode} itemized output differs: #{where}\n  stock #{control[3]}\n  ours  #{ours[3]}"
+    end
+    # A stock client prints a created count from protocol 29 only.
+    if shape.stats && protocol >= 29 && created[mode] != created["control"]
+      problems << "#{mode} created count #{created[mode]}, stock #{created["control"]}: #{where}"
+    end
+  end
+
+  # The created count a run's `--stats` gives: this port's pulling client counts
+  # it itself, and a stock client prints it (the run's own report).
+  private def created_count(mode : String) : Int64?
+    return @pulled_created if mode == "pull"
+
+    @report.to_s[/Number of created files: (\d+)/, 1]?.try(&.to_i64)
   end
 
   # Whether this run's printed lines are compared: the pulling client's own, or
@@ -818,6 +894,11 @@ module ShapeRunner
     lines = lines.map(&.sub(/\Arsync: /, "")) if shape.messages
     kept = lines
       .reject { |line| line.empty? || line.starts_with?("rsync") || line.matches?(/\A(sent |total size|sending |created (1 )?director|opening connection|delta-transmission enabled|building file list|done\z)/) }
+      # The `--stats` lines of a stock client (the created count is read from them).
+      .reject { |line| line.matches?(/\A(Number of |Total |Literal data|Matched data|File list )/) }
+    # A shape about lines alone leaves out the refusal messages, which stock
+    # prints more of for a follower of a refused leader (a separate difference).
+    kept = kept.reject { |line| line.matches?(/\A(cannot delete|could not make way|Deletions stopped)/) } if shape.lines_only
     shape.in_order ? kept : kept.sort!
   end
 
@@ -884,6 +965,7 @@ module ShapeRunner
       receiver.itemize_io = @report
       receiver.diagnostics = @report
       receiver.run
+      @pulled_created = receiver.stats.created.total
       receiver.errors.zero? ? 0 : PARTIAL
     ensure
       child.close_write rescue nil
@@ -1024,6 +1106,8 @@ module ShapeRunner
   @tree_links = false
   @tree_counts = false
   @inode_ranks : Hash(UInt64, Int32)?
+  # The created count of this port's own pulling client, for a shape with `stats`.
+  @pulled_created : Int64? = nil
 
   private def stand_in : String
     @stand_in ||= begin

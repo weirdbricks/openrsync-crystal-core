@@ -20,44 +20,79 @@ module OpenRsyncCrystalCore
   # walkable; this reopens the same class, so everything here is as private
   # to `Receiver` as it was before the split.
   class Receiver
-    # Prints the `-i` line for every entry the sink does not already hold as
-    # the sender described it, comparing the state before anything is written,
-    # and writes the same lines into the peer's log file when `--log-file` named
-    # one. The sending side of a push has no such state to compare, so it has
-    # nothing to itemize.
+    # One name of the report: its `-i` line, and below protocol 29 under `-v` its
+    # name (see #survey_items).
+    private record ItemSaid, line : LogFile::Line?, name : String?
+
+    # What one reading of a name earns: what it says, and the wire item a receiving
+    # server keeps for it.
+    private record ItemReading, said : ItemSaid?, wire : {UInt16, String?}?
+
+    # A name a removal may refuse (see #pending_way?): its reading as the list gives
+    # it, its reading as a link of its own when it is a follower (`plain`), and
+    # whether this run makes it.
+    private record ItemPending, entry : FileEntry, leader : String?,
+      taken : ItemReading, plain : ItemReading?, created : Bool
+
+    # One slot of the report, in the list's order.
+    private alias ItemSlot = ItemSaid | ItemPending
+
+    # The report of one list or chunk, worked out before anything is made, in the
+    # list's order: what each name says (its `-i` line and, below protocol 29
+    # under `-v`, its name) and the wire items a receiving server keeps.
     #
-    # The two sinks take different formats: `--out-format` shapes the caller's
-    # own output and `--log-file-format` the file's, which is rsync's own split.
-    # With neither named, a printed line is rsync's own default, `%i %n%L`: the
-    # eleven change characters, the name, and a link's ` -> target` or a hard
-    # link's ` => leader`.
-    private def report_items(list : FileList, links : HardLinks?) : Nil
-      print_items(examine_items(list, links))
-    end
-
-    # The first half of #report_items: what the sink holds against the list,
-    # which is taken now, and the lines the entries earn. A caller that removes
-    # names from the sink first takes this before it does, and prints with
-    # #print_items after it (see #process_chunk).
-    private def examine_items(list : FileList, links : HardLinks?) : Array(LogFile::Line)
-      collect_wire_items(list, links)
-      return [] of LogFile::Line unless @itemize_io || @log
-
-      lines = [] of LogFile::Line
+    # A name a removal may refuse (see #pending_way?) is only described here,
+    # with what each reading of it earns. Whether the removal refuses it is known
+    # once #prepare_ways has tried it, so #report_settled decides then (issue
+    # 247). What comes before the first such name is said at once, as it always
+    # was (#report_ready).
+    private def survey_items(list : FileList, links : HardLinks?) : Array(ItemSlot)
+      slots = [] of ItemSlot
       quietly do
         list.entries.each do |entry|
-          next unless line = examined_line(entry, links)
-
-          lines << line
+          if pending_way?(entry, links)
+            slots << pending_item(entry, links)
+          elsif said = survey_entry(entry, links)
+            slots << said
+          end
         rescue File::Error
-          # Nothing is printed for it here (see #examined_line).
+          # Nothing is said for it (see #examined_line).
         end
       end
-      lines
+      slots
     end
 
-    # The second half of #report_items: the lines #examine_items took, written
-    # to the caller's output and to the log file.
+    # Says what the slots before the first pending name say, and returns the
+    # slots from that name on.
+    private def report_ready(slots : Array(ItemSlot)) : Array(ItemSlot)
+      split = slots.index { |slot| slot.is_a?(ItemPending) } || slots.size
+      emit_said(slots[0, split].map { |slot| slot.as(ItemSaid) })
+      slots[split..]
+    end
+
+    # Settles the slots #report_ready returned, once the removals made by
+    # #prepare_ways and #check_follower_ways have been tried, and says what stays.
+    private def report_settled(rest : Array(ItemSlot)) : Nil
+      emit_said(rest.compact_map { |slot| slot.is_a?(ItemPending) ? settle_item(slot) : slot })
+    end
+
+    # Writes the lines of the given names to the caller's output and to the log
+    # file, and sends their names below protocol 29.
+    private def emit_said(saids : Array(ItemSaid)) : Nil
+      print_items(saids.compact_map(&.line))
+      names = saids.compact_map(&.name)
+      return if names.empty?
+
+      io = InfoLines.new(@session.wire)
+      names.each { |name| io.puts(LogFile.escaped(name)) }
+    end
+
+    # The second half of the report: the lines written to the caller's output
+    # and to the log file. With neither `--out-format` nor `--log-file-format`
+    # named, a printed line is rsync's own default, `%i %n%L`: the eleven change
+    # characters, the name, and a link's ` -> target` or a hard link's ` => leader`.
+    # The two sinks take different formats: `--out-format` shapes the caller's own
+    # output and `--log-file-format` the file's, which is rsync's own split.
     private def print_items(lines : Array(LogFile::Line)) : Nil
       io = @itemize_io
       log = @log
@@ -70,39 +105,116 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # The names a receiving server below protocol 29 tells its client under `-v`,
-    # in the list's order and before any file is asked for: each directory a dry
-    # run would create (`./` for the transfer root), each existing directory a
-    # real run gives a new time or attributes (`NAME/`, so a directory a removal
-    # moved is named), and each symlink a run creates or replaces (`NAME -> TARGET`).
-    # Measured with rsync 3.5.0 at 27 and 28: a new directory of a real run is not
-    # named, an existing directory whose time is already right is not, an unchanged
-    # symlink is not named, and `-i` and `--out-format` name none of these. With
-    # `--omit-dir-times` no directory's time is compared, so none is named. From 29
-    # the client prints these names from its own list, so nothing is sent here.
-    private def report_names_below_29(list : FileList, links : HardLinks?) : Nil
+    # What one name says when nothing is pending for it: its line and name, and
+    # the wire item a receiving server keeps for it. A follower whose leader's
+    # name a non-empty directory refuses is read as a link of its own (#links_for).
+    private def survey_entry(entry : FileEntry, links : HardLinks?) : ItemSaid?
+      reading = read_entry(entry, links_for(entry, links))
+      if wire = reading.wire
+        @wire_items[entry.name] = wire
+      end
+      reading.said
+    end
+
+    # The reading of one name as the list gives it, which is nothing for a name
+    # that earns no line (see #unearned?).
+    private def read_entry(entry : FileEntry, links : HardLinks?) : ItemReading
+      return ItemReading.new(nil, nil) if unearned?(entry, links)
+
+      ItemReading.new(said_for(entry, links), wire_item_for(entry, links))
+    end
+
+    # What a name says: its `-i` line when a line is printed, and its name below
+    # protocol 29 under `-v`.
+    private def said_for(entry : FileEntry, links : HardLinks?) : ItemSaid?
+      line = examined_line(entry, links) if @itemize_io || @log
+      name = below_29_name(entry, links)
+      ItemSaid.new(line, name) if line || name
+    end
+
+    # The readings of a pending name: as the list gives it, and, for a follower,
+    # as a link of its own, which is what it is when its leader is refused.
+    private def pending_item(entry : FileEntry, links : HardLinks?) : ItemPending
+      leader = links.try(&.followers[entry.name]?)
+      ItemPending.new(entry, leader, read_entry(entry, links),
+        leader ? read_entry(entry, nil) : nil, created_by_this_run?(entry, links))
+    end
+
+    # Whether a name's way is one a removal may refuse, and so whose reading waits
+    # for the removal (issue 247). Only a run that deletes or forces can have one
+    # refused, and only a symlink or a special (a directory or a regular file is
+    # refused later, when its data is asked for, or at link time) that something
+    # holds: or a follower whose leader is such a name and holds something.
+    private def pending_way?(entry : FileEntry, links : HardLinks?) : Bool
+      return false unless @options.force_delete || deleting?
+      return false if entry.directory? || entry.regular?
+
+      leader = links.try(&.followers[entry.name]?)
+      return held_name?(entry.name) unless leader
+
+      leader_entry = links.try(&.member(leader))
+      !leader_entry.nil? && !leader_entry.regular? && held_name?(leader)
+    end
+
+    # Whether something is at *name* in the sink, a link or a directory included.
+    private def held_name?(name : String) : Bool
+      !File.info?(path_for_name(name), follow_symlinks: false).nil?
+    rescue File::Error
+      true
+    end
+
+    # The slot of a pending name once its way has been tried: nothing when the
+    # removal refused the name, its plain reading when its leader's name was
+    # refused, and its own reading otherwise.
+    private def settle_item(item : ItemPending) : ItemSaid?
+      name = item.entry.name
+      if @refused_ways.includes?(name)
+        @wire_items.delete(name)
+        return
+      end
+
+      leader = item.leader
+      plain = item.plain
+      if leader && plain && @refused_ways.includes?(leader)
+        settle_reading(item.entry, plain, item.created)
+      else
+        settle_reading(item.entry, item.taken, item.created)
+      end
+    end
+
+    # The wire item, the count and the say of a settled reading.
+    private def settle_reading(entry : FileEntry, reading : ItemReading, created : Bool) : ItemSaid?
+      if wire = reading.wire
+        @wire_items[entry.name] = wire
+      else
+        @wire_items.delete(entry.name)
+      end
+      @stats.count_created(entry) if created && !@server
+      reading.said
+    end
+
+    # The name a receiving server below protocol 29 tells its client under `-v`
+    # for one entry, or nil when it names none. Measured with rsync 3.5.0 at 27
+    # and 28: each directory a dry run would create (`./` for the transfer root)
+    # and each existing directory a real run gives a new time or attributes
+    # (`NAME/`, so a directory a removal moved is named) is named, and each symlink
+    # a run creates or replaces (`NAME -> TARGET`). A new directory of a real run
+    # is not named, an existing directory whose time is already right is not, an
+    # unchanged symlink is not named, and `-i` and `--out-format` name none of
+    # these. With `--omit-dir-times` no directory's time is compared, so none is
+    # named. From 29 the client prints these names from its own list, so nothing
+    # is sent here.
+    private def below_29_name(entry : FileEntry, links : HardLinks?) : String?
       return unless @server && @session.protocol < 29 && @options.verbose > 0
 
-      names = [] of String
-      quietly do
-        list.entries.each do |entry|
-          next if unearned?(entry, links)
+      if entry.directory?
+        return unless named_directory?(entry, links)
 
-          if entry.directory?
-            next unless named_directory?(entry, links)
-
-            names << (entry.name == "." ? "./" : "#{entry.name}/")
-          elsif entry.symlink?
-            next unless earned_item(entry, links)
-
-            names << "#{entry.name} -> #{entry.link}"
-          end
-        rescue File::Error
-          # Nothing is named for it (see #examined_line).
-        end
+        return entry.name == "." ? "./" : "#{entry.name}/"
       end
-      io = InfoLines.new(@session.wire)
-      names.each { |name| io.puts(LogFile.escaped(name)) }
+      return unless entry.symlink? && earned_item(entry, links)
+
+      "#{entry.name} -> #{entry.link}"
     end
 
     # Whether a receiving server below protocol 29 names a directory under `-v`
@@ -128,11 +240,10 @@ module OpenRsyncCrystalCore
       !info.nil? && info.directory?
     end
 
-    # What one entry prints, or nil when it prints nothing. A lookup that fails
-    # for the entry is that entry's failure (#unreachable!), and it prints nothing.
+    # What one entry prints, or nil when it prints nothing (the caller has asked
+    # #unearned? already). A lookup that fails for the entry is that entry's
+    # failure (#unreachable!), and it prints nothing.
     private def examined_line(entry : FileEntry, links : HardLinks?) : LogFile::Line?
-      return if unearned?(entry, links)
-
       earned_line(entry, links)
     rescue error : File::Error
       unreachable!(entry.name, error)
@@ -205,15 +316,31 @@ module OpenRsyncCrystalCore
       log_line(entry, flags, !leader.nil?, leader)
     end
 
-    # Whether the entry is refused before anything is made: its own name holds
-    # a non-empty directory this run may not empty, or its leader's name does,
-    # so the link to it is refused too (issue 228).
+    # Whether the entry is refused before anything is made: its own name holds a
+    # non-empty directory this run may not empty (issue 228), or it is a regular
+    # follower whose leader's name does, which stock gives no line either. A
+    # link or a special follower of such a leader is read as a link of its own
+    # instead (#links_for).
     private def refused_entry?(entry : FileEntry, stat : File::Info?, path : String,
                                links : HardLinks?) : Bool
-      return true if stat && stat.directory? && !entry.directory? && way_refused?(path)
-
       leader = links.try(&.followers[entry.name]?)
-      !leader.nil? && refused_name?(leader)
+      return true if entry.regular? && !leader.nil? && refused_name?(leader)
+      return false unless stat
+
+      stat.directory? && !entry.directory? && way_refused?(path)
+    end
+
+    # The links an entry is read with. A link or a special follower whose
+    # leader's name a non-empty directory refuses is linked to nothing: stock
+    # names it as a link of its own, `cL+++++++++ b -> x`, and counts one created
+    # name (measured with 3.5.0 under `--no-inc-recursive`, pushing and pulling).
+    # A run that deletes or forces does not know this until the removal is tried
+    # (see #pending_way?).
+    private def links_for(entry : FileEntry, links : HardLinks?) : HardLinks?
+      leader = links.try(&.followers[entry.name]?)
+      return if leader && !entry.regular? && refused_name?(leader)
+
+      links
     end
 
     # What an entry changes, with the name of the leader it is linked to when it
@@ -243,29 +370,22 @@ module OpenRsyncCrystalCore
       {flags, follower && links ? links.followers[entry.name]? : nil}
     end
 
-    # What a receiving server tells its sender about each name, so a stock
-    # client's `-i` prints what it prints against stock (measured: the change
-    # flags ride after every request from protocol 29, a name that needs no data
-    # is named with its flags alone, and a hard link names its leader). Worked
-    # out before anything is written, as the lines are.
-    private def collect_wire_items(list : FileList, links : HardLinks?) : Nil
+    # What a receiving server tells its sender about one name, so a stock client's
+    # `-i` prints what it prints against stock (measured: the change flags ride
+    # after every request from protocol 29, a name that needs no data is named with
+    # its flags alone, and a hard link names its leader). Worked out before anything
+    # is written, as the lines are.
+    private def wire_item_for(entry : FileEntry, links : HardLinks?) : {UInt16, String?}?
       old = @session.protocol < 29
       return if !@server || (old && !@options.dry_run.full?)
 
-      quietly do
-        list.entries.each do |entry|
-          next if unearned?(entry, links)
-          next unless item = examined_item(entry, links, @options.itemize_all && !old)
-          # Below 29 no flags travel: a dry run names the files it would send by
-          # their index alone, and nothing else is named.
-          next if old && !(item[0].transfer? && entry.regular?)
+      item = examined_item(entry, links, @options.itemize_all && !old)
+      return unless item
+      # Below 29 no flags travel: a dry run names the files it would send by
+      # their index alone, and nothing else is named.
+      return if old && !(item[0].transfer? && entry.regular?)
 
-          @wire_items[entry.name] = {wire_bits(entry, item[0], item[1]), item[1]}
-        rescue File::Error
-          # Nothing is named for it here; the request for the name counts a
-          # failure that stays (#request_entry).
-        end
-      end
+      {wire_bits(entry, item[0], item[1]), item[1]}
     end
 
     # A link or a special file made new says it changed as well (`c`).
