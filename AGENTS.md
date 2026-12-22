@@ -1941,12 +1941,20 @@ a run that trusts the peer):
 
 Three things a *sender* does with the rules, which the filter half copies:
 an argument named explicitly **is** filtered (`--exclude=a1.txt` drops
-`a1.txt` from `host:a1.txt host:a2.txt`); the implied parents of an argument are
-**not** (`--exclude=a` still sends `a` for `-R a/b`), but they go with an
+`a1.txt` from `host:a1.txt host:a2.txt`); the implied parents of an argument
+are **not** (`--exclude=a` still sends `a` for `-R a/b`), but they go with an
 argument that is excluded; and a typeless entry is not filtered either. The
-matcher therefore asks `Rules#sender_excludes?` about the name, and about the
-directories it sits in from the argument's own depth down, and about nothing
-above that. That method reads the rules this side holds in order, acts only on
+receiver is stricter than the sender here: stock's client refuses an implied
+parent that its own rules exclude ("rejecting excluded file-list name: a", with
+`--exclude=/a/`, `a/`, `a`, `*/`, `a*`, `--include=c/ --include=f --exclude=*`,
+or an inner `b/` or `a/b/`), at protocols 27, 29, 30 and 31, with and without
+inc-recursive, with `-d`, with `--no-implied-dirs` from 30, in a list from the
+far host, and with several arguments. It leaves the destination as far as the
+walk got, as the port does. Measured and not refused: a protect rule, an
+argument that is excluded (the sender drops it and its implied parents), and
+the root `.`. The matcher therefore asks `Rules#sender_excludes?` about the
+name, about each implied parent as a directory from the top down, and about the
+directories it sits in from the argument's own depth down. That method reads the rules this side holds in order, acts only on
 what a sender acts on (not protect/risk, not `x` rules), never touches the
 per-directory lists a delete scan pushes and pops, and stops with "not
 excluded" at the first dir-merge directive: the sender reads that file in the
@@ -1958,10 +1966,11 @@ Where this knowingly differs from stock (the check is looser, never stricter,
 than what a legitimate sender writes):
 
 - **A list on the far host** (`--files-from=:FILE`) switches the argument check
-  off, as stock does, but keeps the filter check, with directories exempt
-  under `-R` because any of them may be an implied parent. Stock switches both
-  off for a per-directory merge file and for `--old-args`; this port narrows the
-  filter check to the rules it can read and has no `--old-args`.
+  off, as stock does, but keeps the filter check, directories included: an
+  excluded directory the list holds is an implied parent, which stock refuses
+  too (measured). Stock switches both off for a per-directory merge file and for
+  `--old-args`; this port narrows the filter check to the rules it can read and
+  has no `--old-args`.
 - **`dir/` accounts for every top-level name**, not just the children of the
   one directory (this side cannot tell which names are in it), and a wildcard
   argument accounts for the names its pattern matches whether or not the

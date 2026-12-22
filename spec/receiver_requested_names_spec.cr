@@ -118,6 +118,30 @@ class ReceiverRequestedNamesTest < Minitest::Test
     end
   end
 
+  def test_an_excluded_implied_parent_is_refused_under_relative
+    in_sink do |dest|
+      rules = Rules.new
+      rules.add("- /a/")
+      error = single(dest, ["a/b/x"], [directory("a"), directory("a/b"), file("a/b/x")],
+        recursive: true, relative: true, rules: rules)
+
+      refused(error, /excluded file-list name: a$/)
+      assert_equal [] of String, tree(dest)
+    end
+  end
+
+  def test_an_implied_parent_the_rules_keep_goes_through_under_relative
+    in_sink do |dest|
+      rules = Rules.new
+      rules.add("- *.log")
+      error = single(dest, ["a/b/x"], [directory("a"), directory("a/b"), file("a/b/x")],
+        recursive: true, relative: true, rules: rules)
+
+      assert_nil error
+      assert File.file?(File.join(dest, "a/b/x"))
+    end
+  end
+
   # --- chunks ---------------------------------------------------------------
 
   def test_a_first_chunk_with_an_extra_name_is_refused
@@ -176,6 +200,18 @@ class ReceiverRequestedNamesTest < Minitest::Test
 
       refused(error, /excluded.*debug\.log/)
       assert_equal ["d", "e"], tree(dest).sort
+    end
+  end
+
+  def test_a_chunk_with_an_excluded_implied_parent_is_refused
+    in_sink do |dest|
+      rules = Rules.new
+      rules.add("- a/b/")
+      error = chunked(dest, ["a/b/x", "c/d"], [directory("a"), directory("c")],
+        [directory("a/b"), file("a/b/x")], relative: true, rules: rules)
+
+      refused(error, /excluded file-list name: a\/b$/)
+      assert_equal ["a", "c"], tree(dest).sort
     end
   end
 

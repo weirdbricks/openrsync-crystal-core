@@ -459,8 +459,8 @@ class RequestedNamesTest < Minitest::Test
 
     assert names.accepts?("a/keep.txt")
     refute names.accepts?("a/debug.log")
-    # A directory may be an implied parent, which no rule is asked about.
-    assert names.accepts?("a.log", directory: true)
+    # A directory may be an implied parent, which stock's receiver refuses too.
+    refute names.accepts?("a.log", directory: true)
   end
 
   # --- --delete-missing-args and --list-only ------------------------------------
@@ -646,19 +646,34 @@ class RequestedNamesTest < Minitest::Test
     refute names.accepts?("a.tmp")
   end
 
-  def test_implied_parents_and_typeless_entries_are_not_filtered
+  def test_typeless_entries_are_not_filtered_and_implied_parents_are
     rules = rules_of("- a", "- gone")
     names = matcher(["a/b", "gone"], relative: true, rules: rules)
 
-    assert names.accepts?("a", directory: true)
+    refute names.accepts?("a", directory: true)
     assert names.accepts?("a/b")
     assert names.accepts?("gone", typeless: true)
     refute names.accepts?("gone")
   end
 
-  def test_directories_above_the_argument_are_not_asked_about_under_relative
-    # `a` is implied and `a/b` is the argument; only the argument and what the
-    # walk reaches below it are filtered.
+  def test_an_excluded_implied_parent_is_refused_under_relative
+    names = matcher(["a/b/x"], relative: true, recursive: true, rules: rules_of("- /a/"))
+
+    refute names.accepts?("a", directory: true)
+    refute names.accepts?("a/b", directory: true)
+  end
+
+  def test_an_excluded_inner_implied_parent_is_refused_and_its_parent_is_not
+    rules = rules_of("- b/")
+    names = matcher(["a/b/x"], relative: true, recursive: true, rules: rules)
+
+    assert names.accepts?("a", directory: true)
+    refute names.accepts?("a/b", directory: true)
+  end
+
+  def test_the_argument_is_asked_about_from_its_own_depth_down_under_relative
+    # The walk below `a/b` is held to the rules; `a` is an entry of its own,
+    # asked about when it arrives, so the name below it is not checked again.
     names = matcher(["a/b"], relative: true, recursive: true, rules: rules_of("- a/"))
 
     assert names.accepts?("a/b")

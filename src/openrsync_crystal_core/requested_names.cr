@@ -32,16 +32,18 @@ module OpenRsyncCrystalCore
   # 2. **Would this side's own filter rules have kept the sender from sending
   #    it?** Only the rules a sender acts on count (`Rules#sender_excludes?`),
   #    for the name and for the directories it sits in below the argument. An
-  #    implied parent is exempt, as it is for the sender, and so is a typeless
-  #    entry (`--delete-missing-args`), which the sender writes whatever the
-  #    rules say.
+  #    implied parent is asked about too, as a directory: the sender writes it
+  #    whatever the rules say, and stock's receiver refuses it when they exclude
+  #    it (measured at protocols 27 to 31). A typeless entry
+  #    (`--delete-missing-args`) is exempt, since the sender writes it whatever
+  #    the rules say.
   #
   # Every figure is worked out once, from the arguments, when the object is
   # built: a name is then looked up rather than matched, and a run of names
   # under one argument or in one directory costs a comparison each.
   class RequestedNames
     # What #argument_start answers for a name no argument accounts for, and for
-    # an implied parent, which no filter rule is asked about.
+    # an implied parent, which is held to the filter rules as a directory.
     REFUSED = -1
     IMPLIED = Int32::MAX
 
@@ -470,7 +472,8 @@ module OpenRsyncCrystalCore
     end
 
     # What the filter check uses when the arguments are not known: the name
-    # alone (a directory may be an implied parent, so it is not asked about).
+    # alone. Its parents are entries of the list too, and are asked about as
+    # such.
     private def unknown_start : Int32
       @relative ? Int32::MAX - 1 : 1
     end
@@ -479,10 +482,13 @@ module OpenRsyncCrystalCore
 
     private def check_filters!(name : String, directory : Bool, typeless : Bool,
                                start : Int32) : Nil
-      return if typeless || start == IMPLIED || name == "."
-      return if directory && !@check_arguments && @relative
+      return if typeless || name == "."
 
       path = name.ends_with?('/') ? name.rchop('/') : name
+      # An implied parent is a directory the sender writes whatever the rules
+      # say, and stock's receiver refuses it when they exclude it, so it is
+      # held to the rules from the top down, as an argument's walk is not.
+      start = 1 if start == IMPLIED
       check_parents!(path, start)
       return unless @rules.sender_excludes?(path, directory)
 

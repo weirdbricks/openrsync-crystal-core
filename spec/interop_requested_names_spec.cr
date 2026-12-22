@@ -267,6 +267,45 @@ class InteropRequestedNamesTest < Minitest::Test
       remote_list: "dir/f\ndir/f.o\nd2\n", rules: ["- *.o"])
   end
 
+  # Stock's receiver refuses an implied parent that its own rules exclude, so
+  # this side must too, from the list and from a list on the far host.
+  def test_an_excluded_implied_parent_is_refused_as_stock_refuses_it
+    [27, 31].each do |protocol|
+      with_trees do |source, dest, control|
+        options = options_for(recursive: true, relative: true)
+        rules = ["- /a/"]
+        pull(source, control, options, ["a/b/x"], protocol, false, rules: rules, check: false)
+        assert File.file?(File.join(control, "a/b/x")), "trusting the peer at protocol #{protocol}"
+
+        error = assert_raises(ProtocolError) do
+          pull(source, dest, options, ["a/b/x"], protocol, false, rules: rules, check: true)
+        end
+        assert_match(/excluded file-list name: a$/, error.message.to_s)
+        refute File.exists?(File.join(dest, "a/b/x"))
+      end
+    end
+  end
+
+  def test_an_excluded_implied_parent_in_a_remote_list_is_refused
+    [27, 31].each do |protocol|
+      with_trees do |source, dest, control|
+        list_file = File.join(File.dirname(source), "list")
+        File.write(list_file, "a/b/x\n")
+        options = options_for(recursive: true, relative: true).copy_with(
+          files_from: true, files_from_source: FilesFrom.parse_argument(":#{list_file}"))
+        rules = ["- /a/"]
+        pull(source, control, options, ["#{source}/"], protocol, false, rules: rules, check: false)
+        assert File.file?(File.join(control, "a/b/x")), "trusting the peer at protocol #{protocol}"
+
+        error = assert_raises(ProtocolError) do
+          pull(source, dest, options, ["#{source}/"], protocol, false, rules: rules, check: true)
+        end
+        assert_match(/excluded file-list name: a$/, error.message.to_s)
+        refute File.exists?(File.join(dest, "a/b/x"))
+      end
+    end
+  end
+
   # --- missing arguments and listings --------------------------------------------
 
   def test_missing_arguments
