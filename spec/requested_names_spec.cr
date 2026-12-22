@@ -732,12 +732,14 @@ class RequestedNamesTest < Minitest::Test
   def test_the_refusal_names_the_entry
     names = matcher(["wanted"], rules: rules_of("- *.log"))
 
-    error = assert_raises(ProtocolError) { names.check_name!(".bashrc", false) }
+    error = assert_raises(RefusedName) { names.check_name!(".bashrc", false) }
     assert_match(/unrequested file-list name: \.bashrc/, error.message.to_s)
+    assert_equal Server::EXIT_UNSUPPORTED, error.exit_status
 
     other = matcher(["dir/"], recursive: true, rules: rules_of("- *.log"))
-    error = assert_raises(ProtocolError) { other.check_name!("debug.log", false) }
+    error = assert_raises(RefusedName) { other.check_name!("debug.log", false) }
     assert_match(/excluded file-list name: debug\.log/, error.message.to_s)
+    assert_equal 4, error.exit_status
   end
 
   def test_check_reads_an_entry

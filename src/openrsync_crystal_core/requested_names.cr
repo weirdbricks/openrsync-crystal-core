@@ -153,7 +153,7 @@ module OpenRsyncCrystalCore
     end
 
     # Refuses an entry that no argument accounts for, or that the filter rules
-    # would have excluded, with a `ProtocolError` that names it.
+    # would have excluded, with a `RefusedName` (a `ProtocolError`) that names it.
     def check!(entry : FileEntry) : Nil
       return unless @enabled
 
@@ -167,7 +167,7 @@ module OpenRsyncCrystalCore
 
       start = @check_arguments ? argument_start(name, directory, typeless) : unknown_start
       if start == REFUSED
-        raise ProtocolError.new("rejecting unrequested file-list name: #{name}")
+        raise RefusedName.new("rejecting unrequested file-list name: #{name}")
       end
 
       check_filters!(name, directory, typeless, start) if @filtering
@@ -492,7 +492,7 @@ module OpenRsyncCrystalCore
       check_parents!(path, start)
       return unless @rules.sender_excludes?(path, directory)
 
-      raise ProtocolError.new("rejecting excluded file-list name: #{name}")
+      raise RefusedName.new("rejecting excluded file-list name: #{name}")
     end
 
     # Nothing is sent below a directory the rules exclude, so the directories
@@ -515,7 +515,7 @@ module OpenRsyncCrystalCore
           if depth >= start
             ancestor = path.byte_slice(0, index)
             if @rules.sender_excludes?(ancestor, true)
-              raise ProtocolError.new("rejecting excluded file-list name: #{path} (below the excluded #{ancestor})")
+              raise RefusedName.new("rejecting excluded file-list name: #{path} (below the excluded #{ancestor})")
             end
           end
           depth += 1

@@ -38,15 +38,16 @@ module OpenRsyncCrystalCore
   # any IO pair for a caller that has its own channel.
   class Server
     # rsync's `RERR_*` codes, the subset a server can settle on.
-    EXIT_OK        =  0
-    EXIT_SYNTAX    =  1 # RERR_SYNTAX: the command line was wrong
-    EXIT_PROTOCOL  =  2 # RERR_PROTOCOL: the peer broke the protocol
-    EXIT_FILEIO    = 11 # RERR_FILEIO: a local file could not be reached
-    EXIT_STREAMIO  = 12 # RERR_STREAMIO: the stream itself failed
-    EXIT_PARTIAL   = 23 # RERR_PARTIAL: some entries did not transfer
-    EXIT_VANISHED  = 24 # RERR_VANISHED: files vanished before transfer
-    EXIT_DEL_LIMIT = 25 # RERR_DEL_LIMIT: --max-delete stopped the deletions
-    EXIT_SIGNAL    = 20 # RERR_SIGNAL: the run was stopped (`#stop`)
+    EXIT_OK          =  0
+    EXIT_SYNTAX      =  1 # RERR_SYNTAX: the command line was wrong
+    EXIT_PROTOCOL    =  2 # RERR_PROTOCOL: the peer broke the protocol
+    EXIT_UNSUPPORTED =  4 # RERR_UNSUPPORTED: a name the peer offered was refused
+    EXIT_FILEIO      = 11 # RERR_FILEIO: a local file could not be reached
+    EXIT_STREAMIO    = 12 # RERR_STREAMIO: the stream itself failed
+    EXIT_PARTIAL     = 23 # RERR_PARTIAL: some entries did not transfer
+    EXIT_VANISHED    = 24 # RERR_VANISHED: files vanished before transfer
+    EXIT_DEL_LIMIT   = 25 # RERR_DEL_LIMIT: --max-delete stopped the deletions
+    EXIT_SIGNAL      = 20 # RERR_SIGNAL: the run was stopped (`#stop`)
 
     # The protocol this side announces unless a caller says otherwise. The
     # peer answers with its own and both settle on the lower one, so this is
@@ -148,6 +149,8 @@ module OpenRsyncCrystalCore
       run_role(session, invocation)
       session.close
       @status
+    rescue error : RefusedName
+      fail(error.message, error.exit_status)
     rescue error : ProtocolError
       fail(error.message, EXIT_PROTOCOL)
     rescue error : Stopped

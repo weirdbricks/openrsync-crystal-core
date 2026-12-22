@@ -248,9 +248,10 @@ class ReceiverRequestedNamesTest < Minitest::Test
   end
 
   private def refused(error : Exception?, pattern : Regex) : Nil
-    unless error.is_a?(ProtocolError)
-      flunk "expected a ProtocolError, got #{error.inspect}"
+    unless error.is_a?(RefusedName)
+      flunk "expected a RefusedName, got #{error.inspect}"
     end
+    assert_equal Server::EXIT_UNSUPPORTED, error.exit_status
     assert_match(pattern, error.message.to_s)
   end
 

@@ -8,6 +8,18 @@ module OpenRsyncCrystalCore
   class ProtocolError < Error
   end
 
+  # Raised when a pulling client refuses a name the peer offered, because no
+  # argument asked for it or this side's own filter rules exclude it (the
+  # CVE-2022-29154 checks, see `RequestedNames`). Stock's client exits with
+  # RERR_UNSUPPORTED (4) for these, not RERR_PROTOCOL (2), so a caller maps it
+  # with `exit_status`, which the server role uses too.
+  class RefusedName < ProtocolError
+    # RERR_UNSUPPORTED, the status stock's client settles on for a refused name.
+    def exit_status : Int32
+      Server::EXIT_UNSUPPORTED
+    end
+  end
+
   # Raised when the read side of the wire fails: a stream deadline fired or
   # the stream itself broke. The `cause` is the underlying IO failure, so a
   # caller can tell a deadline it set from a peer that went away.

@@ -1922,10 +1922,16 @@ tree its runs leave behind — and each has a spec of its own in
 A client receiver holds every name the peer's list offers against what it asked
 for and against its own filter rules, before anything is created, deleted,
 listed or requested for it, and a name that fails either stops the transfer with
-a `ProtocolError` naming it. It is stock rsync's "rejecting unrequested
-file-list name" and "rejecting excluded file-list name" (the answer to
-CVE-2022-29154, where a hostile server added files to a pull), measured against
-stock 3.5.0's sender by reading its list back with this port's own reader.
+a `RefusedName` (a `ProtocolError`) naming it. Stock's client exits 4
+(`RERR_UNSUPPORTED`, `Server::EXIT_UNSUPPORTED`) for these, measured at protocols
+27 and 31 for `--exclude=/a/`, `--exclude=b/`, `--exclude=a`, `--exclude=*/`,
+`--include=c/ --include=f --exclude=*` (pull, `-rtR`, the name `a/b/c/f`), and for
+an unrequested name (a port server with `--no-relative --files-from` of `a/b/f`,
+which sent `a`): a CLI maps `RefusedName#exit_status`, not 2. It is stock rsync's
+"rejecting unrequested file-list name" and "rejecting excluded file-list name"
+(the answer to CVE-2022-29154, where a hostile server added files to a pull),
+measured against stock 3.5.0's sender by reading its list back with this port's
+own reader.
 `Receiver.new` takes **`sources:` as a required keyword**, so a caller that
 forgets it does not compile; nil is "trust the sender's names" and turns both
 checks off (the server role, whose push is limited by the client's own
