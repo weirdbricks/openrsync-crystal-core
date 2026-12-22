@@ -2703,7 +2703,11 @@ crystal tool format --check src spec tools
 Tests use `weirdbricks/minitest.cr` (`v1.8.2-weirdbricks.1`, bumped together
 with krikri), **not** std `Spec`. minitest registers tests in-process and runs
 them from an `at_exit` hook, so a new spec file has to be required from
-`spec/all_spec.cr`.
+`spec/all_spec.cr`. CI fails if one is not.
+
+A spec file must not require another spec file: CI splits the suite by file, so
+the required file's tests would run in more than one shard. Code that specs
+share goes in `spec/support/`.
 
 `.github/workflows/ci.yml` runs on every push to `main` and on pull requests,
 against a stock rsync built from a pinned release. Its `quick` job runs the
