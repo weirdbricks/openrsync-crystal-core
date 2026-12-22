@@ -1159,6 +1159,88 @@ class LocalTreeTest < Minitest::Test
     LocalTree.from_list(@root, names, recursive, rules, relative: relative)
   end
 
+  # ---- a name the list gives that is not there (issue 240) -----------------
+
+  # Under --delete-missing-args a name the list gives under a directory it also
+  # names travels as the typeless entry, beside its parent: that entry is the
+  # request that the receiving side delete its copy.
+  def test_a_missing_nested_name_under_delete_missing_is_a_typeless_entry
+    nodes, errors, vanished = missing_list("sub/b.txt\nsub/gone\n",
+      missing: LocalTree::MissingNames.new(delete_missing: true, ignore_missing: true))
+
+    gone = nodes.find! { |node| node.entry.name == "sub/gone" }
+    assert gone.entry.missing?, "the name should travel without a type"
+    assert_empty errors
+    assert_empty vanished
+  end
+
+  # The same name with no option is an I/O error (exit 23) and no entry, and
+  # stock says so in its words: a link_stat of the name's full path.
+  def test_a_missing_nested_name_without_an_option_is_an_io_error
+    nodes, errors, _ = missing_list("sub/gone\n", missing: LocalTree::MissingNames.new)
+
+    refute nodes.any? { |node| node.entry.name == "sub/gone" }
+    assert_equal ["rsync: [sender] link_stat \"#{File.join(@root, "sub/gone")}\" failed: " \
+                  "No such file or directory (2)"], errors
+  end
+
+  # --ignore-missing-args alone drops the name in silence.
+  def test_a_missing_name_under_ignore_is_dropped_without_a_word
+    nodes, errors, vanished = missing_list("sub/gone\n",
+      missing: LocalTree::MissingNames.new(ignore_missing: true))
+
+    refute nodes.any? { |node| node.entry.name == "sub/gone" }
+    assert_empty errors
+    assert_empty vanished
+  end
+
+  # A name whose directory is not there is "vanished" and sends no entry in an
+  # incremental recursive run, which reports the first such directory only.
+  def test_a_missing_directory_holds_the_name_in_an_incremental_walk
+    nodes, errors, vanished = missing_list("nope/gone\n", recursive: true,
+      missing: LocalTree::MissingNames.new(delete_missing: true, ignore_missing: true,
+        inc_recurse: true))
+
+    refute nodes.any?(&.entry.name.includes?("gone"))
+    assert_equal [File.join(@root, "nope")], vanished
+    assert_empty errors
+  end
+
+  # Without the incremental walk the name is sent with its typeless entry, and
+  # the missing directory is still reported as vanished.
+  def test_a_missing_directory_sends_the_name_without_the_incremental_walk
+    nodes, _, vanished = missing_list("nope/gone\n", recursive: true,
+      missing: LocalTree::MissingNames.new(delete_missing: true, ignore_missing: true))
+
+    gone = nodes.find! { |node| node.entry.name == "nope/gone" }
+    assert gone.entry.missing?
+    assert_equal [File.join(@root, "nope")], vanished
+  end
+
+  # Without --relative the name's directory is the one stock changes into, so
+  # a missing one is a change_dir failure whatever the option.
+  def test_a_missing_directory_without_relative_is_a_change_dir_failure
+    nodes, errors, vanished = missing_list("nope/gone\n", relative: false,
+      missing: LocalTree::MissingNames.new(delete_missing: true, ignore_missing: true))
+
+    assert_empty nodes
+    assert_empty vanished
+    assert_equal ["rsync: [sender] change_dir \"#{File.join(@root, "nope")}\" failed: " \
+                  "No such file or directory (2)"], errors
+  end
+
+  # A `--files-from` list whose names the sender may not have, with what it
+  # reported and what it counted as vanished.
+  private def missing_list(*paths : String, missing : LocalTree::MissingNames,
+                           recursive : Bool = false, relative : Bool = true) : {Array(LocalTree::Node), Array(String), Array(String)}
+    names = paths.flat_map { |path| FilesFrom.parse_all(path) }
+    errors = [] of String
+    vanished = [] of String
+    nodes = LocalTree.from_list(@root, names, recursive, nil, relative: relative,
+      errors: errors, vanished: vanished, missing: missing)
+    {nodes, errors, vanished}
+  end
+
   # Runs *block* with this process standing in the test tree, which is what an
   # argument spelled `./name` is relative to.
   private def in_root(&)

@@ -689,6 +689,52 @@ class ServerInteropFilesFromRemoteTest < Minitest::Test
     end
   end
 
+  # A remote list that names a file this source does not have, under a
+  # directory it does name (issue 240). With --delete-missing-args the sender
+  # sends the name as a typeless entry, so the stock client deletes the copy it
+  # holds, at every protocol and with and without the incremental walk. Without
+  # the option the copy stays and the run is exit 23, and with
+  # --ignore-missing-args it stays with exit 0.
+  def test_a_stock_client_pull_deletes_a_missing_nested_name_the_list_names
+    [{27, false}, {30, false}, {31, true}, {31, false}].each do |protocol, inc_recurse|
+      inc = inc_recurse ? "--inc-recursive" : "--no-inc-recursive"
+      with_trees do |source, dest, program|
+        list = File.join(File.dirname(source), "missing-nested-list")
+        File.write(list, "sub/nested.txt\nsub/gone\n")
+        Dir.mkdir_p(File.join(dest, "sub"))
+        File.write(File.join(dest, "sub", "gone"), "old\n")
+
+        run_rsync(["-r", "-t", inc, "--delete-missing-args", "--protocol=#{protocol}",
+                   "-e", program, "--rsync-path=#{server_binary}",
+                   "--files-from=:#{list}", "host:#{source}/", "#{dest}/"])
+
+        refute File.exists?(File.join(dest, "sub", "gone")),
+          "at protocol #{protocol} #{inc}"
+        assert_equal NESTED_TEXT, File.read(File.join(dest, "sub", "nested.txt"))
+      end
+    end
+  end
+
+  # The same list without --delete-missing-args keeps the copy and is exit 23;
+  # with --ignore-missing-args it is exit 0, still keeping the copy.
+  def test_a_missing_nested_name_without_delete_keeps_the_copy
+    with_trees do |source, dest, program|
+      list = File.join(File.dirname(source), "missing-nested-kept")
+      File.write(list, "sub/nested.txt\nsub/gone\n")
+      Dir.mkdir_p(File.join(dest, "sub"))
+      File.write(File.join(dest, "sub", "gone"), "old\n")
+      base = ["-r", "-t", "--no-inc-recursive", "--protocol=31", "-e", program,
+              "--rsync-path=#{server_binary}", "--files-from=:#{list}",
+              "host:#{source}/", "#{dest}/"]
+
+      assert_equal 23, run_rsync_expecting_failure(base)
+      assert File.exists?(File.join(dest, "sub", "gone"))
+
+      run_rsync(["--ignore-missing-args"] + base)
+      assert File.exists?(File.join(dest, "sub", "gone"))
+    end
+  end
+
   # A stock client that asks for a chunked list is answered with one whole
   # list, because this server never announces `CF_INC_RECURSE` — and it still
   # forwards the names it was told to read.

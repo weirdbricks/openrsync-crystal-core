@@ -50,6 +50,23 @@ module OpenRsyncCrystalCore
         @errors.try(&.<<("#{path}: #{error.message}"))
       end
 
+      # A `--files-from` name whose directory is not there, which stock reports
+      # as vanished: the notice and the vanished count (exit 24), not an I/O
+      # error, so the receiving side's deletions are not stopped.
+      def vanished_argument(path : String) : Nil
+        @vanished.try(&.<<(path))
+        @diagnostics.try(&.puts(LogFile.escaped(%(file has vanished: "#{path}"))))
+      rescue IO::Error
+        # A stream nobody reads is not a reason to stop the transfer.
+      end
+
+      # A `--files-from` name that is not there and was not asked to be ignored
+      # (`link_stat` for the name itself, `change_dir` for its directory). Both
+      # are I/O errors, exit 23, as stock counts them.
+      def missing_argument(what : String, path : String) : Nil
+        announce(%(rsync: [sender] #{what} "#{path}" failed: No such file or directory (2)))
+      end
+
       # An entry the walk could not examine: gone since the directory was
       # listed, or unreachable for some other reason.
       def unexaminable(path : String, error : File::Error) : Nil
@@ -871,6 +888,16 @@ module OpenRsyncCrystalCore
       stat.device
     end
 
+    # What a `--files-from` name the sender does not have becomes. `delete_missing`
+    # sends the typeless entry that asks the receiver to delete it; `ignore_missing`
+    # (set by `--delete-missing-args` too) drops it in silence; with neither it is
+    # an I/O error. `inc_recurse` is the incremental walk of a recursive run from
+    # protocol 30: there a name whose directory is absent is reported as vanished
+    # and sends no entry. Measured against stock 3.5.0 (AGENTS.md, "A name the
+    # list gives that is not there").
+    record MissingNames, delete_missing : Bool = false,
+      ignore_missing : Bool = false, inc_recurse : Bool = false
+
     # Describes an explicit list of names below `root`, the way rsync's
     # `send_file_list()` reads a `--files-from` list: every name keeps its
     # place under the transfer root, the directories it hangs off are added as
@@ -893,7 +920,8 @@ module OpenRsyncCrystalCore
                   vanished : Array(String)? = nil,
                   diagnostics : IO? = nil,
                   relative : Bool = true,
-                  skip_mounts : Bool = false) : Array(Node)
+                  skip_mounts : Bool = false,
+                  missing : MissingNames = MissingNames.new) : Array(Node)
       problems = Problems.new(errors, failures, vanished, follow, diagnostics)
       nodes = [] of Node
       seen = Set({String, Bool}).new
@@ -904,7 +932,7 @@ module OpenRsyncCrystalCore
 
       names.each do |name|
         add_listed_name(nodes, seen, walked, contents, root, name,
-          recursive, rules, follow, device, max_depth, problems, relative)
+          recursive, rules, follow, device, max_depth, problems, relative, missing)
       rescue error : File::Error
         problems.argument(name.path.empty? ? root : File.join(root, name.path), error)
       end
@@ -928,10 +956,17 @@ module OpenRsyncCrystalCore
                                 recursive : Bool, rules : Rules?,
                                 follow : Follow, device : Int64?,
                                 max_depth : Int32, problems : Problems,
-                                relative : Bool) : Nil
+                                relative : Bool, missing : MissingNames) : Nil
       wire = listed_wire(name, relative)
       path = name.path.empty? ? root : File.join(root, name.path)
-      stat = resolved(path, wire, follow, rules, argument: true)
+      stat = begin
+        resolved(path, wire, follow, rules, argument: true)
+      rescue error : File::Error
+        raise error unless error.os_error == Errno::ENOENT
+
+        return add_missing_listed(nodes, seen, root, name, wire, path, rules,
+          follow, recursive, relative, missing, problems)
+      end
 
       contents << wire if name.contents? && (relative || wire == ".")
       return if hidden?(rules, wire, stat)
@@ -942,6 +977,82 @@ module OpenRsyncCrystalCore
 
       walk_listed(nodes, walked, path, name, top ? "" : wire,
         recursive, rules, follow, stat, device, max_depth, problems)
+    end
+
+    # A `--files-from` name the sender does not have, decided the way stock's
+    # sender decides it (measured; AGENTS.md, "A name the list gives that is not
+    # there"). Without `--relative` the name's directory is the one stock changes
+    # into, so a missing one is an I/O error whatever the option. With it, a
+    # missing directory is "vanished" (exit 24): the name then travels as the
+    # typeless entry only under `--delete-missing-args`, and not at all in an
+    # incremental recursive run. A name whose directory is there is listed with
+    # the directories it hangs off, and is an error without an ignore option.
+    private def add_missing_listed(nodes : Array(Node), seen : Set({String, Bool}),
+                                   root : String, name : FilesFrom::Name, wire : String,
+                                   path : String, rules : Rules?, follow : Follow,
+                                   recursive : Bool, relative : Bool,
+                                   missing : MissingNames, problems : Problems) : Nil
+      dir = name.path.rpartition('/')[0]
+      gone = missing_parents(root, dir)
+      if gone.present? && !relative
+        problems.missing_argument("change_dir", File.join(root, dir))
+        return
+      end
+      return add_missing_below_gone(nodes, seen, root, wire, path, gone, recursive, missing, problems) if gone.present?
+
+      return if relative && !add_listed_parents(nodes, seen, root, name, rules, follow)
+      return problems.missing_argument("link_stat", path) unless missing.ignore_missing
+      add_typeless(nodes, seen, wire, path) if missing.delete_missing
+    end
+
+    # A missing name whose directory is not there, with `--relative`: stock says
+    # each missing directory is vanished, and under --delete-missing-args sends
+    # the typeless entry. The incremental walk of a recursive run reports the
+    # first such directory only, and holds the name back.
+    private def add_missing_below_gone(nodes : Array(Node), seen : Set({String, Bool}),
+                                       root : String, wire : String, path : String,
+                                       gone : Array(String), recursive : Bool,
+                                       missing : MissingNames, problems : Problems) : Nil
+      return problems.missing_argument("link_stat", path) unless missing.ignore_missing
+      return unless missing.delete_missing
+
+      held = recursive && missing.inc_recurse
+      (held ? gone.first(1) : gone).each do |dir_gone|
+        problems.vanished_argument(File.join(root, dir_gone))
+      end
+      add_typeless(nodes, seen, wire, path) unless held
+    end
+
+    # The typeless entry a `--files-from` name the sender does not have travels
+    # as: no type, which the receiving side reads as a request to delete the name.
+    private def add_typeless(nodes : Array(Node), seen : Set({String, Bool}),
+                             wire : String, path : String) : Nil
+      return unless seen.add?({wire, false})
+
+      nodes << Node.new(FileEntry.new(wire, missing: true), path)
+    end
+
+    # The directories on the way to `dir` that are not there, from the top, as
+    # paths below the root. Empty when `dir` is empty or all of them are there.
+    private def missing_parents(root : String, dir : String) : Array(String)
+      gone = [] of String
+      return gone if dir.empty?
+
+      prefix = ""
+      dir.split('/').each do |part|
+        prefix = prefix.empty? ? part : "#{prefix}/#{part}"
+        gone << prefix if absent?(File.join(root, prefix))
+      end
+      gone
+    end
+
+    # Whether nothing is at *path*, by its own lstat. Any other failure is left
+    # to the caller, which reports it as it always has.
+    private def absent?(path : String) : Bool
+      FileStat.of(path)
+      false
+    rescue error : File::Error
+      error.os_error == Errno::ENOENT
     end
 
     # The entry a list name becomes: its path under the root with `relative`,

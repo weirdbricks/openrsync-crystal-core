@@ -1691,6 +1691,28 @@ for `b`. Known, not fixed: `a/b/.` is parsed without the contents mark
 `a/b` and its contents where the port sends `a/b` alone. Both are left as they
 were, because the `-R` behaviour is the guard here.
 
+**A name the list gives that is not there (issue 240).** Stock's sender decides
+by whether the name's directory is there and by the missing-argument option
+(measured at 27, 29, 30 and 31, with and without `-r`, incremental recursion,
+`--relative` and `--no-relative`):
+
+- Under `--delete-missing-args` the name travels as the typeless entry, beside
+  its parent, and the receiver deletes its copy (exit 0). `--ignore-missing-args`
+  drops it in silence (exit 0). With neither, the sender says
+  `link_stat "PATH" failed: No such file or directory (2)` and exits 23. A rule
+  that excludes the name does not stop the entry; the receiver refuses it (exit 4).
+- With `--relative` and a missing directory above the name, stock says
+  `file has vanished: "DIR"` (exit 24) for each missing directory, and sends the
+  typeless entry under `--delete-missing-args`. An incremental recursive run
+  (`-r`, inc-recursive, protocol 30 or more) reports only the first missing
+  directory and sends no entry for the name.
+- With `--no-relative` a missing directory is `change_dir "DIR" failed: No such
+  file or directory (2)` (exit 23) whatever the option.
+
+`LocalTree.from_list` takes these as `MissingNames`. Known, not measured: a
+missing directory in a list with `--no-implied-dirs`, and an exclusion rule with
+`--ignore-missing-args` alone.
+
 **An empty list ends a sending server's run, and a client receiver's.** Both are
 rsync's own rule and both sides of it are here. `do_server_sender()` returns as
 soon as the first file list holds nothing, so the reference's server writes the

@@ -831,7 +831,11 @@ module OpenRsyncCrystalCore
             follow, @options.one_file_system > 0, errors: skipped,
             failures: @io_failures, vanished: @vanished_names,
             diagnostics: @diagnostics, relative: keeps_paths?,
-            skip_mounts: @options.one_file_system > 1)
+            skip_mounts: @options.one_file_system > 1,
+            missing: LocalTree::MissingNames.new(
+              delete_missing: @options.delete_missing_args,
+              ignore_missing: @options.missing_args_ignored?,
+              inc_recurse: @session.inc_recurse?))
         else
           sources, missing = present_sources
           @missing = missing
