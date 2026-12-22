@@ -3810,8 +3810,7 @@ module OpenRsyncCrystalCore
       # stock's generator takes the mode from there.
       remember_sink_mode(entry, path, info)
       return if (held & 0o700_u32) == 0o700_u32
-      return if LibC.geteuid.zero?
-      return unless FileStat.of(path).uid == LibC.geteuid
+      return unless open_for_transfer?(entry, path)
 
       begin
         Permissions.chmod_directory(path, held | 0o700_u32)
@@ -3820,6 +3819,20 @@ module OpenRsyncCrystalCore
         return
       end
       @opened_dirs[entry.name] = held
+    end
+
+    # Whether an existing directory that lacks its owner's `rwx` may be opened:
+    # one this process owns, and never as root. Its owner is asked for here, as
+    # it is when the directory is usable (issue 250). Stock makes such a
+    # directory usable only once its owner is accepted: a refused owner leaves it
+    # read-only and empty, so nothing new is made in it. The answer is kept for
+    # the closing pass (#owner_settled_or_asked), which does not ask again; a
+    # directory that is not opened is asked for there, as before.
+    private def open_for_transfer?(entry : FileEntry, path : String) : Bool
+      return false if LibC.geteuid.zero?
+      return false unless FileStat.of(path).uid == LibC.geteuid
+
+      @owner_settled[entry.name] = apply_owner(entry, path)
     end
 
     # Puts a directory back as the transfer leaves it, once nothing is left to
@@ -8174,7 +8187,7 @@ module OpenRsyncCrystalCore
         return
       end
 
-      owned = apply_owner(entry, path)
+      owned = owner_settled_or_asked(entry, path)
       if owned
         apply_acls(entry, path)
         apply_mode(entry, path)
@@ -8201,6 +8214,8 @@ module OpenRsyncCrystalCore
     private def settle_root_owner(entry : FileEntry) : Nil
       path = root_path(path_for(entry))
       return unless File.directory?(path)
+      # Asked for already when the root was opened (#open_for_transfer?).
+      return if @owner_settled.has_key?(entry.name)
 
       @owner_settled[entry.name] = apply_owner(entry, path)
     end

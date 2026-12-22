@@ -474,6 +474,143 @@ class InteropIdMapTest < Minitest::Test
     end
   end
 
+  # An existing directory the sink holds without its owner's `rwx` is not made
+  # usable when its owner is refused (issue 250): stock leaves it as it is, so
+  # nothing new is made in it and its files are not written. A nested one below
+  # another is the same, and the run says each refused owner once and ends in 23.
+  # Measured with stock at protocols 27, 29, 30 and 31, with and without `-p` and
+  # incremental recursion.
+  def test_super_leaves_an_existing_read_only_directory_alone_after_a_refused_owner
+    [[] of String, ["--no-perms"], ["--no-inc-recursive"]].each do |extra|
+      [27, 29, 30, 31].each do |protocol|
+        [false, true].each do |nested|
+          with_pair(->shape_deep_source(String)) do |source, dest, reference|
+            read_only_sink(dest, nested)
+            read_only_sink(reference, nested)
+            args = ["--super", "--usermap=*:root"] + extra
+            label = "#{extra.join(" ")}#{nested ? " nested" : ""} at protocol #{protocol}"
+            begin
+              status, output = run_rsync_output(["-rltpg"] + args + ["--protocol=#{protocol}",
+                                                                     "-e", stand_in,
+                                                                     "--rsync-path=#{server_binary}",
+                                                                     "#{source}/", "host:#{dest}/"])
+              stock_status, stock_output = stock_push_output(reference, args, protocol)
+
+              assert_equal stock_status, status, "the exit status differs from stock (#{label})"
+              assert_equal 23, status, "a refused chown is not a clean run (#{label})"
+              assert_equal shape_of(reference), shape_of(dest),
+                "the tree after a refused owner differs from stock (#{label})"
+              # As a set: a receiver's line may come before a generator's, as it
+              # does in stock's own runs (issue 244).
+              assert_equal refused_owner_lines(stock_output, reference).sort,
+                refused_owner_lines(output, dest).sort,
+                "the refused owners are described differently from stock (#{label})"
+            ensure
+              [dest, reference].each { |root| reopen_sink(root) }
+            end
+          end
+        end
+      end
+    end
+  end
+
+  # The same for a pull, where this side receives and its own options decide
+  # (issue 250). Stock's pull is the reference.
+  def test_a_pull_leaves_an_existing_read_only_directory_alone_after_a_refused_owner
+    [27, 29, 30, 31].each do |protocol|
+      with_pair(->shape_deep_source(String)) do |source, dest, reference|
+        read_only_sink(dest, true)
+        read_only_sink(reference, true)
+        twin = File.join(File.dirname(dest), "twin")
+        begin
+          problems = pull_problems(options(usermap: "*:root", super_user: true),
+            source, dest, protocol, inc_recurse: protocol >= 30)
+          stock_status, _ = run_rsync_output(["-rlptg", "--super", "--usermap=*:root",
+                                              "--protocol=#{protocol}", "-e", stand_in,
+                                              "host:#{twin}/", "#{reference}/"])
+
+          assert_equal 23, stock_status, "stock's pull is not a refused-chown run at protocol #{protocol}"
+          refute_empty problems, "a refused owner was not said on the pull at protocol #{protocol}"
+          assert_equal shape_of(reference), shape_of(dest),
+            "the pulled tree after a refused owner differs from stock at protocol #{protocol}"
+        ensure
+          [dest, reference].each { |root| reopen_sink(root) }
+        end
+      end
+    end
+  end
+
+  # The transfer root itself, read-only and with its owner refused: stock makes
+  # nothing inside it (issue 250).
+  def test_super_leaves_a_read_only_transfer_root_alone_after_a_refused_owner
+    [27, 30, 31].each do |protocol|
+      with_pair do |source, dest, reference|
+        File.chmod(dest, 0o555)
+        File.chmod(reference, 0o555)
+        args = ["--super", "--usermap=*:root"]
+        begin
+          status, _ = push_into_server_output(source, dest, protocol, "--super", "--usermap=*:root")
+          stock_status, _ = stock_push_output(reference, args, protocol)
+
+          assert_equal stock_status, status, "the exit status differs from stock at protocol #{protocol}"
+          assert_equal 23, status, "a refused chown is not a clean run at protocol #{protocol}"
+          assert_equal shape_of(reference), shape_of(dest),
+            "a read-only root's tree after a refused owner differs from stock at protocol #{protocol}"
+        ensure
+          [dest, reference].each { |root| File.chmod(root, 0o755) }
+        end
+      end
+    end
+  end
+
+  # The sink as stock leaves it before a run: `sub` is a directory the owner may
+  # not write or search (555) and, nested, so is `sub/deep` below it.
+  private def read_only_sink(root : String, nested : Bool) : Nil
+    sub = File.join(root, "sub")
+    Dir.mkdir(sub)
+    if nested
+      deep = File.join(sub, "deep")
+      Dir.mkdir(deep)
+      File.chmod(deep, 0o555)
+    end
+    File.chmod(sub, 0o555)
+  end
+
+  # Makes the read-only directories of #read_only_sink writable again, so the
+  # fixture can be removed.
+  private def reopen_sink(root : String) : Nil
+    %w[sub sub/deep].each do |name|
+      path = File.join(root, name)
+      File.chmod(path, 0o755) if File.directory?(path)
+    end
+  end
+
+  # The source of the read-only cases: `build_source`, and a `sub/deep` with a
+  # file in it, all with fixed times.
+  private def shape_deep_source(root : String) : Nil
+    build_source(root)
+    deep = File.join(root, "sub", "deep")
+    Dir.mkdir(deep)
+    File.write(File.join(deep, "h"), "h\n")
+    old = Time.unix(1_600_000_000)
+    File.utime(old, old, File.join(deep, "h"))
+    File.utime(old, old, deep)
+    File.utime(old, old, File.join(root, "sub"))
+  end
+
+  # What a run left under `root`: every entry's kind and mode, a file's size and
+  # a directory's stamp (a refused owner keeps the stamp stock gives it, issue 241).
+  private def shape_of(root : String) : Array(String)
+    paths = [root] + Dir.glob(File.join(root, "**", "*")).sort!
+    paths.map do |path|
+      info = File.info(path, follow_symlinks: false)
+      name = path == root ? "." : path[(root.size + 1)..]
+      size = info.directory? ? "-" : info.size.to_s
+      stamp = info.directory? ? mtime_of(path).to_s : "-"
+      "#{name} #{info.type} #{mode_of(path).to_s(8)} #{size} #{stamp}"
+    end
+  end
+
   # A new directory the sender describes as `0775`, with a file in it and a
   # fixed time, built the same way in the source and in the stock twin.
   private def shape_wide_directory(root : String) : Nil

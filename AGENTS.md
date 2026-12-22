@@ -2499,7 +2499,22 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   `rwx` for the owner is given `rwx` before anything inside it is read
   (`open_directories`, via `fchmodat(AT_SYMLINK_NOFOLLOW)`; never for a
   dry run, a symlink, a `--no-implied-dirs` parent, or as root) and put back in
-  the closing pass, children before parents. Under `-p` that is the sender's
+  the closing pass, children before parents. But not when an owner change is
+  asked for and refused: then it is left as it is, read-only and empty, and
+  nothing new is made in it (issue 250, `open_for_transfer?`; measured
+  with `--super --chown=root:root` and `--super --usermap=*:root` as a non-root
+  user, at protocols 27, 29, 30 and 31, with and without `-p`, `--delete` at
+  every timing, `--delay-updates`, `--inplace`, `-n`, one list and chunked, a
+  nested directory and the transfer root). The owner is asked for in
+  `open_directory`, and its answer kept in `@owner_settled` for the closing
+  pass. An accepted owner, or none asked for, opens the directory as before.
+  Known (issue 252): with `--super` stock acts as root and never opens a
+  directory, refused owner or not, so as a normal user it leaves a read-only one
+  as it is and exits 23, where this port still fills it when the owner is
+  accepted. A
+  refused owner's lines are said at the end of the run (#244's order), so they
+  come after the failure lines of the entries in the same run, where stock
+  says them first. Under `-p` that is the sender's
   mode; without it the old mode comes back if the owner could not write it, and
   a directory that could write but lacked `r`/`x` stays at its mode `| 0700`
   (measured: `0300` ends `0700`). A new directory whose sent mode gives the
