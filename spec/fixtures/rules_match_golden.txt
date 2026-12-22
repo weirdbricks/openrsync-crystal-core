@@ -137,7 +137,7 @@ MATCH|c|0|1|0|0
 RULE_OK|merge,-e /tmp/rules-merge-excl.txt
 MATCH|d.o|0|1|0|-1
 #SECTION bad_rules
-RULE_FAIL|-C patterned
+RULE_OK|-C patterned
 RULE_FAIL|-z bad
 RULE_OK|
 RULE_FAIL|- 

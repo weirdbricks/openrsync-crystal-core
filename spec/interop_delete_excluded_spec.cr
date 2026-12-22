@@ -116,6 +116,18 @@ class InteropDeleteExcludedTest < Minitest::Test
     compare(cases, [false])
   end
 
+  # `--filter=-C PATTERN` and `--filter=+C PATTERN` (#220): stock drops the word
+  # after the C, so `-C k` runs the CVS list alone and `+C k` includes that list,
+  # pushed and pulled, with and without --delete-excluded. The `-C` cases run
+  # without --delete: a directory the source lacks is removed whole by stock,
+  # and this port's CLI keeps its excluded names (a difference `-C` alone has).
+  def test_a_word_after_filter_c_is_dropped_as_stock_drops_it
+    cases = [Case.new("--filter=-C k", ["-C k"], protocols: [29, 31], delete: ""),
+             Case.new("--filter=-C_k", ["-C_k"], protocols: [29, 31], delete: ""),
+             Case.new("--filter=+C k", ["+C k"], protocols: [29, 31])]
+    compare(cases, [false, true])
+  end
+
   # Protocol 27 cannot be run stock-to-stock locally (`-C` is "too modern" there),
   # so the reference is a stock client pulling from a stock server.
   def test_cvs_exclude_at_protocol_27_hides_the_names_a_stock_sender_hides

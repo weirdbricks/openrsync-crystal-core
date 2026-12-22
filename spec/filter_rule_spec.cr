@@ -90,6 +90,20 @@ class FilterRuleTest < Minitest::Test
         RuleModifier::MergeExclude | RuleModifier::MergeNoInherit))
   end
 
+  # A comma separates the modifiers only after a long name or right after a
+  # one-letter command: stock refuses `-C,` with "invalid modifier ','", and
+  # takes `exclude,C` and `-,` as the command with its modifiers (#220).
+  def test_a_comma_is_a_separator_only_after_the_command
+    assert_equal({RuleType::None, RuleModifier::None},
+      FilterRule.parse_command("-C,".to_slice))
+    assert_equal 2, FilterRule.unknown_modifier_index("-C,".to_slice)
+    assert_equal 8, FilterRule.unknown_modifier_index("exclude,k".to_slice)
+    assert_equal 1, FilterRule.unknown_modifier_index("-k".to_slice)
+    assert_nil FilterRule.unknown_modifier_index("-C".to_slice)
+    assert_equal({RuleType::Exclude, RuleModifier::CvsExclude | RuleModifier::MergeCvsCompat},
+      FilterRule.parse_command("exclude,C".to_slice))
+  end
+
   def test_pattern_is_required_except_for_clear_and_cvs_exclude
     assert FilterRule.pattern_valid?(RuleType::Clear, RuleModifier::None, "")
     refute FilterRule.pattern_valid?(RuleType::Clear, RuleModifier::None, "x")
@@ -230,6 +244,8 @@ class FilterRuleTest < Minitest::Test
   def test_pattern_validity_for_the_remaining_types
     assert FilterRule.pattern_valid?(RuleType::Include, RuleModifier::None, "x")
     refute FilterRule.pattern_valid?(RuleType::Include, RuleModifier::None, "")
+    assert FilterRule.pattern_valid?(RuleType::Include, RuleModifier::CvsExclude, "")
+    refute FilterRule.pattern_valid?(RuleType::Include, RuleModifier::CvsExclude, "x")
     refute FilterRule.pattern_valid?(RuleType::Exclude, RuleModifier::CvsExclude, "x")
     assert FilterRule.pattern_valid?(RuleType::Merge, RuleModifier::None, "f")
     assert FilterRule.pattern_valid?(RuleType::DirMerge, RuleModifier::None, ".excl")

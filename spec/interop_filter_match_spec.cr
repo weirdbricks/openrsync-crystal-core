@@ -96,9 +96,11 @@ class InteropFilterMatchTest < Minitest::Test
 
   # A command-line rule with a modifier is refused by the port's parser where
   # stock refuses it, and accepted where stock accepts it (#218): one rule per
-  # type and modifier that the refusal table turns on. `-C k` is left out: stock
-  # accepts a pattern after `-C` and the port does not (a separate difference).
-  RULE_LINES = ["-n k", "+w k", "-e k", "-- k", "-+ k", "-/n k", "+C k", "-s k", "-r k",
+  # type and modifier that the refusal table turns on. `-C k`, `+C` and `-C_k`
+  # are accepted by both: stock drops the word after the C (#220). `-C,` and
+  # `exclude,k` are refused by both.
+  RULE_LINES = ["-n k", "+w k", "-e k", "-- k", "-+ k", "-/n k", "+C k", "+C", "-C k",
+                "-C_k", "-C,", "-C,k", "exclude,k", "-s k", "-r k",
                 "-x k", "-! k", "HC k", "Hs k", "Hr k", "H/ k", "Hp k", "Sx k", "Pr k",
                 "R+ k", "Rp k", "!n", "! k", ":! .rsf", ":n .rsf", ":C .rsf", ":s .rsf"]
 

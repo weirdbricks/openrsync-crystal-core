@@ -1103,6 +1103,48 @@ class RulesTest < Minitest::Test
       perishing << '|' << result << '\n'
   end
 
+  # `-C` and `+C` take no pattern: stock reads the word after them and drops
+  # it, so `-C k` is the CVS list alone and `k` is not excluded, and `+C k`
+  # includes that list (#220, measured with stock rsync 3.5.0 on the command
+  # line, in a merge file and in a per-directory file, at 29 and 31).
+  def test_the_word_after_c_is_dropped_and_the_cvs_list_applies
+    rules = Rules.new
+    rules.add("-C k")
+    refute_equal(-1, rules.match("k", false, Side::Sender))
+    assert_equal(-1, rules.match("core", false, Side::Sender))
+
+    rules = Rules.new
+    rules.add_file("rules", text: "-C k\n")
+    refute_equal(-1, rules.match("k", false, Side::Sender))
+    assert_equal(-1, rules.match("core", false, Side::Sender))
+
+    rules = Rules.new
+    rules.add("+C k")
+    rules.add("- *")
+    assert_equal(-1, rules.match("k", false, Side::Sender))
+    refute_equal(-1, rules.match("core", false, Side::Sender))
+    assert_equal(-1, rules.match("j", false, Side::Sender))
+  end
+
+  # Stock refuses a letter after a command that it does not know and names
+  # it, as it does a refused modifier (#220). `-C,` is "invalid modifier ','",
+  # and `exclude,k` names the letter at its own position.
+  def test_a_letter_stock_does_not_know_after_a_command_is_refused_with_its_words
+    {
+      "-C,"       => "invalid modifier ',' at position 2 in filter rule: -C,",
+      "-C,k"      => "invalid modifier ',' at position 2 in filter rule: -C,k",
+      "-,k"       => "invalid modifier 'k' at position 2 in filter rule: -,k",
+      "-k k"      => "invalid modifier 'k' at position 1 in filter rule: -k k",
+      "exclude,k" => "invalid modifier 'k' at position 8 in filter rule: exclude,k",
+    }.each do |line, message|
+      error = assert_raises(FilterError, line) { Rules.new.add(line) }
+      assert_equal message, error.message, line
+    end
+
+    error = assert_raises(FilterError) { Rules.new.add_file("rules", text: "-C,\n") }
+    assert_equal "invalid modifier in filter rule: <rule from rules line 1>", error.message
+  end
+
   private def root? : Bool
     LibC.geteuid.zero?
   end

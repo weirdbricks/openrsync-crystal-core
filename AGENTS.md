@@ -1761,6 +1761,13 @@ tree its runs leave behind — and each has a spec of its own in
   server does, so a `+ y.o` the client sent is judged first (#193). A
   receiver's per-directory half is added at every protocol, 27 included, so a
   `.cvsignore` in the sink protects its names under `--delete` there too.
+- **`-C PATTERN` and `+C PATTERN` drop the word** (#220, measured at 29 and 31
+  on the command line, in a `.` file and in a `:` file). Stock reads the word
+  after the C and does not use it, so `-C k` is the CVS list alone and `k` is
+  not excluded. `+C` names the same list as includes: after `+C` and `- *` only
+  the list's names stay (the built-in names, `~/.cvsignore`, `$CVSIGNORE`, not
+  a per-directory `.cvsignore`). On the wire a stock client sends `-C ` with no
+  word, which the port's server takes as the rule.
 - **The CVS dir-merge travels as `:C` alone.** Its modifier is the whole
   modifier string: rsync's parser refuses a dir-merge that spells the implied
   `-nw` beside it ("invalid modifier 'C' at position 2 in filter rule:
@@ -2851,8 +2858,10 @@ used for everything else.
   is refused ("no rule command"), as stock refuses it. A word-split line
   (`w`, a `.cvsignore`, `CVSIGNORE`) has no comments: its words are rules.
   A `w` word is a rule of its own (#213, measured with `.w`): a merge-only
-  letter is an invalid modifier (`-n`, with stock's words, #218), a command
-  followed by a blank has no pattern (`- n` is refused), a `!` takes no
+  letter is an invalid modifier (`-n`, with stock's words, #218), and so is any
+  letter stock does not know after a command (`-k`, `-C,`, `exclude,k`, #220: a
+  comma separates only after a long name or right after the one-letter command),
+  a command followed by a blank has no pattern (`- n` is refused), a `!` takes no
   pattern (`!_` is refused), and only `_` joins a pattern to its command
   (`-_k` is an exclude of `k`).
   The words of a CVS list (`:C`, `-C`, `CVSIGNORE`) are patterns, so `- plain`

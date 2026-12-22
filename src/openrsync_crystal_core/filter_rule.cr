@@ -239,26 +239,49 @@ module OpenRsyncCrystalCore
     # ported from `parse_command` and `parse_modifiers`. The returned
     # modifiers are meaningless when the type is `None`.
     def self.parse_command(command : Bytes) : Tuple(RuleType, RuleModifier)
-      length = command.size
-      return {RuleType::None, RuleModifier::None} if length == 0
-
-      comma = command.index(COMMA)
-      command_length = comma || length
-
-      found = find_command(command, command_length)
-      return {RuleType::None, RuleModifier::None} unless found
-
-      # A comma introduces modifiers. Without one, only the short spelling may
-      # be followed by them directly, so "excl" stays a bare "exclude".
-      modifiers_start = comma ? comma + 1 : nil
-      modifiers_start = 1 if modifiers_start.nil? && found[1] && length > 1
-      type = found[0].type
+      split = command_modifiers(command)
+      return {RuleType::None, RuleModifier::None} unless split
+      type, modifiers_start = split
       return {type, RuleModifier::None} unless modifiers_start
 
       modifiers, remaining = parse_modifiers(
-        command[modifiers_start, length - modifiers_start])
+        command[modifiers_start, command.size - modifiers_start])
       return {RuleType::None, RuleModifier::None} if remaining != 0
       {type, modifiers}
+    end
+
+    # The index within `command` of the first letter after its command that
+    # stock does not know, or nil. Such a rule has no command here, and stock
+    # names the letter in its refusal: `-k`, `-C,` and `exclude,k` have one.
+    def self.unknown_modifier_index(command : Bytes) : Int32?
+      split = command_modifiers(command)
+      return unless split
+
+      modifiers_start = split[1]
+      return unless modifiers_start
+
+      (modifiers_start...command.size).find { |index| MODIFIERS[command[index]]?.nil? }
+    end
+
+    # The type of the command at the start of `command`, and where its
+    # modifiers begin (nil when it has none), or nil when no command matches.
+    # A comma introduces modifiers after a long name, and right after the
+    # one-letter command (`-,k`). Anywhere else it is a modifier stock refuses
+    # (`-C,` is "invalid modifier ','"), so it is not split off here. Without a
+    # comma, only the short spelling may be followed by modifiers directly, so
+    # "excl" stays a bare "exclude".
+    private def self.command_modifiers(command : Bytes) : Tuple(RuleType, Int32?)?
+      length = command.size
+      return if length == 0
+
+      comma = command.index(COMMA)
+      found = find_command(command, comma || length)
+      return unless found
+
+      comma = nil if found[1] && comma && comma != 1
+      modifiers_start = comma ? comma + 1 : nil
+      modifiers_start = 1 if modifiers_start.nil? && found[1] && length > 1
+      {found[0].type, modifiers_start}
     end
 
     # Finds the command a rule starts with, probing the long name before the
@@ -385,14 +408,29 @@ module OpenRsyncCrystalCore
       modifiers & valid
     end
 
+    # Whether a rule is a CVS list the way `-C` or `+C` names one: an exclude or
+    # an include with the C modifier, which takes no pattern.
+    def self.cvs_list?(type : RuleType, modifiers : RuleModifier) : Bool
+      (type.exclude? || type.include?) && modifiers.cvs_exclude?
+    end
+
+    # The pattern a rule keeps. `-C` and `+C` drop the word after them: stock
+    # reads it and does not use it (measured with stock rsync 3.5.0 on the
+    # command line, in a merge file and in a per-directory file).
+    def self.kept_pattern(type : RuleType, modifiers : RuleModifier,
+                          pattern : String) : String
+      cvs_list?(type, modifiers) ? "" : pattern
+    end
+
     # Whether the pattern suits the rule, ported from `pattern_valid`: a clear
-    # rule and a CVS exclude take no pattern, every other rule needs one.
+    # rule and a CVS exclude or include take no pattern, every other rule needs
+    # one. Stock reads and drops the word after `-C` or `+C` (see `Rules#add`).
     def self.pattern_valid?(type : RuleType, modifiers : RuleModifier,
                             pattern : String) : Bool
       needs_empty = case type
                     when RuleType::Clear
                       true
-                    when RuleType::Exclude
+                    when RuleType::Exclude, RuleType::Include
                       modifiers.cvs_exclude?
                     else
                       false

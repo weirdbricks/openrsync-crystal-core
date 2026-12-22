@@ -386,7 +386,11 @@ module OpenRsyncCrystalCore
         end
         load_merge(rule, delimiter) if rule.type.merge?
       elsif rule.original_modifiers.cvs_exclude?
-        add_cvsignore_rules
+        # `+C` names the same list as includes, where `-C` names it as excludes.
+        # A `+C` the peer sent sided (`+s` under --delete-excluded) is promoted
+        # to a show or risk, which keeps its side.
+        include_type = rule.type.include? || rule.type.show? || rule.type.risk?
+        add_cvsignore_rules(include_type ? rule.type : RuleType::Exclude)
       end
     end
 
@@ -470,8 +474,8 @@ module OpenRsyncCrystalCore
     # The built-in CVS ignore list with the two places a transfer may add to it,
     # as ordinary excludes. This is the half of `-C` that is not a rule file, and
     # it is what a protocol below 29 can carry.
-    def add_cvsignore_list : Nil
-      add_cvsignore_rules
+    def add_cvsignore_list(type : RuleType = RuleType::Exclude) : Nil
+      add_cvsignore_rules(type)
     end
 
     # Appends the CVS ignore list: the built-in names, then `~/.cvsignore`,
@@ -482,20 +486,20 @@ module OpenRsyncCrystalCore
     # transfer, so the `C` modifier can only ask for the file the reference
     # would read as well. There is no part of a rule that reaches this path,
     # and a home without the file is normal, so a missing one is not an error.
-    private def add_cvsignore_rules : Nil
+    private def add_cvsignore_rules(type : RuleType) : Nil
       @cvs_list_start = @rules.size
       words = RuleModifier::MergeWordSplit | RuleModifier::MergeCvsCompat
       words |= RuleModifier::Perishable if @cvs_perishable
-      add(CVSIGNORE, RuleType::Exclude, words)
+      add(CVSIGNORE, type, words)
 
       home = ENV["HOME"]?
       unless home.nil? || home.empty?
-        add_file("#{home}/.cvsignore", RuleType::Exclude, words, must_exist: false)
+        add_file("#{home}/.cvsignore", type, words, must_exist: false)
       end
 
       cvsignore = ENV["CVSIGNORE"]?
       unless cvsignore.nil? || cvsignore.empty?
-        add(cvsignore, RuleType::Exclude, words)
+        add(cvsignore, type, words)
       end
     end
 
@@ -509,7 +513,7 @@ module OpenRsyncCrystalCore
       field = field_end(line, pos)
       type, modifiers, pattern_start =
         parse_command_at(line, pos, field, default_type, patterns_only, cvs_words,
-          word_split)
+          word_split, origin)
       refuse_modifiers(line, pos, field, type, modifiers, word_split, patterns_only,
         origin)
 
@@ -528,6 +532,8 @@ module OpenRsyncCrystalCore
       restricted = FilterRule.restrict_modifiers(type, modifiers)
       raise FilterError.new("bad modifiers for #{type} in #{line.inspect}") unless restricted
       modifiers = restricted
+
+      pattern = FilterRule.kept_pattern(type, modifiers, pattern)
 
       # A dir-merge,C with no pattern reads the file CVS users expect.
       pattern = ".cvsignore" if pattern.empty? && type.dir_merge? &&
@@ -634,11 +640,12 @@ module OpenRsyncCrystalCore
     private def parse_command_at(line : String, pos : Int32, field : Int32,
                                  default_type : RuleType, patterns_only : Bool,
                                  cvs_words : Bool,
-                                 word_split : Bool = false) : Tuple(RuleType, RuleModifier, Int32)
+                                 word_split : Bool = false,
+                                 origin : RuleOrigin? = nil) : Tuple(RuleType, RuleModifier, Int32)
       if cvs_words && bare_bang?(line, pos)
         {RuleType::Clear, RuleModifier::None, pos + 1}
       else
-        parse_prefix(line, pos, field, default_type, patterns_only, word_split)
+        parse_prefix(line, pos, field, default_type, patterns_only, word_split, origin)
       end
     end
 
@@ -647,7 +654,8 @@ module OpenRsyncCrystalCore
     private def parse_prefix(line : String, pos : Int32, field : Int32,
                              default_type : RuleType,
                              patterns_only : Bool = false,
-                             word_split : Bool = false) : Tuple(RuleType, RuleModifier, Int32)
+                             word_split : Bool = false,
+                             origin : RuleOrigin? = nil) : Tuple(RuleType, RuleModifier, Int32)
       type = RuleType::None
       modifiers = RuleModifier::None
       tail = line.byte_slice(pos)
@@ -662,8 +670,29 @@ module OpenRsyncCrystalCore
       end
 
       # A line with no command is only a rule when a default was given.
-      raise FilterError.new("no rule command in #{line.inspect}") if default_type.none?
+      if default_type.none?
+        refuse_unknown_modifier(line, pos, field, word_split, origin)
+        raise FilterError.new("no rule command in #{line.inspect}")
+      end
       {default_type, modifiers, pos}
+    end
+
+    # Refuses a letter after a command that stock does not know, with stock's
+    # words (`-k k` is "invalid modifier 'k' at position 1"). A rule read from a
+    # file names the file and line, and a word of a word-split file the file
+    # alone, as `refuse_modifiers` does. Returns when the field has no such letter.
+    private def refuse_unknown_modifier(line : String, pos : Int32, field : Int32,
+                                        word_split : Bool, origin : RuleOrigin?) : Nil
+      index = FilterRule.unknown_modifier_index(line.to_slice[pos, field - pos])
+      return unless index
+
+      if origin
+        raise FilterError.new("invalid modifier in filter rule: #{rule_text(line, word_split, origin)}")
+      end
+
+      at = pos + index
+      raise FilterError.new(
+        "invalid modifier '#{line.byte_at(at).chr}' at position #{at} in filter rule: #{line}")
     end
 
     # Where the pattern of a rule with a command starts: after its one
@@ -920,7 +949,8 @@ module OpenRsyncCrystalCore
     private def unspellable_below_29?(rule : FilterRule, protocol : Int32) : Bool
       return false if protocol >= 29
 
-      rule.type.clear? || (rule.type.exclude? && rule.original_modifiers.cvs_exclude?)
+      rule.type.clear? ||
+        ((rule.type.exclude? || rule.type.include?) && rule.original_modifiers.cvs_exclude?)
     end
 
     # How one rule is written, or nil when it is not.
@@ -1047,14 +1077,14 @@ module OpenRsyncCrystalCore
           # directive's modifiers, so the frame is parsed as a rule of its own.
           if type.dir_merge? && protocol >= 29
             add(received, delimiter: '\0')
-          elsif type.exclude? && modifiers.cvs_exclude? && pattern.empty?
-            # The `-C` a stock client sends for `--filter=-C` (for
+          elsif FilterRule.cvs_list?(type, modifiers) && pattern.empty?
+            # The `-C` (or `+C`) a stock client sends for `--filter=-C`: for
             # `--cvs-exclude` it sends its `C` letter instead, and this side
-            # expands that after the list). It has no pattern, so `add` would
+            # expands that after the list. It has no pattern, so `add` would
             # add nothing. It takes the built-in names alone, where the peer
             # put it: a rule `-C` has no per-directory `.cvsignore` half, as
             # `apply_directive` says and stock measures (#200).
-            add_cvsignore_list
+            add_cvsignore_list(type)
           else
             add(pattern, type, modifiers, delimiter: '\0', literal: true)
           end
@@ -1486,7 +1516,7 @@ module OpenRsyncCrystalCore
       when RuleType::Exclude
         !rule.modifiers.cvs_exclude?
       when RuleType::Include
-        true
+        !rule.modifiers.cvs_exclude?
       when RuleType::Hide, RuleType::Show
         side.sender?
       when RuleType::Protect, RuleType::Risk
