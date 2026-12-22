@@ -1,6 +1,6 @@
 require "socket"
 require "./spec_helper"
-require "./interop_local_errors_spec"
+require "./support/shape_runner"
 
 # `--existing` and `--ignore-existing`, and a symlink's group under `-g`,
 # against a *stock rsync 3.5.0*, with this port as the pulling client and as

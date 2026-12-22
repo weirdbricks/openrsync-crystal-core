@@ -1,5 +1,5 @@
 require "./spec_helper"
-require "./interop_local_errors_spec"
+require "./support/shape_runner"
 
 # A destination name that holds another kind of thing than the source's (issues
 # 65, 66 and 69), against a stock rsync 3.5.0: the tree, the status and the source

@@ -1,5 +1,5 @@
 require "./spec_helper"
-require "./interop_local_errors_spec"
+require "./support/shape_runner"
 
 # The directories this side makes with a mode of its own (issue 57), against a
 # stock rsync 3.5.0: the parents `--relative --no-implied-dirs` leaves to the

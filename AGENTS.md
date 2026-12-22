@@ -2695,6 +2695,7 @@ shards install                             # once per clone
 crystal build lib/ameba/src/cli.cr -o lib/ameba/bin/ameba  # once, with an official Crystal
 crystal run spec/all_spec.cr               # full suite (minitest fork)
 crystal run spec/all_spec.cr -- --seed 42  # reproduce a random order
+crystal run tools/spec_shards.cr -- check 5  # every spec file in exactly one of 5 shards
 lib/ameba/bin/ameba --no-color             # must be fully clean
 crystal tool format --check src spec tools
 ```
@@ -2704,9 +2705,53 @@ with krikri), **not** std `Spec`. minitest registers tests in-process and runs
 them from an `at_exit` hook, so a new spec file has to be required from
 `spec/all_spec.cr`.
 
-`.github/workflows/ci.yml` runs all three on every push to `main` and on pull
-requests, against a stock rsync built from a pinned release. When the reference
-version moves, change the version and checksum there.
+`.github/workflows/ci.yml` runs on every push to `main` and on pull requests,
+against a stock rsync built from a pinned release. Its `quick` job runs the
+format, ameba, the warnings build and the shard check. Its `specs` matrix runs
+the suite in 5 shards, and `specs-ok` is the one check to require: it fails
+unless `quick` and every shard succeeded. When the reference version moves,
+change the version and checksum there. When the shard count changes, change
+`SPEC_SHARDS` and the matrix list in `ci.yml` together.
+
+### Spec shards
+
+`spec/all_spec.cr` stays the single entry point for a full local run and for
+the pre-commit hook. CI does not build it. `tools/spec_shards.cr` writes one
+entry file per shard, which requires `spec/spec_helper.cr` and that shard's spec
+files, so each shard compiles only its own share.
+
+- A file's shard comes from `tools/spec_times.txt` (seconds per spec file). The
+  slowest files go first, each to the shard with the least time so far. A file
+  the list does not name takes the median time, so a new spec needs no change
+  to the list. An entry for a file that no longer exists is ignored.
+- `check N` fails if a `spec/*_spec.cr` file is not required by `all_spec.cr`,
+  if `all_spec.cr` requires a missing file, or if the N shards do not cover each
+  file exactly once.
+- To run one shard locally, from the repo root (the compiler finds `lib/` there):
+
+  ```sh
+  crystal run tools/spec_shards.cr -- entry 2 5 /tmp/shard-2.cr
+  crystal build /tmp/shard-2.cr -o /tmp/shard-2
+  mkdir -p /tmp/specs-2 && TMPDIR=/tmp/specs-2 /tmp/shard-2
+  ```
+
+- To refresh `tools/spec_times.txt`, run the whole suite once, serially, and
+  write the list from its JUnit report. The probe lists every test with its
+  class; the times tool joins the two:
+
+  ```sh
+  crystal run tools/spec_shards.cr -- probe /tmp/probe.cr
+  crystal build /tmp/probe.cr -o /tmp/probe          # from the repo root
+  /tmp/probe > /tmp/tests.tsv
+  crystal build spec/all_spec.cr -o /tmp/all-spec
+  mkdir -p /tmp/specs-all && TMPDIR=/tmp/specs-all /tmp/all-spec --junit /tmp/junit.xml
+  crystal run tools/spec_shards.cr -- times /tmp/tests.tsv /tmp/junit.xml > tools/spec_times.txt
+  ```
+
+  A run with `--junit` exits 255 even when every test passes: the JUnit reporter
+  of the minitest fork inherits `passed?` from the summary reporter, which
+  expects only failures in its results. Read the summary line (`N tests, 0
+  failures, 0 errors`) instead of the exit status.
 
 ## Comparing with stock (`tools/`)
 
@@ -2802,7 +2847,8 @@ whole repo, and a warning-free `crystal build --no-codegen` of
 `src/openrsync_crystal_core.cr`, `spec/all_spec.cr` and the programs in
 `tools/`. No exclusions, no
 inline `# ameba:disable`, deprecations included. The hook is bash; Crystal is
-used for everything else.
+used for everything else. CI's `quick` job runs the same checks over the same
+entry points, so change the list in both places together.
 
 ## Deliberate divergences from the C
 

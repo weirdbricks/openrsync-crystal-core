@@ -1,5 +1,5 @@
 require "./spec_helper"
-require "./interop_local_errors_spec"
+require "./support/shape_runner"
 
 # Which name of a hard-link group is transferred (issue 58), against a stock
 # rsync 3.5.0. Stock links a group to the first name the destination already

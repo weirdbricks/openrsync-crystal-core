@@ -1,5 +1,5 @@
 require "./spec_helper"
-require "./interop_local_errors_spec"
+require "./support/shape_runner"
 
 # The transfer root, the directory the caller named as the destination, is a
 # directory like the others: `rsync -a src/ dest/` gives `dest` the source's

@@ -1,5 +1,5 @@
 require "./spec_helper"
-require "./interop_local_errors_spec"
+require "./support/shape_runner"
 
 # The destination the caller names may be a link to a directory (issue 55).
 # `rsync -a --delete src/ dest/` writes through it and deletes what the list

@@ -1,5 +1,5 @@
 require "./spec_helper"
-require "./interop_local_errors_spec"
+require "./support/shape_runner"
 
 # The order a directory's extraneous names are removed in (issue 59), against a
 # stock rsync 3.5.0. Stock goes through a directory's names in reverse sorted

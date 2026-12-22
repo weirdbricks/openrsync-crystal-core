@@ -1,5 +1,5 @@
 require "./spec_helper"
-require "./interop_local_errors_spec"
+require "./support/shape_runner"
 
 # What a receiving server tells a stock client that pushes with `-i` (issue 56),
 # against a stock rsync 3.5.0 server: the change flags that ride after each

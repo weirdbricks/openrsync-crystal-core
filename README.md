@@ -112,7 +112,9 @@ crystal tool format --check src spec
 git config core.hooksPath .githooks     # pre-commit: format + ameba + warnings
 ```
 
-New spec files must be required from `spec/all_spec.cr`.
+New spec files must be required from `spec/all_spec.cr`; CI splits the suite
+into five shards by file, and `crystal run tools/spec_shards.cr -- check 5`
+fails until a new file is required. See "Spec shards" in `AGENTS.md`.
 
 ## Attribution
 

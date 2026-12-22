@@ -1,5 +1,5 @@
 require "./spec_helper"
-require "./interop_local_errors_spec"
+require "./support/shape_runner"
 
 # `--link-dest` and the destination file that is already up to date (issue 61),
 # against a stock rsync 3.5.0. Stock replaces such a file by a link to the basis

@@ -1,5 +1,5 @@
 require "./spec_helper"
-require "./interop_local_errors_spec"
+require "./support/shape_runner"
 
 # A destination file whose bytes change between the block sums that describe it
 # and the answer that is built on them (issue 60), against a stock rsync 3.5.0.

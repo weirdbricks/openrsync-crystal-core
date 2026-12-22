@@ -17,11 +17,52 @@ env:
   # what they expect was measured against this one.
   RSYNC_VERSION: 3.5.0
   RSYNC_SHA256: c7ffd1ef653e99540f661e47cb00b7f9cad1ee6b972399b16f93d672656e0d33
+  # The number of spec shards. The `specs` matrix below lists the same shards
+  # (0 to SPEC_SHARDS - 1); the shard steps check that they agree.
+  SPEC_SHARDS: 5
 
 jobs:
+  quick:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: 1.22.3
+
+      - name: Install shards
+        run: shards install
+
+      - name: Build ameba
+        run: crystal build lib/ameba/src/cli.cr -o lib/ameba/bin/ameba
+
+      - name: Format
+        run: crystal tool format --check src spec tools
+
+      - name: Lint
+        run: lib/ameba/bin/ameba --no-color
+
+      # The compiler's warnings, deprecations included, for each entry point
+      # of .githooks/pre-commit. Keep the two lists the same.
+      - name: Warnings
+        run: |
+          for entry in src/openrsync_crystal_core.cr spec/all_spec.cr spec/support/rsync_server.cr tools/*.cr; do
+            crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings "$entry" -o /dev/null
+          done
+
+      # Every spec file must be in exactly one shard (see tools/spec_shards.cr).
+      - name: Shard coverage
+        run: crystal run tools/spec_shards.cr -- check "$SPEC_SHARDS"
+
   specs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
 
@@ -64,14 +105,15 @@ jobs:
       - name: Install shards
         run: shards install
 
-      - name: Build ameba
-        run: crystal build lib/ameba/src/cli.cr -o lib/ameba/bin/ameba
+      # The entry file is written outside the repo and built from the repo
+      # root, where lib/ is.
+      - name: Shard entry
+        run: |
+          test "${{ strategy.job-total }}" = "$SPEC_SHARDS"
+          crystal run tools/spec_shards.cr -- entry "${{ matrix.shard }}" "$SPEC_SHARDS" "$RUNNER_TEMP/shard.cr"
 
-      - name: Format
-        run: crystal tool format --check src spec tools
-
-      - name: Lint
-        run: lib/ameba/bin/ameba --no-color
+      - name: Build shard
+        run: crystal build "$RUNNER_TEMP/shard.cr" -o "$RUNNER_TEMP/shard"
 
       # A tmpfs keeps any 64-bit time; ext4 clamps them and those specs skip. It
       # is a mount of its own because some specs need a second filesystem beside
@@ -80,4 +122,21 @@ jobs:
         run: |
           sudo mkdir /specs
           sudo mount -t tmpfs -o mode=1777 tmpfs /specs
-          TMPDIR=/specs crystal run spec/all_spec.cr
+          TMPDIR=/specs "$RUNNER_TEMP/shard"
+
+  # The one check to require in branch protection: it passes only if the quick
+  # job and every shard succeeded (skipped and cancelled count as failure).
+  specs-ok:
+    needs: [quick, specs]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every needed job succeeded
+        env:
+          QUICK: ${{ needs.quick.result }}
+          SPECS: ${{ needs.specs.result }}
+        run: |
+          echo "quick: $QUICK"
+          echo "specs: $SPECS"
+          test "$QUICK" = success && test "$SPECS" = success
