@@ -385,7 +385,7 @@ module OpenRsyncCrystalCore
     private def read_one(wire : Wire, flag : UInt32, chunk : Chunk,
                          directory : String, budget : FileList::Budget) : Nil
       entry = FileList.read_entry(wire, flag, @state, @options, self, @xattrs, @acls, budget)
-      @requested.try(&.check!(entry))
+      @requested.try(&.check!(entry, segment: !chunk.parent.nil?))
       check_in_chunk_directory!(entry, directory)
       entry.wire_index = chunk.ndx_start + chunk.count
       @entries << entry

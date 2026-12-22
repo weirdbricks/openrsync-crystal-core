@@ -35,8 +35,12 @@ module OpenRsyncCrystalCore
   #    implied parent is asked about too, as a directory: the sender writes it
   #    whatever the rules say, and stock's receiver refuses it when they exclude
   #    it (measured at protocols 27 to 31). A typeless entry
-  #    (`--delete-missing-args`) is exempt, since the sender writes it whatever
-  #    the rules say.
+  #    (`--delete-missing-args`) is asked about as a name, the same as any
+  #    other: stock refuses `-`, `-s` and `H` rules for it, and not `-r`, `P`
+  #    or `R` (measured at 27 to 31). The one exception is a typeless entry in
+  #    an incremental segment below the first chunk, which stock's client does
+  #    not ask about (measured at 30 and 31 with `-r`, from stock's sender).
+  #    Its own parents are entries of the list and are asked about as such.
   #
   # Every figure is worked out once, from the arguments, when the object is
   # built: a name is then looked up rather than matched, and a run of names
@@ -154,15 +158,19 @@ module OpenRsyncCrystalCore
 
     # Refuses an entry that no argument accounts for, or that the filter rules
     # would have excluded, with a `RefusedName` (a `ProtocolError`) that names it.
-    def check!(entry : FileEntry) : Nil
+    # *segment* is whether the entry arrived in an incremental segment below the
+    # first chunk (see `FileChunks#read_one`), which is where stock's client
+    # does not ask a typeless entry about the rules (see #check_filters!).
+    def check!(entry : FileEntry, segment : Bool = false) : Nil
       return unless @enabled
 
-      check_name!(entry.name, entry.directory?, entry.mode_less?)
+      check_name!(entry.name, entry.directory?, entry.mode_less?, segment)
     end
 
     # The same question for a name and what is known of it, so that it can be
     # asked without a transfer.
-    def check_name!(name : String, directory : Bool, typeless : Bool = false) : Nil
+    def check_name!(name : String, directory : Bool, typeless : Bool = false,
+                    segment : Bool = false) : Nil
       return unless @enabled
 
       start = @check_arguments ? argument_start(name, directory, typeless) : unknown_start
@@ -170,7 +178,7 @@ module OpenRsyncCrystalCore
         raise RefusedName.new("rejecting unrequested file-list name: #{name}")
       end
 
-      check_filters!(name, directory, typeless, start) if @filtering
+      check_filters!(name, directory, typeless, start, segment) if @filtering
     end
 
     # --- the arguments ------------------------------------------------------
@@ -481,15 +489,26 @@ module OpenRsyncCrystalCore
     # --- the filter rules ---------------------------------------------------
 
     private def check_filters!(name : String, directory : Bool, typeless : Bool,
-                               start : Int32) : Nil
-      return if typeless || name == "."
+                               start : Int32, segment : Bool) : Nil
+      return if name == "."
 
       path = name.ends_with?('/') ? name.rchop('/') : name
-      # An implied parent is a directory the sender writes whatever the rules
-      # say, and stock's receiver refuses it when they exclude it, so it is
-      # held to the rules from the top down, as an argument's walk is not.
-      start = 1 if start == IMPLIED
-      check_parents!(path, start)
+      if typeless
+        # A typeless entry is a name the sender writes whatever the rules say,
+        # and stock's client refuses it as a name when they exclude it (the
+        # rules are measured at 27 to 31). Its parents are entries of the list,
+        # asked about on their own. The exception: a typeless entry that came
+        # in an incremental segment below the first chunk is not asked about at
+        # all, as stock's client does not ask about one from stock's own sender
+        # (measured at 30 and 31 with `-r`). Entries in the first chunk are.
+        return if segment
+      else
+        # An implied parent is a directory the sender writes whatever the rules
+        # say, and stock's receiver refuses it when they exclude it, so it is
+        # held to the rules from the top down, as an argument's walk is not.
+        start = 1 if start == IMPLIED
+        check_parents!(path, start)
+      end
       return unless @rules.sender_excludes?(path, directory)
 
       raise RefusedName.new("rejecting excluded file-list name: #{name}")

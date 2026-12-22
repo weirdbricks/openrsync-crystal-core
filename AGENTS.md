@@ -2060,7 +2060,13 @@ walk got, as the port does. Measured and not refused: a protect rule, an
 argument that is excluded (the sender drops it and its implied parents), and
 the root `.`. The matcher therefore asks `Rules#sender_excludes?` about the
 name, about each implied parent as a directory from the top down, and about the
-directories it sits in from the argument's own depth down. That method reads the rules this side holds in order, acts only on
+directories it sits in from the argument's own depth down. A typeless entry
+(`--delete-missing-args`) is asked about as a name: a `-`, `-s` or `H` rule that
+names it refuses it (stock's client, measured at 27 to 31, before anything is
+deleted), while `-r`, `P` and `R` do not. The exception is one in an incremental
+segment below the first chunk, which stock's client does not ask about (measured
+at 30 and 31 with `-r`, from stock's sender); `FileChunks#read_one` says which
+entries those are. That method reads the rules this side holds in order, acts only on
 what a sender acts on (not protect/risk, not `x` rules), never touches the
 per-directory lists a delete scan pushes and pops, and stops with "not
 excluded" at the first dir-merge directive: the sender reads that file in the

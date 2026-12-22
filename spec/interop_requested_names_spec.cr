@@ -318,6 +318,32 @@ class InteropRequestedNamesTest < Minitest::Test
     verify("ignored missing", ["nothere", "a1.txt"], recursive: true, ignore_missing_args: true)
   end
 
+  # Stock's client refuses a missing argument that its own exclude rule names,
+  # before it deletes anything for it, at 27 and 31 (measured against stock's
+  # sender: `-`, `-s` and `H` refuse, with and without --delete-excluded).
+  def test_a_missing_argument_an_exclude_rule_names_is_refused
+    [27, 31].each do |protocol|
+      with_trees do |source, dest, control|
+        File.write(File.join(dest, "vanished.txt"), "old\n")
+        File.write(File.join(control, "vanished.txt"), "old\n")
+        options = options_for(recursive: true, delete_missing_args: true)
+        rules = ["- vanished.txt"]
+        pull(source, control, options, ["a1.txt", "vanished.txt"], protocol, false,
+          rules: rules, check: false)
+        # With the check off the name is not refused; a plain exclude still
+        # protects it from deletion without --delete-excluded (#232).
+        assert File.file?(File.join(control, "vanished.txt")), "trusting the peer at #{protocol}"
+
+        error = assert_raises(ProtocolError) do
+          pull(source, dest, options, ["a1.txt", "vanished.txt"], protocol, false,
+            rules: rules, check: true)
+        end
+        assert_match(/excluded file-list name: vanished\.txt$/, error.message.to_s)
+        assert File.file?(File.join(dest, "vanished.txt")), "the refused pull deleted at #{protocol}"
+      end
+    end
+  end
+
   def test_listings
     {
       "contents"  => ["dir/"],

@@ -646,13 +646,15 @@ class RequestedNamesTest < Minitest::Test
     refute names.accepts?("a.tmp")
   end
 
-  def test_typeless_entries_are_not_filtered_and_implied_parents_are
+  # A typeless name is held to the rules as a name (stock's client refuses it
+  # under `- gone`), and an implied parent is held as a directory.
+  def test_typeless_entries_are_held_to_the_rules_and_implied_parents_are
     rules = rules_of("- a", "- gone")
     names = matcher(["a/b", "gone"], relative: true, rules: rules)
 
     refute names.accepts?("a", directory: true)
     assert names.accepts?("a/b")
-    assert names.accepts?("gone", typeless: true)
+    refute names.accepts?("gone", typeless: true)
     refute names.accepts?("gone")
   end
 
@@ -748,6 +750,36 @@ class RequestedNamesTest < Minitest::Test
     names.check!(FileEntry.new("wanted", mode: 0o100644_u32))
     assert_raises(ProtocolError) { names.check!(FileEntry.new("x", mode: 0o100644_u32)) }
     names.check!(FileEntry.new("wanted", mode: 0_u32))
+  end
+
+  # A typeless name (a missing argument under --delete-missing-args) is held to
+  # the rules as a name: stock's client refuses it when a `-`, `-s` or `H` rule
+  # excludes it, and lets a `-r`, `P` or `R` rule through (measured at 27 and
+  # 31, from stock's sender).
+  def test_a_typeless_name_an_exclude_rule_names_is_refused
+    ["- gone", "-s gone", "H gone"].each do |line|
+      names = matcher(["gone"], rules: rules_of(line))
+      error = assert_raises(RefusedName) { names.check!(FileEntry.new("gone", mode: 0_u32)) }
+      assert_match(/excluded file-list name: gone$/, error.message.to_s, line)
+    end
+
+    ["-r gone", "P gone", "R gone"].each do |line|
+      names = matcher(["gone"], rules: rules_of(line))
+      names.check!(FileEntry.new("gone", mode: 0_u32))
+    end
+  end
+
+  # Below the first chunk of an incremental list stock's client does not ask a
+  # typeless name about the rules (measured at 30 and 31 with -r, from stock's
+  # sender); the first chunk does. The check of a name in a segment is told so
+  # by the chunk it arrived in.
+  def test_a_typeless_name_in_an_incremental_segment_is_not_asked_about_the_rules
+    names = matcher(["sub/gone"], relative: true, recursive: true, rules: rules_of("- gone"))
+    typeless = FileEntry.new("sub/gone", mode: 0_u32)
+
+    names.check!(typeless, segment: true)
+    error = assert_raises(RefusedName) { names.check!(typeless) }
+    assert_match(/excluded file-list name: sub\/gone$/, error.message.to_s)
   end
 
   # --- helpers -----------------------------------------------------------------
