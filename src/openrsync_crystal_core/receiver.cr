@@ -1995,15 +1995,16 @@ module OpenRsyncCrystalCore
       prune_empty_dirs(list) if @options.prune_empty
     end
 
-    # Marks the directories `--prune-empty-dirs` leaves out: one survives only
-    # when something below it is not a directory, so a chain of empty
-    # directories goes as a whole. The transfer root always survives, which is
-    # what stock rsync 3.5.0 does with a source of empty directories alone
-    # (measured: it lists and makes ".", and nothing else).
+    # Marks the directories `--prune-empty-dirs` leaves out: one survives when
+    # something below it is not a directory, or a rule protects it, so a chain
+    # of empty directories goes as a whole. The transfer root always survives,
+    # which is what stock rsync 3.5.0 does with a source of empty directories
+    # alone (measured: it lists and makes ".", and nothing else).
     private def prune_empty_dirs(list : FileList) : Nil
       kept = Set(Bytes).new
       list.entries.each do |entry|
-        next if entry.directory? || entry.missing?
+        next if entry.missing?
+        next if entry.directory? && !@rules.protects_empty_dir?(entry.name)
 
         bytes = entry.name.to_slice
         kept << bytes

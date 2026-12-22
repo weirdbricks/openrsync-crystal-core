@@ -1725,10 +1725,15 @@ tree its runs leave behind — and each has a spec of its own in
   would have produced, but the authority is the receiving side: stock rsync
   writes `-m` onto a *receiving* peer's command line and never onto a sending
   one's (measured: a push asks for `-nme…`, a pull for `-ne…`), so a pull
-  prunes a list the stock sender sent unpruned. A directory survives only when
-  something that is not a directory sits below it, a chain of empty directories
-  goes as a whole, and the transfer root always survives (measured: a source of
-  empty directories alone still lists and makes `.`).
+  prunes a list the stock sender sent unpruned. A directory survives when
+  something that is not a directory sits below it or a rule protects it: a `P`,
+  or a receiving-side exclude such as `-r`, matched on the receiving side
+  (`Rules#protects_empty_dir?`, issue 226; measured, the protected directory
+  stays and its parents with it, the unprotected chain under it goes). A `P` in
+  a per-directory merge file does not count, since stock's receiver never has
+  that file's rules. A chain of empty directories otherwise goes as a whole,
+  and the transfer root always survives (measured: a source of empty
+  directories alone still lists and makes `.`).
 - **A pruned entry is marked, not removed** (`FileEntry#pruned?`). A wire index
   is a position in the list the *peer* numbered, so removing entries would make
   every later request name the wrong file; the receiver marks them and they are

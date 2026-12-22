@@ -207,6 +207,13 @@ class WalkShapeInteropTest < Minitest::Test
     end
   end
 
+  # The rules a test gives a run, read as the command line would read them.
+  private def protected_rules(*lines : String) : Rules
+    rules = Rules.new
+    lines.each { |line| rules.add(line) }
+    rules
+  end
+
   # A pruned top-level directory earns no delete scan root either: under every
   # delete timing that reaches the scan, nested content the sink holds below it
   # is left alone (issue 89).
@@ -226,6 +233,89 @@ class WalkShapeInteropTest < Minitest::Test
           assert_equal "valuable\n", File.read(valuable),
             "timing #{timing} at #{protocol} removed content below the pruned directory"
         end
+      end
+    end
+  end
+
+  # A protect rule keeps the empty directory it names, as stock rsync 3.5.0 does
+  # (issue 226). `P empty/` keeps `empty`, and `empty/nested`, which nothing
+  # protects, is still pruned; `gone` is pruned as before. Stock measured.
+  def test_prune_empty_dirs_keeps_a_directory_a_protect_rule_names_when_pushing
+    [29, 30, 31].each do |protocol|
+      with_trees do |source, dest|
+        push(options(prune_empty: true), ["#{source}/"], dest, protocol,
+          rules: protected_rules("P empty/"))
+
+        held = names(dest)
+        assert_includes held, "empty"
+        refute_includes held, "empty/nested"
+        refute_includes held, "gone"
+      end
+    end
+  end
+
+  def test_prune_empty_dirs_keeps_a_directory_a_protect_rule_names_when_pulling
+    [29, 30, 31].each do |protocol|
+      with_trees do |source, dest|
+        pull(options(prune_empty: true), source, dest, protocol,
+          rules: protected_rules("P empty/"))
+
+        held = names(dest)
+        assert_includes held, "empty"
+        refute_includes held, "empty/nested"
+        refute_includes held, "gone"
+      end
+    end
+  end
+
+  # A protected directory keeps its parents with it, as a directory holding a
+  # file does: `P empty/nested/` keeps `empty` too, pushed and pulled.
+  def test_prune_empty_dirs_keeps_the_parents_of_a_protected_directory
+    [29, 30, 31].each do |protocol|
+      with_trees do |source, dest|
+        push(options(prune_empty: true), ["#{source}/"], dest, protocol,
+          rules: protected_rules("P empty/nested/"))
+        assert_includes names(dest), "empty"
+        assert_includes names(dest), "empty/nested"
+        refute_includes names(dest), "gone"
+      end
+      with_trees do |source, dest|
+        pull(options(prune_empty: true), source, dest, protocol,
+          rules: protected_rules("P empty/nested/"))
+        assert_includes names(dest), "empty"
+        assert_includes names(dest), "empty/nested"
+        refute_includes names(dest), "gone"
+      end
+    end
+  end
+
+  # Only a protect rule or a receiving-side exclude keeps an empty directory:
+  # `R` and a receiver-side include ask for the opposite, so they prune it.
+  def test_prune_empty_dirs_does_not_keep_a_directory_a_risk_or_include_names
+    ["R empty/", "+r empty/"].each do |rule|
+      [29, 31].each do |protocol|
+        with_trees do |source, dest|
+          push(options(prune_empty: true), ["#{source}/"], dest, protocol,
+            rules: protected_rules(rule))
+          refute_includes names(dest), "empty", "#{rule} at #{protocol} kept the empty directory"
+        end
+      end
+    end
+  end
+
+  # A protected directory is not pruned, and what stock does with the nested
+  # directory under it is what it does without `-m`: under `--delete` the
+  # unprotected empty `empty/nested` the sink holds is removed.
+  def test_prune_empty_dirs_with_delete_removes_an_unprotected_directory_under_a_protected_one
+    [29, 30, 31].each do |protocol|
+      with_trees do |source, dest|
+        Dir.mkdir_p(File.join(dest, "empty", "nested"))
+        pull(options(prune_empty: true, del: DeleteMode::Unspecified), source, dest, protocol,
+          rules: protected_rules("P empty/"))
+
+        held = names(dest)
+        assert_includes held, "empty"
+        refute_includes held, "empty/nested"
       end
     end
   end
@@ -1218,11 +1308,12 @@ class WalkShapeInteropTest < Minitest::Test
   # (the `i` capability letter) and is the shape a walk sends one directory at a
   # time; a caller that does not ask for it sends one list.
   private def push(options : Options, sources : Array(String), dest : String,
-                   protocol : Int32, io : IO? = nil, chunked : Bool = false) : Nil
+                   protocol : Int32, io : IO? = nil, chunked : Bool = false,
+                   rules : Rules = Rules.new) : Nil
     argv = ServerArgs.build(options, :sender, sink: dest, protocol: protocol,
       inc_recurse: chunked)
     run_client(argv, protocol, chunked) do |session|
-      sender = Sender.new(session, options, sources)
+      sender = Sender.new(session, options, sources, rules)
       sender.listing_io = io if io
       sender.run
     end
@@ -1243,12 +1334,12 @@ class WalkShapeInteropTest < Minitest::Test
   private def pull(options : Options, source : String, dest : String,
                    protocol : Int32, io : IO? = nil,
                    sources : Array(String)? = nil,
-                   chunked : Bool = false) : Nil
+                   chunked : Bool = false, rules : Rules = Rules.new) : Nil
     argv = ServerArgs.build(options, :receiver,
       sources: sources || ["#{source}/"], protocol: protocol,
       inc_recurse: chunked)
     run_client(argv, protocol, chunked) do |session|
-      receiver = Receiver.new(session, options, dest, sources: sources || ["#{source}/"])
+      receiver = Receiver.new(session, options, dest, rules, sources: sources || ["#{source}/"])
       receiver.listing_io = io if io
       receiver.run
     end

@@ -614,7 +614,7 @@ module OpenRsyncCrystalCore
 
       mark_top_dirs(nodes, recursive, contents)
       bare_dirs(nodes, contents) if settings.bare_directories?
-      prune_empty_dirs(nodes) if settings.prune_empty
+      prune_empty_dirs(nodes, settings.rules) if settings.prune_empty
       nodes
     end
 
@@ -784,16 +784,17 @@ module OpenRsyncCrystalCore
     # Leaves out every directory that has nothing below it, which is
     # `--prune-empty-dirs`. The judgement is made once the rules have had their
     # say, and a chain of empty directories prunes as a whole: a directory
-    # survives only when something that is not a directory sits below it. The
-    # transfer root always survives — a run that pruned it would leave the
-    # caller's own destination out of the list (measured: stock rsync 3.5.0
-    # still lists and makes ".", `cd+++++++++ ./`, for a source of empty
-    # directories alone).
-    private def prune_empty_dirs(nodes : Array(Node)) : Nil
+    # survives when something that is not a directory sits below it, or when
+    # the rules protect it (`Rules#protects_empty_dir?`, as the receiving side
+    # judges it). The transfer root always survives — a run that pruned it
+    # would leave the caller's own destination out of the list (measured: stock
+    # rsync 3.5.0 still lists and makes ".", `cd+++++++++ ./`, for a source of
+    # empty directories alone).
+    private def prune_empty_dirs(nodes : Array(Node), rules : Rules?) : Nil
       kept = Set(Bytes).new
       nodes.each do |node|
         name = node.entry.name
-        next if node.entry.directory?
+        next if node.entry.directory? && !rules.try(&.protects_empty_dir?(name))
 
         bytes = name.to_slice
         kept << bytes

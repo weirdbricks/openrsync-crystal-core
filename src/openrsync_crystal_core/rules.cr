@@ -708,6 +708,17 @@ module OpenRsyncCrystalCore
       field + 1
     end
 
+    # Whether the rules hold a directory against `--prune-empty-dirs`. A protect
+    # rule or a receiving-side exclude (`-r`) that matches it keeps it, as stock
+    # keeps an empty directory a rule protects (measured, rsync 3.5.0). A rule
+    # only the sending side acts on says nothing here, and nor does one a
+    # per-directory merge file carries: stock never has that file's rules on the
+    # receiving side (a `P` in a `.pf` in the source does not keep the directory).
+    # Asked after the walk has popped its per-directory lists.
+    def protects_empty_dir?(path : String) : Bool
+      match(path, true, Side::Receiver) == -1
+    end
+
     # Evaluates the rules against one path, ported from `rules_match`. `side`
     # says whether we are the sender, which decides whose rules apply;
     # `perishing` marks a path inside a directory being deleted, which
