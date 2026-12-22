@@ -598,29 +598,77 @@ class RequestedNamesTest < Minitest::Test
     refute names.accepts?("f")
   end
 
-  def test_a_match_after_a_per_directory_rule_is_inconclusive
+  # A per-directory merge switches stock's name check off wherever it sits, and
+  # when a later clear retired it (measured at 31): a name an exclude names is
+  # taken whichever side of the merge the exclude is on.
+  def test_a_per_directory_rule_anywhere_switches_the_name_check_off
     after = matcher(["dir/"], recursive: true, rules: rules_of(": .rules", "- *.log"))
     assert after.accepts?("debug.log")
 
     before = matcher(["dir/"], recursive: true, rules: rules_of("- *.log", ": .rules"))
-    refute before.accepts?("debug.log")
+    assert before.accepts?("debug.log")
     assert before.accepts?("a.txt")
 
     cleared = Rules.new
     cleared.add(": .rules")
     cleared.add("!")
     cleared.add("- *.log")
-    refute matcher(["dir/"], recursive: true, rules: cleared).accepts?("debug.log")
+    assert matcher(["dir/"], recursive: true, rules: cleared).accepts?("debug.log")
   end
 
-  def test_cvs_exclude_is_inconclusive_but_rules_before_it_count
+  # `-C` adds a per-directory merge, which switches stock's name check off
+  # whatever comes before it: an exclude before `-C` does not refuse a name
+  # (measured at 27 and 31, from stock's sender).
+  def test_cvs_exclude_switches_the_name_check_off_whatever_comes_before
     rules = Rules.new
     rules.add("- mine")
     rules.add_cvs_exclude
     names = matcher(["dir/"], recursive: true, rules: rules)
 
-    refute names.accepts?("mine")
+    assert names.accepts?("mine")
     assert names.accepts?("thing.o")
+  end
+
+  # Stock's client asks no question about a name once the rules hold a
+  # per-directory merge: wherever it sits, whatever its modifiers, and even
+  # when a later clear retired it. A plain `merge` does not switch it off
+  # (measured at 27 to 31, with `-C`, `:C`, `dir-merge`, `:r`, `:s`, `:-`,
+  # `:n` and `!`).
+  def test_a_per_directory_merge_anywhere_switches_the_name_check_off
+    [
+      ["- gone", "dir-merge .r"],
+      ["dir-merge .r", "- gone"],
+      ["- gone", ":r .r"],
+      ["dir-merge .r", "!", "- gone"],
+      ["- gone", "dir-merge .r", "!"],
+    ].each do |lines|
+      rules = Rules.new
+      lines.each { |line| rules.add(line) }
+      names = matcher(["gone"], rules: rules)
+      names.check!(FileEntry.new("gone", mode: 0_u32))
+    end
+
+    dir = File.join(Dir.tempdir, "requested-merge-#{Random::Secure.hex(4)}")
+    Dir.mkdir_p(dir)
+    file = File.join(dir, "rules")
+    File.write(file, "# none\n")
+    names = matcher(["gone"], rules: rules_of("- gone", "merge #{file}"))
+    error = assert_raises(RefusedName) { names.check!(FileEntry.new("gone", mode: 0_u32)) }
+    assert_match(/excluded file-list name: gone$/, error.message.to_s)
+  ensure
+    FileUtils.rm_rf(dir) if dir
+  end
+
+  # The argument half of the check is not switched off by a per-directory
+  # merge: a name no argument accounts for is refused with `-C` too, as a
+  # hostile sender's `.bashrc` was (the class of CVE-2022-29154).
+  def test_a_per_directory_merge_still_refuses_an_unrequested_name
+    rules = Rules.new
+    rules.add_cvs_exclude
+    names = matcher(["wanted"], rules: rules)
+
+    error = assert_raises(RefusedName) { names.check_name!(".bashrc", false) }
+    assert_match(/unrequested file-list name: \.bashrc/, error.message.to_s)
   end
 
   def test_rules_a_sender_does_not_act_on_are_ignored
@@ -706,8 +754,10 @@ class RequestedNamesTest < Minitest::Test
     rules.add(": .rules")
     rules.dir_push(dir)
 
+    # The merge switches the name check off, so the `- *.log` before it is not
+    # asked; what this test holds is the per-directory state either way.
     names = matcher(["dir/"], recursive: true, rules: rules)
-    refute names.accepts?("a.log")
+    assert names.accepts?("a.log")
     assert names.accepts?("walked")
 
     assert_equal -1, rules.match("walked", false, Side::Sender)

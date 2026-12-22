@@ -1263,13 +1263,19 @@ module OpenRsyncCrystalCore
       false
     end
 
-    # Whether #sender_excludes? can ever answer yes: some rule a sender acts on
-    # comes before the first dir-merge directive. A list without one lets the
-    # caller skip the per-name question altogether.
+    # Whether #sender_excludes? can ever answer yes, which is whether the
+    # client asks any name a sender offers about these rules. Stock's client
+    # asks none once the list holds a per-directory merge (`:`, `dir-merge`,
+    # and `-C`, which adds one): wherever it sits, whatever its modifiers, and
+    # even when a later clear rule retired it. Measured at 29 to 31 for the
+    # written rules and at 27 to 31 for `-C` (stock refuses a written
+    # per-directory merge below 29). A plain `merge` does not count. Without
+    # one, some rule a sender acts on must be in the list.
     def sender_excludes_any? : Bool
+      return false if @rules.any?(&.type.dir_merge?)
+
       @rules.each_with_index do |rule, index|
         next if cleared?(index)
-        return false if rule.type.dir_merge?
         next if rule.type.clear? || rule.original_modifiers.xattr?
         return true if actionable?(rule, Side::Sender, false)
       end

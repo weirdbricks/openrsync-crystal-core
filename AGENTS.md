@@ -2115,12 +2115,19 @@ deleted), while `-r`, `P` and `R` do not. The exception is one in an incremental
 segment below the first chunk, which stock's client does not ask about (measured
 at 30 and 31 with `-r`, from stock's sender); `FileChunks#read_one` says which
 entries those are. That method reads the rules this side holds in order, acts only on
-what a sender acts on (not protect/risk, not `x` rules), never touches the
-per-directory lists a delete scan pushes and pops, and stops with "not
-excluded" at the first dir-merge directive: the sender reads that file in the
-source tree, and a rule of it may have included the name first. That covers
-`-C`, whose `.cvsignore` is such a directive, so `-C`'s built-in names are not
-held either unless a rule of the caller's own comes before it.
+what a sender acts on (not protect/risk, not `x` rules), and never touches the
+per-directory lists a delete scan pushes and pops. A list that holds any
+per-directory merge (`:`, `dir-merge`, in any position, with any modifiers, even
+one a later `!` retired) asks nothing at all, as stock's client does (measured
+with `:C`, `dir-merge .r`, `:r`, `:s`, `:-`, `:n` and `!` at 29 to 31, and with
+`-C` at 27 to 31, where stock refuses a written merge): the sender reads that
+file in the source tree and may include a name these rules exclude. Only this
+filter half is skipped, and a hostile sender gets the same latitude as an honest
+one under it: a name no argument accounts for is still refused
+(`test_a_per_directory_merge_still_refuses_an_unrequested_name`).
+`-C` adds one (its `.cvsignore`), so its built-in names are not held
+either. A plain `merge` does not switch the check off (measured), and a `-C` given
+as a plain exclude (`--filter=-C`) adds no merge, so its names are held.
 
 Where this knowingly differs from stock (the check is looser, never stricter,
 than what a legitimate sender writes):

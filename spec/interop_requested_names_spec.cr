@@ -344,6 +344,26 @@ class InteropRequestedNamesTest < Minitest::Test
     end
   end
 
+  # `-C` adds a per-directory merge (`.cvsignore`), which switches stock's
+  # client's name check off, so the same missing argument is taken with `-C`
+  # as with `:C` written as a rule (measured against stock's sender at 27 and 31).
+  def test_a_missing_argument_an_exclude_rule_names_is_taken_under_cvs_exclude
+    [27, 31].each do |protocol|
+      with_trees do |source, dest, control|
+        File.write(File.join(dest, "vanished.txt"), "old\n")
+        File.write(File.join(control, "vanished.txt"), "old\n")
+        options = options_for(recursive: true, delete_missing_args: true, cvs_exclude: true)
+        rules = ["- vanished.txt"]
+        pull(source, control, options, ["a1.txt", "vanished.txt"], protocol, false,
+          rules: rules, check: false)
+        pull(source, dest, options, ["a1.txt", "vanished.txt"], protocol, false,
+          rules: rules, check: true)
+        assert File.file?(File.join(dest, "a1.txt")), "the pull with -C stopped at #{protocol}"
+        assert File.file?(File.join(dest, "vanished.txt")), "the pull with -C deleted at #{protocol}"
+      end
+    end
+  end
+
   def test_listings
     {
       "contents"  => ["dir/"],

@@ -41,6 +41,8 @@ module OpenRsyncCrystalCore
   #    an incremental segment below the first chunk, which stock's client does
   #    not ask about (measured at 30 and 31 with `-r`, from stock's sender).
   #    Its own parents are entries of the list and are asked about as such.
+  #    None of this is asked when the rules hold a per-directory merge, `-C`
+  #    included: stock's client skips the question then (`Rules#sender_excludes_any?`).
   #
   # Every figure is worked out once, from the arguments, when the object is
   # built: a name is then looked up rather than matched, and a run of names
