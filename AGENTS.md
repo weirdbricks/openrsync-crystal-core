@@ -3358,7 +3358,9 @@ used for everything else.
   `~`), inside `--backup-dir` it becomes `dir/<same path>` with an empty default
   suffix that an explicit `--suffix` fills in, and `--backup-dir` alone implies
   `--backup`. A directory is never copied, an in-place name that already ends in
-  the suffix is removed rather than copied twice, and `--delete` grows rsync's
+  the suffix is removed rather than copied twice (a directory taking its place,
+  or a regular file taking a symlink's, removes it too; a link or a file over a
+  file copies it, as stock does; issue 195), and `--delete` grows rsync's
   `P *<suffix>` protection only for the in-place form and not under
   `--delete-excluded`. The sender puts that rule on the list it sends a stock
   receiver when it pushes: `-r *<suffix>` from protocol 29, and below it the plain

@@ -205,6 +205,68 @@ class InteropBackupTest < Minitest::Test
     end
   end
 
+  # A name that already ends in the suffix is not copied twice when a directory
+  # takes its place, nor when a regular file takes a symlink's place: stock
+  # removes it and makes no `name~~` (issue 195). A link over a file, and a file
+  # over a file, still keep a copy of what they replace, as stock does.
+  def test_a_copy_of_a_copy_is_removed_when_a_directory_takes_its_name
+    PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, reference|
+        Dir.mkdir_p(File.join(source, "dir~"))
+        File.write(File.join(source, "dir~", "inner.txt"), "inner\n")
+        Dir.mkdir_p(File.join(source, "dirlink~"))
+        File.write(File.join(source, "dirlink~", "inner.txt"), "inner\n")
+        File.write(File.join(source, "file~"), "arriving file\n")
+        File.write(File.join(source, "over~"), "new bytes\n")
+        File.symlink("hello.txt", File.join(source, "link~"))
+
+        [dest, reference].each { |sink| seed_copies_of_copies(sink) }
+        pull(options(backup: true, del: DeleteMode::Before), source, dest, protocol)
+        stock(source, reference, ["-b", "--delete-before"])
+
+        assert_equal tree(reference), tree(dest), "at protocol #{protocol}"
+        assert File.directory?(File.join(dest, "dir~"))
+        assert File.directory?(File.join(dest, "dirlink~"))
+        assert_equal "arriving file\n", File.read(File.join(dest, "file~"))
+        assert_equal "link:hello.txt", tree(dest)["link~"]
+        assert_equal "old bytes, longer than the new\n", File.read(File.join(dest, "over~~"))
+        refute File.exists?(File.join(dest, "dir~~"))
+        refute File.exists?(File.join(dest, "dirlink~~"))
+        refute File.exists?(File.join(dest, "file~~"))
+      end
+    end
+  end
+
+  # The same names on the server role: a stock client pushes them with `-b`.
+  def test_a_stock_push_removes_a_copy_of_a_copy_a_directory_takes
+    [30, 31].each do |protocol|
+      with_pair do |source, dest, reference|
+        Dir.mkdir_p(File.join(source, "dir~"))
+        File.write(File.join(source, "dir~", "inner.txt"), "inner\n")
+        File.write(File.join(source, "file~"), "arriving file\n")
+        File.symlink("hello.txt", File.join(source, "link~"))
+
+        [dest, reference].each { |sink| seed_copies_of_copies(sink) }
+        run_rsync(push_argv(source, dest, ["-b", "--delete", "--protocol=#{protocol}"]))
+        stock(source, reference, ["-b", "--delete-before"])
+
+        assert_equal tree(reference), tree(dest), "at protocol #{protocol}"
+        assert File.directory?(File.join(dest, "dir~"))
+        refute File.exists?(File.join(dest, "dir~~"))
+        assert_equal "link:hello.txt", tree(dest)["link~"]
+      end
+    end
+  end
+
+  # The sink both runs of the copies-of-copies tests start from.
+  private def seed_copies_of_copies(sink : String) : Nil
+    File.write(File.join(sink, "dir~"), "was a file\n")
+    File.symlink("hello.txt", File.join(sink, "dirlink~"))
+    File.symlink("hello.txt", File.join(sink, "file~"))
+    File.write(File.join(sink, "link~"), "was a file, longer\n")
+    File.write(File.join(sink, "over~"), "old bytes, longer than the new\n")
+  end
+
   # A dry run changes nothing at all, in either form: no copy, no directory, no
   # removal, no attribute. The full form does not even ask the peer for the
   # bytes; the transfer-only form reads them and drops them.

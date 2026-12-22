@@ -26,9 +26,11 @@ module OpenRsyncCrystalCore
   #   it is (measured against stock rsync 3.5.0, issue 70);
   # * an in-place scheme never copies a copy. A removed name that already ends
   #   in the suffix is simply removed, and under `--delete` such a name is
-  #   protected from the scan before that. Both answers apply only to the
-  #   in-place form: with a backup directory rsync moves `x.old` into it as
-  #   `x.old.old`, and a name already there is copied like any other;
+  #   protected from the scan before that. A directory that takes such a name,
+  #   or a regular file that takes a symlink's name, removes it the same way
+  #   (issue 195); a link or a file over a file copies it. Both answers apply
+  #   only to the in-place form: with a backup directory rsync moves `x.old`
+  #   into it as `x.old.old`, and a name already there is copied like any other;
   # * an in-place scheme also drops directory stamps: rsync forces
   #   `--omit-dir-times` on, because a copy written into a directory puts that
   #   directory's stamp back. `--backup-dir` writes elsewhere and leaves the
@@ -170,10 +172,22 @@ module OpenRsyncCrystalCore
     # bytes it had, with its mode, and with its stamp only under `-t`). The
     # copy is also what the delta is read out of afterwards, which is rsync's
     # own reason for taking it before the first byte is written.
-    def keep(name : String, path : String, in_place : Bool = false) : Bool
+    #
+    # *deleting* says the name is taken away to make way for a directory, or for
+    # a regular file over a symlink, rather than renamed or linked over. Stock
+    # removes a copy of a copy in those two cases without copying it (measured,
+    # issue 195: `z~` is gone after a directory takes its place, and `z~~` is
+    # not made), while a link or a regular file over a regular file still copies
+    # it. The in-place form always copies: its delta is read from that copy.
+    def keep(name : String, path : String, in_place : Bool = false, deleting : Bool = false) : Bool
       info = File.info?(path, follow_symlinks: false)
       return false unless info
       return false if info.directory?
+
+      if deleting && !in_place && copy_of_backup?(name)
+        File.delete(path)
+        return true
+      end
 
       target = path_for(name)
       # The copy needs its directories before the move, and the check that they

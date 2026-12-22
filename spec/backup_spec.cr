@@ -357,6 +357,21 @@ class BackupTest < Minitest::Test
     refute File.exists?(path("a.txt~~"))
   end
 
+  # What a directory takes the place of, when it is a copy, is removed rather
+  # than copied again (issue 195); a file over a file keeps its copy as before.
+  def test_a_copy_that_a_directory_takes_is_removed_not_copied
+    File.write(path("a.txt~"), "first copy\n")
+    File.write(path("b.txt~"), "a file over a file\n")
+    backup = Backup.new(@sink, nil, "~")
+
+    assert backup.keep("a.txt~", path("a.txt~"), deleting: true)
+    refute File.exists?(path("a.txt~"))
+    refute File.exists?(path("a.txt~~"))
+
+    assert backup.keep("b.txt~", path("b.txt~"))
+    assert_equal "a file over a file\n", File.read(path("b.txt~~"))
+  end
+
   # A directory is never copied: rsync removes an empty one and leaves one that
   # still holds something where it is, which is also what keeps the copy it
   # holds alive.

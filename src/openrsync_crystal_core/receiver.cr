@@ -3291,7 +3291,7 @@ module OpenRsyncCrystalCore
       # Whatever the directory replaces is kept when a backup scheme is on, so
       # a file becoming a directory leaves its old bytes beside it rather than
       # losing them; rsync does the same.
-      kept = info && !info.directory? && keep_backup(entry.name, path)
+      kept = info && !info.directory? && keep_backup(entry.name, path, deleting: true)
       if info && !info.directory? && !kept
         make_directory_over(path)
       else
@@ -6022,7 +6022,7 @@ module OpenRsyncCrystalCore
                 # bytes are known to be good: the destination was this file's
                 # delta basis while the tokens were read, and a transfer that
                 # failed must not have moved aside the copy it failed to replace.
-                keep_backup(entry.name, path)
+                keep_backup(entry.name, path, deleting: File.symlink?(path))
                 File.delete(path) if File.symlink?(path)
                 rename_into_place(temp, path, entry)
               end
@@ -6627,7 +6627,7 @@ module OpenRsyncCrystalCore
         @session.wire.check_stopped!
         guard_parents!(entry.name)
         guard_holding_parent!(entry, path)
-        keep_backup(entry.name, path)
+        keep_backup(entry.name, path, deleting: File.symlink?(path))
         File.delete(path) if File.symlink?(path)
         File.rename(copy, path)
         @landed_files << entry.name
@@ -6730,11 +6730,12 @@ module OpenRsyncCrystalCore
     # The backup scheme's `keep`, with its failure marked as the run's: stock
     # rsync ends the transfer when it cannot keep a copy ("keep_backup failed",
     # exit 11), so no per-entry rescue may take it for one failed name.
-    private def keep_backup(name : String, path : String, in_place : Bool = false) : Bool
+    private def keep_backup(name : String, path : String, in_place : Bool = false,
+                            deleting : Bool = false) : Bool
       backup = @backup
       return false unless backup
 
-      backup.keep(name, path, in_place: in_place)
+      backup.keep(name, path, in_place: in_place, deleting: deleting)
     rescue error : File::Error
       @backup_failure = error
       raise error
