@@ -3326,8 +3326,10 @@ used for everything else.
   delete candidate; the copy of a replaced name is taken just before the rename
   into place, so the destination is still the delta basis and a failed transfer
   moves nothing; and a backup that straddles filesystems is copied for a file
-  and recreated for a link rather than refused. `RSYNC_BACKUP_SUFFIX` is not
-  read, because rsync 3.5.0 ignores it too.
+  and recreated for a link rather than refused; that copy keeps the old stamp
+  without `-t`, where stock stamps it with the time of the run (issue 184; the
+  `--inplace` copy does follow `-t`, see `Backup#copy_across`).
+  `RSYNC_BACKUP_SUFFIX` is not read, because rsync 3.5.0 ignores it too.
   **The directories `--backup-dir` makes (issue 70).** A copy at `dir/a/b/f`
   needs `dir/a` and `dir/a/b`, and stock dresses each one it makes like the
   directory it stands for: the mode, exactly (not the umask's), with `rwx` for

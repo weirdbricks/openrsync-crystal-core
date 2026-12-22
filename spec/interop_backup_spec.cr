@@ -114,6 +114,41 @@ class InteropBackupTest < Minitest::Test
     end
   end
 
+  # An in-place copy is written by the receiver, so its stamp is the time of the
+  # copy unless `-t` keeps the old one: stock rsync 3.5.0 does exactly that
+  # (measured with `-b --inplace`, with the port as the receiver and as the
+  # server, at protocols 27 to 31). A rename keeps the old stamp either way,
+  # which is why only this form is spelled out here.
+  def test_an_in_place_copy_is_stamped_with_the_copy_unless_times_are_kept
+    PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, _reference|
+        started = Time.utc.to_unix
+        pull(options(backup: true, inplace: true, preserve_times: false), source, dest, protocol)
+
+        assert_equal "seeded hello\n", File.read(File.join(dest, "hello.txt~"))
+        assert_stamped_after(File.join(dest, "hello.txt~"), started,
+          "a pull without -t, at protocol #{protocol}")
+      end
+
+      with_pair do |source, dest, _reference|
+        started = Time.utc.to_unix
+        run_rsync(["-r", "--inplace", "-b", "--protocol=#{protocol}", "-e", stand_in,
+                   "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+
+        assert_equal "seeded hello\n", File.read(File.join(dest, "hello.txt~"))
+        assert_stamped_after(File.join(dest, "hello.txt~"), started,
+          "a push without -t, at protocol #{protocol}")
+      end
+
+      with_pair do |source, dest, _reference|
+        pull(options(backup: true, inplace: true), source, dest, protocol)
+
+        assert_equal OLD.to_unix, stamp_of(File.join(dest, "hello.txt~")),
+          "with -t the copy keeps the old stamp, at protocol #{protocol}"
+      end
+    end
+  end
+
   # An in-place copy makes a directory's stamp unknowable — the copy is written
   # inside it — so rsync forces `--omit-dir-times` on for this form. A backup
   # directory writes elsewhere and leaves the stamp alone.
@@ -404,10 +439,13 @@ class InteropBackupTest < Minitest::Test
                       backup_suffix : String? = nil,
                       del : DeleteMode = DeleteMode::None,
                       del_excl : Bool = false,
-                      dry_run : DryRun = DryRun::Disabled) : Options
+                      dry_run : DryRun = DryRun::Disabled,
+                      preserve_times : Bool = true,
+                      inplace : Bool = false) : Options
     Options.new(
       recursive: true,
-      preserve_times: true,
+      preserve_times: preserve_times,
+      inplace: inplace,
       preserve_perms: true,
       preserve_links: true,
       del: del,
@@ -608,6 +646,12 @@ class InteropBackupTest < Minitest::Test
 
   private def stamp_of(path : String) : Int64
     File.info(path).modification_time.to_unix
+  end
+
+  # A copy made during the run carries a stamp from the run, not the fixture's.
+  private def assert_stamped_after(path : String, started : Int64, message : String) : Nil
+    stamp = stamp_of(path)
+    assert stamp >= started, "#{message}: #{path} is stamped #{stamp}, before #{started}"
   end
 
   private def perms(path : String) : String

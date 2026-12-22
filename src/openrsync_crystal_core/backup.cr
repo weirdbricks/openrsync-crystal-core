@@ -60,6 +60,11 @@ module OpenRsyncCrystalCore
     # and no suffix was.
     getter suffix : String
 
+    # Whether an in-place copy keeps the stamp of the file it copies, which is
+    # `-t`. Without it stock stamps the copy with the time of the run; a rename
+    # keeps the old stamp either way (see #keep).
+    @preserve_times : Bool
+
     # What a directory made for a copy is dressed with: its mode, and the owner
     # and group to give it (`NO_ID` for one that is not to be set).
     alias Dress = Tuple(UInt32, UInt32, UInt32)
@@ -79,10 +84,11 @@ module OpenRsyncCrystalCore
     def self.for(options : Options, sink : String) : Backup?
       return unless options.backups?
 
-      new(sink, options.backup_dir, options.backup_suffix_effective)
+      new(sink, options.backup_dir, options.backup_suffix_effective, options.preserve_times)
     end
 
-    def initialize(@sink : String, backup_dir : String?, @suffix : String)
+    def initialize(@sink : String, backup_dir : String?, @suffix : String,
+                   @preserve_times : Bool = true)
       if @suffix.includes?('/')
         raise Error.new("a backup suffix cannot contain a slash: #{@suffix.inspect}")
       end
@@ -161,9 +167,9 @@ module OpenRsyncCrystalCore
     # so a copy renamed away from it would leave the transfer writing a file
     # nobody asked about (measured against stock rsync 3.5.0: `-b --inplace`
     # leaves the destination's inode in place and `name<suffix>` holding the
-    # bytes it had, with its mode and its stamp). The copy is also what the
-    # delta is read out of afterwards, which is rsync's own reason for taking
-    # it before the first byte is written.
+    # bytes it had, with its mode, and with its stamp only under `-t`). The
+    # copy is also what the delta is read out of afterwards, which is rsync's
+    # own reason for taking it before the first byte is written.
     def keep(name : String, path : String, in_place : Bool = false) : Bool
       info = File.info?(path, follow_symlinks: false)
       return false unless info
@@ -303,7 +309,7 @@ module OpenRsyncCrystalCore
       if info.symlink?
         replace_with_symlink(File.readlink(from), to)
       elsif info.file?
-        copy_across(from, to, info)
+        copy_across(from, to, info, stamp: true)
       else
         raise error
       end
@@ -325,7 +331,7 @@ module OpenRsyncCrystalCore
       if info.symlink?
         replace_with_symlink(File.readlink(from), to)
       elsif info.file?
-        copy_across(from, to, info)
+        copy_across(from, to, info, stamp: @preserve_times)
       else
         File.link(from, to)
       end
@@ -369,7 +375,11 @@ module OpenRsyncCrystalCore
     # outside the backup tree (issue 84). The metadata goes on the descriptor
     # the bytes were written through, before the rename, so there is no window
     # in which the new copy could be swapped for a link before it is stamped.
-    private def copy_across(from : String, to : String, info : File::Info) : Nil
+    #
+    # *stamp* gives the copy the source's stamp. Without it the copy keeps the
+    # time it was made, which is what stock writes for an in-place copy when
+    # `-t` is off (measured, issue 184).
+    private def copy_across(from : String, to : String, info : File::Info, stamp : Bool) : Nil
       # The raw stat is read before the copy: a `Time` holds only the years 1 to
       # 9999, and the source may carry any 64-bit count.
       held = FileStat.of(from)
@@ -396,12 +406,14 @@ module OpenRsyncCrystalCore
             unless LibC.fchmod(fd, (Permissions.mode_of(info) & 0o7777_u32).to_i).zero?
               raise File::Error.from_errno("Unable to set permissions on", file: temp)
             end
-            times = uninitialized LibC::Timespec[2]
-            times[0] = LibC::Timespec.new(tv_sec: held.mtime_sec,
-              tv_nsec: held.mtime_nsec.to_i64)
-            times[1] = times[0]
-            unless LibC.futimens(fd, times).zero?
-              raise File::Error.from_errno("Unable to set times on", file: temp)
+            if stamp
+              times = uninitialized LibC::Timespec[2]
+              times[0] = LibC::Timespec.new(tv_sec: held.mtime_sec,
+                tv_nsec: held.mtime_nsec.to_i64)
+              times[1] = times[0]
+              unless LibC.futimens(fd, times).zero?
+                raise File::Error.from_errno("Unable to set times on", file: temp)
+              end
             end
           ensure
             file.close unless file.closed?
