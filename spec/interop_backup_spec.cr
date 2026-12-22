@@ -621,6 +621,41 @@ class InteropBackupTest < Minitest::Test
     end
   end
 
+  # A copy this run makes is removed again by a `--delete-after` run once a rule
+  # lifts the copy rule's protection (`R *~`): stock's last scan sees the copy
+  # of the file it replaced and removes it, where a `--delete-before` run, whose
+  # scan ran first, never sees it (issue 210). Checked as a pull and as a push
+  # to this side's server, at protocols 27 and 31.
+  def test_a_delete_after_removes_a_copy_this_run_made_under_a_lifting_rule
+    [27, 31].each do |protocol|
+      with_pair do |source, dest, reference|
+        [dest, reference].each { |root| File.write(File.join(root, "k~"), "old copy\n") }
+        stock(source, reference, ["-b", "--delete-after", "--filter=R *~"])
+
+        rules = Rules.new
+        rules.base = source
+        rules.add("R *~")
+        pull(options(backup: true, del: DeleteMode::After), source, dest, protocol, rules)
+
+        assert_equal tree(reference), tree(dest), "a pull at protocol #{protocol}"
+        refute File.exists?(File.join(dest, "hello.txt~"))
+        refute File.exists?(File.join(dest, "k~"))
+      end
+
+      with_pair do |source, dest, reference|
+        [dest, reference].each { |root| File.write(File.join(root, "k~"), "old copy\n") }
+        stock(source, reference, ["-b", "--delete-after", "--filter=R *~"])
+
+        run_rsync(push_argv(source, dest, ["-b", "--delete-after", "--filter=R *~",
+                                           "--protocol=#{protocol}"]))
+
+        assert_equal tree(reference), tree(dest), "a push at protocol #{protocol}"
+        refute File.exists?(File.join(dest, "hello.txt~"))
+        refute File.exists?(File.join(dest, "k~"))
+      end
+    end
+  end
+
   # A client sender's run against a stock `rsync --server` receiver, over the
   # seam a transport shard uses: this side's sender writes the list.
   private def push_from_here(options : Options, source : String, dest : String,

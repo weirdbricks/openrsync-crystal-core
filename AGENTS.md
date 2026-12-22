@@ -797,8 +797,9 @@ lists, and the block is `src/openrsync_crystal_core/xattrs.cr`.
   scan like the sending walk does (`n` stops inheritance, the pop is in an
   `ensure`), the per-chunk cleanup first pushes the parents' files from the
   list's top directory down, and a `--delete-after` run scans again at the end
-  (`Rules#fresh`) and removes only what both scans agree on (stock reads the
-  copy the transfer left; before, during and delay read the copy the sink had).
+  (`Rules#fresh`) and removes only what both scans agree on, plus the copies
+  the run made (issue 210; stock reads the copy the transfer left; before,
+  during and delay read the copy the sink had).
   The other timings judge by the files the sink held *before the run touched
   them*: `Rules#snapshot!` keeps each rule file as the first look found it
   (text, absence, or "unusable"; 64 MiB in all, past which a file is unusable),
@@ -3475,12 +3476,14 @@ used for everything else.
   that matches decides (`R`, `+r` or `--include` lifts the protection, as
   `--filter='R *~'` does in stock), and the copy rule answers only for a name no
   rule matches (issue 197; measured at 27, 29, 30 and 31, push and pull, and
-  under all four timings at 31). Divergences: the scan runs before anything
-  this side creates, so a copy the same run makes is not a delete candidate,
-  and under `--delete-after` with a rule that lifts the protection
-  (`--filter='R *~'` with `-b`, a copy of a changed `a` made as `a~`) stock
-  removes that copy at the end while this side keeps it (measured at 31, pull
-  and push to a server; not fixed); the copy of a replaced name is taken just
+  under all four timings at 31). A copy the run makes is a new name in the
+  sink, and `Backup#made` keeps it (issue 210). The start scan does not see
+  it, so under `--delete-after` `settled_at_end` scans again and adds the made
+  names a rule lets go (`--filter='R *~'` with `-b`, a copy of a changed `a`
+  made as `a~` goes at the end, as stock does, at 27, 29, 30 and 31); a
+  chunked pull's whole-list scan under `--delete-delay` and `--delete-during`
+  drops them (`without_copies_made`), since stock's scan comes before the copy.
+  Divergences: the copy of a replaced name is taken just
   before the rename into place, so the destination is still the delta basis
   and a failed transfer moves nothing; and a backup that straddles filesystems
   is copied for a file, recreated for a link, and made again as a node for a fifo or

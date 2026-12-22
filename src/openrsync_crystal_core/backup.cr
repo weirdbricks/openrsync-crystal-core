@@ -75,6 +75,15 @@ module OpenRsyncCrystalCore
     # Not an id to set.
     NO_ID = UInt32::MAX
 
+    # The copies this run made inside the sink as new names, as sink-relative
+    # names: a name a copy took over was in the sink before the run, so it is
+    # not here. A `--delete-after` run looks for these again at its end, because
+    # stock does and a copy this run made can be a removal candidate there (a
+    # `R *~` rule lifts the protection the copy rule gives it). A copy outside
+    # the sink is not in it, and neither is one a removal makes, since removals
+    # come after those looks.
+    getter made = Set(String).new
+
     # Says how the directory a copy needs, named relative to the backup
     # directory, is dressed, or nil for the umask's own mode. The receiver knows
     # what the directory is in the list and in the sink; this class does not.
@@ -203,12 +212,21 @@ module OpenRsyncCrystalCore
       parent = File.dirname(target)
       guard_directories(parent)
       make_directories(parent)
+      existed = !File.info?(target, follow_symlinks: false).nil?
       if in_place
         duplicate(path, target, info)
       else
         move(path, target, info)
       end
+      record(target) unless existed
       true
+    end
+
+    # Notes a copy this run made, when it is inside the sink.
+    private def record(target : String) : Nil
+      prefix = "#{File.expand_path(@sink).rstrip('/')}/"
+      path = File.expand_path(target)
+      @made << path[prefix.size..] if path.starts_with?(prefix)
     end
 
     # Makes the directories a copy lands in. The ones below the backup directory

@@ -1127,28 +1127,50 @@ module OpenRsyncCrystalCore
     # its directories are still open, and closes them after, so the stamps the
     # removals just moved are the sender's again.
     private def delete_then_close(deletions : Array(Delete::Candidate)?, list : FileList) : Nil
-      deletions = settled_by_rule_files(deletions, list) if deletions
+      deletions = settled_at_end(deletions, list) if deletions
       announce_deletion_scan(after: true) if deletions
       apply_deletions(deletions, late: true) if deletions
       close_directories(list)
     end
 
-    # A `--delete-after` run judges the sink by the rule files it holds at the
-    # end (measured: a `.f` the transfer delivered protects what it names, where
-    # before, during and delay read the copy the sink had before). The scan ran
-    # at the start, so with per-directory rules it is run again now and a name
-    # goes only when both scans agree: a file the transfer replaced can only
-    # protect more than stock does, never less.
-    private def settled_by_rule_files(deletions : Array(Delete::Candidate),
-                                      list : FileList) : Array(Delete::Candidate)
-      return deletions unless @rules.per_directory?
+    # The removals of a timing other than `--delete-after`, without the copies
+    # this run has already made. The whole-list scan of a chunked pull runs once
+    # the files are in, so it can meet a copy that stock's delay and during scans
+    # (which come first) never see: measured, stock keeps it.
+    private def without_copies_made(deletions : Array(Delete::Candidate)?,
+                                    timing : DeleteMode) : Array(Delete::Candidate)?
+      return deletions if deletions.nil? || timing.after?
+
+      made = @backup.try(&.made)
+      return deletions if made.nil? || made.empty?
+
+      deletions.reject { |candidate| made.includes?(candidate.name) }
+    end
+
+    # A `--delete-after` run judges the sink by what it holds at the end, as
+    # stock does, and the scan ran at the start. Two things can differ by then.
+    # The rule files the transfer delivered (measured: a `.f` the transfer
+    # delivered protects what it names, where before, during and delay read the
+    # copy the sink had before): with per-directory rules a name the start
+    # scan named goes only when both scans agree, so a file the transfer
+    # replaced can only protect more than stock does, never less. And the
+    # backup copies this run made, which stock removes when a rule lifts the
+    # copy rule's protection (`R *~`): those are added. Nothing else is new,
+    # since a copy a removal makes is not in this scan (the removals come after
+    # it), and the transfer's own names are kept by the list.
+    private def settled_at_end(deletions : Array(Delete::Candidate),
+                               list : FileList) : Array(Delete::Candidate)
+      made = @backup.try(&.made) || Set(String).new
+      return deletions if made.empty? && !@rules.per_directory?
 
       scanned = @rules.fresh do
         Delete.scan(@sink, list, @rules, @options, backup: backup_protect,
           protocol: @session.protocol, kept: names_left_alone(list))
       end
-      again = scanned.map(&.path).to_set
-      deletions.select { |candidate| again.includes?(candidate.path) }
+      started = deletions.map(&.path).to_set
+      scanned.select do |candidate|
+        started.includes?(candidate.path) || made.includes?(candidate.name)
+      end
     end
 
     # The candidates a run's delete timing removes, or nil when it removes
@@ -1270,6 +1292,7 @@ module OpenRsyncCrystalCore
         protocol: @session.protocol, kept: names_left_alone(chunks.list)) : nil
       # Only `--delete-after` looks again after the transfer (see #run_single).
       timing = delete_timing
+      deletions = without_copies_made(deletions, timing)
       blocked_at_scan = deletions_blocked?
       apply_deletions(deletions, blocked_at_scan) if deletions && !timing.after?
 
