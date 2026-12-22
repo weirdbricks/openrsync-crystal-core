@@ -3872,7 +3872,9 @@ it did when every answer took the second pass.
 
 - **The temporary file is created exclusively.** `Receiver` builds a received
   file at `<last component>.openrsync.<random>`, beside its target or inside
-  `--temp-dir` when one is named, with `O_CREAT|O_EXCL` and mode `0600`, so a
+  `--temp-dir` when one is named (the last component is cut so the whole name
+  fits `NAME_MAX`, as stock cuts its own, so a name of 229 bytes or more is
+  still copied: issue 235), with `O_CREAT|O_EXCL` and mode `0600`, so a
   peer cannot pre-create a link there and redirect the write (openrsync's
   `mkstempat()`), and renames it into place from there. A rename that crosses
   filesystems is refused with the reason rather than copied, which is where this

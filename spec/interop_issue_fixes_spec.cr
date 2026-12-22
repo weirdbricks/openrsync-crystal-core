@@ -527,6 +527,38 @@ class InteropIssueFixesTest < Minitest::Test
     end
   end
 
+  # --- issue 235 ---------------------------------------------------------------
+
+  # A name near NAME_MAX has a temporary name that would be longer than the
+  # limit, so the receiver shortens that name, as stock does, and copies the
+  # file. A stock client's push to this port's receiving server and this port's
+  # own receiver pulling from a stock sender must both leave every file and
+  # exit 0.
+  def test_a_name_near_name_max_is_copied_by_the_receiver
+    names = ["#{"a" * 229}Z", "#{"b" * 254}Z", "é" * 120]
+    [31, 29].each do |protocol|
+      with_root("long-names") do |root|
+        source = File.join(root, "source")
+        names.each { |name| put(File.join(source, name), "long\n") }
+
+        dest = File.join(root, "dest")
+        Dir.mkdir_p(dest)
+        outcome = stock_push(source, dest, ["-a", "--rsync-path=#{server_binary}"],
+          protocol)
+        assert_equal 0, outcome.status.exit_code,
+          "push at #{protocol}: #{outcome.stderr}"
+        assert_equal names.sort, files_under(dest), "push at #{protocol}"
+
+        fresh = File.join(root, "fresh")
+        Dir.mkdir_p(fresh)
+        receiver, _status, stderr = port_pull(base_options, ["#{source}/"], fresh,
+          protocol, chunked: false)
+        assert_equal 0, receiver.errors, "pull at #{protocol}: #{stderr}"
+        assert_equal names.sort, files_under(fresh), "pull at #{protocol}"
+      end
+    end
+  end
+
   # --- helpers -----------------------------------------------------------------
 
   private def base_options(**extra) : Options

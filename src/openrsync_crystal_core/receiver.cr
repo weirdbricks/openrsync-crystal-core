@@ -6076,15 +6076,40 @@ module OpenRsyncCrystalCore
       leaf
     end
 
+    # The longest name a file may have on Linux. A temporary name is held to it.
+    NAME_MAX = 255
+
     # The name a received file is built under: beside its destination unless
     # `--temp-dir` named somewhere else, in which case it is the destination's
     # own last component inside that directory. `suffix` is the caller's,
     # because the randomness that makes the create exclusive is not this
-    # method's business.
+    # method's business. The name is shortened to leave room for the suffix
+    # (`#fit_name`), so a long destination name still gets a temporary one
+    # (issue 235).
     def self.temp_name(dir : String?, path : String, name : String, suffix : String) : String
-      return "#{path}.#{suffix}" unless dir
+      leaf = file_component(name, path)
+      stem = fit_name(leaf, NAME_MAX - suffix.bytesize - 1)
+      return "#{path.rchop(leaf)}#{stem}.#{suffix}" unless dir
 
-      File.join(dir, "#{file_component(name, path)}.#{suffix}")
+      File.join(dir, "#{stem}.#{suffix}")
+    end
+
+    # The leading part of `leaf` that is at most `room` bytes. Stock rsync cuts
+    # its temporary names to a prefix too, though with its own budget. A cut
+    # that would split a UTF-8 character (a continuation byte at the cut) is
+    # moved back to that character's start, at most three bytes, so the kept
+    # part does not end in a broken character; bytes that are not UTF-8 are cut
+    # at `room`.
+    def self.fit_name(leaf : String, room : Int32) : String
+      return leaf if leaf.bytesize <= room
+
+      bytes = leaf.to_slice
+      cut = room
+      while cut > room - 4 && (bytes[cut] & 0xC0) == 0x80
+        cut -= 1
+      end
+      cut = room if (bytes[cut] & 0xC0) == 0x80
+      leaf.byte_slice(0, cut)
     end
 
     # Where `--partial-dir` keeps the incomplete copy of one file: see

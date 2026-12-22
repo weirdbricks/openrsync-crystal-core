@@ -130,6 +130,45 @@ class TempPartialTest < Minitest::Test
       Receiver.temp_name(nil, "/sink/sub/f.txt", "sub/f.txt", "openrsync.abcdef")
   end
 
+  # A name near NAME_MAX has its temporary name shortened, not dropped: the
+  # suffix stays whole, so the create is still exclusive, and the name fits a
+  # filesystem's limit (issue 235). A name that fits is left as it is.
+  def test_a_long_name_gets_a_temporary_name_that_fits_name_max
+    name = "#{"n" * 254}Z"
+    temp = Receiver.temp_name(nil, "/sink/#{name}", name, "openrsync.abcdef")
+    assert_equal "/sink", File.dirname(temp)
+    assert_equal 255, File.basename(temp).bytesize
+    assert File.basename(temp).starts_with?("n" * 238)
+    assert File.basename(temp).ends_with?(".openrsync.abcdef")
+
+    short = "n" * 200
+    assert_equal "/sink/#{short}.openrsync.abcdef",
+      Receiver.temp_name(nil, "/sink/#{short}", short, "openrsync.abcdef")
+  end
+
+  # The same under `--temp-dir`, where the directory is the caller's and only
+  # the name is shortened.
+  def test_a_long_name_under_temp_dir_fits_name_max
+    name = "n" * 255
+    temp = Receiver.temp_name("/var/tmp", "/sink/#{name}", name, "openrsync.abcdef")
+    assert_equal "/var/tmp", File.dirname(temp)
+    assert_equal 255, File.basename(temp).bytesize
+  end
+
+  # A cut that would split a UTF-8 character moves back to the character's
+  # start, and a name that is not UTF-8 is cut where the room ends (the bytes
+  # are the name, not text; names are never matched as characters).
+  def test_the_cut_of_a_temporary_name_keeps_whole_characters
+    multibyte = "a" + "é" * 130
+    cut = Receiver.fit_name(multibyte, 238)
+    assert_equal 237, cut.bytesize
+    assert cut.valid_encoding?
+    assert_equal "a" + "é" * 118, cut
+
+    raw = String.new(Bytes.new(239) { |index| index < 236 ? 0x6e_u8 : 0xe9_u8 })
+    assert_equal 238, Receiver.fit_name(raw, 238).bytesize
+  end
+
   # A relative partial directory belongs to the destination file's own
   # directory, which is rsync's rule and what makes one directory per directory
   # of the transfer; an absolute one is used as it stands.
