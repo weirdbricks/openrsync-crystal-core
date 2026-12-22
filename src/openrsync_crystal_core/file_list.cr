@@ -1181,8 +1181,49 @@ module OpenRsyncCrystalCore
         state.previous = entry
       end
 
+      check_parents_listed!(list.entries) if options.protocol < 30
       read_idents(wire, list.uids, list.gids, options)
       list
+    end
+
+    # Below protocol 30 a single list must name the parent of every entry as a
+    # directory of its own: a receiving side refuses a name whose parent is not
+    # in the list, "invalid path from sender" (stock 3.5.0 at 27, 28 and 29,
+    # measured under `-R --no-implied-dirs`, which is what leaves the parents
+    # out). From 30 the parents travel marked, and no check applies. The check
+    # is order-free: a parent counts wherever it sits in the list, and a file
+    # or link of that name does not count (issue 209). A typeless entry
+    # (`--delete-missing-args`, see #mode_less?) is exempt: stock 3.5.0 takes
+    # one whose parent is absent, with a warning, and so does it not refuse a
+    # typeless name under a missing parent (measured at 27 and 30, push and pull).
+    private def self.check_parents_listed!(entries : Array(FileEntry)) : Nil
+      directories = Set(String).new
+      entries.each { |entry| directories << clean_name(entry.name) if entry.directory? }
+      entries.each do |entry|
+        next if entry.mode_less?
+
+        cleaned = clean_name(entry.name)
+        slash = cleaned.rindex('/') || next
+        next if directories.includes?(cleaned[0, slash])
+
+        raise ProtocolError.new("invalid path from sender: #{entry.name}")
+      end
+    end
+
+    # Cleans a pathname the way `clean_fname()` does in the reference: no
+    # trailing slash, no leading or interior `.` component, and a name that
+    # cleans away becomes `.`. The names validation has already refused doubled
+    # slashes, leading slashes and backtracking.
+    def self.clean_name(name : String) : String
+      parts = name.split('/')
+      kept = [] of String
+      parts.each_with_index do |part, index|
+        next if part.empty?
+        next if part == "." && index != parts.size - 1
+
+        kept << part
+      end
+      kept.empty? ? "." : kept.join('/')
     end
 
     # Settles a second copy of a name the list already holds against the copy

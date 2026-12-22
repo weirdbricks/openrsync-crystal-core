@@ -2438,7 +2438,10 @@ chunked, all four roles; `spec/interop_changing_source_spec.cr`).
   so a pruned directory (`-m`), and a name `--existing` leaves out with the
   directories above it, are not created (measured at 30 and 31, push and pull;
   stock makes nothing either). Below 30 a single list has no parents to go by,
-  and stock refuses it (see "Protocol 30", on `--no-implied-dirs`).
+  and stock refuses it (see "Protocol 30", on `--no-implied-dirs`); so does this
+  side's receiver, which checks that every parent is listed
+  (`FileList.check_parents_listed!`, issue 209). A missing argument (a typeless
+  entry under `--delete-missing-args`) is exempt: stock takes it with a warning.
 - **`--ignore-existing` keeps whatever stands where the source has a
   directory** (measured: a file, link or special there stays, not replaced),
   and every name the list puts directly below it fails (`@held_dirs`, one error

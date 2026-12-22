@@ -179,8 +179,10 @@ class InteropRequestedNamesTest < Minitest::Test
       verify("-R #{label}", sources, relative: true, recursive: true)
       verify("-R #{label} without -r", sources, relative: true)
       verify("-R #{label} with -d", sources, relative: true, dirs: true)
+      # Below 30 stock's own sender leaves the parents out and its receiver
+      # refuses that list, so only 30 and up can carry it.
       verify("-R #{label} without implied dirs", sources, relative: true,
-        recursive: true, noimpdirs: true)
+        recursive: true, noimpdirs: true, from: 30)
     end
   end
 
@@ -422,8 +424,10 @@ class InteropRequestedNamesTest < Minitest::Test
   # once holding it to the arguments, and insists on the same tree.
   private def verify(label : String, sources : Array(String), secluded : Bool = false,
                      listed : Array(FilesFrom::Name)? = nil, remote_list : String? = nil,
-                     rules : Array(String) = [] of String, **flags) : Nil
+                     rules : Array(String) = [] of String, from : Int32 = 27, **flags) : Nil
     PROTOCOLS.each do |protocol|
+      next if protocol < from
+
       [false, true].each do |chunked|
         next if chunked && protocol < 30
 

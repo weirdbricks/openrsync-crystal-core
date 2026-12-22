@@ -543,9 +543,12 @@ class ReceiverFixTest < Minitest::Test
   # the directory under it was never created and the entry inside it failed.
   def test_a_sink_with_a_trailing_slash_still_has_its_directories_made
     with_sink do |sink|
+      # Below 30 the parent is listed (stock refuses a list without it).
+      dir = OpenRsyncCrystalCore::FileEntry.new("sub", mode: 0o040755_u32,
+        mtime: 1_700_000_000_u32)
       entry = OpenRsyncCrystalCore::FileEntry.new("sub/link", mode: 0o120777_u32,
         link: "target", mtime: 1_700_000_000_u32)
-      receiver, peer = pair("#{sink}/", [entry], relative: true, noimpdirs: true,
+      receiver, peer = pair("#{sink}/", [dir, entry], relative: true, noimpdirs: true,
         preserve_links: true)
       run_pair(receiver, peer)
 

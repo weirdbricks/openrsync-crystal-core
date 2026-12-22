@@ -231,30 +231,14 @@ module OpenRsyncCrystalCore
           "file-list chunk names directory #{parent}, but this side has read " \
           "#{@directories.size}")
       end
-      clean_name(directory.name)
-    end
-
-    # Cleans a pathname the way `clean_fname()` does in the reference before
-    # its parent is compared: no trailing slash, no leading or interior `.`
-    # component, and a name that cleans away becomes `.`. The names validation
-    # has already refused doubled slashes, leading slashes and backtracking.
-    private def clean_name(name : String) : String
-      parts = name.split('/')
-      kept = [] of String
-      parts.each_with_index do |part, index|
-        next if part.empty?
-        next if part == "." && index != parts.size - 1
-
-        kept << part
-      end
-      kept.empty? ? "." : kept.join('/')
+      FileList.clean_name(directory.name)
     end
 
     # The directory an entry sits in, or the empty string when it sits in the
     # transfer root. The comparison mirrors the reference's `file->dirname`
     # against the chunk's directory name.
     private def entry_parent(name : String) : String
-      cleaned = clean_name(name)
+      cleaned = FileList.clean_name(name)
       if slash = cleaned.rindex('/')
         cleaned[0, slash]
       else

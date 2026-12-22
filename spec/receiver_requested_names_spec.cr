@@ -75,7 +75,7 @@ class ReceiverRequestedNamesTest < Minitest::Test
 
   def test_an_entry_below_a_non_recursive_argument_is_refused
     in_sink do |dest|
-      error = single(dest, ["wanted"], [file("wanted"), file("wanted/inner")])
+      error = single(dest, ["wanted"], [directory("wanted"), file("wanted/inner")])
 
       refused(error, /unrequested.*wanted\/inner/)
       assert_equal [] of String, tree(dest)
@@ -98,7 +98,7 @@ class ReceiverRequestedNamesTest < Minitest::Test
     in_sink do |dest|
       rules = Rules.new
       rules.add("- cache/")
-      error = single(dest, ["src/"], [directory("."), file("keep"), file("cache/x")],
+      error = single(dest, ["src/"], [directory("."), file("keep"), directory("cache"), file("cache/x")],
         recursive: true, rules: rules)
 
       refused(error, /excluded.*cache/)

@@ -152,7 +152,11 @@ class ReceiverLocalErrorsTest < Minitest::Test
     end
 
     # A directory that cannot be made is one failure with one line, and what is
-    # below it is neither asked for nor counted again.
+    # below it is neither asked for nor counted again. Only from 30: below it
+    # the parent must be listed, and the receiver makes a listed parent
+    # writable while it works beneath it, which stock does too, so the
+    # read-only failure is not reachable with a list stock accepts.
+    {% if protocol >= 30 %}
     def test_a_failed_directory_skips_what_is_below_it_at_protocol_{{ protocol }}
       with_dest do |dest, _scratch|
         Dir.mkdir_p(File.join(dest, "ro"))
@@ -169,6 +173,7 @@ class ReceiverLocalErrorsTest < Minitest::Test
         refute File.exists?(File.join(dest, "ro", "sub"))
       end
     end
+    {% end %}
   {% end %}
 
   # A name whose parent is a link out of the sink is a refusal, not a failed

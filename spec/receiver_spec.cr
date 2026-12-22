@@ -786,6 +786,39 @@ class ReceiverTest < Minitest::Test
   # already present and never asked for; instead it is a transfer, the write
   # side refuses to reach through the link, and the outside file is untouched.
   def test_a_checksum_does_not_follow_a_sink_link_out_of_the_sink
+    [30, 31].each do |protocol|
+      self.scripted_protocol = protocol
+      with_outside do |outside|
+        with_dest do |dest|
+          secret = File.join(outside, "passwd")
+          File.write(secret, "hello")
+          File.chmod(secret, 0o644)
+          info = File.info(secret)
+          File.symlink(outside, File.join(dest, "link"))
+
+          entry = OpenRsyncCrystalCore::FileEntry.new("link/passwd", size: 5_i64,
+            mtime: (info.modification_time.to_unix & 0xffff_ffff_i64).to_u32,
+            mode: 0o100644_u32,
+            digest: OpenRsyncCrystalCore::Checksum.file("hello".to_slice, nil))
+
+          owner, peer = scripted_pair(receiver_options(checksum: true), dest, [entry])
+          lines = IO::Memory.new
+          owner.itemize_io = lines
+          spawn_scripted(peer)
+
+          error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+          assert_match(%r{link/passwd: link is not a directory inside the sink},
+            error.message)
+          # The line is still printed, and it says the data moves.
+          assert_match(/^>f/, lines.to_s)
+          assert_equal "hello", File.read(secret)
+          assert_equal info.modification_time, File.info(secret).modification_time
+        end
+      end
+    end
+  end
+
+  def test_a_checksum_does_not_follow_a_sink_link_out_of_the_sink_below_30_is_refused_at_the_list
     with_outside do |outside|
       with_dest do |dest|
         secret = File.join(outside, "passwd")
@@ -805,10 +838,10 @@ class ReceiverTest < Minitest::Test
         spawn_scripted(peer)
 
         error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
-        assert_match(%r{link/passwd: link is not a directory inside the sink},
+        assert_match(%r{invalid path from sender: link/passwd},
           error.message)
-        # The line is still printed, and it says the data moves.
-        assert_match(/^>f/, lines.to_s)
+        # Refused at the list, so nothing is itemized or written.
+        assert_empty lines.to_s
         assert_equal "hello", File.read(secret)
         assert_equal info.modification_time, File.info(secret).modification_time
       end
@@ -846,6 +879,29 @@ class ReceiverTest < Minitest::Test
   # carry `a -> outside` and `a/passwd` together and use the first to steer the
   # second out of the sink.
   def test_a_file_below_a_link_the_peer_supplied_is_refused
+    [30, 31].each do |protocol|
+      self.scripted_protocol = protocol
+      with_outside do |outside|
+        with_dest do |dest|
+          entries = [
+            OpenRsyncCrystalCore::FileEntry.new("a", mode: 0o120777_u32, link: outside),
+            file_entry("a/passwd", size: 5_i64),
+          ]
+          owner, peer = scripted_pair(receiver_options(preserve_links: true), dest, entries)
+          spawn_scripted(peer)
+
+          error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+          assert_match(%r{a/passwd: a is not a directory inside the sink}, error.message)
+          # The link itself is the sink's business; nothing was written through
+          # it, which is where the escape would have landed.
+          assert File.symlink?(File.join(dest, "a"))
+          assert_empty Dir.children(outside)
+        end
+      end
+    end
+  end
+
+  def test_a_file_below_a_link_the_peer_supplied_is_refused_below_30_is_refused_at_the_list
     with_outside do |outside|
       with_dest do |dest|
         entries = [
@@ -856,10 +912,10 @@ class ReceiverTest < Minitest::Test
         spawn_scripted(peer)
 
         error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
-        assert_match(%r{a/passwd: a is not a directory inside the sink}, error.message)
-        # The link itself is the sink's business; nothing was written through
-        # it, which is where the escape would have landed.
-        assert File.symlink?(File.join(dest, "a"))
+        assert_match(%r{invalid path from sender: a/passwd}, error.message)
+        # Refused at the list, so the link is never made; nothing was written
+        # through it, which is where the escape would have landed.
+        assert_empty Dir.children(dest)
         assert_empty Dir.children(outside)
       end
     end
@@ -868,6 +924,26 @@ class ReceiverTest < Minitest::Test
   # The same escape with a link as the thing written: the second link would be
   # made inside the first one's target.
   def test_a_link_below_a_link_the_peer_supplied_is_refused
+    [30, 31].each do |protocol|
+      self.scripted_protocol = protocol
+      with_outside do |outside|
+        with_dest do |dest|
+          entries = [
+            OpenRsyncCrystalCore::FileEntry.new("a", mode: 0o120777_u32, link: outside),
+            OpenRsyncCrystalCore::FileEntry.new("a/b", mode: 0o120777_u32, link: "passwd"),
+          ]
+          owner, peer = scripted_pair(receiver_options(preserve_links: true), dest, entries)
+          spawn_scripted(peer)
+
+          error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+          assert_match(%r{a/b: a is not a directory inside the sink}, error.message)
+          assert_empty Dir.children(outside)
+        end
+      end
+    end
+  end
+
+  def test_a_link_below_a_link_the_peer_supplied_is_refused_below_30_is_refused_at_the_list
     with_outside do |outside|
       with_dest do |dest|
         entries = [
@@ -878,7 +954,7 @@ class ReceiverTest < Minitest::Test
         spawn_scripted(peer)
 
         error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
-        assert_match(%r{a/b: a is not a directory inside the sink}, error.message)
+        assert_match(%r{invalid path from sender: a/b}, error.message)
         assert_empty Dir.children(outside)
       end
     end
@@ -887,6 +963,24 @@ class ReceiverTest < Minitest::Test
   # A directory named below a link already in the sink is the same escape by
   # another route: making it with mkdir_p would walk through the link.
   def test_a_directory_below_a_link_in_the_sink_is_refused
+    [30, 31].each do |protocol|
+      self.scripted_protocol = protocol
+      with_outside do |outside|
+        with_dest do |dest|
+          File.symlink(outside, File.join(dest, "a"))
+          entries = [directory_entry("a/sub"), file_entry("a/sub/x")]
+          owner, peer = scripted_pair(receiver_options, dest, entries)
+          spawn_scripted(peer)
+
+          error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+          assert_match(%r{a/sub: a is not a directory inside the sink}, error.message)
+          assert_empty Dir.children(outside)
+        end
+      end
+    end
+  end
+
+  def test_a_directory_below_a_link_in_the_sink_is_refused_below_30_is_refused_at_the_list
     with_outside do |outside|
       with_dest do |dest|
         File.symlink(outside, File.join(dest, "a"))
@@ -895,7 +989,7 @@ class ReceiverTest < Minitest::Test
         spawn_scripted(peer)
 
         error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
-        assert_match(%r{a/sub: a is not a directory inside the sink}, error.message)
+        assert_match(%r{invalid path from sender: a/sub}, error.message)
         assert_empty Dir.children(outside)
       end
     end
@@ -904,6 +998,27 @@ class ReceiverTest < Minitest::Test
   # The walk restates every component from the sink down, so a link below the
   # first component is as good an escape as one at the top.
   def test_a_file_below_a_depth_two_link_the_peer_supplied_is_refused
+    [30, 31].each do |protocol|
+      self.scripted_protocol = protocol
+      with_outside do |outside|
+        with_dest do |dest|
+          entries = [
+            directory_entry("a"),
+            OpenRsyncCrystalCore::FileEntry.new("a/link", mode: 0o120777_u32, link: outside),
+            file_entry("a/link/passwd", size: 5_i64),
+          ]
+          owner, peer = scripted_pair(receiver_options(preserve_links: true), dest, entries)
+          spawn_scripted(peer)
+
+          error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+          assert_match(%r{a/link/passwd: link is not a directory inside the sink}, error.message)
+          assert_empty Dir.children(outside)
+        end
+      end
+    end
+  end
+
+  def test_a_file_below_a_depth_two_link_the_peer_supplied_is_refused_below_30_is_refused_at_the_list
     with_outside do |outside|
       with_dest do |dest|
         entries = [
@@ -915,13 +1030,35 @@ class ReceiverTest < Minitest::Test
         spawn_scripted(peer)
 
         error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
-        assert_match(%r{a/link/passwd: link is not a directory inside the sink}, error.message)
+        assert_match(%r{invalid path from sender: a/link/passwd}, error.message)
         assert_empty Dir.children(outside)
       end
     end
   end
 
   def test_a_file_below_a_depth_three_link_the_peer_supplied_is_refused
+    [30, 31].each do |protocol|
+      self.scripted_protocol = protocol
+      with_outside do |outside|
+        with_dest do |dest|
+          entries = [
+            directory_entry("a"),
+            directory_entry("a/b"),
+            OpenRsyncCrystalCore::FileEntry.new("a/b/link", mode: 0o120777_u32, link: outside),
+            file_entry("a/b/link/passwd", size: 5_i64),
+          ]
+          owner, peer = scripted_pair(receiver_options(preserve_links: true), dest, entries)
+          spawn_scripted(peer)
+
+          error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+          assert_match(%r{a/b/link/passwd: link is not a directory inside the sink}, error.message)
+          assert_empty Dir.children(outside)
+        end
+      end
+    end
+  end
+
+  def test_a_file_below_a_depth_three_link_the_peer_supplied_is_refused_below_30_is_refused_at_the_list
     with_outside do |outside|
       with_dest do |dest|
         entries = [
@@ -934,7 +1071,7 @@ class ReceiverTest < Minitest::Test
         spawn_scripted(peer)
 
         error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
-        assert_match(%r{a/b/link/passwd: link is not a directory inside the sink}, error.message)
+        assert_match(%r{invalid path from sender: a/b/link/passwd}, error.message)
         assert_empty Dir.children(outside)
       end
     end
@@ -943,6 +1080,25 @@ class ReceiverTest < Minitest::Test
   # Without -l nothing makes the link, but one the sink already holds is just
   # as much in the way.
   def test_a_file_below_a_depth_two_link_in_the_sink_is_refused
+    [30, 31].each do |protocol|
+      self.scripted_protocol = protocol
+      with_outside do |outside|
+        with_dest do |dest|
+          Dir.mkdir_p(File.join(dest, "a"))
+          File.symlink(outside, File.join(dest, "a", "link"))
+          entries = [directory_entry("a"), file_entry("a/link/passwd", size: 5_i64)]
+          owner, peer = scripted_pair(receiver_options, dest, entries)
+          spawn_scripted(peer)
+
+          error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+          assert_match(%r{a/link/passwd: link is not a directory inside the sink}, error.message)
+          assert_empty Dir.children(outside)
+        end
+      end
+    end
+  end
+
+  def test_a_file_below_a_depth_two_link_in_the_sink_is_refused_below_30_is_refused_at_the_list
     with_outside do |outside|
       with_dest do |dest|
         Dir.mkdir_p(File.join(dest, "a"))
@@ -952,13 +1108,34 @@ class ReceiverTest < Minitest::Test
         spawn_scripted(peer)
 
         error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
-        assert_match(%r{a/link/passwd: link is not a directory inside the sink}, error.message)
+        assert_match(%r{invalid path from sender: a/link/passwd}, error.message)
         assert_empty Dir.children(outside)
       end
     end
   end
 
   def test_a_link_below_a_depth_two_link_the_peer_supplied_is_refused
+    [30, 31].each do |protocol|
+      self.scripted_protocol = protocol
+      with_outside do |outside|
+        with_dest do |dest|
+          entries = [
+            directory_entry("a"),
+            OpenRsyncCrystalCore::FileEntry.new("a/link", mode: 0o120777_u32, link: outside),
+            OpenRsyncCrystalCore::FileEntry.new("a/link/b", mode: 0o120777_u32, link: "passwd"),
+          ]
+          owner, peer = scripted_pair(receiver_options(preserve_links: true), dest, entries)
+          spawn_scripted(peer)
+
+          error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+          assert_match(%r{a/link/b: link is not a directory inside the sink}, error.message)
+          assert_empty Dir.children(outside)
+        end
+      end
+    end
+  end
+
+  def test_a_link_below_a_depth_two_link_the_peer_supplied_is_refused_below_30_is_refused_at_the_list
     with_outside do |outside|
       with_dest do |dest|
         entries = [
@@ -970,13 +1147,32 @@ class ReceiverTest < Minitest::Test
         spawn_scripted(peer)
 
         error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
-        assert_match(%r{a/link/b: link is not a directory inside the sink}, error.message)
+        assert_match(%r{invalid path from sender: a/link/b}, error.message)
         assert_empty Dir.children(outside)
       end
     end
   end
 
   def test_a_directory_below_a_depth_two_link_in_the_sink_is_refused
+    [30, 31].each do |protocol|
+      self.scripted_protocol = protocol
+      with_outside do |outside|
+        with_dest do |dest|
+          Dir.mkdir_p(File.join(dest, "a"))
+          File.symlink(outside, File.join(dest, "a", "link"))
+          entries = [directory_entry("a"), directory_entry("a/link/sub")]
+          owner, peer = scripted_pair(receiver_options, dest, entries)
+          spawn_scripted(peer)
+
+          error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+          assert_match(%r{a/link/sub: link is not a directory inside the sink}, error.message)
+          assert_empty Dir.children(outside)
+        end
+      end
+    end
+  end
+
+  def test_a_directory_below_a_depth_two_link_in_the_sink_is_refused_below_30_is_refused_at_the_list
     with_outside do |outside|
       with_dest do |dest|
         Dir.mkdir_p(File.join(dest, "a"))
@@ -986,13 +1182,32 @@ class ReceiverTest < Minitest::Test
         spawn_scripted(peer)
 
         error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
-        assert_match(%r{a/link/sub: link is not a directory inside the sink}, error.message)
+        assert_match(%r{invalid path from sender: a/link/sub}, error.message)
         assert_empty Dir.children(outside)
       end
     end
   end
 
   def test_a_hard_link_leader_below_a_depth_two_link_is_refused
+    [30, 31].each do |protocol|
+      self.scripted_protocol = protocol
+      with_outside do |outside|
+        with_dest do |dest|
+          Dir.mkdir_p(File.join(dest, "a"))
+          File.symlink(outside, File.join(dest, "a", "link"))
+          entries = [directory_entry("a"), linked_entry("a/link/lead"), linked_entry("follow")]
+          owner, peer = scripted_pair(receiver_options(hard_links: true), dest, entries)
+          spawn_scripted(peer)
+
+          error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+          assert_match(%r{a/link/lead: link is not a directory inside the sink}, error.message)
+          assert_empty Dir.children(outside)
+        end
+      end
+    end
+  end
+
+  def test_a_hard_link_leader_below_a_depth_two_link_is_refused_below_30_is_refused_at_the_list
     with_outside do |outside|
       with_dest do |dest|
         Dir.mkdir_p(File.join(dest, "a"))
@@ -1002,13 +1217,32 @@ class ReceiverTest < Minitest::Test
         spawn_scripted(peer)
 
         error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
-        assert_match(%r{a/link/lead: link is not a directory inside the sink}, error.message)
+        assert_match(%r{invalid path from sender: a/link/lead}, error.message)
         assert_empty Dir.children(outside)
       end
     end
   end
 
   def test_a_hard_link_follower_below_a_depth_two_link_is_refused
+    [30, 31].each do |protocol|
+      self.scripted_protocol = protocol
+      with_outside do |outside|
+        with_dest do |dest|
+          Dir.mkdir_p(File.join(dest, "a"))
+          File.symlink(outside, File.join(dest, "a", "link"))
+          entries = [directory_entry("a"), linked_entry("lead"), linked_entry("a/link/follow")]
+          owner, peer = scripted_pair(receiver_options(hard_links: true), dest, entries)
+          spawn_scripted(peer)
+
+          error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+          assert_match(%r{a/link/follow: link is not a directory inside the sink}, error.message)
+          assert_empty Dir.children(outside)
+        end
+      end
+    end
+  end
+
+  def test_a_hard_link_follower_below_a_depth_two_link_is_refused_below_30_is_refused_at_the_list
     with_outside do |outside|
       with_dest do |dest|
         Dir.mkdir_p(File.join(dest, "a"))
@@ -1018,7 +1252,7 @@ class ReceiverTest < Minitest::Test
         spawn_scripted(peer)
 
         error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
-        assert_match(%r{a/link/follow: link is not a directory inside the sink}, error.message)
+        assert_match(%r{invalid path from sender: a/link/follow}, error.message)
         assert_empty Dir.children(outside)
       end
     end
@@ -1038,12 +1272,14 @@ class ReceiverTest < Minitest::Test
 
   # -K writes through a destination link that resolves inside the sink, at any
   # depth, and still refuses one that resolves outside.
+  # Below 30 the link's parent is listed, as stock requires. Not looped to 30 and
+  # up: this scripted peer reads each request as a raw int, not as NDX.
   def test_keep_dirlinks_accepts_a_depth_two_link_resolving_inside_the_sink
     with_dest do |dest|
       Dir.mkdir_p(File.join(dest, "a", "real"))
       File.symlink("real", File.join(dest, "a", "link"))
-      entries = [directory_entry("a"), file_entry("a/link/x")]
-      owner, peer = scripted_pair(keep_dirlinks_options, dest, entries, [1])
+      entries = [directory_entry("a"), directory_entry("a/link"), file_entry("a/link/x")]
+      owner, peer = scripted_pair(keep_dirlinks_options, dest, entries, [2])
       run_scripted(owner, peer)
 
       assert File.symlink?(File.join(dest, "a", "link"))
@@ -1052,6 +1288,25 @@ class ReceiverTest < Minitest::Test
   end
 
   def test_keep_dirlinks_refuses_a_depth_two_link_resolving_outside_the_sink
+    [30, 31].each do |protocol|
+      self.scripted_protocol = protocol
+      with_outside do |outside|
+        with_dest do |dest|
+          Dir.mkdir_p(File.join(dest, "a"))
+          File.symlink(outside, File.join(dest, "a", "link"))
+          entries = [directory_entry("a"), file_entry("a/link/x")]
+          owner, peer = scripted_pair(keep_dirlinks_options, dest, entries)
+          spawn_scripted(peer)
+
+          error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
+          assert_match(%r{a/link/x: link is not a directory inside the sink}, error.message)
+          assert_empty Dir.children(outside)
+        end
+      end
+    end
+  end
+
+  def test_keep_dirlinks_refuses_a_depth_two_link_resolving_outside_the_sink_below_30_is_refused_at_the_list
     with_outside do |outside|
       with_dest do |dest|
         Dir.mkdir_p(File.join(dest, "a"))
@@ -1061,7 +1316,7 @@ class ReceiverTest < Minitest::Test
         spawn_scripted(peer)
 
         error = assert_raises(OpenRsyncCrystalCore::ProtocolError) { owner.run }
-        assert_match(%r{a/link/x: link is not a directory inside the sink}, error.message)
+        assert_match(%r{invalid path from sender: a/link/x}, error.message)
         assert_empty Dir.children(outside)
       end
     end
@@ -1613,6 +1868,11 @@ class ReceiverTest < Minitest::Test
   end
 
   # A receiver and a peer that answers with whatever it is told to.
+  # The protocol a scripted pair negotiates: below 30 a single list must name
+  # every parent, so the link guard is reached at 30 and up, where it is the
+  # only check of these shapes.
+  private property scripted_protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL
+
   private def scripted_pair(options : OpenRsyncCrystalCore::Options, dest : String,
                             entries : Array(OpenRsyncCrystalCore::FileEntry),
                             answers : Array(Int32) = [] of Int32,
@@ -1620,7 +1880,7 @@ class ReceiverTest < Minitest::Test
                             pipe_size : Int32? = nil) : {OpenRsyncCrystalCore::Receiver, ScriptedSender}
     seed = 0x1234_5678
     receiver, peer_wire, peer_out = ends_of(options, dest, seed, pipe_size)
-    peer = ScriptedSender.new(peer_wire, entries, options.flist_options, seed,
+    peer = ScriptedSender.new(peer_wire, entries, options.flist_options(scripted_protocol), seed,
       answers, peer_out, hang_up)
     {receiver, peer}
   end
@@ -1638,8 +1898,9 @@ class ReceiverTest < Minitest::Test
     narrow_pipe(ours_in, pipe_size)
     narrow_pipe(peer_in, pipe_size)
     session = OpenRsyncCrystalCore::Session.new(
-      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(ours_in, ours_out)))
-    session.negotiate(OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL, seed)
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(ours_in, ours_out)),
+      local_version: scripted_protocol)
+    session.negotiate(scripted_protocol, seed)
 
     {OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: nil),
      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer_in, peer_out)), peer_out}

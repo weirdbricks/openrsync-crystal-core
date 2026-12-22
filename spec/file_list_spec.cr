@@ -80,9 +80,11 @@ class FileListTest < Minitest::Test
 
   def test_identical_fields_are_inherited
     # One plain entry, then one that repeats its name prefix, time, mode and
-    # ids, which is how stock rsync shrinks a list.
+    # ids, which is how stock rsync shrinks a list. Below 30 the parent `dir`
+    # is listed first (issue 209).
     io = IO::Memory.new
     wire = OpenRsyncCrystalCore::Wire.new(io)
+    write_plain_entry(wire, "dir", 0o040755_u32)
     wire.write_byte(0x40_u8)
     wire.write_int(5)
     wire.write_bytes("dir/f".to_slice)
@@ -109,8 +111,8 @@ class FileListTest < Minitest::Test
     io.rewind
 
     list = OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io), options_numeric)
-    assert_equal %w[dir/f dir/g], list.entries.map(&.name)
-    second = list.entries[1]
+    assert_equal %w[dir dir/f dir/g], list.entries.map(&.name)
+    second = list.entries[2]
     assert_equal 1700000000_u32, second.mtime
     assert_equal 0o100644_u32, second.mode
     assert_equal 1234_u32, second.uid
@@ -174,15 +176,15 @@ class FileListTest < Minitest::Test
 
   def test_a_directory_may_name_a_directory_itself
     [".", "./", "./.", "a/."].each do |name|
-      list = decode(entry_stream(name, 0o040755_u32), options_numeric)
-      assert list.entries[0].directory?, name
+      list = decode(listed_stream(name, 0o040755_u32), options_numeric)
+      assert list.entries.last.directory?, name
     end
   end
 
   def test_names_that_merely_contain_a_dot_are_accepted
     [".x", "./x", "a/.x", "...", "a/...", "x.", "a/b.", ".a/b"].each do |name|
-      list = decode(entry_stream(name), options_numeric)
-      assert_equal name, list.entries[0].name
+      list = decode(listed_stream(name), options_numeric)
+      assert_equal name, list.entries.last.name
     end
   end
 
@@ -199,8 +201,8 @@ class FileListTest < Minitest::Test
 
   def test_relative_mode_strips_the_leading_slash
     options = options_numeric(relative: true)
-    list = decode(entry_stream("/etc/passwd"), options)
-    assert_equal "etc/passwd", list.entries[0].name
+    list = decode(listed_stream("/etc/passwd"), options)
+    assert_equal "etc/passwd", list.entries.last.name
   end
 
   # Stock rsync counts the leading slash in the shared-prefix byte: the first
@@ -1067,6 +1069,67 @@ class FileListTest < Minitest::Test
     end
   end
 
+  # Below protocol 30 a single list must name the parent of each entry, and
+  # stock's receiver refuses `a/b/c/f` alone with "invalid path from sender"
+  # (`-R --no-implied-dirs` leaves the parents out, issue 209). From 30 the
+  # parents travel marked, so the same list is read whole.
+  def test_below_30_a_name_whose_parent_is_not_listed_is_refused
+    file = entry("a/b/c/f", 0o100644_u32, 3_i64, 1700000000_u32, 1000_u32, 1000_u32)
+
+    [27, 28, 29].each do |protocol|
+      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+        round_trip(OpenRsyncCrystalCore::FileList.new([file]), protocol: protocol)
+      end
+      assert_includes error.message.to_s, "invalid path from sender: a/b/c/f",
+        "at protocol #{protocol}"
+    end
+    [30, 31].each do |protocol|
+      list = round_trip(OpenRsyncCrystalCore::FileList.new([file]), protocol: protocol)
+      assert_equal "a/b/c/f", list.entries.first.name, "at protocol #{protocol}"
+    end
+  end
+
+  # A typeless name (a missing argument under --delete-missing-args) is exempt:
+  # stock takes one whose parent is absent, with a warning, at every protocol.
+  def test_below_30_a_typeless_name_under_a_missing_parent_is_read
+    ghost = entry("a/ghost", 0_u32, 0_i64, 0_u32, 0_u32, 0_u32)
+
+    [27, 28, 29, 30].each do |protocol|
+      list = round_trip(OpenRsyncCrystalCore::FileList.new([ghost]), protocol: protocol)
+      assert_equal "a/ghost", list.entries.first.name, "at protocol #{protocol}"
+      assert list.entries.first.mode_less?, "at protocol #{protocol}"
+    end
+  end
+
+  # Every parent has to be a directory of the list. A first parent alone is not
+  # enough, a file does not stand for a directory, and the root `.` and a name
+  # that only the root holds need no entry of their own. Order does not matter:
+  # a parent counts wherever it sits in the list.
+  def test_below_30_each_parent_must_be_a_listed_directory
+    dir = ->(name : String) { entry(name, 0o040755_u32, 4096_i64, 1700000000_u32, 1000_u32, 1000_u32) }
+    file = ->(name : String) { entry(name, 0o100644_u32, 3_i64, 1700000000_u32, 1000_u32, 1000_u32) }
+    leaf = file.call("a/b/c/f")
+
+    [27, 29].each do |protocol|
+      whole = [dir.call("a"), dir.call("a/b"), dir.call("a/b/c"), leaf]
+      assert_equal 4, round_trip(OpenRsyncCrystalCore::FileList.new(whole), protocol: protocol).entries.size,
+        "the whole chain of parents at #{protocol}"
+      reversed = whole.reverse
+      assert_equal 4, round_trip(OpenRsyncCrystalCore::FileList.new(reversed), protocol: protocol).entries.size,
+        "the parents named after their child at #{protocol}"
+
+      assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+        round_trip(OpenRsyncCrystalCore::FileList.new([dir.call("a"), leaf]), protocol: protocol)
+      end
+      # A file named as the parent of a name is no directory to stand for it.
+      assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+        round_trip(OpenRsyncCrystalCore::FileList.new([file.call("a"), file.call("a/b")]), protocol: protocol)
+      end
+      assert_equal 2, round_trip(OpenRsyncCrystalCore::FileList.new([dir.call("."), file.call("a")]),
+        protocol: protocol).entries.size, "a name under the root needs no parent at #{protocol}"
+    end
+  end
+
   private def implied_root : OpenRsyncCrystalCore::FileEntry
     OpenRsyncCrystalCore::FileEntry.new(".", size: 4096_i64,
       mode: OpenRsyncCrystalCore::FileEntry::FORMAT_DIR | 0o755_u32,
@@ -1241,6 +1304,33 @@ class FileListTest < Minitest::Test
     list.write(OpenRsyncCrystalCore::Wire.new(io), options)
     io.rewind
     OpenRsyncCrystalCore::FileList.read(OpenRsyncCrystalCore::Wire.new(io), options)
+  end
+
+  # `entry_stream` for a name with a parent: below 30 the parent has to be in
+  # the list, so it is written first, as a directory (issue 209).
+  private def listed_stream(name : String, mode : UInt32 = 0o100644_u32) : Bytes
+    io = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    parent = name.rpartition('/')[0]
+    write_plain_entry(wire, parent, 0o040755_u32) unless parent.empty?
+    write_plain_entry(wire, name, mode)
+    wire.write_byte(0_u8)
+    wire.write_int(0)
+    wire.write_int(0)
+    io.to_slice.dup
+  end
+
+  # One entry with no shared prefix, as `entry_stream` writes it, without the
+  # end of the list.
+  private def write_plain_entry(wire : OpenRsyncCrystalCore::Wire, name : String, mode : UInt32) : Nil
+    wire.write_byte(0x40_u8)
+    wire.write_int(name.bytesize)
+    wire.write_bytes(name.to_slice)
+    wire.write_long(1_i64)
+    wire.write_uint(0_u32)
+    wire.write_uint(mode)
+    wire.write_uint(0_u32)
+    wire.write_uint(0_u32)
   end
 
   private def entry_stream(name : String, mode : UInt32 = 0o100644_u32) : Bytes
