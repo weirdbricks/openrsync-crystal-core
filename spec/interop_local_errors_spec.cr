@@ -766,7 +766,9 @@ module ShapeRunner
   # The itemized lines a run printed, sorted (the order a stock sender and
   # receiver interleave them is not what is being compared), or none for a
   # shape that does not look at them. The messages stock prints about errors
-  # are its own words.
+  # are its own words. The banners of a run (the command it opens, its
+  # `--mkpath` and `-vv` notes) are left out: they name the programs run, and
+  # the port does not print the `-vv` notes (issue 203 left them as they are).
   private def report_lines(shape : Shape) : Array(String)
     # A shape about the order of the deletions reads the `*deleting` lines in
     # the order they came.
@@ -776,7 +778,7 @@ module ShapeRunner
     return [] of String unless shape.itemized
 
     @report.to_s.lines.map(&.chomp)
-      .reject { |line| line.empty? || line.starts_with?("rsync") || line.matches?(/\A(sent |total size|sending |created directory)/) }
+      .reject { |line| line.empty? || line.starts_with?("rsync") || line.matches?(/\A(sent |total size|sending |created (1 )?director|opening connection|delta-transmission enabled|building file list|done\z)/) }
       .sort!
   end
 
@@ -914,6 +916,9 @@ module ShapeRunner
   # The tree under the destination, and the destination's own mode, stamp and
   # group when the shape compares them.
   private def tree_of(root : String) : Hash(String, String)
+    # A destination that a dry run, or a run that failed, never made is an empty tree.
+    return {} of String => String unless File.info?(root, follow_symlinks: false)
+
     entries = tree(root)
     if @tree_root
       info = File.info(root)

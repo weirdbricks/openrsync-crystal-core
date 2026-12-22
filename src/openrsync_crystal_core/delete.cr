@@ -716,18 +716,26 @@ module OpenRsyncCrystalCore
                                 format : LogFile::Format?, log : LogFile?) : Nil
       return unless (report && format) || log
 
-      mode = candidate.directory? ? FileEntry::FORMAT_DIR : 0_u32
-      line = LogFile::Line.new(candidate.name, mode, 0_i64, 0_i64, nil, false,
-        Itemized.new, "del.", deletion: true)
       if report && format
-        text = if format.has?('i') || format.has?('o')
-                 format.render(line)
-               else
-                 "deleting #{candidate.directory? ? "#{candidate.name}/" : candidate.name}"
-               end
-        report.puts LogFile.escaped(text)
+        report.puts LogFile.escaped(deletion_text(candidate.name, candidate.directory?, format))
       end
-      log.try(&.item(line))
+      log.try(&.item(deletion_line(candidate.name, candidate.directory?)))
+    end
+
+    # The text of one removal's report line, which `Delete.apply` and a receiving
+    # server below protocol 29 both print: the caller's `--out-format` filled
+    # the way the line above is (see #report_deletion), or `deleting NAME`.
+    def deletion_text(name : String, directory : Bool, format : LogFile::Format) : String
+      return format.render(deletion_line(name, directory)) if format.has?('i') || format.has?('o')
+
+      "deleting #{directory ? "#{name}/" : name}"
+    end
+
+    # The record one removal leaves, for a report line and for the peer's log.
+    def deletion_line(name : String, directory : Bool) : LogFile::Line
+      mode = directory ? FileEntry::FORMAT_DIR : 0_u32
+      LogFile::Line.new(name, mode, 0_i64, 0_i64, nil, false,
+        Itemized.new, "del.", deletion: true)
     end
 
     # Removes one candidate and reports whether it really went away. Anything

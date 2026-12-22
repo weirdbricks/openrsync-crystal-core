@@ -54,6 +54,64 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # The names a receiving server below protocol 29 tells its client under `-v`,
+    # in the list's order and before any file is asked for: each directory a dry
+    # run would create (`./` for the transfer root), each existing directory a
+    # real run gives a new time or attributes (`NAME/`, so a directory a removal
+    # moved is named), and each symlink a run creates or replaces (`NAME -> TARGET`).
+    # Measured with rsync 3.5.0 at 27 and 28: a new directory of a real run is not
+    # named, an existing directory whose time is already right is not, an unchanged
+    # symlink is not named, and `-i` and `--out-format` name none of these. With
+    # `--omit-dir-times` no directory's time is compared, so none is named. From 29
+    # the client prints these names from its own list, so nothing is sent here.
+    private def report_names_below_29(list : FileList, links : HardLinks?) : Nil
+      return unless @server && @session.protocol < 29 && @options.verbose > 0
+
+      names = [] of String
+      quietly do
+        list.entries.each do |entry|
+          next if unearned?(entry, links)
+
+          if entry.directory?
+            next unless named_directory?(entry, links)
+
+            names << (entry.name == "." ? "./" : "#{entry.name}/")
+          elsif entry.symlink?
+            next unless earned_item(entry, links)
+
+            names << "#{entry.name} -> #{entry.link}"
+          end
+        rescue File::Error
+          # Nothing is named for it (see #examined_line).
+        end
+      end
+      io = InfoLines.new(@session.wire)
+      names.each { |name| io.puts(LogFile.escaped(name)) }
+    end
+
+    # Whether a receiving server below protocol 29 names a directory under `-v`
+    # (measured with rsync 3.5.0 against a stock client's `-av` and `-avn`). One
+    # the sink already holds is named when its attributes differ from the
+    # sender's, in a dry run as in a real one: a removal or a transfer moves its
+    # time, and a dry run's `./` follows the same comparison. A new one is named
+    # in a dry run, and in a real run when the time it is made with is not the
+    # sender's, which is the case stock sets a time for; `-O` and `--no-times`
+    # set none, so a new one is not named then.
+    private def named_directory?(entry : FileEntry, links : HardLinks?) : Bool
+      return !earned_item(entry, links).nil? if directory_in_sink?(entry)
+      return true if @options.dry_run.full?
+
+      @options.preserve_times && !omit_dir_times? && entry.mtime != Time.utc.to_unix
+    end
+
+    # Whether the sink already holds a directory at the entry's name (the root
+    # being the sink itself, followed when it is a link).
+    private def directory_in_sink?(entry : FileEntry) : Bool
+      path = entry.name == "." ? root_path(path_for(entry)) : path_for(entry)
+      info = File.info?(path, follow_symlinks: false)
+      !info.nil? && info.directory?
+    end
+
     # What one entry prints, or nil when it prints nothing. A lookup that fails
     # for the entry is that entry's failure (#unreachable!), and it prints nothing.
     private def examined_line(entry : FileEntry, links : HardLinks?) : LogFile::Line?

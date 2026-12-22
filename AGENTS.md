@@ -3375,6 +3375,20 @@ used for everything else.
   `--out-format` both send one) or an `--info` level for `DEL` or `ALL`. `--delete`
   alone, `-n` alone and `--info=nonreg` print nothing. From 29 the names are
   messages (`announce_deletion`) and the client prints them by its own verbosity.
+- **Below 29 a receiving server also names, under `-v`, what its dry run would
+  create and what a real run changes** (issue 203, measured with rsync 3.5.0).
+  It sends `NAME/` for a directory a dry run would create, and for a new directory
+  of a real run whose time is set (not with `-O` or `--no-times`). An existing
+  directory is named, in a dry run or a real one, when its time or attributes
+  differ from the sender's (a removal inside it moves its time, so `./` appears
+  with `--delete`). It also sends `NAME -> TARGET` for a symlink a run creates or
+  replaces, `created directory PATH` for a destination it makes, `deleting in .`
+  under `-vv` for a before- or after-run (any protocol for after, below 30 for
+  before), and the removal lines of a missing argument. `-i` and `--out-format`
+  name none of these. Still left out: stock's
+  `top is uptodate` (`-vv`), its `delta-transmission enabled` banner, the `./`
+  and `created directory` lines of a destination a real run makes at 29 and up,
+  and the order of the directory lines at 30 and up.
 
 - **`--secluded-args` (`-s`, once called `--protect-args`) moves the tail of
   the command line onto the connection, and the words arrive first.** Measured

@@ -1044,6 +1044,7 @@ module OpenRsyncCrystalCore
       open_directories(list) if timing.deletes_first?
       create_implied_dirs(list)
       report_items(list, links)
+      report_names_below_29(list, links)
       prepare_directories(list)
       prepare_ways(list, links)
       check_follower_ways(links) if links
@@ -1127,6 +1128,7 @@ module OpenRsyncCrystalCore
     # removals just moved are the sender's again.
     private def delete_then_close(deletions : Array(Delete::Candidate)?, list : FileList) : Nil
       deletions = settled_by_rule_files(deletions, list) if deletions
+      announce_deletion_scan(after: true) if deletions
       apply_deletions(deletions, late: true) if deletions
       close_directories(list)
     end
@@ -1172,6 +1174,7 @@ module OpenRsyncCrystalCore
       return unless deletions
       return unless first ? timing.deletes_first? : !(timing.deletes_first? || timing.after?)
 
+      announce_deletion_scan(after: false) if timing.deletes_first?
       apply_deletions(deletions, blocked)
     end
 
@@ -2063,7 +2066,31 @@ module OpenRsyncCrystalCore
         log.item(LogFile::Line.new(name, directory ? FileEntry::FORMAT_DIR : 0_u32,
           0_i64, 0_i64, nil, false, Itemized.new, "del.", deletion: true))
       end
+      report_removal_below_29(name, directory)
       announce_deletion(name, directory)
+    end
+
+    # A receiving server below protocol 29 tells its client about a removal in a
+    # line of text, as `Delete.apply` does for the names it removes, and only
+    # when the client asked for such lines (`deletion_lines_asked?`). A removal
+    # for a missing argument is one of them: measured at 27 and 28, `deleting
+    # NAME` (a directory's with a slash) under `-v` and `*deleting  ` under `-i`.
+    private def report_removal_below_29(name : String, directory : Bool) : Nil
+      return unless @server && @session.protocol < 29 && deletion_lines_asked?
+
+      format = LogFile::Format.parse(@options.out_format || "%n", "--out-format")
+      InfoLines.new(@session.wire).puts(LogFile.escaped(Delete.deletion_text(name, directory, format)))
+    end
+
+    # `-vv` names the scan of a before- or after-run as `deleting in .`, once and
+    # whether or not anything is found. Measured with rsync 3.5.0: a before-run
+    # names it below protocol 30 only, an after-run at every protocol, and
+    # `--delete-during` and `--delete-delay` never do.
+    private def announce_deletion_scan(after : Bool) : Nil
+      return unless @server && @options.verbose > 1
+      return unless after || @session.protocol < 30
+
+      InfoLines.new(@session.wire).puts("deleting in .")
     end
 
     # Tells a stock client's sender that this side removed `name`, the message
@@ -2268,6 +2295,16 @@ module OpenRsyncCrystalCore
 
       Dir.mkdir(fold_sink(path)) if @options.dry_run.disabled?
       @sink = fold_sink(path)
+      report_created_below_29(path)
+    end
+
+    # A receiving server below protocol 29 says `created directory PATH` for the
+    # destination it makes, under `-v` (measured at 27 and 28, dry run or not),
+    # with the path as the client gave it and no trailing slash.
+    private def report_created_below_29(path : String) : Nil
+      return unless @server && @session.protocol < 29 && @options.verbose > 0
+
+      InfoLines.new(@session.wire).puts("created directory #{path.rstrip('/')}")
     end
 
     # `--mkpath`: makes the destination a caller named, and nothing else.

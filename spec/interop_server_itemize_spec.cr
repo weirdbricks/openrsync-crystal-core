@@ -47,9 +47,7 @@ class InteropServerItemizeTest < Minitest::Test
     list << deletion_shape("-an --delete", ["-an", "--delete"], ["-nlogDtpr", "--delete"], [27, 28, 29, 30, 31])
     list << deletion_shape("-a --delete --info=nonreg", ["-a", "--delete", "--info=nonreg"],
       ["-rlogDtpr", "--delete", "--info=NONREG"], [27, 28, 29, 30, 31])
-    # `-av --delete` belongs here too, but below 30 stock's -v also names the
-    # directories (`./`, `sub/`), which this port's server leaves out (#203):
-    # it joins this list with that fix.
+    list << deletion_shape("-av --delete", ["-av", "--delete"], ["-vrlogDtpr", "--delete"], [27, 28, 29])
     list << deletion_shape("-a --delete --info=del", ["-a", "--delete", "--info=del"],
       ["-rlogDtpr", "--delete", "--info=DEL"], [27, 28, 29])
     list << deletion_shape("-a --delete --out-format=%n", ["-a", "--delete", "--out-format=%n"],
@@ -80,6 +78,125 @@ class InteropServerItemizeTest < Minitest::Test
       # crossed a second would otherwise give stock a time to report for
       # `./` and `sub/` under -v that the same run in the same second does not.
       {s, File.join(s, "sub"), d, File.join(d, "sub")}.each { |dir| File.utime(STAMP, STAMP, dir) }
+    }
+  end
+
+  # Below protocol 29 a receiving server also names, for a `-v` client, the
+  # directories a dry run would create (and `./` for a transfer root it would
+  # create), the symlinks a run creates or replaces, `deleting in .` under `-vv`
+  # for a before or after run, and the removals a missing argument asks for
+  # (issue 203). Measured with rsync 3.5.0: an existing directory and an
+  # unchanged symlink are not named, a real run names no directory, and `-i`
+  # names none of the first three. The client's own lines are compared, sorted.
+  def test_names_below_29_follow_what_a_stock_server_prints
+    list = [] of Shape
+    list << names_shape("-avn --mkpath into an absent destination", ["-avn", "--mkpath"],
+      ["-vnlogDtpr", "--mkpath"], [27, 28, 29, 30], absent_setup)
+    list << names_shape("-avn into an occupied destination", ["-avn"], ["-vnlogDtpr"],
+      [27, 28, 29, 30], occupied_setup)
+    list << names_shape("-av into an occupied destination", ["-av"], ["-vlogDtpr"],
+      [27, 28, 29, 30], occupied_setup)
+    list << names_shape("-av --delete into an occupied destination", ["-av", "--delete"],
+      ["-vlogDtpr", "--delete"], [27, 28, 29, 30], deleting_setup)
+    list << names_shape("-avv --delete", ["-avv", "--delete"], ["-vvlogDtpr", "--delete"],
+      [27, 28, 29, 30], deleting_setup)
+    list << names_shape("-avv --delete-after", ["-avv", "--delete-after"],
+      ["-vvlogDtpr", "--delete-after"], [27, 28, 29, 30], deleting_setup)
+    list << names_shape("-avv --delete-during", ["-avv", "--delete-during"],
+      ["-vvlogDtpr", "--delete-during"], [27, 28, 29, 30], deleting_setup)
+    # Directory times decide these: the source's are fixed at 2020, the
+    # destination's at 2021, so a directory whose time a run sets is named and
+    # nothing depends on the second the run falls in. No `--omit-dir-times`.
+    list << names_shape("-av with fixed directory times", ["-av"], ["-vlogDtpr"],
+      [27, 28], dated_setup, omit: false)
+    list << names_shape("-avn --delete with fixed directory times", ["-avn", "--delete"],
+      ["-vnlogDtpr", "--delete"], [27, 28], dated_setup, omit: false)
+    list << names_shape("-a -v --delete-missing-args --force", ["-a", "-v", "--delete-missing-args", "--force"],
+      ["-vrlogDtpr", "--delete-missing-args", "--force"], [27, 28, 29, 30], missing_setup,
+      ["@SRC@/", "@SRC@/gone/inner/keep", "@SRC@/gone"], status: 23)
+    list << names_shape("-ai --delete-missing-args --force", ["-ai", "--delete-missing-args", "--force"],
+      ["-rlogDtpr", "--log-format=%i", "--delete-missing-args", "--force"], [27, 28, 29, 30], missing_setup,
+      ["@SRC@/", "@SRC@/gone/inner/keep", "@SRC@/gone"], status: 23)
+    run_shapes(list)
+  end
+
+  # `--omit-dir-times` is on every shape here: without it stock names a
+  # directory whose time a removal or a transfer moved (its `./` and `keep/`
+  # lines), at a moment that depends on the second the run falls in (measured
+  # at 27 and 29), which is a different matter from the names this spec is about.
+  private def names_shape(label : String, words : Array(String), server : Array(String),
+                          protocols : Array(Int32), setup : Proc(String, String, String, Nil),
+                          sources : Array(String) = ["@SRC@/"], status : Int32 = 0,
+                          omit : Bool = true) : Shape
+    words = [*words, "--omit-dir-times"] if omit
+    server = [*server, "-O"] if omit
+    Shape.new("#{label} to a receiving server", setup, words, sources,
+      ->(_x : String) { ServerArgv.parse(["--server", *server, ".", "dest"]).options },
+      protocols: protocols, status: status, itemized: true, push_lines: true, links: false)
+  end
+
+  # The source tree the names come from: a file at the top and a symlink to it,
+  # and, when `nested`, two directories with files in them. The destination is
+  # made by each setup below.
+  private def names_source(s : String, nested : Bool = true) : Nil
+    if nested
+      put(File.join(s, "f", "a"))
+      put(File.join(s, "f", "g", "b"))
+      put(File.join(s, "l1", "c"))
+    end
+    put(File.join(s, "top"))
+    File.symlink("top", File.join(s, "sl"))
+  end
+
+  # The source's directories are dated 2020 and the destination's 2021, and the
+  # destination holds `old/x` and `z`, which `--delete` removes.
+  private def dated_setup : Proc(String, String, String, Nil)
+    ->(s : String, d : String, _x : String) {
+      names_source(s, nested: true)
+      put(File.join(d, "old", "x"))
+      put(File.join(d, "z"))
+      source_dirs = [s, File.join(s, "f"), File.join(s, "f", "g")]
+      source_dirs.each { |dir| File.utime(Time.unix(1_577_836_800), Time.unix(1_577_836_800), dir) }
+      [d, File.join(d, "old")].each { |dir| File.utime(Time.unix(1_609_459_200), Time.unix(1_609_459_200), dir) }
+    }
+  end
+
+  private def absent_setup : Proc(String, String, String, Nil)
+    ->(s : String, d : String, _x : String) {
+      names_source(s)
+      Dir.delete(d)
+    }
+  end
+
+  # A destination that holds `f` already, and a `sl` that points elsewhere, so
+  # `f/` is not named and `sl` is replaced.
+  private def occupied_setup : Proc(String, String, String, Nil)
+    ->(s : String, d : String, _x : String) {
+      names_source(s)
+      put(File.join(d, "f", "keep"), "old\n")
+      File.symlink("elsewhere", File.join(d, "sl"))
+    }
+  end
+
+  # A flat source, so that no directory of the source is also in the
+  # destination: a removal inside a directory the source also holds changes
+  # that directory's time, and stock's own `f/` and `./` lines then come and go
+  # from run to run (measured at 29 and at 27 with a missing argument).
+  private def deleting_setup : Proc(String, String, String, Nil)
+    ->(s : String, d : String, _x : String) {
+      names_source(s, nested: false)
+      put(File.join(d, "zz", "z"))
+      put(File.join(d, "rootgone"))
+    }
+  end
+
+  # Missing arguments `gone/inner/keep` and `gone` name a file and a directory
+  # the destination holds, so the removals are `gone/inner/keep`, `gone/inner/`
+  # and `gone/`.
+  private def missing_setup : Proc(String, String, String, Nil)
+    ->(s : String, d : String, _x : String) {
+      names_source(s, nested: false)
+      put(File.join(d, "gone", "inner", "keep"), "k\n")
     }
   end
 
