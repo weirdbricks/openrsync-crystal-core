@@ -3449,7 +3449,7 @@ used for everything else.
   standing in for a regular file. The destination's own copy is looked at
   first, so a directory only answers for a name the sink does not hold; the
   first copy found is the delta basis and the first copy that agrees is the one
-  that settles the file (size, then `--size-only`/`--ignore-times`, then the
+  that settles the file (size, then `--size-only`/`--ignore-times` unless `-c`, then the
   stamp, then the digest under `-c`). `--compare-dest` leaves a stale
   destination copy removed (without a backup) and writes nothing; `--copy-dest` and `--link-dest`
   build through the exclusive temp name like a received file, a link falling
@@ -3495,7 +3495,8 @@ used for everything else.
   `link_agrees?`), stock replaces the sink's copy by a link to it, whatever the
   sink's own mode or stamp. `Receiver#settle_held_from_basis` does the same, and
   `--compare-dest` removes the sink's copy (no backup is kept for either: stock
-  makes none). `--copy-dest` leaves it. Nothing happens under `-n`, `-I`,
+  makes none). `--copy-dest` leaves it. Nothing happens under `-n`, `-I` without `-c`
+  (with `-c` the digest decides and `-I` is ignored, as in `quick_check`; issue 194),
   `--update` (when the sink's copy is newer), `--ignore-existing`, `--existing`
   with no sink copy, or when the two names already share an inode; `--inplace`,
   `--backup`, `--delay-updates`, `-c`, `--size-only` and `-H` (the group follows

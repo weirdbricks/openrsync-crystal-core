@@ -5265,7 +5265,9 @@ module OpenRsyncCrystalCore
     # Whether a copy in an alternate basis directory is the file the sender
     # described: the same size, the same modification time unless
     # `--ignore-times` says a stamp is no evidence, and - under `--checksum` -
-    # the same digest as well.
+    # the same digest as well. `--checksum` outranks `--ignore-times` as it
+    # does in `quick_check` (issue 194): with both, the stamp and the digest
+    # decide, as they do with `--checksum` alone.
     private def basis_agrees?(entry : FileEntry, candidate : String) : Bool
       stat = File.info?(candidate, follow_symlinks: false)
       return false unless stat && stat.file?
@@ -5274,7 +5276,7 @@ module OpenRsyncCrystalCore
       # for the content (issue 79): a basis copy of the same size with other
       # content would otherwise be linked, copied or left to stand in for it.
       return !@options.checksum || digest_at?(entry, candidate) if @options.size_only
-      return false if @options.ignore_times
+      return false if @options.ignore_times && !@options.checksum
       # The stamp is required even under `--checksum`, which is where this test
       # is not the sink's own quick check: stock rsync 3.5.0 leaves a copy that
       # agrees in content but not in its stamp to the delta (measured: a
