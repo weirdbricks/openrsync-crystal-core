@@ -1,5 +1,6 @@
 require "./spec_helper"
 require "file_utils"
+require "socket"
 
 # `--fake-super` against stock rsync 3.5.0, from both sides of the same seam
 # spec/interop uses: this port's client driving a real `rsync --server` through
@@ -386,6 +387,62 @@ class InteropFakeSuperTest < Minitest::Test
           "the fifo placeholder's stored stat is not stock rsync's"
       end
     end
+  end
+
+  # A fifo or socket already at its name is the thing the list describes, with
+  # the wrong mode and time set: stock rsync keeps the node, sets its attributes
+  # and makes no placeholder beside it, under `--fake-super` as without it
+  # (issue 196).
+  def test_a_fake_super_special_already_in_place_is_kept_and_corrected
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, reference|
+        place_special(File.join(source, "fifo"), :fifo, 0o644, 1_600_000_000)
+        place_special(File.join(source, "socket"), :socket, 0o644, 1_600_000_000)
+        [dest, reference].each do |sink|
+          place_special(File.join(sink, "fifo"), :fifo, 0o600, 1_700_000_000)
+          place_special(File.join(sink, "socket"), :socket, 0o600, 1_700_000_000)
+        end
+
+        options = options(fake_super: true, xattrs: true)
+        argv = OpenRsyncCrystalCore::ServerArgs.build(options, :receiver,
+          sources: ["#{source}/"], protocol: protocol)
+        argv.insert(-2, "--fake-super")
+        run_client(argv, protocol) do |session|
+          OpenRsyncCrystalCore::Receiver.new(session, options, dest, sources: ["#{source}/"]).run
+        end
+
+        status = Process.run("rsync", ["-aX", "--fake-super", "#{source}/", "#{reference}/"],
+          output: Process::Redirect::Close, error: Process::Redirect::Close)
+        assert status.success?, "the reference run failed"
+
+        %w[fifo socket].each do |name|
+          target = File.join(dest, name)
+          info = File.info(target, follow_symlinks: false)
+          assert_equal File.info(File.join(reference, name), follow_symlinks: false).type,
+            info.type, "#{name} is not the kind stock rsync leaves"
+          assert_equal name == "fifo", info.type.pipe?,
+            "#{name} was replaced by a placeholder"
+          assert_equal 0o644, info.permissions.value,
+            "#{name} kept the wrong mode"
+          assert_equal 1_600_000_000, info.modification_time.to_unix,
+            "#{name} kept the wrong time"
+          assert_nil spec_xattr_text(target, STAT),
+            "#{name} has a stored stat although it landed as described"
+        end
+      end
+    end
+  end
+
+  # Makes a fifo or a socket at *path* with the mode and the time given.
+  private def place_special(path : String, kind : Symbol, mode : Int32,
+                            mtime : Int64) : Nil
+    if kind == :fifo
+      assert_equal 0, LibC.mkfifo(path, 0o600_u16)
+    else
+      UNIXServer.new(path).close(delete: false)
+    end
+    File.chmod(path, mode)
+    File.utime(Time.unix(mtime), Time.unix(mtime), path)
   end
 
   # A fake-super basis copy is a regular placeholder whose real mode and ids

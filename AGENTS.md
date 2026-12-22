@@ -3080,9 +3080,11 @@ used for everything else.
   (a stored `4755` lands as `0755`, the setuid bit living in the attribute),
   never `chown`s, and turns a fifo, socket, device or symlink into an empty
   regular file plus the attribute, which is exactly what stock rsync leaves
-  behind. A malformed attribute stops the run rather than being guessed at, and
-  nothing reads it unless the option says so: a foreign `user.rsync.%stat` never
-  becomes an owner, mode or device. **The flag never travels** — stock rsync
+  behind, except that a fifo or socket already at its name is kept and gets its
+  attributes, as stock keeps it (issue 196; a device node takes the same test,
+  which could not be measured as a normal user). A malformed attribute stops
+  the run rather than being guessed at, and nothing reads it unless the option
+  says so: a foreign `user.rsync.%stat` never becomes an owner, mode or device. **The flag never travels** — stock rsync
   puts no `--fake-super` and no `-X` on the peer's command line, so `ServerArgs`
   writes neither, and the server role meets the option only through the
   `-M--fake-super` a client can pass. `-XX` is *not* a spelling of it: a doubled

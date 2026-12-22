@@ -3935,19 +3935,27 @@ module OpenRsyncCrystalCore
     # device number is not compared: `File::Info` does not carry one, so a
     # node of the right kind is left as it is.
     #
-    # Under `--fake-super` a special is a regular placeholder. It is the same
-    # thing only when it is empty and its stored stat describes the same kind,
-    # so a stale regular file keeps no payload and a placeholder for another
-    # kind is replaced instead of re-described (issue 109).
+    # That holds under `--fake-super` too: a fifo or socket that is already
+    # there is kept and gets its attributes, as stock keeps it (issue 196). A
+    # special that is not a node there is a regular placeholder under
+    # `--fake-super`. It is the same thing only when it is empty and its stored
+    # stat describes the same kind, so a stale regular file keeps no payload and
+    # a placeholder for another kind is replaced instead of re-described (issue
+    # 109).
     private def same_special?(entry : FileEntry, info : File::Info,
                               path : String) : Bool
-      if @options.fake_super
-        return false unless info.file? && info.size.zero?
-        stored = Xattrs.read_stat(path)
-        return false unless stored
-        return (stored.mode & FileEntry::FORMAT_MASK) == (entry.mode & FileEntry::FORMAT_MASK)
-      end
+      return true if special_node?(entry, info)
+      return false unless @options.fake_super
+      return false unless info.file? && info.size.zero?
 
+      stored = Xattrs.read_stat(path)
+      return false unless stored
+
+      (stored.mode & FileEntry::FORMAT_MASK) == (entry.mode & FileEntry::FORMAT_MASK)
+    end
+
+    # Whether the name is a fifo, socket or device node of the entry's own kind.
+    private def special_node?(entry : FileEntry, info : File::Info) : Bool
       kind = info.type
       if entry.fifo?
         kind.pipe?
