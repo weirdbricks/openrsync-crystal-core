@@ -1346,6 +1346,7 @@ a local run, a pull and a push.
   on the names it should (issue 253; measured with `-R -i --stats
   --delete-missing-args --delete-before --max-delete=1`, an empty missing
   `gone` and an extraneous `topold`: stock removes `topold` and keeps `gone`).
+  Nor does it search a directory such a name holds.
   Order differences, not fixed. The budget goes to other names here than in
   stock, but never to more names than the cap:
   - A make-way of a regular file (a directory the list replaces with a file)
@@ -1356,20 +1357,15 @@ a local run, a pull and a push.
     the skip count differs by the same amount). Measured: `-R --force
     --delete-missing-args --max-delete=1` with a directory `a` replaced by a file
     and a missing `zz`.
-  - Under an inc-recursive push with `--delete-before` and a missing argument,
-    the whole-list before-scan runs after the chunks (#run_chunked), so a missing
-    argument of an earlier chunk goes before the before-run's removals below the
-    root. A cap that bites between them keeps a different name (measured: `-R -i
-    --stats --delete-missing-args --delete-before --max-delete=3` on a tree with
-    an empty missing `gone`, extraneous `topold` and `z/old`, and a make-way:
-    stock removes `topold`, `a/old` and `z/old`; here `gd/sub/b` goes in place
-    of `z/old`). Caps 0, 1 and 2 match, and with no cap only the order of the
-    `*deleting` lines differs. The single list matches stock at
-    every cap measured (`--no-inc-recursive`, the spec's
-    `test_a_missing_argument_removal_after_a_before_run_single_list_like_stock`).
-  - Under `--delete-during` (single list at 29 and 27, or `--no-inc-recursive`
-    at 31) with a make-way (a directory replaced by a symlink) that holds names,
-    the cap removes different names than stock (the make-way is done first here).
+  - Under `--delete-before`, incremental or single list, the scan reads a
+    directory whose name the list holds as a link or a file, and removes what is
+    in it with the before-run. Stock reads only the directories of its list and
+    empties that one when it makes way, after the whole before-run (issue 258).
+  - Under `--delete-during` with a single list (29 and 27, or
+    `--no-inc-recursive` at 30 and 31) the missing arguments and the make-ways go
+    before the root's own removals, where stock removes those first (issue 258).
+  - Under `--delete-after` and `--force` a file over a directory is made with the
+    file's data, as in the first case.
   A protected-kept directory is not named (see the notices bullet below).
   The `--delete-missing-args` notices (`cannot delete non-empty directory`)
   come before the make-way's in this order, and stock prints them in list
@@ -1378,8 +1374,8 @@ a local run, a pull and a push.
   too (measured at 31 with `-R -i --delete-before` and `--delete-after --force`,
   no cap): the same names, another order. The spec compares these lines as sets;
   the destination tree, the exit and the counts are compared as they are. A cap
-  that bites can keep a different name where the order differs (the inc-recursive
-  difference above); caps 0, 1 and 2 matched in the spec.
+  that bites can keep a different name where the order differs (above); caps 0,
+  1 and 2 matched in the spec.
   Not changed, pre-existing: the CLI's pull does not exit 25 when the cap stops
   it (stock's does; `pull -a --delete --max-delete=1` with an extra name in the
   destination, measured before and after this change). The CLI is in the sibling

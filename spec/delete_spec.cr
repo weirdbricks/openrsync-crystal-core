@@ -68,6 +68,26 @@ class DeleteTest < Minitest::Test
     end
   end
 
+  # A directory a missing argument names is left to `Receiver#delete_missing`:
+  # neither it nor what it holds is a candidate of the scan, which would spend
+  # `--max-delete` on it out of turn (issue 253). What is beside it goes.
+  def test_a_directory_a_missing_argument_names_is_not_searched
+    Dir.mkdir_p(File.join(@sink, "sub", "gone"))
+    File.write(File.join(@sink, "sub", "gone", "inner"), "x\n")
+    File.write(File.join(@sink, "sub", "stale"), "x\n")
+    missing = FileEntry.new("sub/gone", mode: 0_u32)
+    missing.missing = true
+    entries = [
+      FileEntry.new("sub", mode: FileEntry::FORMAT_DIR, top_level: true),
+      missing,
+    ]
+
+    options = Options.new(recursive: true, del: DeleteMode::Before, delete_missing_args: true)
+    candidates = Delete.scan(@sink, FileList.new(entries), Rules.new, options, protocol: 31)
+
+    assert_equal ["sub/stale"], candidates.map(&.name)
+  end
+
   # The same for a top-level entry a fold emptied: it names nothing the list
   # describes, so it is no scan root either.
   def test_a_folded_top_level_directory_is_not_scanned_for_deletion

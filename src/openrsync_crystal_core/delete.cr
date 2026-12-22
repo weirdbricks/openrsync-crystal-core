@@ -130,7 +130,12 @@ module OpenRsyncCrystalCore
 
       # A directory the list holds without its content (`no_content_names`) is
       # kept whole, as stock keeps it, so the scan does not search below it.
-      kept = (kept.map { |name| normalise(name) } + no_content_names(list)).to_set
+      # Neither does it search a directory a missing argument names: stock's scan
+      # reads the directories of its list, and that name is not one there. Its
+      # contents go with it in `Receiver#delete_missing`, or `--max-delete` would
+      # be spent on them out of turn (issue 253).
+      missing = list.entries.select(&.missing?).map { |entry| normalise(entry.name) }
+      kept = (kept.map { |name| normalise(name) } + no_content_names(list) + missing).to_set
       # A top-level root drives the recursive scan below, so one the list does
       # not describe must not seed it: a pruned top-level directory's contents
       # are not the transfer's to delete (issue 89).

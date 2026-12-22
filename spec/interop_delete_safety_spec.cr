@@ -259,9 +259,8 @@ class InteropDeleteSafetyTest < Minitest::Test
 
   # A before-run and a missing argument in one single list: the before-run
   # removes first, as stock's does, so a cap that bites between the two keeps
-  # the same names. The inc-recursive push runs its whole-list before-scan
-  # after the chunks, which is a known difference (see AGENTS.md, order
-  # differences), so this test is the single list's.
+  # the same names. Larger caps can keep other names where a make-way is in the
+  # tree (issue 258, see AGENTS.md, order differences).
   def test_a_missing_argument_removal_after_a_before_run_single_list_like_stock
     [31, 30, 29, 27].each do |protocol|
       [["--delete-missing-args", "--delete-before"],
