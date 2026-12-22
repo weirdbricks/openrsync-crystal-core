@@ -1282,11 +1282,32 @@ a local run, a pull and a push.
   delete nothing, a positive number is the cap for the whole run (a per-chunk
   run is handed what is left). A peer's `--max-delete=-1` reads as 0; ours spells
   0 as `-1` on a peer's command line, as stock does for 0, -1 and -3.
-  `Delete::Counts#skipped` counts what the cap kept, a directory it could not
-  empty not being a skip of its own; `Receiver#deletions_skipped` and
-  `#delete_limit_reached?` are the caller's exit-25 state, and the server
-  settles 23 over 24 over 25 (measured: an error and the cap exit 23, vanished
-  and the cap exit 24; at 27 stock lets 25 win in a local run).
+  `Delete::Counts#skipped` counts what the cap kept, by stock's rule (issue 248,
+  measured on stock 3.5.0 over many trees and every timing): a name the cap
+  keeps is one skip, and a name already gone is not counted; a directory with
+  nothing left when its turn comes is one skip; a directory still holding a
+  name at its turn is named "cannot delete non-empty directory" and is one skip,
+  except a top directory (one directly inside a listed directory, or a child of
+  the chunk's directory), which is named but not counted. Each name counts once
+  across the make-way and before-run passes (`Receiver`'s `@counted_skips`), a
+  dry run counts what a real run does, and 0 and negative caps count as 0. The
+  caller's exit-25 state is `Receiver#deletions_skipped` and
+  `#delete_limit_reached?`, and the server settles 23 over 24 over 25 (measured:
+  an error and the cap exit 23, vanished and the cap exit 24; at 27 stock lets
+  25 win in a local run). The "Deletions stopped due to --max-delete limit (N
+  skipped)" line goes through `Receiver#announce_delete_limit`: a server sends
+  it once as an error message from protocol 29 (stock's own stream), sent before
+  the final NDX_DONE because a stock client drops anything after it; at 27 a
+  server sends none, as stock's push does not. A pulling client writes it to
+  `diagnostics`, as its other notices. The CLI does not set `diagnostics`, so the
+  CLI does not print it (not changed).
+  Known differences, not fixed: a run with `--delete-during` (single list at
+  29 and 27, or `--no-inc-recursive` at 31) on a tree where a make-way (a
+  directory replaced by a symlink) holds names, removes different names under a
+  cap than stock (the make-way is done first here); `--delete-missing-args` and
+  `--force` removals (`remove_tree`) ignore `--max-delete` (stock keeps them and
+  exits 25); a protected-kept directory is not named (see the notices bullet
+  below).
 
 - **A receiving side's own scan error stops the later removals (issue 221).**
   A directory the delete scan cannot read, or an entry in one it cannot look

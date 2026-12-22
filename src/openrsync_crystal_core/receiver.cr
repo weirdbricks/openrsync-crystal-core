@@ -398,6 +398,11 @@ module OpenRsyncCrystalCore
     # LOOK_FAILED), and whether the skip message for them is out yet.
     @scan_failures : Array(String)
     @skip_announced : Bool
+    # Whether the `--max-delete` line is out yet (#announce_delete_limit).
+    @limit_announced : Bool
+    # The names `--max-delete` has kept so far this run, each counted once
+    # (Delete.apply `counted:`).
+    @counted_skips : Set(String)
     # The removals a `--delete-delay` push decided chunk by chunk and holds
     # until the transfer's data is in, each with the I/O-error answer it was
     # decided under (#delete_chunk_directory, #apply_held_deletions).
@@ -511,6 +516,8 @@ module OpenRsyncCrystalCore
       @dry_named = Set(String).new
       @scan_failures = [] of String
       @skip_announced = false
+      @limit_announced = false
+      @counted_skips = Set(String).new
       @held_deletions = [] of {Array(Delete::Candidate), Bool}
       @wire_io_seen = 0
       @marker_seen = false
@@ -730,6 +737,7 @@ module OpenRsyncCrystalCore
       else
         run_single(forwarding)
       end
+      announce_delete_limit
       close_batch
     ensure
       # One reader serves the whole transfer (a compressed stream's
@@ -1892,6 +1900,20 @@ module OpenRsyncCrystalCore
       announce_skipped_deletions if skipped
     end
 
+    # The line `--max-delete` stopped the run with, once, with the count of
+    # names the cap kept (`Delete::Counts#skipped`). Stock says it on stderr,
+    # so it goes the way the other notices of this side go: a server sends it
+    # as an error message from protocol 29 (measured: a stock client shows it
+    # on stderr); at 27 stock's receiver sends no such line (measured), and a
+    # client role keeps it in #problems and writes it to #diagnostics.
+    private def announce_delete_limit : Nil
+      return if @limit_announced || @deletions_skipped.zero?
+      return if @server && @session.protocol < 29
+
+      @limit_announced = true
+      report_notice("Deletions stopped due to --max-delete limit (#{@deletions_skipped} skipped)")
+    end
+
     # The one line both skips print, once per run: stock's receiver says it
     # when a removal is held back by an I/O error, from either side.
     private def announce_skipped_deletions : Nil
@@ -1955,7 +1977,7 @@ module OpenRsyncCrystalCore
       end
       counts = Delete.apply(deletions, options, report, backup: @backup, warn: refused,
         kept: kept, announce: deletion_announcer, interrupt: -> { @session.wire.check_stopped! },
-        log: @log)
+        log: @log, counted: @counted_skips)
       @deleted_total += counts.total
       @stats.count_deletions(counts)
       @deletions_skipped += counts.skipped
@@ -2112,6 +2134,9 @@ module OpenRsyncCrystalCore
       read_peer_stats unless @server
       deletion_phase if @session.delete_phase?
       before_final.try &.call
+      # Before the final request: a stock client stops reading after its own
+      # goodbye, so a line sent after it is lost (measured at 29 to 31).
+      announce_delete_limit
       @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
       report_stats_messages
     end

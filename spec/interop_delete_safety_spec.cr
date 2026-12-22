@@ -212,6 +212,65 @@ class InteropDeleteSafetyTest < Minitest::Test
     end
   end
 
+  # A run stopped by `--max-delete` says what stock says: the "Deletions
+  # stopped" line once on stderr with stock's count, and "cannot delete
+  # non-empty directory" for each directory the cap left holding a name, and
+  # only those (measured at 27, 29, 30 and 31, every timing). At 27 a stock
+  # receiver sends no such line, so this one sends none either.
+  def test_a_run_stopped_by_max_delete_says_what_stock_says
+    [31, 30, 29, 27].each do |protocol|
+      (TIMINGS + ["--delete"]).each do |timing|
+        [0, 2, 6, 100].each do |limit|
+          words = [timing, "--max-delete=#{limit}"]
+          what = "push #{words.join(' ')} at #{protocol}"
+          reference = stock_run(:push, words, protocol, :nested, ours: false)
+          ours = stock_run(:push, words, protocol, :nested, ours: true)
+
+          assert_equal reference.exit_code, ours.exit_code, what
+          assert_equal reference.dest, ours.dest, what
+          assert_equal limit_lines(reference.diagnostics), limit_lines(ours.diagnostics), what
+          assert_equal directory_lines(reference.output), directory_lines(ours.output), what
+        end
+      end
+    end
+  end
+
+  # The single list (`--no-inc-recursive`) counts the same way, with the cap
+  # spent in one list rather than per chunk.
+  def test_a_single_list_run_stopped_by_max_delete_says_what_stock_says
+    [31, 29].each do |protocol|
+      TIMINGS.each do |timing|
+        [0, 2, 6].each do |limit|
+          words = [timing, "--no-inc-recursive", "--max-delete=#{limit}"]
+          what = "push #{words.join(' ')} at #{protocol}"
+          reference = stock_run(:push, words, protocol, :nested, ours: false)
+          ours = stock_run(:push, words, protocol, :nested, ours: true)
+
+          assert_equal reference.exit_code, ours.exit_code, what
+          assert_equal reference.dest, ours.dest, what
+          assert_equal limit_lines(reference.diagnostics), limit_lines(ours.diagnostics), what
+          assert_equal directory_lines(reference.output), directory_lines(ours.output), what
+        end
+      end
+    end
+  end
+
+  # The same count on a dry run, which removes nothing and names what it would.
+  def test_a_dry_run_stopped_by_max_delete_says_what_stock_says
+    [31, 30, 29, 27].each do |protocol|
+      [["-n", "--delete", "--max-delete=1"], ["-n", "--delete-after", "--max-delete=3"]].each do |words|
+        what = "push #{words.join(' ')} at #{protocol}"
+        reference = stock_run(:push, words, protocol, :nested, ours: false)
+        ours = stock_run(:push, words, protocol, :nested, ours: true)
+
+        assert_equal reference.exit_code, ours.exit_code, what
+        assert_equal reference.dest, ours.dest, what
+        assert_equal limit_lines(reference.diagnostics), limit_lines(ours.diagnostics), what
+        assert_equal directory_lines(reference.output), directory_lines(ours.output), what
+      end
+    end
+  end
+
   # === this shard's client ===
 
   # This shard's client pulls from a stock sender: the unreadable directory is
@@ -295,6 +354,32 @@ class InteropDeleteSafetyTest < Minitest::Test
     end
   end
 
+  # Our client pulling says what stock says when the cap stops it: the line goes
+  # to its diagnostics, the directories to its output (the lines a `-i` run
+  # prints), and the tree and the cap's exit agree with stock's.
+  def test_our_client_says_what_stock_says_when_max_delete_stops_it
+    [31, 30, 29, 27].each do |protocol|
+      (TIMINGS + ["--delete"]).each do |timing|
+        [0, 2, 6].each do |limit|
+          words = [timing, "--max-delete=#{limit}"]
+          what = "pull #{words.join(' ')} at #{protocol}"
+          reference = stock_run(:pull, words, protocol, :nested, ours: false)
+          with_tree(:nested) do |source, dest|
+            diagnostics = IO::Memory.new
+            output = IO::Memory.new
+            outcome = run_client(:pull, source, dest, protocol, delete_mode(timing), peer: :stock,
+              max_delete: limit.to_i64, diagnostics: diagnostics, output: output)
+
+            assert_equal reference.dest, tree(dest), what
+            assert_equal !limit_lines(reference.diagnostics).empty?, outcome.limit_reached, what
+            assert_equal limit_lines(reference.diagnostics), limit_lines(diagnostics.to_s), what
+            assert_equal directory_lines(reference.output), directory_lines(output.to_s), what
+          end
+        end
+      end
+    end
+  end
+
   # The cap in argv: "not given" is nothing, 0 is stock's -1.
   def test_the_peers_command_line_spells_zero_as_stock_does
     [{nil, nil}, {0_i64, "--max-delete=-1"}, {-3_i64, "--max-delete=-1"},
@@ -316,6 +401,16 @@ class InteropDeleteSafetyTest < Minitest::Test
 
   private def skip_count(output : String) : Int32
     output.lines.count(SKIP_LINE)
+  end
+
+  # The line a run stopped by `--max-delete` ends with, and the lines naming
+  # each directory the cap left holding a name (stock's own words).
+  private def limit_lines(diagnostics : String) : Array(String)
+    diagnostics.lines.select(&.starts_with?("Deletions stopped due to --max-delete limit"))
+  end
+
+  private def directory_lines(output : String) : Array(String)
+    output.lines.select(&.starts_with?("cannot delete non-empty directory"))
   end
 
   private def assert_matches_stock(direction : Symbol, words : Array(String),
@@ -382,6 +477,9 @@ class InteropDeleteSafetyTest < Minitest::Test
   # * `:unreadable_both`: `:unreadable`, and `a/locked` in the sink is
   #   unreadable as well (an I/O error on each side of the same run).
   # * `:stale`: nothing is unreadable; the sink holds `x1` and `x2` too.
+  # * `:nested`: nothing is unreadable; the sink holds `z/deep/inner/b`, an
+  #   empty `z/deep/empty` and an empty `e1`, so a cap stops inside a directory,
+  #   between two of them and before one.
   private def with_tree(shape : Symbol, &)
     root = File.join(Dir.tempdir, "openrsync-delete-safety-#{Random::Secure.hex(6)}")
     source = File.join(root, "source")
@@ -399,15 +497,7 @@ class InteropDeleteSafetyTest < Minitest::Test
       File.write(File.join(dest, "a", "old"), "old\n")
       File.write(File.join(dest, "z", "old"), "old\n")
       File.write(File.join(dest, "topold"), "old\n")
-      File.write(File.join(source, "a", "f"), "f\n") if shape == :unreadable_file
-      if shape == :unreadable_sink
-        FileUtils.rm_rf(File.join(source, "locked"))
-        FileUtils.rm_rf(File.join(dest, "locked"))
-      end
-      if shape == :unreadable_sink || shape == :unreadable_both
-        Dir.mkdir_p(File.join(dest, "a", "locked"))
-        File.write(File.join(dest, "a", "locked", "precious"), "precious\n")
-      end
+      seed_shape(shape, source, dest)
       stamp(source)
       stamp(dest)
       case shape
@@ -437,6 +527,25 @@ class InteropDeleteSafetyTest < Minitest::Test
       open_up(root)
       FileUtils.rm_rf(root)
     end
+  end
+
+  # What a shape adds to the trees before they are stamped.
+  private def seed_shape(shape : Symbol, source : String, dest : String) : Nil
+    File.write(File.join(source, "a", "f"), "f\n") if shape == :unreadable_file
+    if shape == :unreadable_sink
+      FileUtils.rm_rf(File.join(source, "locked"))
+      FileUtils.rm_rf(File.join(dest, "locked"))
+    end
+    if shape == :unreadable_sink || shape == :unreadable_both
+      Dir.mkdir_p(File.join(dest, "a", "locked"))
+      File.write(File.join(dest, "a", "locked", "precious"), "precious\n")
+    end
+    return unless shape == :nested
+
+    Dir.mkdir_p(File.join(dest, "z", "deep", "inner"))
+    Dir.mkdir_p(File.join(dest, "z", "deep", "empty"))
+    Dir.mkdir_p(File.join(dest, "e1"))
+    File.write(File.join(dest, "z", "deep", "inner", "b"), "b\n")
   end
 
   # Gives the owner back access to everything below a path, so a tree can be
@@ -523,7 +632,8 @@ class InteropDeleteSafetyTest < Minitest::Test
   private def run_client(direction : Symbol, source : String, dest : String,
                          protocol : Int32, mode : OpenRsyncCrystalCore::DeleteMode,
                          peer : Symbol, max_delete : Int64? = nil,
-                         inc_recurse : Bool = false) : ClientRun
+                         inc_recurse : Bool = false,
+                         diagnostics : IO? = nil, output : IO? = nil) : ClientRun
     transfer = OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
       preserve_perms: true, del: mode, max_delete: max_delete)
     role = if direction == :pull
@@ -549,6 +659,8 @@ class InteropDeleteSafetyTest < Minitest::Test
       OpenRsyncCrystalCore::Handshake.client(session)
       if direction == :pull
         receiver = OpenRsyncCrystalCore::Receiver.new(session, transfer, dest, sources: ["#{source}/"])
+        receiver.diagnostics = diagnostics
+        receiver.itemize_io = output
         receiver.run
         done.send({receiver.errors, receiver.delete_limit_reached?})
       else

@@ -49,12 +49,17 @@ module OpenRsyncCrystalCore
 
     # One path set for deletion: its transfer-relative name, where it lives
     # in the sink, and whether it is a directory.
+    #
+    # `top` is set for a directory the scan found directly inside a directory
+    # the list names (or inside the one a chunk describes), which is the level
+    # `--max-delete` counts differently: see #apply.
     struct Candidate
       getter name : String
       getter path : String
       getter? directory : Bool
+      getter? top : Bool
 
-      def initialize(@name : String, @path : String, @directory : Bool)
+      def initialize(@name : String, @path : String, @directory : Bool, @top : Bool = false)
       end
     end
 
@@ -121,21 +126,7 @@ module OpenRsyncCrystalCore
 
       root = named_root(root)
 
-      # The sender's names and the sink names are compared in the same form.
-      # A wire name may carry `./`, a doubled slash or a trailing one, all of
-      # which `validate_path!` lets through, while a name met on disk is
-      # already canonical; folding the list side keeps a file the sender did
-      # name from being scheduled for deletion.
-      wanted = Set(String).new
-      list.entries.each do |entry|
-        # An entry the list carries but does not describe (a pruned directory,
-        # a missing argument that asks for a deletion, or a name a fold
-        # emptied) is not a name the sink should still hold, so the sink's copy
-        # is a candidate.
-        next unless described?(entry)
-
-        wanted << normalise(entry.name)
-      end
+      wanted, listed = described_names(list)
 
       # A directory the list holds without its content (`no_content_names`) is
       # kept whole, as stock keeps it, so the scan does not search below it.
@@ -174,7 +165,7 @@ module OpenRsyncCrystalCore
         # so a directory the list names is never entered; one it does not name
         # is emptied and removed whole by the scan itself.
         scan_directory(candidates, path, top == "." ? "" : top,
-          wanted, kept, rules, options, perishing: false, device: device,
+          wanted, kept, listed, rules, options, perishing: false, device: device,
           depth: 0, max_depth: max_depth, one_level: !options.recursive,
           backup: backup, trouble: trouble, protocol: protocol)
       end
@@ -241,9 +232,31 @@ module OpenRsyncCrystalCore
                       max_depth : Int32 = MAX_DEPTH) : {Array(Candidate), Bool}
       candidates = [] of Candidate
       kept = scan_directory(candidates, path, normalise(name), Set(String).new,
-        Set(String).new, rules, options, perishing: true, device: nil, depth: 0, max_depth: max_depth,
+        Set(String).new, Set(String).new, rules, options, perishing: true, device: nil, depth: 0, max_depth: max_depth,
         one_level: false, backup: backup, trouble: trouble, protocol: protocol)
       {candidates, kept}
+    end
+
+    # The names the list describes, in the form the sink's names are compared
+    # in, and the ones among them that are directories (`listed`). A wire name
+    # may carry `./`, a doubled slash or a trailing one, all of which
+    # `validate_path!` lets through, while a name met on disk is already
+    # canonical; folding the list side keeps a file the sender did name from
+    # being scheduled for deletion.
+    private def described_names(list : FileList) : {Set(String), Set(String)}
+      wanted = Set(String).new
+      listed = Set(String).new
+      list.entries.each do |entry|
+        # An entry the list carries but does not describe (a pruned directory,
+        # a missing argument that asks for a deletion, or a name a fold
+        # emptied) is not a name the sink should still hold, so the sink's copy
+        # is a candidate.
+        next unless described?(entry)
+
+        wanted << normalise(entry.name)
+        listed << normalise(entry.name) if entry.directory?
+      end
+      {wanted, listed}
     end
 
     # What one directory of the sink holds and the sender did not offer, which
@@ -289,8 +302,11 @@ module OpenRsyncCrystalCore
           return candidates unless push_rules(rules, root, ancestor, pushed, trouble)
         end
 
+        # The chunk's directory is a listed one: the chunk is what the list says
+        # it holds, so its children are the top level of this scan.
+        listed = Set{name}
         scan_directory(candidates, path, name == "." ? "" : name,
-          wanted, Set(String).new, rules, options, perishing: false, device: device,
+          wanted, Set(String).new, listed, rules, options, perishing: false, device: device,
           depth: 0, max_depth: max_depth, one_level: true, backup: backup,
           trouble: trouble, protocol: protocol)
       ensure
@@ -416,6 +432,7 @@ module OpenRsyncCrystalCore
     # its contents travel with it.
     private def scan_directory(candidates : Array(Candidate), path : String,
                                prefix : String, wanted : Set(String), kept : Set(String),
+                               listed : Set(String),
                                rules : Rules, options : Options, perishing : Bool,
                                device : Int64?, depth : Int32,
                                max_depth : Int32, one_level : Bool,
@@ -450,12 +467,12 @@ module OpenRsyncCrystalCore
         # order.
         later = [] of Tuple(String, String)
         sorted_children(path, children, protocol, prefix, trouble).reverse_each do |child, info|
-          survivors = true if scan_child(candidates, child, info, path, prefix, wanted, kept,
+          survivors = true if scan_child(candidates, child, info, path, prefix, wanted, kept, listed,
                                 rules, options, perishing, device, depth, max_depth,
                                 one_level, backup, trouble, protocol, later) || survivors
         end
         later.reverse_each do |child_path, name|
-          scan_directory(candidates, child_path, name, wanted, kept, rules, options,
+          scan_directory(candidates, child_path, name, wanted, kept, listed, rules, options,
             perishing, device, depth + 1, max_depth, one_level, backup, trouble, protocol)
         end
       ensure
@@ -471,7 +488,7 @@ module OpenRsyncCrystalCore
     # not entered here but added to `later`.
     private def scan_child(candidates : Array(Candidate), child : String, info : File::Info?,
                            path : String, prefix : String, wanted : Set(String),
-                           kept : Set(String), rules : Rules,
+                           kept : Set(String), listed : Set(String), rules : Rules,
                            options : Options, perishing : Bool, device : Int64?,
                            depth : Int32, max_depth : Int32,
                            one_level : Bool, backup : Backup?,
@@ -518,13 +535,20 @@ module OpenRsyncCrystalCore
 
       # Something inside survives, so this directory stays too: it could not be
       # removed, and its parent must not be scheduled either.
-      return true if scan_directory(candidates, child_path, name, wanted, kept, rules,
+      return true if scan_directory(candidates, child_path, name, wanted, kept, listed, rules,
                        options, perishing: true, device: device, depth: depth + 1,
                        max_depth: max_depth, one_level: false, backup: backup,
                        trouble: trouble, protocol: protocol)
 
-      candidates << Candidate.new(name, child_path, true)
+      candidates << Candidate.new(name, child_path, true, top: top_directory?(prefix, listed))
       false
+    end
+
+    # Whether the directory *prefix* is one the list describes, so that the
+    # directories inside it are top directories (see Candidate#top?). The root
+    # is the list's ".".
+    private def top_directory?(prefix : String, listed : Set(String)) : Bool
+      listed.includes?(prefix.empty? ? "." : prefix)
     end
 
     # The children of a directory with what is known about each, in the order
@@ -658,11 +682,23 @@ module OpenRsyncCrystalCore
     #
     # `--max-delete` caps the run: nil means no cap, a positive number is the
     # cap, and 0 (or any negative number) deletes nothing. The names the cap
-    # kept are counted in `Counts#skipped`, the way stock rsync counts them: a
-    # directory that could not be emptied because of the cap is not a skip of
-    # its own, since it would not have been removed anyway. A dry run
-    # removes nothing but still names what a real run would have taken, which
-    # is what every other dry-run report here says.
+    # kept are counted in `Counts#skipped`, the way stock rsync counts them
+    # (measured at 27, 29, 30 and 31, every timing, a dry run too):
+    # - a name that is not a directory is one skip;
+    # - a directory with nothing left in it when its turn comes (it was empty,
+    #   or everything in it was removed) is one skip;
+    # - a directory that still holds a name when its turn comes is named with
+    #   `kept` ("cannot delete non-empty directory") and counted as one skip,
+    #   unless it is a top directory (`Candidate#top?`), which stock names but
+    #   does not count.
+    # Whether a directory still holds a name is known from the names this call
+    # has kept (`blocked`), not from the sink, so a dry run, which removes
+    # nothing, reads the same answer a real run gives. A dry run still names
+    # what a real run would have taken, as every other dry-run report here does.
+    #
+    # `counted` holds the paths a run has counted as skipped already: a name the
+    # cap kept in one scan and meets again in another (the before-run and a
+    # make-way over the same name) is named again but counted once.
     #
     # `report` is where `-i` marks a name it removed with a star, ported from
     # `flist_gen_dels()`; nil reports nothing.
@@ -691,21 +727,28 @@ module OpenRsyncCrystalCore
               kept : Proc(Candidate, Nil)? = nil,
               announce : Proc(Candidate, Nil)? = nil,
               interrupt : Proc(Nil)? = nil,
-              log : LogFile? = nil) : Counts
+              log : LogFile? = nil,
+              counted : Set(String)? = nil) : Counts
       limit = options.max_delete
       format = LogFile::Format.parse(options.out_format || LogFile::DEFAULT_FORMAT, "--out-format") if report
       counts = Counts.new
       count = 0
       skipped = 0
       failed = 0
-      # Directories that still hold a name the cap kept.
+      # Directories that still hold a name this call kept (the parents of those
+      # names). Candidates come children first, so a directory's answer is in
+      # by the time its own turn comes.
       blocked = Set(String).new
       candidates.each do |candidate|
         # Called before each name, so a run that was asked to stop does not
         # take the rest of a long list of removals with it.
         interrupt.try(&.call)
         if limit && count.to_i64 >= limit
-          skipped += 1 unless candidate.directory? && blocked.includes?(candidate.path)
+          # A name that is already gone (a make-way of this run removed it, say)
+          # is not one the cap kept, and no report holds it.
+          next unless still_there?(candidate.path)
+
+          skipped += keep_under_cap(candidate, blocked, counted, kept)
           blocked << File.dirname(candidate.path)
           next
         end
@@ -721,6 +764,8 @@ module OpenRsyncCrystalCore
         end
 
         unless remove(candidate, backup, kept) { |error| failed += 1; warn.try(&.call(candidate, error)) }
+          # A name that is still there keeps its parent from being empty.
+          blocked << File.dirname(candidate.path) if still_there?(candidate.path)
           next
         end
 
@@ -801,6 +846,30 @@ module OpenRsyncCrystalCore
       mode = directory ? FileEntry::FORMAT_DIR : 0_u32
       LogFile::Line.new(name, mode, 0_i64, 0_i64, nil, false,
         Itemized.new, "del.", deletion: true)
+    end
+
+    # Counts one name the cap keeps, and names it to *kept* when it is a
+    # directory still holding a name (`blocked`). The name is counted once across
+    # the calls of a run (`counted`), and a top directory is named but not
+    # counted. Returns the skips it adds (0 or 1).
+    private def keep_under_cap(candidate : Candidate, blocked : Set(String),
+                               counted : Set(String)?, kept : Proc(Candidate, Nil)?) : Int32
+      return 0 unless counted.nil? || counted.add?(candidate.path)
+
+      if candidate.directory? && blocked.includes?(candidate.path)
+        kept.try(&.call(candidate))
+        candidate.top? ? 0 : 1
+      else
+        1
+      end
+    end
+
+    # Whether something is still at *path*: a name that another process removed
+    # is gone, and one that cannot be examined is taken as still there.
+    private def still_there?(path : String) : Bool
+      !File.info?(path, follow_symlinks: false).nil?
+    rescue File::Error
+      true
     end
 
     # Removes one candidate and reports whether it really went away. Anything
