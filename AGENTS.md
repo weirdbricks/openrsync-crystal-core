@@ -2058,7 +2058,8 @@ tree its runs leave behind — and each has a spec of its own in
   (`#settle_late`, issue 254): a regular file's way is made when its data is
   asked for, so its `>f+++` line, its count and the follower's `hf` line and
   wire item come once that request is written, and a refused one earns none of
-  them. Measured at 31 with `--delete -b`, `--max-delete=0`, `--force -b` and
+  them. The lines of the names after the first such name wait with it, so the
+  list's order is kept. Measured at 31 with `--delete -b`, `--max-delete=0`, `--force -b` and
   `-n`: the port prints the follower's line in the round, where stock prints it
   at the link, so their order differs. A dry run of a follower over a symlink
   still says `hf+++` and counts it, where stock says `hf...p` and counts nothing

@@ -1518,7 +1518,7 @@ module OpenRsyncCrystalCore
       deferred = report_settled(rest)
       windows = entries.each_slice(WINDOW).to_a
       windows.each_with_index do |window, i|
-        request_window(window, links, failed, i == windows.size - 1 ? deferred : [] of ItemPending)
+        request_window(window, links, failed, i == windows.size - 1 ? deferred : [] of ItemSlot)
       end
       link_chunk_followers(entries, links) if links && @options.modern_removal?
     end
@@ -1549,7 +1549,7 @@ module OpenRsyncCrystalCore
     # those requests and the window's attribute reports asked for, written and
     # read at the same time.
     private def request_window(entries : Array(FileEntry), links : HardLinks?,
-                               failed : Array(Int32), late : Array(ItemPending)) : Nil
+                               failed : Array(Int32), late : Array(ItemSlot)) : Nil
       failed.concat(exchange_requests do |requests|
         entries.each do |entry|
           request_entry(entry.wire_index, entry, links, requests)

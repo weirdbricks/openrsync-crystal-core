@@ -23,6 +23,22 @@ class InteropRefusedWayTest < Minitest::Test
     run_shapes(forced_shapes)
   end
 
+  # The names after a cleared one keep their place: its line waits for its
+  # request, and theirs wait behind it. At 29 stock's removals come first too, so
+  # the whole output can be compared in order.
+  def test_the_lines_after_a_cleared_name_keep_the_lists_order
+    run_shapes([Shape.new("a regular file where a non-empty directory is, among others, deleted, itemized",
+      ->(s : String, d : String, _x : String) {
+        put(File.join(s, "a"), "aaa\n")
+        put(File.join(s, "n"), "nnn\n")
+        put(File.join(s, "z"), "zzz\n")
+        put(File.join(d, "n", "inner"))
+      },
+      ["-rli", "--delete", "--stats"], ["@SRC@/"],
+      ->(_x : String) { base(del: DeleteMode::Unspecified) },
+      status: 0, protocols: [29], itemized: true, root: true, chunked: false, lines_only: true, in_order: true)])
+  end
+
   private def leader_shapes : Array(Shape)
     list = [] of Shape
     [false, true].each do |pushing|

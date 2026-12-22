@@ -74,40 +74,34 @@ module OpenRsyncCrystalCore
     # Settles the slots #report_ready returned, once the removals made by
     # #prepare_ways and #check_follower_ways have been tried, and says what stays.
     # A regular file's way is decided only when its request is written, and so
-    # is a follower's of a regular leader: those are returned for #settle_late,
-    # and such a follower's wire item waits for it too (#request_entry).
-    private def report_settled(rest : Array(ItemSlot)) : Array(ItemPending)
-      late = [] of ItemPending
-      saids = [] of ItemSaid
+    # is a follower's of a regular leader: from the first such name on, the slots
+    # are returned for #settle_late, so the lines keep the list's order. Such a
+    # follower's wire item waits for it too (#request_item).
+    private def report_settled(rest : Array(ItemSlot)) : Array(ItemSlot)
+      slots = [] of ItemSlot
       rest.each do |slot|
-        case slot
-        when ItemSaid
-          saids << slot
+        if slot.is_a?(ItemPending) && !slot.entry.regular?
+          settle_item(slot).try { |said| slots << said }
         else
-          if slot.entry.regular?
-            late << slot
-            @late_names << slot.entry.name if slot.leader
-          elsif said = settle_item(slot)
-            saids << said
-          end
+          slots << slot
+          @late_names << slot.entry.name if slot.is_a?(ItemPending) && slot.leader
         end
       end
-      emit_said(saids)
-      late
+      report_ready(slots)
     end
 
     # Settles the names #report_settled held back, once the requests of their
     # round are written (so a leader's refusal is known), and sends the wire
     # item of a follower that is still linked. It goes out in the round, before
     # its marker, as stock's does after the leader's data.
-    private def settle_late(late : Array(ItemPending), requests : Requests) : Nil
-      saids = [] of ItemSaid
-      late.each do |item|
-        @late_names.delete(item.entry.name)
-        if said = settle_item(item)
-          saids << said
-        end
-        request_item(item.index, item.entry, requests) if item.leader
+    private def settle_late(late : Array(ItemSlot), requests : Requests) : Nil
+      saids = late.compact_map do |slot|
+        next slot if slot.is_a?(ItemSaid)
+
+        @late_names.delete(slot.entry.name)
+        said = settle_item(slot)
+        request_item(slot.index, slot.entry, requests) if slot.leader
+        said
       end
       emit_said(saids)
     end
