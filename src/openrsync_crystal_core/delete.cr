@@ -666,6 +666,10 @@ module OpenRsyncCrystalCore
     # `announce` is told of every name that goes (or would, in a dry run), after
     # the report: a receiving server hands it to its client as a message.
     #
+    # A directory that still holds a name when its removal is tried is told to
+    # `kept`, as stock says "cannot delete non-empty directory" for it. The run
+    # goes on, and the directory is neither counted nor a failure.
+    #
     # A removal the filesystem refuses is told to `warn` and counted in
     # `Counts#failed`. It does not count against the cap (measured: with
     # `--max-delete=1` and three names that cannot go, stock tries all three,
@@ -673,6 +677,7 @@ module OpenRsyncCrystalCore
     def apply(candidates : Array(Candidate), options : Options,
               report : IO? = nil, backup : Backup? = nil,
               warn : Proc(Candidate, File::Error, Nil)? = nil,
+              kept : Proc(Candidate, Nil)? = nil,
               announce : Proc(Candidate, Nil)? = nil,
               interrupt : Proc(Nil)? = nil,
               log : LogFile? = nil) : Counts
@@ -704,7 +709,7 @@ module OpenRsyncCrystalCore
           next
         end
 
-        unless remove(candidate, backup) { |error| failed += 1; warn.try(&.call(candidate, error)) }
+        unless remove(candidate, backup, kept) { |error| failed += 1; warn.try(&.call(candidate, error)) }
           next
         end
 
@@ -798,11 +803,15 @@ module OpenRsyncCrystalCore
     # name the sink already had survives in the place the caller named. Only a
     # name that is not there, which loses no data, and one that is already a
     # copy fall through to the removal.
-    private def remove(candidate : Candidate, backup : Backup?, & : File::Error ->) : Bool
+    private def remove(candidate : Candidate, backup : Backup?, kept : Proc(Candidate, Nil)?,
+                       & : File::Error ->) : Bool
       if candidate.directory?
-        # A protected entry inside kept the directory alive, which is not an
-        # error: openrsync warns "not empty, cannot delete" and moves on.
-        return false unless Dir.empty?(candidate.path)
+        # A name inside kept the directory alive, which is not an error: the run
+        # goes on, and stock says so ("cannot delete non-empty directory").
+        unless Dir.empty?(candidate.path)
+          kept.try(&.call(candidate))
+          return false
+        end
 
         Dir.delete(candidate.path)
       else
@@ -814,6 +823,12 @@ module OpenRsyncCrystalCore
       end
       true
     rescue error : File::Error
+      # A directory that filled in between the check and the removal is the same
+      # report as one that was not empty to begin with.
+      if candidate.directory? && error.os_error.in?(Errno::ENOTEMPTY, Errno::EEXIST)
+        kept.try(&.call(candidate))
+        return false
+      end
       # A name another process removed first is not a failure of ours, and
       # neither is one whose directory the run replaced with something else
       # (a link or a file over a directory, which the candidate was scanned in).

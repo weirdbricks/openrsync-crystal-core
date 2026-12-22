@@ -3531,6 +3531,14 @@ used for everything else.
   made as `a~` goes at the end, as stock does, at 27, 29, 30 and 31); a
   chunked pull's whole-list scan under `--delete-delay` and `--delete-during`
   drops them (`without_copies_made`), since stock's scan comes before the copy.
+  The directories a backup makes (`Backup#make_noted`, `make_directories`) are
+  in `made` as well, so the same end scan removes an emptied one, and a
+  directory that still holds a name gets stock's "cannot delete non-empty
+  directory" (`Delete.apply`'s `kept`; issue 227). Measured at 30 and 31 under
+  `--delete-after`. At 27 stock also removes a copy a removal makes in the same
+  run, which this port does not (not fixed). A directory kept only because a
+  protected name is in it (`old/keep~` under `-b --delete`) is not offered to the
+  removal at all, so stock's message for it is still missing (not fixed).
   Divergences: the copy of a replaced name is taken just
   before the rename into place, so the destination is still the delta basis
   and a failed transfer moves nothing; and a backup that straddles filesystems

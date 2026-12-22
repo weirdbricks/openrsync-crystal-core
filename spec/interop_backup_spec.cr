@@ -755,6 +755,65 @@ class InteropBackupTest < Minitest::Test
     end
   end
 
+  # A `--delete-after` run with the backup directory inside the destination. The
+  # copy of `y/core` (a link the source replaces with a file) goes to `.bk/y/`,
+  # so the run makes `.bk` and `.bk/y`; the end scan removes the copy and then
+  # `.bk/y`, and stock cannot remove `.bk`, which holds the copy of `.bk` itself,
+  # and says so (issue 227). Checked as a pull and as a push to this side's
+  # server, at protocols 30 and 31.
+  def test_a_delete_after_removes_the_directories_its_backups_left_behind
+    [30, 31].each do |protocol|
+      with_pair do |source, dest, reference|
+        Dir.mkdir_p(File.join(source, "y"))
+        File.write(File.join(source, "y", "core"), "core\n")
+        [dest, reference].each do |root|
+          Dir.mkdir_p(File.join(root, "y"))
+          File.symlink("a", File.join(root, "y", "core"))
+        end
+        stock(source, reference, ["-b", "--backup-dir=.bk", "--delete-after", "--protocol=#{protocol}"])
+
+        pull(options(backup: true, backup_dir: ".bk", del: DeleteMode::After), source, dest, protocol)
+
+        assert_equal tree(reference), tree(dest), "a pull at protocol #{protocol}"
+        refute Dir.exists?(File.join(dest, ".bk", "y")), "a pull at protocol #{protocol}"
+      end
+
+      with_pair do |source, dest, reference|
+        Dir.mkdir_p(File.join(source, "y"))
+        File.write(File.join(source, "y", "core"), "core\n")
+        [dest, reference].each do |root|
+          Dir.mkdir_p(File.join(root, "y"))
+          File.symlink("a", File.join(root, "y", "core"))
+        end
+        stock(source, reference, ["-b", "--backup-dir=.bk", "--delete-after", "--protocol=#{protocol}"])
+
+        output = run_rsync(push_argv(source, dest, ["-b", "--backup-dir=.bk", "--delete-after",
+                                                    "--protocol=#{protocol}"]))
+
+        assert_equal tree(reference), tree(dest), "a push at protocol #{protocol}"
+        assert_includes output, "cannot delete non-empty directory: .bk", "a push at protocol #{protocol}"
+      end
+    end
+  end
+
+  # A directory that a run empties and then finds full again, because a copy the
+  # run made went into it, is not removed, and stock says so: "cannot delete
+  # non-empty directory" (issue 227). `gone/x.txt` is moved to `gone/x.txt~`
+  # under `-b`, so `gone` holds the copy when its removal is tried. Checked as a
+  # push to this side's server.
+  def test_a_delete_reports_a_directory_its_own_copy_refills
+    [30, 31].each do |protocol|
+      with_pair do |source, dest, reference|
+        stock(source, reference, ["-b", "--delete", "--protocol=#{protocol}"])
+
+        output = run_rsync(push_argv(source, dest, ["-b", "--delete", "--protocol=#{protocol}"]))
+
+        assert_equal tree(reference), tree(dest), "a push at protocol #{protocol}"
+        assert_includes output, "cannot delete non-empty directory: gone", "a push at protocol #{protocol}"
+      end
+    end
+  end
+
   # A client sender's run against a stock `rsync --server` receiver, over the
   # seam a transport shard uses: this side's sender writes the list.
   private def push_from_here(options : Options, source : String, dest : String,

@@ -1761,8 +1761,14 @@ module OpenRsyncCrystalCore
           report = nil
         end
       end
+      # Stock's words for a directory that still holds a name when its removal
+      # is tried (a copy this run made under it, say); the run goes on.
+      kept = ->(candidate : Delete::Candidate) do
+        tell_peer("cannot delete non-empty directory: #{candidate.name}")
+        nil
+      end
       counts = Delete.apply(deletions, options, report, backup: @backup, warn: refused,
-        announce: deletion_announcer, interrupt: -> { @session.wire.check_stopped! },
+        kept: kept, announce: deletion_announcer, interrupt: -> { @session.wire.check_stopped! },
         log: @log)
       @deleted_total += counts.total
       @stats.count_deletions(counts)

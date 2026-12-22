@@ -222,7 +222,7 @@ module OpenRsyncCrystalCore
       true
     end
 
-    # Notes a copy this run made, when it is inside the sink.
+    # Notes a copy or a directory this run made, when it is inside the sink.
     private def record(target : String) : Nil
       prefix = "#{File.expand_path(@sink).rstrip('/')}/"
       path = File.expand_path(target)
@@ -234,10 +234,10 @@ module OpenRsyncCrystalCore
     # directory itself, and what lies above it, are the caller's own.
     private def make_directories(parent : String) : Nil
       root = @dir
-      return Dir.mkdir_p(parent) unless root && parent.starts_with?("#{root.rstrip('/')}/")
+      return make_noted(parent) unless root && parent.starts_with?("#{root.rstrip('/')}/")
 
       base = root.rstrip('/')
-      Dir.mkdir_p(base)
+      make_noted(base)
       current = base
       names = [] of String
       parent[(base.size + 1)..].split('/').each do |component|
@@ -248,8 +248,23 @@ module OpenRsyncCrystalCore
         next if File.info?(current, follow_symlinks: false)
 
         Dir.mkdir(current, 0o700)
+        record(current)
         dress_directory(current, names.join('/'))
       end
+    end
+
+    # `mkdir -p` for *path*, which notes each directory it made inside the sink.
+    # A `--delete-after` run looks for those at its end (see #made), since stock's
+    # end scan finds the directories a backup left behind as well as the copies.
+    private def make_noted(path : String) : Nil
+      missing = [] of String
+      current = File.expand_path(path)
+      until File.info?(current, follow_symlinks: false)
+        missing << current
+        current = File.dirname(current)
+      end
+      Dir.mkdir_p(path)
+      missing.reverse_each { |dir| record(dir) }
     end
 
     # Gives a directory this side just made the mode, group and owner of the one
