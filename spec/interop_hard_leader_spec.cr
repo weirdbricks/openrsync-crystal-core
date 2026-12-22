@@ -110,6 +110,54 @@ class InteropHardLeaderTest < Minitest::Test
     run_shapes(list)
   end
 
+  # A group one of whose names a basis directory holds a copy of is made from
+  # that copy, and without `-p` the file keeps the copy's mode (issue 183). With
+  # `-I` no name is settled by its copy, so the copy of `a` is the basis of the
+  # group's transfer, and the group ends at stock's mode.
+  def test_a_group_with_a_basis_copy_under_ignore_times_takes_the_copy_mode
+    run_shapes([
+      basis_shape("--compare-dest with -I, a matches its copy", ["-I", "--compare-dest=@AUX@"], held_a_only),
+      basis_shape("--copy-dest with -I, a matches its copy", ["-I", "--copy-dest=@AUX@"], held_a_only),
+      basis_shape("--link-dest with -I, a matches its copy", ["-I", "--link-dest=@AUX@"], held_a_only),
+    ])
+  end
+
+  # `--chmod` does not reach a group made from a basis copy without `-p`: stock
+  # keeps the copy's mode and applies nothing (issue 183).
+  def test_chmod_does_not_reach_a_group_made_from_a_basis_copy
+    run_shapes([
+      basis_shape("--chmod with -I and --compare-dest", ["-I", "--chmod=F640", "--compare-dest=@AUX@"], held_a_only,
+        port: ["-I", "--compare-dest=@AUX@"]),
+    ])
+  end
+
+  # Under `--copy-dest` the group is made from the copy of the name that differs
+  # (the delta's basis), and takes that copy's mode, not the copy of the name
+  # that agrees (issue 183).
+  def test_a_group_under_copy_dest_takes_the_mode_of_the_copy_it_is_built_from
+    run_shapes([
+      basis_shape("--copy-dest, a differs, b agrees", ["--copy-dest=@AUX@"], a_differs_b_agrees),
+      basis_shape("--copy-dest with -c, a differs, b agrees", ["-c", "--copy-dest=@AUX@"], a_differs_b_agrees),
+    ])
+  end
+
+  # Under `--link-dest` the same group is a new file with two names, and is not
+  # hard-linked to the basis copy of the name that agrees (issue 183).
+  def test_a_group_under_link_dest_is_a_new_file_not_a_link_to_the_basis
+    run_shapes([
+      basis_shape("--link-dest, a differs, b agrees", ["--link-dest=@AUX@"], a_differs_b_agrees),
+      basis_shape("--link-dest with -c, a differs, b agrees", ["-c", "--link-dest=@AUX@"], a_differs_b_agrees),
+    ])
+  end
+
+  # With `-p` the group keeps the sender's mode and the election is unchanged.
+  def test_a_group_under_p_keeps_the_senders_mode
+    run_shapes([
+      basis_shape("-p with -I and --copy-dest, a matches", ["-I", "--copy-dest=@AUX@"], held_a_only, flags: "-rlptH"),
+      basis_shape("-p with --link-dest, a differs, b agrees", ["--link-dest=@AUX@"], a_differs_b_agrees, flags: "-rlptH"),
+    ])
+  end
+
   # One file as `c`, `d/a` and `d/x`: `c` alone is in the first chunk.
   private def apart(label : String, words : Array(String), held : String?, stamp : Int32) : Shape
     shape(label, words, NONE, ->(s : String, d : String, _x : String) {
@@ -277,6 +325,51 @@ class InteropHardLeaderTest < Minitest::Test
     Shape.new(label, setup, all, ["@SRC@/"], ->(x : String) { parsed(all, x) },
       **{status: 0, links: true, itemized: true, lines_chunked: true,
          protocols: [27, 28, 29, 30, 31]}.merge(extra))
+  end
+
+  # The source of the basis shapes: `a` and `b` one file of mode 0600.
+  private def basis_source(s : String) : Nil
+    put(File.join(s, "a"), "hello\n", old: true)
+    File.chmod(File.join(s, "a"), 0o600)
+    File.link(File.join(s, "a"), File.join(s, "b"))
+  end
+
+  # The basis directory holds a copy of `a` that agrees with the sender's, mode
+  # 0644, and nothing under `b`.
+  private def held_a_only : Proc(String, String, String, Nil)
+    ->(s : String, _d : String, x : String) {
+      basis_source(s)
+      put(File.join(x, "a"), "hello\n", old: true)
+      File.chmod(File.join(x, "a"), 0o644)
+    }
+  end
+
+  # The basis directory holds a copy of `a` that differs (not the same size) and a
+  # copy of `b` that agrees, both mode 0644.
+  private def a_differs_b_agrees : Proc(String, String, String, Nil)
+    ->(s : String, _d : String, x : String) {
+      basis_source(s)
+      put(File.join(x, "a"), "bye\n", old: true)
+      File.chmod(File.join(x, "a"), 0o644)
+      put(File.join(x, "b"), "hello\n", old: true)
+      File.chmod(File.join(x, "b"), 0o644)
+    }
+  end
+
+  # One run of the basis source under a `-rlt` list (no `-p`) with the directory
+  # family in *words*, at every protocol the group is compared at, with the link
+  # counts compared as well as the links.
+  #
+  # *port* is the list this port's side is given when it is not the stock one:
+  # `--chmod` is applied by the sender to its own list, so the port's receiver is
+  # never given it, and this port's argument reader refuses it.
+  private def basis_shape(label : String, words : Array(String),
+                          setup : Proc(String, String, String, Nil),
+                          flags : String = "-rltH", port : Array(String)? = nil) : Shape
+    all = [flags, *words]
+    ours = [flags, *(port || words)]
+    Shape.new(label, setup, all, ["@SRC@/"], ->(x : String) { parsed(ours, x) },
+      status: 0, links: true, counts: true, umask: 0o022, protocols: [27, 29, 30, 31])
   end
 
   private def option_shapes : Array(Shape)

@@ -2416,7 +2416,9 @@ chunked, all four roles; `spec/interop_changing_source_spec.cr`).
   for a control byte, a stray byte and a C1 control; a whole UTF-8 character is
   kept, which is stock's output under a UTF-8 locale). A hard-link group of regular
   files is led, as in stock, by the first name the sink already holds as a regular
-  file (or that a `--copy-dest`/`--link-dest` settles), else by the last name of
+  file, else, without `-p`, by the first name an alternate basis directory holds
+  a copy of (the file is then built from that copy: it keeps the copy's mode and
+  is not linked to another name's copy, issue 183), else by the last name of
   the group; names an option leaves alone (`-u`, `--existing`,
   `--ignore-existing`, size limits) never lead (`HardLinks#elect`, issue 58). A
   group that holds a link or a special is led by its first name in the list, not

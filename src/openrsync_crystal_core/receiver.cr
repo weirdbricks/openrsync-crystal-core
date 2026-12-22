@@ -4286,9 +4286,12 @@ module OpenRsyncCrystalCore
 
     # Which name of each hard-link group is transferred and the rest linked to
     # (issue 58, measured against stock 3.5.0 at 27, 29, 30 and 31): the first
-    # member, in list order, that the sink already holds as a regular file, or
-    # that a `--copy-dest` or `--link-dest` directory settles; a group that
-    # holds none transfers its last member. A member an option leaves alone
+    # member, in list order, that the sink already holds as a regular file; else,
+    # without `-p`, the first member an alternate basis directory holds a copy of
+    # (the file is then built from that copy, so it keeps the copy's mode and is
+    # not hard-linked to another name's copy: issue 183); else the first member a
+    # `--copy-dest` or `--link-dest` directory settles; a group that holds none
+    # transfers its last member. A member an option leaves alone
     # (`--update` keeps it, `--existing`, `--ignore-existing`, a size limit) is
     # nobody's leader and is not linked; one a `--compare-dest` directory holds
     # does not lead either (#kept_elsewhere?). A chunked list only knows the
@@ -4298,7 +4301,11 @@ module OpenRsyncCrystalCore
       share_digests(links)
       links.elect(@group_leaders) do |members|
         candidates = members.reject { |entry| left_alone?(entry) || kept_elsewhere?(entry) }
-        (candidates.find { |entry| holds_for_link?(entry) } || candidates.last?).try(&.name)
+        leader = candidates.find { |entry| holds_regular?(entry) } ||
+                 (@options.preserve_perms? ? nil : candidates.find { |entry| basis_copy?(entry) }) ||
+                 candidates.find { |entry| holds_for_link?(entry) } ||
+                 candidates.last?
+        leader.try(&.name)
       end
     end
 
@@ -4361,11 +4368,24 @@ module OpenRsyncCrystalCore
     # that copies or links settles it, either of which is a copy of the group
     # the other names can be linked to without a byte crossing.
     private def holds_for_link?(entry : FileEntry) : Bool
-      info = File.info?(path_for(entry), follow_symlinks: false)
-      return true if info && info.file?
+      return true if holds_regular?(entry)
 
       dirs = @basis
       !dirs.nil? && dirs.mode.in?(BaseMode::Copy, BaseMode::Link) && basis_settles?(entry)
+    end
+
+    # Whether the sink holds this name as a regular file.
+    private def holds_regular?(entry : FileEntry) : Bool
+      info = File.info?(path_for(entry), follow_symlinks: false)
+      info.try(&.file?) || false
+    end
+
+    # Whether an alternate basis directory holds a regular file under this name,
+    # which a delta is built from. Without `-p` the file this name becomes keeps
+    # the mode of that copy (stock 3.5.0, measured), so the name that has one
+    # leads its group ahead of the last name (issue 183).
+    private def basis_copy?(entry : FileEntry) : Bool
+      !@basis.try(&.first_copy(entry.name)).nil?
     end
 
     # Makes way for a name the list describes as something other than a
