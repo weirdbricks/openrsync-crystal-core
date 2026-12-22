@@ -75,6 +75,18 @@ module OpenRsyncCrystalCore
     # Modifiers that only a merge directive understands.
     MERGE_MASK = MERGE_ONLY | RuleModifier::MergeCvsCompat
 
+    # The modifiers stock refuses on an exclude or include: the merge-only
+    # letters. Measured with stock rsync 3.5.0 on every command: `-n`, `-w`,
+    # `-e`, `--` and `-+` are "invalid modifier", while `-C`, `-s`, `-r`, `-p`,
+    # `-x`, `-/` and `-!` are accepted.
+    EXCLUDE_REFUSED = MERGE_ONLY
+
+    # The modifiers stock refuses on a hide, show, protect or risk, which take
+    # no `C` and no side letter: the merge-only letters, `C`, `s` and `r`. Their
+    # accepted modifiers are `/`, `!`, `p` and `x` (measured the same way).
+    SIDED_REFUSED = MERGE_ONLY | RuleModifier::CvsExclude |
+                    RuleModifier::MergeCvsCompat | SEND_RECV_MASK
+
     # Every modifier the parser knows.
     VALID_MASK = RuleModifier::Absolute | RuleModifier::Negate |
                  RuleModifier::CvsExclude | SEND_RECV_MASK |
@@ -139,6 +151,32 @@ module OpenRsyncCrystalCore
           io << letter.chr if (set & modifier) != RuleModifier::None
         end
       end
+    end
+
+    # The modifiers stock refuses on a rule of `type`. A merge directive refuses
+    # only `!`, and a clear refuses every modifier, which the parser checks as a
+    # trailing character rather than as a modifier.
+    def self.refused_modifiers(type : RuleType) : RuleModifier
+      case type
+      when RuleType::Exclude, RuleType::Include
+        EXCLUDE_REFUSED
+      when RuleType::Hide, RuleType::Show, RuleType::Protect, RuleType::Risk
+        SIDED_REFUSED
+      when RuleType::Merge, RuleType::DirMerge
+        RuleModifier::Negate
+      else
+        RuleModifier::None
+      end
+    end
+
+    # The index within `modifiers` of the first letter that is in `refused`, or
+    # nil. `modifiers` is the text of a rule's modifiers, after its command.
+    def self.refused_index(modifiers : Bytes, refused : RuleModifier) : Int32?
+      modifiers.each_with_index do |byte, index|
+        parsed = MODIFIERS[byte]?
+        return index if parsed && (parsed & refused) != RuleModifier::None
+      end
+      nil
     end
 
     # The rule's kind.

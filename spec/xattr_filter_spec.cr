@@ -149,16 +149,15 @@ class XattrFilterGrammarTest < Minitest::Test
 
   # A letter that only changes how a *rule file* is read has no meaning on a
   # rule about attribute names, and masking it away would silently drop half of
-  # what the caller wrote. Stock rsync refuses the same shape ("invalid
-  # modifier 'e' at position 2 in filter rule: -xe foo").
+  # what the caller wrote. Stock rsync refuses the same shape, with its own
+  # words ("invalid modifier 'e' at position 2 in filter rule: -xe foo", #218).
   def test_a_merge_modifier_on_an_x_rule_is_refused
-    {"-xe foo" => "\"e\"", "-xn foo" => "\"n\"", "-xw foo" => "\"w\"",
-     "-x- foo" => "\"-\"", "-x+ foo" => "\"+\""}.each do |line, letter|
+    {"-xe foo" => "e", "-xn foo" => "n", "-xw foo" => "w",
+     "-x- foo" => "-", "-x+ foo" => "+"}.each do |line, letter|
       error = assert_raises(FilterError) { rules(line) }
 
-      assert_match "merge modifier", error.message.to_s, "line #{line.inspect}"
-      assert_includes error.message.to_s, letter, "line #{line.inspect}"
-      assert_includes error.message.to_s, line, "line #{line.inspect}"
+      assert_equal "invalid modifier '#{letter}' at position 2 in filter rule: #{line}",
+        error.message.to_s, "line #{line.inspect}"
     end
   end
 

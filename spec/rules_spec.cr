@@ -260,6 +260,58 @@ class RulesTest < Minitest::Test
     assert_equal 1, rules.match("a", false, Side::Sender)
   end
 
+  # A modifier stock refuses on the rule it is written on is refused on any
+  # rule, not only a word (#218, measured with stock rsync 3.5.0): the
+  # merge-only letters on an exclude or include, `C`, `s` and `r` as well on a
+  # hide, show, protect or risk, any modifier on a clear, and `!` on a merge.
+  # A command-line rule names its letter and position, as stock does.
+  def test_a_modifier_stock_refuses_on_a_command_line_rule_is_refused_with_stocks_words
+    {
+      "-n k"    => "invalid modifier 'n' at position 1 in filter rule: -n k",
+      "+w k"    => "invalid modifier 'w' at position 1 in filter rule: +w k",
+      "-e k"    => "invalid modifier 'e' at position 1 in filter rule: -e k",
+      "-- k"    => "invalid modifier '-' at position 1 in filter rule: -- k",
+      "-/n k"   => "invalid modifier 'n' at position 2 in filter rule: -/n k",
+      "HC k"    => "invalid modifier 'C' at position 1 in filter rule: HC k",
+      "Hs k"    => "invalid modifier 's' at position 1 in filter rule: Hs k",
+      "Pr k"    => "invalid modifier 'r' at position 1 in filter rule: Pr k",
+      "R+ k"    => "invalid modifier '+' at position 1 in filter rule: R+ k",
+      ":! .rsf" => "invalid modifier '!' at position 1 in filter rule: :! .rsf",
+      "!n"      => "'!' rule has trailing characters: !n",
+      "! k"     => "'!' rule has trailing characters: ! k",
+    }.each do |line, message|
+      error = assert_raises(FilterError, line) { Rules.new.add(line) }
+      assert_equal message, error.message, line
+    end
+  end
+
+  # The same refusals in a rule file name the file and the line, and a word of
+  # a word-split file names the file alone, as stock's messages do.
+  def test_a_modifier_stock_refuses_in_a_rule_file_names_the_file_and_line
+    error = assert_raises(FilterError) do
+      Rules.new.add_file("rules", text: "- a\n\n-n k\n")
+    end
+    assert_equal "invalid modifier in filter rule: <rule from rules line 3>", error.message
+
+    error = assert_raises(FilterError) do
+      Rules.new.add_file("words", inherited: RuleModifier::MergeWordSplit, text: "-n -k\n")
+    end
+    assert_equal "invalid modifier in filter rule: <rule from words>", error.message
+
+    error = assert_raises(FilterError) { Rules.new.add_file("rules", text: "!n\n") }
+    assert_equal "'!' rule has trailing characters: <rule from rules line 1>", error.message
+  end
+
+  # What stock accepts on each kind of rule stays accepted: the side letters on
+  # an exclude or include, `C` on an exclude or include, and `/`, `!`, `p` and
+  # `x` on the four sided types.
+  def test_a_modifier_stock_accepts_on_a_rule_is_still_accepted
+    ["-s k", "-r k", "-C", "+C k", "-x k", "-/ k", "-! k", "H/ k", "Hp k", "Hx k",
+     "H! k", "Sp k", "Pp k", "Rx k", "!", ":n .rsf", ":e .rsf", ":C .rsf", ":- .rsf"].each do |line|
+      Rules.new.add(line)
+    end
+  end
+
   def test_a_missing_merge_file_is_an_error
     rules = Rules.new
     assert_raises(FilterError) { rules.add("merge,- /nonexistent/rules") }
@@ -628,8 +680,8 @@ class RulesTest < Minitest::Test
   end
 
   # A merge file the local caller names is the user's own, so it still loads,
-  # and a bad line in it still comes back with the line's text so the file can
-  # be fixed. Only a received rule drops that text.
+  # and a bad line in it comes back with stock's words, which name the file and
+  # the line so the file can be fixed (#218). Only a received rule drops that.
   def test_a_local_merge_file_still_loads_and_keeps_its_detailed_error
     rules = Rules.new
     rules.add("merge,- #{@root}/rules-merge-excl.txt")
@@ -637,7 +689,8 @@ class RulesTest < Minitest::Test
 
     File.write(File.join(@root, "broken.rules"), "! NOT-A-CLEAR-RULE\n")
     error = assert_raises(FilterError) { Rules.new.add("merge #{@root}/broken.rules") }
-    assert_includes error.message.to_s, "NOT-A-CLEAR-RULE"
+    assert_equal "'!' rule has trailing characters: " \
+                 "<rule from #{@root}/broken.rules line 1>", error.message.to_s
   end
 
   # The parser's own error quotes the offending line, which for a received

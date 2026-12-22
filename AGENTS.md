@@ -898,12 +898,24 @@ lists, and the block is `src/openrsync_crystal_core/xattrs.cr`.
   reason. A per-directory file that writes its own `-x` rule is the other way
   round: that rule is an xattr rule, and it raises the flag for the transfer.
 - **An x rule's refusals, each with a spec** (`spec/xattr_filter_spec.cr`): a
-  rule with no pattern ("an xattr rule needs a pattern"), a merge-only modifier
-  (`e`, `n`, `w`, `-`, `+`) on a rule that is not a directive, and a control
-  byte in the pattern, reported by its number rather than replayed with the
-  line. The last one is this port's own — stock rsync accepts such a pattern —
-  and it is made only where `x` is: a path rule keeps openrsync's leniency.
+  rule with no pattern ("an xattr rule needs a pattern"), and a control byte
+  in the pattern, reported by its number rather than replayed with the line.
+  The last one is this port's own — stock rsync accepts such a pattern —
+  and it is made only where `x` is. A merge-only modifier on an x rule is the
+  general modifier refusal below (#218), with stock's words.
   Everything the reference refuses here, this port refuses the same way.
+- **A modifier stock refuses on a rule is refused on every rule** (#218,
+  `Rules#refuse_modifiers`, `FilterRule.refused_modifiers`; specs in
+  `spec/rules_spec.cr` and `spec/interop_filter_match_spec.cr`). Measured with
+  stock rsync 3.5.0 on each type: an exclude or include refuses `n`, `w`, `e`,
+  `-`, `+`; a hide, show, protect or risk also refuses `C`, `s`, `r`; a merge
+  or dir-merge refuses `!`; a clear refuses any modifier ("'!' rule has
+  trailing characters"). The words are stock's: a command-line rule gives
+  "invalid modifier 'X' at position N in filter rule: RULE", a rule read from
+  a file gives "invalid modifier in filter rule: <rule from FILE line N>", and
+  a word of a word-split file "<rule from FILE>". `add_file` passes the origin
+  (`RuleOrigin`), counting every entry as a line. The CVS word lists and the
+  `-`/`+` merges read patterns, so they are not checked.
 - **Divergences from stock rsync, all deliberate.** A caller's rules can narrow
   what is removed and never widen it, so no rule makes a `system.*` name the
   sink's to lose (rsync's switch-off would let a *root* receiver remove one).
@@ -2826,9 +2838,10 @@ used for everything else.
   is refused ("no rule command"), as stock refuses it. A word-split line
   (`w`, a `.cvsignore`, `CVSIGNORE`) has no comments: its words are rules.
   A `w` word is a rule of its own (#213, measured with `.w`): a merge-only
-  letter is an invalid modifier (`-n`), a command followed by a blank has no
-  pattern (`- n` is refused), a `!` takes no pattern (`!_` is refused), and
-  only `_` joins a pattern to its command (`-_k` is an exclude of `k`).
+  letter is an invalid modifier (`-n`, with stock's words, #218), a command
+  followed by a blank has no pattern (`- n` is refused), a `!` takes no
+  pattern (`!_` is refused), and only `_` joins a pattern to its command
+  (`-_k` is an exclude of `k`).
   The words of a CVS list (`:C`, `-C`, `CVSIGNORE`) are patterns, so `- plain`
   is the patterns `-` and `plain`, and a word that is exactly `!` is the clear
   (#201, measured). A `-`/`+` merge's words are patterns too, but its `!` is a

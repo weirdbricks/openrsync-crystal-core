@@ -147,9 +147,13 @@ module OpenRsyncCrystalCore
     # With `literal` the whole line is one pattern of `default_type`, with no
     # command and no word split: a pattern a peer sent is already split off its
     # command, so `- !` on the wire is the name `!`, not a clear (#201).
+    #
+    # `origin` names the rule file the line came from, which a refusal reports
+    # as stock does; a line on the command line has none.
     def add(line : String, default_type : RuleType = RuleType::None,
             inherited : RuleModifier = RuleModifier::None,
-            delimiter : Char = '\n', literal : Bool = false) : Nil
+            delimiter : Char = '\n', literal : Bool = false,
+            origin : RuleOrigin? = nil) : Nil
       word_split = !literal && inherited.merge_word_split?
       # A CVS list (`:C`, `-C`, CVSIGNORE) is word-split and takes every word
       # as a pattern: `- plain` is the patterns `-` and `plain`. Only its bare
@@ -169,7 +173,7 @@ module OpenRsyncCrystalCore
         return if pos >= line.bytesize
 
         rule, pos = parse_one(line, pos, default_type, inherited, word_split,
-          patterns_only, cvs_words)
+          patterns_only, cvs_words, origin)
         if rule.type.clear?
           @clears << {cvs_words ? @cvs_list_start : 0, @rules.size}
         end
@@ -207,10 +211,13 @@ module OpenRsyncCrystalCore
             read_command_line_file(file, default_type, must_exist) || return
           end
 
+        number = 0
         FilesFrom.each_entry(contents, delimiter, nul_ends: false) do |line|
+          number += 1
           next if comment_line?(line, inherited)
 
-          add(line, default_type, inherited, delimiter)
+          add(line, default_type, inherited, delimiter,
+            origin: RuleOrigin.new(file, number))
         end
       ensure
         @state.active.pop?
@@ -275,6 +282,10 @@ module OpenRsyncCrystalCore
     # that status with Server::EXIT_FILEIO. Its message is stock's words.
     class RuleFileError < FilterError
     end
+
+    # Where a line of a rule file was read: the file, and the line's number in
+    # it (counted from 1, every line counted, as stock counts them).
+    record RuleOrigin, file : String, line : Int32
 
     # Largest per-directory rule file read: bigger is refused rather than read
     # whole, since the file lives in a tree a peer may have written.
@@ -493,12 +504,14 @@ module OpenRsyncCrystalCore
     private def parse_one(line : String, pos : Int32, default_type : RuleType,
                           inherited : RuleModifier, word_split : Bool,
                           patterns_only : Bool = false,
-                          cvs_words : Bool = false) : Tuple(FilterRule, Int32)
+                          cvs_words : Bool = false,
+                          origin : RuleOrigin? = nil) : Tuple(FilterRule, Int32)
       field = field_end(line, pos)
       type, modifiers, pattern_start =
         parse_command_at(line, pos, field, default_type, patterns_only, cvs_words,
           word_split)
-      refuse_word_modifiers(line, pos, type, modifiers, word_split, patterns_only)
+      refuse_modifiers(line, pos, field, type, modifiers, word_split, patterns_only,
+        origin)
 
       # 'C' sets both spellings of the CVS modifier; the kind of rule decides
       # which one stays, ported from the untangling in `parse_rule_impl`.
@@ -510,10 +523,7 @@ module OpenRsyncCrystalCore
 
       pattern_end = word_split ? blank_start(line, pattern_start) : line.bytesize
       pattern = line.byte_slice(pattern_start, pattern_end - pattern_start)
-      # The refusals an xattr rule brings are made on the modifiers as written,
-      # before `restrict_modifiers` would mask away the merge letters that make
-      # the rule nonsense.
-      refuse_xattr_rule(type, modifiers, pattern, line) if modifiers.xattr?
+      refuse_xattr_pattern(pattern) if modifiers.xattr?
 
       restricted = FilterRule.restrict_modifiers(type, modifiers)
       raise FilterError.new("bad modifiers for #{type} in #{line.inspect}") unless restricted
@@ -535,37 +545,6 @@ module OpenRsyncCrystalCore
 
       type, modifiers = FilterRule.promote(type, modifiers | inherited)
       {FilterRule.build(type, pattern, modifiers), pattern_end}
-    end
-
-    # The refusals a rule about attribute names brings: the two shapes that are
-    # nonsense rather than merely unusual. A rule the parser could not mean is
-    # turned away before it joins the list, so neither ends up half-read.
-    private def refuse_xattr_rule(type : RuleType, modifiers : RuleModifier,
-                                  pattern : String, line : String) : Nil
-      refuse_xattr_modifiers(type, modifiers, line.inspect)
-      refuse_xattr_pattern(pattern)
-    end
-
-    # Refuses the modifiers an xattr rule cannot mean, naming each one.
-    #
-    # Stock rsync turns a merge-only letter away on any rule of its own
-    # ("invalid modifier 'e' at position 2 in filter rule: -xe foo"), and this
-    # port drops such a modifier silently for a path rule, which is openrsync's
-    # leniency. Only the `x` modifier earns the refusal here: a rule that names
-    # attribute names must not be half-read, while the path grammar stays
-    # exactly as it was.
-    private def refuse_xattr_modifiers(type : RuleType, modifiers : RuleModifier,
-                                       text : String) : Nil
-      return if type.merge? || type.dir_merge?
-
-      invalid = modifiers & FilterRule::MERGE_ONLY
-      return if invalid == RuleModifier::None
-
-      letters = FilterRule.modifier_letters(invalid)
-      kind = letters.size > 1 ? "modifiers" : "modifier"
-      raise FilterError.new(
-        "an xattr rule cannot carry the merge #{kind} #{letters.inspect}, " \
-        "which only a merge or dir-merge directive understands: #{text}")
     end
 
     # The pattern refusal a rule is reported with. An xattr rule says what it is
@@ -600,23 +579,54 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # A word of a word-split list is a rule of its own, and stock refuses a
-    # merge-only letter on such a rule ("invalid modifier", measured with `-n -k`
-    # in a `.w` file). The path rules of a list that is not split keep
-    # openrsync's leniency, so only a word is refused here.
-    private def refuse_word_modifiers(line : String, pos : Int32, type : RuleType,
-                                      modifiers : RuleModifier, word_split : Bool,
-                                      patterns_only : Bool) : Nil
-      return if !word_split || patterns_only
-      return if type.merge? || type.dir_merge?
-      return if (modifiers & FilterRule::MERGE_ONLY) == RuleModifier::None
+    # Refuses a modifier stock refuses on the rule it is written on, and a clear
+    # with anything after its `!`, with stock's words (measured with stock rsync
+    # 3.5.0 on each rule type; see FilterRule.refused_modifiers). A command-line
+    # rule names its letter and position; a rule read from a file names the file
+    # and line, and a word of a word-split file names the file alone, as stock
+    # does. A list whose lines are patterns is never parsed for a command.
+    private def refuse_modifiers(line : String, pos : Int32, field : Int32,
+                                 type : RuleType, modifiers : RuleModifier,
+                                 word_split : Bool, patterns_only : Bool,
+                                 origin : RuleOrigin?) : Nil
+      return if patterns_only
 
-      raise FilterError.new("invalid modifier in filter rule: #{word_at(line, pos).inspect}")
+      if type.clear?
+        end_of_rule = word_split ? blank_start(line, pos) : line.bytesize
+        return if modifiers == RuleModifier::None && field >= end_of_rule
+
+        raise FilterError.new("'!' rule has trailing characters: #{rule_text(line, word_split, origin)}")
+      end
+
+      refused = FilterRule.refused_modifiers(type) & modifiers
+      return if refused == RuleModifier::None
+
+      if origin
+        raise FilterError.new("invalid modifier in filter rule: #{rule_text(line, word_split, origin)}")
+      end
+
+      start = modifier_start(line, pos, field)
+      index = FilterRule.refused_index(line.to_slice[start, field - start], refused)
+      return unless index
+
+      at = start + index
+      raise FilterError.new(
+        "invalid modifier '#{line.byte_at(at).chr}' at position #{at} in filter rule: #{line}")
     end
 
-    # The rule's word in a word-split line: from `pos` to the next blank.
-    private def word_at(line : String, pos : Int32) : String
-      line.byte_slice(pos, blank_start(line, pos) - pos)
+    # Where the modifiers of the command at `pos` begin: after its comma, or
+    # after the one-letter command when there is no comma.
+    private def modifier_start(line : String, pos : Int32, field : Int32) : Int32
+      comma = (pos...field).find { |index| line.byte_at(index) == ','.ord }
+      comma ? comma + 1 : pos + 1
+    end
+
+    # The rule as stock names it in a refusal: the rule file it came from, or the
+    # line itself on the command line.
+    private def rule_text(line : String, word_split : Bool, origin : RuleOrigin?) : String
+      return line unless origin
+
+      word_split ? "<rule from #{origin.file}>" : "<rule from #{origin.file} line #{origin.line}>"
     end
 
     # The command of the rule at `pos`: in a CVS list a bare `!` word is the
@@ -648,7 +658,7 @@ module OpenRsyncCrystalCore
 
       unless type.none?
         return {type, modifiers,
-                command_pattern_start(line, pos, field, type, word_split)}
+                command_pattern_start(line, pos, field, word_split)}
       end
 
       # A line with no command is only a rule when a default was given.
@@ -660,15 +670,12 @@ module OpenRsyncCrystalCore
     # separator, if there is one. In a word-split list a blank ends the word, so
     # a command followed by one has no pattern: stock reads `- n` as the word
     # `-` and refuses it. `_` joins a pattern to its command in the same word
-    # (`-_a`). A clear takes no pattern, so `!_` is refused as stock refuses it.
+    # (`-_a`). A clear takes no pattern, which `refuse_modifiers` checks.
     private def command_pattern_start(line : String, pos : Int32, field : Int32,
-                                      type : RuleType, word_split : Bool) : Int32
+                                      word_split : Bool) : Int32
       return field if field >= line.bytesize
       return field + 1 unless word_split
       return field if blank?(line.byte_at(field))
-      if type.clear?
-        raise FilterError.new("'!' rule has trailing characters: #{word_at(line, pos).inspect}")
-      end
       field + 1
     end
 

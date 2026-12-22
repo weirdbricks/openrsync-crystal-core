@@ -94,6 +94,35 @@ class InteropFilterMatchTest < Minitest::Test
     end
   end
 
+  # A command-line rule with a modifier is refused by the port's parser where
+  # stock refuses it, and accepted where stock accepts it (#218): one rule per
+  # type and modifier that the refusal table turns on. `-C k` is left out: stock
+  # accepts a pattern after `-C` and the port does not (a separate difference).
+  RULE_LINES = ["-n k", "+w k", "-e k", "-- k", "-+ k", "-/n k", "+C k", "-s k", "-r k",
+                "-x k", "-! k", "HC k", "Hs k", "Hr k", "H/ k", "Hp k", "Sx k", "Pr k",
+                "R+ k", "Rp k", "!n", "! k", ":! .rsf", ":n .rsf", ":C .rsf", ":s .rsf"]
+
+  def test_a_command_line_rule_modifier_is_refused_where_stock_refuses
+    source = File.join(@root, "rules_src")
+    Dir.mkdir_p(source)
+    File.write(File.join(source, "a"), "x")
+    RULE_LINES.each_with_index do |rule, index|
+      dest = File.join(@root, "rules_dst#{index}")
+      Dir.mkdir_p(dest)
+
+      err = IO::Memory.new
+      status = Process.run("rsync", ["-a", "--filter=#{rule}", "#{source}/", "#{dest}/"],
+        output: Process::Redirect::Close, error: err)
+      port_refuses = begin
+        Rules.new.add(rule)
+        false
+      rescue FilterError
+        true
+      end
+      assert_equal !status.success?, port_refuses, "#{rule.inspect}: stock #{status.exit_code} #{err}"
+    end
+  end
+
   # With `--delete` the sink loses what the source lacks unless a rule protects
   # it, and `--delete-excluded` also takes what an exclude hides.
   def test_random_rule_sets_delete_what_stock_deletes
