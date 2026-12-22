@@ -204,12 +204,7 @@ module OpenRsyncCrystalCore
 
             read_rule_file(file)
           else
-            begin
-              File.read(file)
-            rescue error : File::NotFoundError
-              return unless must_exist
-              raise FilterError.new("cannot read rules from #{file}: #{error.message}")
-            end
+            read_command_line_file(file, default_type, must_exist) || return
           end
 
         FilesFrom.each_entry(contents, delimiter, nul_ends: false) do |line|
@@ -220,6 +215,24 @@ module OpenRsyncCrystalCore
       ensure
         @state.active.pop?
       end
+    end
+
+    # The text of a rule file named on the command line, or nil when there is
+    # nothing to read. A directory is no rules, and so is any failure to open a
+    # file that is optional (`~/.cvsignore`), as stock rsync reads them. Any
+    # other failure is a RuleFileError with stock's words (#212), so no
+    # File::Error leaves the rule code.
+    private def read_command_line_file(file : String, default_type : RuleType,
+                                       must_exist : Bool) : String?
+      return if File.directory?(file)
+
+      File.read(file)
+    rescue error : IO::Error
+      return unless must_exist
+
+      kind = default_type == RuleType::Include ? "include" : "exclude"
+      reason = error.os_error.try { |errno| "#{errno.message} (#{errno.value})" }
+      raise RuleFileError.new("failed to open #{kind} file #{file}: #{reason || error.message}")
     end
 
     # Largest chain of nested rule files followed before a rule file is
@@ -254,6 +267,13 @@ module OpenRsyncCrystalCore
     # it cannot search. A sending walk takes it as no rules, as stock rsync
     # does (#211); a delete scan keeps the refusal, so the directory stays whole.
     class UnreadableRuleFile < FilterError
+    end
+
+    # A rule file named on the command line (`--exclude-from`, `--include-from`,
+    # `--filter=. FILE`, `merge FILE`) that cannot be opened or read. Stock
+    # rsync stops the run with RERR_FILEIO (11): a caller maps this error to
+    # that status with Server::EXIT_FILEIO. Its message is stock's words.
+    class RuleFileError < FilterError
     end
 
     # Largest per-directory rule file read: bigger is refused rather than read

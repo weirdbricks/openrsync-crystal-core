@@ -250,6 +250,61 @@ class RulesTest < Minitest::Test
     assert_empty rules.rules
   end
 
+  # A rule file named on the command line that cannot be read is a RuleFileError
+  # with stock's words (#212), whatever the option that named it; a directory is
+  # no rules, as stock reads it.
+  def test_a_missing_command_line_rule_file_names_the_failure_as_stock_does
+    error = assert_raises(Rules::RuleFileError) do
+      Rules.new.add_file("#{@root}/gone", RuleType::Exclude)
+    end
+    assert_equal "failed to open exclude file #{@root}/gone: " \
+                 "No such file or directory (2)", error.message
+  end
+
+  def test_a_dangling_merge_file_is_a_rule_file_error
+    link = "#{@root}/dangling"
+    File.symlink("#{@root}/nowhere", link)
+
+    error = assert_raises(Rules::RuleFileError) { Rules.new.add("merge #{link}") }
+    assert_match "failed to open exclude file #{link}: No such file or directory (2)",
+      error.message.to_s
+  end
+
+  def test_an_unreadable_include_file_names_include_and_permission_denied
+    return if root?
+
+    path = "#{@root}/locked"
+    File.write(path, "- x\n")
+    File.chmod(path, 0o000)
+
+    error = assert_raises(Rules::RuleFileError) do
+      Rules.new.add_file(path, RuleType::Include)
+    end
+    assert_equal "failed to open include file #{path}: Permission denied (13)",
+      error.message
+  end
+
+  def test_a_directory_named_as_a_rule_file_is_no_rules
+    dir = "#{@root}/rules-dir"
+    Dir.mkdir(dir)
+
+    rules = Rules.new
+    rules.add_file(dir, RuleType::Exclude)
+    assert_empty rules.rules
+  end
+
+  def test_an_unreadable_optional_rule_file_is_no_rules
+    return if root?
+
+    path = "#{@root}/cvsignore"
+    File.write(path, "- x\n")
+    File.chmod(path, 0o000)
+
+    rules = Rules.new
+    rules.add_file(path, RuleType::Exclude, must_exist: false)
+    assert_empty rules.rules
+  end
+
   def test_rule_files_are_newline_separated_by_default
     assert_equal '\n', Options.new.from_delimiter
   end
@@ -972,5 +1027,9 @@ class RulesTest < Minitest::Test
 
     output << "MATCH|" << path << '|' << is_dir << '|' << sender << '|' <<
       perishing << '|' << result << '\n'
+  end
+
+  private def root? : Bool
+    LibC.geteuid.zero?
   end
 end

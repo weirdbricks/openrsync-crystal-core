@@ -786,6 +786,12 @@ lists, and the block is `src/openrsync_crystal_core/xattrs.cr`.
   (exit 23, the walk goes on; with `:e` or `-FF` the file is excluded and the
   exit is 0). `dir_push(sending: true)` does the same; the delete scan keeps its
   refusal (`UnreadableRuleFile`, a `FilterError`), so the directory stays whole.
+- **A rule file named on the command line that cannot be read is a `RuleFileError`** (#212):
+  `--exclude-from`, `--include-from`, `--filter='. FILE'` and `merge FILE` raise it with
+  stock's words, `failed to open exclude file F: Permission denied (13)` (`include` for
+  `--include-from`). Stock exits 11 (`RERR_FILEIO`, `Server::EXIT_FILEIO`), and the CLI, not
+  the core, maps the error to that status. A directory there is no rules (stock exits 0),
+  and an optional `~/.cvsignore` that cannot be opened is no rules, as in stock.
 - **The delete scan reads the sink's per-directory rule files** (`Delete.scan`,
   `scan_one`; #49). Each directory's files are pushed and popped around its
   scan like the sending walk does (`n` stops inheritance, the pop is in an
