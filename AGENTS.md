@@ -2372,6 +2372,13 @@ chunked, all four roles; `spec/interop_changing_source_spec.cr`).
   `--existing` does not want is put in `@failed_dirs` silently, so everything
   below it is skipped without a message (stock says nothing either). The
   itemized report leaves out what is not wanted, regular files included.
+- **The parents of a name under `--relative --no-implied-dirs` are made for
+  the names this run makes, and no others** (issue 182).
+  `Receiver#create_implied_dirs` skips what is `undescribed?` or not `wanted?`,
+  so a pruned directory (`-m`), and a name `--existing` leaves out with the
+  directories above it, are not created (measured at 30 and 31, push and pull;
+  stock makes nothing either). Below 30 a single list has no parents to go by,
+  and stock refuses it (see "Protocol 30", on `--no-implied-dirs`).
 - **`--ignore-existing` keeps whatever stands where the source has a
   directory** (measured: a file, link or special there stays, not replaced),
   and every name the list puts directly below it fails (`@held_dirs`, one error

@@ -15,6 +15,13 @@ class InteropExistingTest < Minitest::Test
     run_shapes(existing_shapes)
   end
 
+  # A name `--existing` leaves out, a directory `-m` prunes or `-d` names
+  # without its content creates nothing, and the directories above it are not
+  # made either under `--relative --no-implied-dirs` (issue 182).
+  def test_names_left_out_make_no_parents_under_no_implied_dirs
+    run_shapes(parent_shapes)
+  end
+
   # Every kind of name, new and already in the sink, plus hard-link groups
   # whose members are new, existing, or mixed.
   private def existing_fixture : Proc(String, String, String, Nil)
@@ -80,6 +87,65 @@ class InteropExistingTest < Minitest::Test
     list.concat(group_shapes)
     list.concat(left_alone_shapes)
     list
+  end
+
+  # The source holds `a/b/c/f` and an empty `a/x`; the sink is empty, or holds
+  # `a/b/extra` (so `a/b` exists, `a/b/c` does not), or holds an old `a/b/c/f`.
+  private def parent_fixture(held : String?) : Proc(String, String, String, Nil)
+    ->(s : String, d : String, _x : String) {
+      put(File.join(s, "a", "b", "c", "f"), "fff\n")
+      Dir.mkdir_p(File.join(s, "a", "x"))
+      case held
+      when "extra" then put(File.join(d, "a", "b", "extra"), "old\n", old: true)
+      when "file"  then put(File.join(d, "a", "b", "c", "f"), "o\n", old: true)
+      end
+    }
+  end
+
+  private def parent_shapes : Array(Shape)
+    src = ["@SRC@/./a/b/c/f"]
+    named = ["@SRC@/./a/b/c"]
+    empty = parent_fixture(nil)
+    extra = parent_fixture("extra")
+    file = parent_fixture("file")
+    [
+      Shape.new("--existing -m -R --no-implied-dirs into an empty destination", empty,
+        ["-rt", "-m", "--existing", "-R", "--no-implied-dirs"], src,
+        ->(_x : String) { base(relative: true, noimpdirs: true, prune_empty: true, ignore_non_existing: true) },
+        status: 0, protocols: [30, 31]),
+      Shape.new("--existing -R --no-implied-dirs into an empty destination", empty,
+        ["-rt", "--existing", "-R", "--no-implied-dirs"], src,
+        ->(_x : String) { base(relative: true, noimpdirs: true, ignore_non_existing: true) },
+        status: 0, protocols: [30, 31]),
+      Shape.new("--existing -m -R --no-implied-dirs -n into an empty destination", empty,
+        ["-n", "-rt", "-m", "--existing", "-R", "--no-implied-dirs"], src,
+        ->(_x : String) { base(relative: true, noimpdirs: true, prune_empty: true, ignore_non_existing: true,
+          dry_run: DryRun::Full) },
+        status: 0, protocols: [30, 31]),
+      Shape.new("--existing -d -R --no-implied-dirs into an empty destination", empty,
+        ["-dt", "--existing", "-R", "--no-implied-dirs"], named,
+        ->(_x : String) { base(recursive: false, dirs: true, relative: true, noimpdirs: true,
+          ignore_non_existing: true) },
+        status: 0, protocols: [30, 31]),
+      Shape.new("--existing and --ignore-existing -m -R --no-implied-dirs", empty,
+        ["-rt", "--existing", "--ignore-existing", "-m", "-R", "--no-implied-dirs"], src,
+        ->(_x : String) { base(relative: true, noimpdirs: true, prune_empty: true,
+          ignore_non_existing: true, ignore_existing: true) },
+        status: 0, protocols: [30, 31]),
+      Shape.new("--existing -m -R --no-implied-dirs with a sibling already there", extra,
+        ["-rt", "-m", "--existing", "-R", "--no-implied-dirs"], src,
+        ->(_x : String) { base(relative: true, noimpdirs: true, prune_empty: true, ignore_non_existing: true) },
+        status: 0, protocols: [30, 31]),
+      Shape.new("--existing --delete -m -R --no-implied-dirs with a sibling already there", extra,
+        ["-rt", "--delete", "-m", "--existing", "-R", "--no-implied-dirs"], src,
+        ->(_x : String) { base(relative: true, noimpdirs: true, prune_empty: true, ignore_non_existing: true,
+          del: DeleteMode::Unspecified) },
+        status: 0, protocols: [30, 31]),
+      Shape.new("--existing -i -m -R --no-implied-dirs with the file already there", file,
+        ["-rti", "-m", "--existing", "-R", "--no-implied-dirs"], src,
+        ->(_x : String) { base(relative: true, noimpdirs: true, prune_empty: true, ignore_non_existing: true) },
+        status: 0, itemized: true, protocols: [30, 31]),
+    ]
   end
 
   # Names the options leave out of the run, which is no error and must not

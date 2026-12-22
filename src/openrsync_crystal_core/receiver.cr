@@ -3420,13 +3420,18 @@ module OpenRsyncCrystalCore
     # `--relative --no-implied-dirs` leaves the directories a name hangs off
     # out of the list, so the receiver makes them itself with default
     # permissions, ported from `createdirs()`. Without the pair the list
-    # already carries them and `prepare_directories()` makes them.
+    # already carries them and `prepare_directories()` makes them. Only a name
+    # this run will make makes its parents: a pruned directory, a name
+    # `--existing` or `--ignore-existing` leaves out, or a missing argument
+    # creates nothing, not even the directories above it (issue 182).
     private def create_implied_dirs(list : FileList) : Nil
       return unless @options.dry_run.disabled?
       return unless @options.relative && @options.noimpdirs
 
       list.entries.each do |entry|
         next if entry.name == "."
+        next if undescribed?(entry)
+        next unless wanted?(entry)
         next if under_failed_dir?(entry.name)
 
         guard_parents!(entry.name)
