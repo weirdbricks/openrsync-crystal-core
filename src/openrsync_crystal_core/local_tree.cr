@@ -850,6 +850,11 @@ module OpenRsyncCrystalCore
       end
 
       mark_top_dirs(nodes, recursive, contents)
+      # A listed directory that is not walked (no `-r`, no trailing slash) is a
+      # bare entry, as `-d` makes one: its own entry, with no content in this
+      # list. Stock marks it `NO_CONTENT_DIR` alone (measured at 30 and 31), and
+      # a receiving side reads that as "named, not implied" (issue 205).
+      bare_dirs(nodes, contents) unless recursive
       nodes
     end
 

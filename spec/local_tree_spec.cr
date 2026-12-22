@@ -59,6 +59,33 @@ class LocalTreeTest < Minitest::Test
     assert_equal ["sub", "sub/b.txt", "sub/deep", "sub/deep/c.txt"], names(recursive)
   end
 
+  # Issue 205: a bare listed directory holds no content in the list, which is
+  # `NO_CONTENT_DIR` alone on the wire (implied_dir without top_level), as stock
+  # marks it. A name that is walked, by `-r` or a trailing slash, is not marked.
+  def test_a_bare_listed_directory_is_marked_as_holding_no_content
+    sub = from_list("sub").find! { |node| node.entry.name == "sub" }.entry
+
+    assert sub.implied_dir?
+    refute sub.top_level?
+  end
+
+  def test_a_listed_directory_whose_contents_travel_is_not_marked
+    walked = from_list("sub/").find! { |node| node.entry.name == "sub" }.entry
+    recursive = from_list("sub", recursive: true).find! { |node| node.entry.name == "sub" }.entry
+
+    refute walked.implied_dir?
+    refute recursive.implied_dir?
+  end
+
+  # A name the list spells out is the directory's own entry even when another
+  # name implies it, so it is bare and not an implied parent.
+  def test_a_named_directory_another_name_implies_stays_bare
+    sub = from_list("sub", "sub/deep/c.txt").find! { |node| node.entry.name == "sub" }.entry
+
+    assert sub.implied_dir?
+    refute sub.top_level?
+  end
+
   def test_recursion_reaches_inside_the_named_directory
     nodes = from_list("sub/", recursive: true)
 

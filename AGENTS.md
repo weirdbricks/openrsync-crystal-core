@@ -1653,7 +1653,9 @@ tree its runs leave behind — and each has a spec of its own in
   carries `NO_CONTENT_DIR` alone and is read as named. Under
   `--no-implied-dirs` a named one still takes the sender's mode and time, as
   under any other option (issue 179). An implied parent under the option prints
-  no `-i` line.
+  no `-i` line. The sender marks a `--files-from` name that is not walked the
+  same way (`LocalTree.from_list`, `bare_dirs`; issue 205): unmarked, a receiver
+  took the directory as complete and deleted what it does not hold.
 - **The delete scan under `-d` compares one level.** `Delete.scan` runs when
   `Options#deletes_directories?` (`-r` or `-d`) and scans a top directory with
   `one_level: !recursive`: a directory the list *names* is never entered (its

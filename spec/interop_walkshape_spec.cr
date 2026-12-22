@@ -932,6 +932,81 @@ class WalkShapeInteropTest < Minitest::Test
     assert File.exists?(File.join(dest, "k", "keep")), "#{context}: k/keep was deleted"
   end
 
+  # --- a --files-from name that is a directory (issue 205) -----------------
+
+  # A list that names a directory without its content (no `-r`, no trailing
+  # slash) sends it as a bare entry, `NO_CONTENT_DIR` alone from protocol 30, so
+  # a `--delete` on the receiving side does not take what that directory holds
+  # and the list does not name. Here this port's server is the sender: a stock
+  # client pulls the list and keeps `p/n/extra` as stock does.
+  def test_a_listed_directory_keeps_its_extra_names_when_this_ports_server_sends
+    PROTOCOLS.each do |protocol|
+      with_listed_trees do |source, dest, reference, list|
+        ours = stock_run(source, dest, protocol, listed_delete_flags(list),
+          served: true, push: false)
+        theirs = stock_run(source, reference, protocol, listed_delete_flags(list),
+          served: false, push: false)
+
+        assert ours.status.success?, "protocol #{protocol}: #{ours.diagnostics}"
+        assert theirs.status.success?, "protocol #{protocol}: #{theirs.diagnostics}"
+        assert File.file?(File.join(dest, "p", "n", "extra")),
+          "protocol #{protocol}: a name the listed directory holds was deleted"
+        assert_equal names(reference), names(dest), "protocol #{protocol}"
+      end
+    end
+  end
+
+  # The same list pushed by this side's sender to a stock receiver, the other
+  # way the sender's flags reach a peer.
+  def test_a_listed_directory_keeps_its_extra_names_when_this_port_pushes
+    PROTOCOLS.each do |protocol|
+      with_listed_trees do |source, dest, reference, list|
+        push_names(options(dirs: true, relative: true, del: DeleteMode::Before),
+          source, FilesFrom.parse_all("p/n\n"), dest, protocol)
+        theirs = stock_run(source, reference, protocol, listed_delete_flags(list),
+          served: false, push: true)
+
+        assert theirs.status.success?, "protocol #{protocol}: #{theirs.diagnostics}"
+        assert File.file?(File.join(dest, "p", "n", "extra")),
+          "protocol #{protocol}: a name the listed directory holds was deleted"
+        assert_equal names(reference), names(dest), "protocol #{protocol}"
+      end
+    end
+  end
+
+  # The flags a stock run takes the list with: `--delete` and the list itself,
+  # which the client reads and forwards.
+  private def listed_delete_flags(list : String) : Array(String)
+    ["-tpR", "--delete", "--files-from=#{list}"]
+  end
+
+  # A source with a file in a listed directory and one beside it, and the
+  # destinations (this side's and the stock reference) holding extra names in
+  # both. *list* names `p/n` only.
+  private def with_listed_trees(&)
+    root = File.join(Dir.tempdir, "openrsync-listed-interop-#{Random::Secure.hex(6)}")
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    reference = File.join(root, "reference")
+    list = File.join(root, "list")
+    begin
+      {"p/n/f" => "f\n", "p/other/g" => "g\n"}.each do |name, text|
+        Dir.mkdir_p(File.dirname(File.join(source, name)))
+        File.write(File.join(source, name), text)
+      end
+      [dest, reference].each do |tree|
+        {"p/n/extra" => "extra\n", "p/other/keep" => "keep\n"}.each do |name, text|
+          Dir.mkdir_p(File.dirname(File.join(tree, name)))
+          File.write(File.join(tree, name), text)
+        end
+      end
+      File.write(list, "p/n\n")
+      yield source, dest, reference, list
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
   # --- the harness ---------------------------------------------------------
 
   # The options of a run in the client role. `-r` is what every run carries
@@ -964,6 +1039,17 @@ class WalkShapeInteropTest < Minitest::Test
       sender = Sender.new(session, options, sources)
       sender.listing_io = io if io
       sender.run
+    end
+  end
+
+  # One push this side sends, built from a `--files-from` list it has already
+  # read (*names*), to a stock receiver.
+  private def push_names(options : Options, source : String,
+                         names : Array(FilesFrom::Name), dest : String,
+                         protocol : Int32) : Nil
+    argv = ServerArgs.build(options, :sender, sink: dest, protocol: protocol)
+    run_client(argv, protocol) do |session|
+      Sender.new(session, options, ["#{source}/"], names: names).run
     end
   end
 
