@@ -236,6 +236,52 @@ class SenderTest < Minitest::Test
     end
   end
 
+  # The reason a source was not sent goes to the diagnostics stream, worded as
+  # stock words it: a file that cannot be opened is "send_files failed to open"
+  # with the system's words, and a file that is gone is "file has vanished".
+  def test_a_source_that_cannot_be_opened_is_said_on_the_diagnostics_stream
+    skip "root opens any file" if LibC.geteuid.zero?
+
+    with_tree do |root|
+      locked = File.join(root, "a.txt")
+      File.write(locked, "a\n")
+      File.chmod(locked, 0o000)
+
+      begin
+        diagnostics = IO::Memory.new
+        owner, peer = send_pair(OpenRsyncCrystalCore::Options.new(recursive: true),
+          root, [1], plan: PeerPlan.new(skipped: Set{1}), diagnostics: diagnostics)
+
+        assert_equal 0, peer.answered
+        assert_equal 1, owner.errors
+        assert_equal 0, owner.vanished
+        assert_equal %(rsync: [sender] send_files failed to open "#{locked}": Permission denied (13)\n),
+          diagnostics.to_s
+      ensure
+        File.chmod(locked, 0o600)
+      end
+    end
+  end
+
+  # A source that is gone once the list is out is said to have vanished, as an
+  # info line, and counted as vanished rather than as an error.
+  def test_a_source_that_vanishes_is_said_on_the_diagnostics_stream
+    with_tree do |root|
+      File.write(File.join(root, "a.txt"), "a\n")
+      gone = File.join(root, "b.txt")
+      File.write(gone, "b\n")
+
+      diagnostics = IO::Memory.new
+      owner, _peer = send_pair(OpenRsyncCrystalCore::Options.new(recursive: true),
+        root, [1, 2], plan: PeerPlan.new(skipped: Set{2}, drop: -> { File.delete(gone) }),
+        diagnostics: diagnostics)
+
+      assert_equal 1, owner.vanished
+      assert_equal 0, owner.errors
+      assert_equal %(file has vanished: "#{gone}"\n), diagnostics.to_s
+    end
+  end
+
   # A source that is no longer the size the list described is sent as it is
   # now, which is what stock rsync does (its `fstat` at open decides): the peer
   # takes the body for what it is and the whole-file digest judges it.
@@ -448,8 +494,10 @@ class SenderTest < Minitest::Test
                         requests : Array(Int32),
                         rules : OpenRsyncCrystalCore::Rules = OpenRsyncCrystalCore::Rules.new,
                         expect_rules : Bool = false, plan : PeerPlan = PeerPlan.new,
-                        sources : Array(String)? = nil) : {OpenRsyncCrystalCore::Sender, FakeReceiver}
+                        sources : Array(String)? = nil,
+                        diagnostics : IO? = nil) : {OpenRsyncCrystalCore::Sender, FakeReceiver}
     owner, peer = pair(options, root, requests, rules, expect_rules, plan, sources)
+    owner.diagnostics = diagnostics
 
     done = Channel(Exception?).new(1)
     spawn do

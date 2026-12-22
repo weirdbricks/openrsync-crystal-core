@@ -2329,9 +2329,15 @@ chunked, all four roles; `spec/interop_changing_source_spec.cr`).
   what the list said (`Sender#open_source` no longer compares sizes). A file
   that goes short *while* it is read ends its token stream, sends a digest that
   cannot match and a general `MSG_IO_ERROR`, so it is redone and nothing is
-  deleted (`@read_failed`). A name that is gone (`File::NotFoundError` from
-  `Chunks.open_file`) is `IOERR_VANISHED` (`#vanished`, exit 24); anything else
-  that cannot be opened stays general/23. The answer-time counts are kept apart
+  deleted (`@read_failed`). A name that is gone (`ENOENT` from
+  `Chunks.open_descriptor`) is `IOERR_VANISHED` (`#vanished`, exit 24); anything
+  else that cannot be opened stays general/23. Both say why, as stock does
+  (`#report_unopened`, issue 207): `file has vanished: "P"` and
+  `rsync: [sender] send_files failed to open "P": REASON (N)`. At protocol 27 a
+  server sends the line to its client on the stream (the error tag for the
+  open, the info tag for the vanished name); from 29 stock's server writes it to
+  its own stderr, which is where the port's server writes it too; a client
+  writes it to `Sender#diagnostics`, which the CLI must set. The answer-time counts are kept apart
   from the walk's (`@answer_errors`, `@answer_vanished`), because a chunk
   refreshes the walk's own.
 - **The receiver takes the body it is given.** The listed length is not an

@@ -76,6 +76,22 @@ class InteropNoSendTest < Minitest::Test
     end
   end
 
+  # The reason is told as well as the skip: at protocol 27 this server sends it on
+  # the stream as an error message, and stock's client prints it on stderr. From
+  # protocol 29 stock's server writes it to its own stderr instead, which this
+  # client does not capture, so only 27 is checked here.
+  def test_a_stock_client_at_27_is_told_why_a_file_was_skipped
+    return if root?
+
+    with_tree do |source, dest|
+      outcome = run_stock(["-a", "--protocol=27", "-e", stand_in,
+                           "--rsync-path=#{server_binary}", "host:#{source}/", "#{dest}/"])
+      assert_equal 23, outcome.exit_code, outcome.diagnostics
+      assert_includes outcome.diagnostics,
+        %(rsync: [sender] send_files failed to open "#{File.join(source, "a", "f2")}": Permission denied (13)\n)
+    end
+  end
+
   # The second row: a log file somebody is appending to is not the size the list
   # said by the time it is asked for. Stock rsync sends such a file as it finds
   # it, and so does this side's sender (issue 43): the run is clean, the rest of

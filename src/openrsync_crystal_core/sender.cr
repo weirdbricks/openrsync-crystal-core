@@ -1677,16 +1677,53 @@ module OpenRsyncCrystalCore
     # it is read fails that digest and is redone (#answered_digest).
     private def open_source(node : LocalTree::Node) : Chunks::Reader?
       @source_gone = false
-      reader = Chunks::Reader.new(node.path, @options.open_noatime)
+      fd = Chunks.open_descriptor(node.path, LibC::O_RDONLY, 0, @options.open_noatime)
+      if fd < 0
+        report_unopened(node.path, Errno.value)
+        return
+      end
+
+      reader = Chunks::Reader.new(node.path, IO::FileDescriptor.new(fd))
       return reader if reader.regular?
 
       reader.close
       nil
-    rescue File::NotFoundError
-      @source_gone = true
-      nil
     rescue File::Error
       nil
+    end
+
+    # Says why a listed name was not sent, the way stock says it: a name that is
+    # gone is "file has vanished", an info message, and any other failure is
+    # "send_files failed to open" with the system's words (`errno` is what the
+    # failed open left). #source_gone is set for the first, which settles
+    # `IOERR_VANISHED` rather than `IOERR_GENERAL` in #skip_answer.
+    private def report_unopened(path : String, errno : Errno) : Nil
+      if errno == Errno::ENOENT
+        @source_gone = true
+        report_message(%(file has vanished: "#{path}"), IOTag::Info)
+      else
+        report_message(
+          %(rsync: [sender] send_files failed to open "#{path}": #{errno.message} (#{errno.value})),
+          IOTag::ErrorXfer)
+      end
+    end
+
+    # Writes one line about this side's own failure the way stock does. A server
+    # at protocol 27 sends it to its client on the stream, with `tag`, since
+    # stock's client has no other way to show it there. From protocol 29 stock's
+    # server writes it to its own stderr instead, where the client never sees it,
+    # and a client writes it to its diagnostics stream.
+    private def report_message(line : String, tag : IOTag) : Nil
+      text = LogFile.escaped(line)
+      if @server && @session.protocol < 29
+        return unless @session.wire.multiplex_writes?
+
+        @session.wire.write_bytes("#{text}\n".to_slice, tag)
+      else
+        @diagnostics.try(&.puts(text))
+      end
+    rescue IO::Error
+      # A stream nobody reads is not a reason to stop the transfer.
     end
 
     # The whole-file digest of a file whose bytes did not all pass through the

@@ -180,6 +180,14 @@ module OpenRsyncCrystalCore
         @regular = info.file?
       end
 
+      # The same reader over a descriptor the caller opened itself, with
+      # `Chunks.open_descriptor`, when it needs the errno of a failed open.
+      def initialize(@path : String, @file : IO::FileDescriptor)
+        info = @file.info
+        @size = info.size
+        @regular = info.file?
+      end
+
       # Whether what was opened is a regular file: a name that was a file when
       # the list was built can be a directory or a device by the time it is
       # asked for, and neither can be read as the bytes the list described.
