@@ -223,6 +223,14 @@ module OpenRsyncCrystalCore
       # conclusion the same way, its `link_stat()` failing and the argument
       # being dropped with an error.
       #
+      # A parent that is not there at all is different when *absent* is given:
+      # the directories above it are returned, the walk stops at it, and its
+      # path is added to *absent*. That is what the reference's
+      # `send_implied_dirs()` does for a missing argument (measured with
+      # `--delete-missing-args`, non-incremental, at 27 to 31): it sends the
+      # parents that exist, reports the first absent one as vanished, and then
+      # sends the typeless entry alone.
+      #
       # An argument spelled `./name` names the transfer root itself as one of
       # its own parents, so it hangs off `.` (measured: stock rsync 3.5.0's
       # `-R ./f` lists `.` before `f`, marked `XMIT_TOP_DIR|XMIT_NO_CONTENT_DIR`
@@ -232,7 +240,8 @@ module OpenRsyncCrystalCore
       # which is the same `.` of that directory — and the two marks are what a
       # receiving side reads as `FLAG_IMPLIED_DIR`: the transfer root keeps its
       # own attributes rather than taking the source's.
-      private def implied_dirs(source : String, name : String) : Array(Node)
+      private def implied_dirs(source : String, name : String,
+                               absent : Array(String)? = nil) : Array(Node)
         nodes = [] of Node
         if implies_root?(source, name)
           local = relative_root(source)
@@ -252,6 +261,10 @@ module OpenRsyncCrystalCore
           prefix = depth.zero? ? parts[depth] : "#{prefix}/#{parts[depth]}"
           local = local_prefix(source, prefix)
           stat = FileStat.of?(local, follow: true)
+          if absent && stat.nil?
+            absent << local
+            break
+          end
           unless stat && stat.directory?
             raise Error.new("#{local}: implied directory is not a directory")
           end
@@ -1191,9 +1204,13 @@ module OpenRsyncCrystalCore
     # alone — so the parents are described here even though the name below them
     # is not there.
     #
-    # A parent that is not there either is nothing to describe: the reference
-    # reports the name as vanished and sends nothing of the argument, so it is
-    # collected into *vanished* and left out.
+    # A parent that is not there either is not described: the reference sends
+    # the directories above it that exist, reports the name as vanished
+    # (`IOERR_VANISHED`, exit 24), and sends the typeless entry alone. The
+    # receiving side deletes the sink's copy under the parent it has, and
+    # warns that the parent is absent from the list (measured at 27, 29, 30 and
+    # 31, non-incremental, with `-R --delete-missing-args`). A parent that is
+    # not a directory is left out of the list and reported as vanished.
     #
     # `--no-implied-dirs` drops the parents below protocol 30 and names them,
     # marked, from 30 — measured: stock rsync 3.5.0's `-aR --no-implied-dirs
@@ -1219,13 +1236,17 @@ module OpenRsyncCrystalCore
         end
 
         if relative && (!no_implied_dirs || protocol >= 30)
+          absent = [] of String
           implied = begin
-            implied_dirs(source, name)
+            implied_dirs(source, name, absent)
           rescue error : Error
             # Vanished, not a general error: the reference reports the name as
             # vanished (`IOERR_VANISHED`, exit 24) and sends nothing of it.
             vanished.try(&.<<("#{source}: #{error.message}"))
             next
+          end
+          unless absent.empty?
+            vanished.try(&.<<("#{source}: #{absent.first}: No such file or directory"))
           end
 
           mark_implied(implied)

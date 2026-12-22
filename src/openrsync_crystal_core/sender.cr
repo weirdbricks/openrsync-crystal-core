@@ -860,9 +860,42 @@ module OpenRsyncCrystalCore
     # implies it and takes the name further, as an entry of mode 0 that asks the
     # receiving side for a deletion.
     private def present_sources : {Array(String), Array(String)}
-      return {@sources, [] of String} unless @options.missing_args_ignored?
+      sources = reachable_sources
+      return {sources, [] of String} unless @options.missing_args_ignored?
 
-      LocalTree.split_missing(@sources)
+      LocalTree.split_missing(sources)
+    end
+
+    # Without `--relative` a named source whose directory is not there is not a
+    # missing argument: stock's sender changes into that directory first, and
+    # the change fails. Stock then sends nothing of the name, sets
+    # `IOERR_GENERAL` (so its receiving side deletes nothing) and exits 23, under
+    # every missing-argument option alike (measured at 27 to 31, both list
+    # shapes). The name is counted as an error and as a general failure here,
+    # and left out of the walk.
+    private def reachable_sources : Array(String)
+      return @sources if @options.relative
+
+      sources = [] of String
+      @sources.each do |source|
+        if parent_absent?(source)
+          @skipped << "#{source}: change_dir failed: No such file or directory"
+          @io_failures << source
+        else
+          sources << source
+        end
+      end
+      sources
+    end
+
+    # Whether the directory a source name sits in is not there, for a name that
+    # is not there either (a name that exists has a parent that does).
+    private def parent_absent?(source : String) : Bool
+      return false if File.directory?(File.dirname(source.rstrip('/')))
+
+      File.info?(source, follow_symlinks: false).nil?
+    rescue File::Error
+      false
     end
 
     # Hands the peer our rules so it can delete what they exclude, ported from

@@ -297,8 +297,17 @@ connection changes, so it is the one to be careful with.
   `Walk#add_missing`), so the deletion request travels in the chunk of the
   directory it would have sat in. Without them a stock receiver answers
   "WARNING: parent dir is absent in the file list" and leaves the sink alone.
-  A parent that is not there either sends nothing for that argument, which is
-  what the reference's vanished `link_stat()` does.
+  A parent that is not there either is where the two list shapes part. In a
+  single list the parents that exist are sent, the first absent one is
+  vanished (exit 24), and the typeless entry goes alone (`LocalTree.missing_nodes`,
+  measured at 27 to 31 with `-R --delete-missing-args`, where stock's receiver
+  deletes the sink's copy). In an incremental list the entry is dropped and
+  the bit is set (`Walk#add_missing`), which is what stock does there too.
+  Without `--relative`, a name whose directory is absent is not a missing
+  argument: stock's sender fails to change into that directory, sets
+  `IOERR_GENERAL` (so its receiver deletes nothing), exits 23 under any of the
+  missing-argument options, and sends nothing of the name. This side does the
+  same in `Sender#reachable_sources`, before the walk sees the name.
 - **Chunks cost a round each.** Every `NDX_DONE` the receiver sends retires one
   chunk and is answered with `NDX_DONE`, and the sender's phase counter only
   advances when it retired its *last* chunk — the round that retires it doubles
@@ -3102,8 +3111,10 @@ used for everything else.
   stopping on it, settling exit 24 when nothing else failed and 23 beside a
   general error (measured against stock rsync 3.5.0 at 27, 30 and 31, in both
   directions and both list shapes). With `--relative` this is the shape of
-  `-R --delete-missing-args zzz/nope.txt` where `zzz` is not there either;
-  nothing travels for that argument.
+  `-R --delete-missing-args zzz/nope.txt` where `zzz` is not there either. In a
+  single list the typeless entry still travels and the sink's copy is deleted;
+  in an incremental list nothing travels. See "`--delete-missing-args` places a
+  typeless entry" above.
 
 - **`--delete-during` deletes after the transfer on a pull.** openrsync
   interleaves the scan with the uploader's per-directory state machine. This

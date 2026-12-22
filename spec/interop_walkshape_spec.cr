@@ -698,12 +698,13 @@ class WalkShapeInteropTest < Minitest::Test
   end
 
   # A missing name under a parent that is not there either is the one sender
-  # error stock rsync calls vanished: it sends nothing of the argument, sets
-  # `IOERR_VANISHED` in its list's closing word, and its receiving side exits
-  # 24 where every other walk error exits 23 (measured at 27, 30 and 31, in
-  # both directions; `--ignore-missing-args` alone stays silent at 0, and a
-  # general error beside the vanished one settles 23). On a pull this side is
-  # that receiving side, so the bit is recorded and the rest of the list
+  # error stock rsync calls vanished: it sets `IOERR_VANISHED` in its list's
+  # closing word, and its receiving side exits 24 where every other walk error
+  # exits 23 (measured at 27, 30 and 31, in both directions;
+  # `--ignore-missing-args` alone stays silent at 0, and a general error beside
+  # the vanished one settles 23). A chunked list sends nothing of the argument;
+  # a single list sends its typeless entry, see the tests below. On a pull this
+  # side is that receiving side, so the bit is recorded and the rest of the list
   # still lands.
   def test_a_missing_name_below_a_missing_parent_vanishes_on_a_pull
     PROTOCOLS.each do |protocol|
@@ -749,6 +750,86 @@ class WalkShapeInteropTest < Minitest::Test
 
         assert_equal 1_i64, sender.vanished, "at #{protocol}"
         assert_equal 0_i64, sender.errors, "at #{protocol}"
+      end
+    end
+  end
+
+  # A single list under `--relative`, with no `a` on the sending side: stock
+  # rsync sends the typeless entry alone, without the absent parent, sets
+  # `IOERR_VANISHED` (exit 24) and its receiving side deletes the sink's copy
+  # under the parent it has, after a warning that the parent is absent from the
+  # list. Measured at 27, 29, 30 and 31 with `-r -R --delete-missing-args`. The
+  # entry used to be dropped here, so the sink's copy stayed.
+  def test_a_missing_name_below_an_absent_parent_is_sent_alone_in_a_single_list
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest|
+        Dir.mkdir_p(File.join(dest, "a"))
+        File.write(File.join(dest, "a", "ghost.txt"), "old\n")
+
+        sender = push_sender(options(delete_missing_args: true, relative: true),
+          source, ["a/ghost.txt", "a.txt"], dest, protocol)
+
+        assert_equal 1_i64, sender.vanished, "at #{protocol}"
+        assert_equal 0_i64, sender.errors, "at #{protocol}"
+        refute File.exists?(File.join(dest, "a", "ghost.txt")),
+          "the sink's copy was kept at #{protocol}"
+        assert_equal "a\n", File.read(File.join(dest, "a.txt")),
+          "the list beside the missing name did not land at #{protocol}"
+      end
+    end
+  end
+
+  # The same name chunked keeps stock's incremental behaviour: the walk drops
+  # an entry whose parent is absent, so the sink's copy stays and the bit is
+  # still set (measured at 30 and 31 with `-r -R --delete-missing-args`).
+  def test_a_missing_name_below_an_absent_parent_is_dropped_chunked
+    CHUNKED.each do |protocol|
+      with_trees do |source, dest|
+        Dir.mkdir_p(File.join(dest, "a"))
+        File.write(File.join(dest, "a", "ghost.txt"), "old\n")
+
+        sender = push_sender(options(delete_missing_args: true, relative: true),
+          source, ["a/ghost.txt", "a.txt"], dest, protocol, chunked: true)
+
+        assert File.exists?(File.join(dest, "a", "ghost.txt")),
+          "the chunked list deleted its entry at #{protocol}"
+        assert_equal 1_i64, sender.vanished, "at #{protocol}"
+      end
+    end
+  end
+
+  # Without `--relative` the name's parent is the directory stock's sender
+  # changes into first. When that directory is not there the change fails: the
+  # name is an error (exit 23) and nothing of it travels, with
+  # `--delete-missing-args` or `--ignore-missing-args`, and the sender sets
+  # `IOERR_GENERAL`, which stops the receiving side deleting anything. So the
+  # sink's copy stays and so does a name the listed directory holds beside it
+  # (measured at 27 to 31, single and chunked lists).
+  def test_a_missing_name_under_an_absent_directory_is_an_error
+    [{PROTOCOLS, false}, {CHUNKED, true}].each do |protocols, chunked|
+      protocols.each do |protocol|
+        [options(delete_missing_args: true, del: DeleteMode::Before),
+         options(ignore_missing_args: true, del: DeleteMode::Before)].each do |opts|
+          with_trees do |source, dest|
+            Dir.mkdir_p(File.join(dest, "nosub"))
+            File.write(File.join(dest, "nosub", "gone"), "old\n")
+            File.write(File.join(dest, "extra.txt"), "old\n")
+
+            # `sub/` sends its contents to the root of the sink, which the
+            # list covers, so a deletion there would take `extra.txt`.
+            sender = push_sender(opts, source, ["nosub/gone", "sub/"], dest,
+              protocol, chunked: chunked, statuses: [23])
+
+            assert_equal 1_i64, sender.errors, "at #{protocol}"
+            assert_equal 0_i64, sender.vanished, "at #{protocol}"
+            assert File.exists?(File.join(dest, "nosub", "gone")),
+              "the sink's copy was deleted at #{protocol}"
+            assert File.exists?(File.join(dest, "extra.txt")),
+              "a deletion went ahead after IOERR_GENERAL at #{protocol}"
+            assert_equal "b\n", File.read(File.join(dest, "b.txt")),
+              "the list beside the missing name did not land at #{protocol}"
+          end
+        end
       end
     end
   end
@@ -1378,7 +1459,8 @@ class WalkShapeInteropTest < Minitest::Test
   # the pull helper applies.
   private def push_sender(options : Options, source : String,
                           sources : Array(String), dest : String,
-                          protocol : Int32, chunked : Bool = false) : Sender
+                          protocol : Int32, chunked : Bool = false,
+                          statuses : Array(Int32) = [0, 24]) : Sender
     argv = ServerArgs.build(options, :sender, sink: dest, protocol: protocol,
       inc_recurse: chunked)
     sender : Sender? = nil
@@ -1395,7 +1477,7 @@ class WalkShapeInteropTest < Minitest::Test
         child.close_write rescue nil
       end
       status = child.wait(PEER_DEADLINE)
-      assert_includes [0, 24], status,
+      assert_includes statuses, status,
         "the stock receiver settled on #{status}: #{(child.stderr.gets_to_end rescue "")}"
     end
     sender || raise "the push never built a sender"
