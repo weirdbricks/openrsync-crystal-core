@@ -2087,7 +2087,13 @@ module OpenRsyncCrystalCore
     # absolute hangs off it.
     private def build_backup : Backup?
       backup = Backup.for(@options, @sink)
-      backup.try { |scheme| scheme.dress = ->(name : String) { backup_dress(name) } }
+      backup.try do |scheme|
+        scheme.dress = ->(name : String) { backup_dress(name) }
+        # A copy of a file keeps the owner and group of the file it copies, as
+        # stock's does (issue 204): the old file's ids, by the rules that
+        # decide what a landed name is given.
+        scheme.owner = ->(held : FileStat::Info) { backup_ids(nil, held) }
+      end
       backup
     end
 
@@ -2108,9 +2114,9 @@ module OpenRsyncCrystalCore
       {mode, uid, gid}
     end
 
-    # The owner and group a backup directory is given: those of the list's
-    # directory or, without one, of the sink's, by `-o` and `-g` and the rules
-    # of #apply_owner.
+    # The owner and group a backup directory or a copy of a file is given: those
+    # of the list's directory or, without one, of the sink's (for a copy, of the
+    # file it copies), by `-o` and `-g` and the rules of #apply_owner.
     private def backup_ids(entry : FileEntry?, held : FileStat::Info) : {UInt32, UInt32}
       return {NO_ID, NO_ID} if @options.fake_super
 

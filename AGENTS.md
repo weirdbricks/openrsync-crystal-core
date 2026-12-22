@@ -3424,10 +3424,10 @@ used for everything else.
   and push to a server; not fixed); the copy of a replaced name is taken just
   before the rename into place, so the destination is still the delta basis
   and a failed transfer moves nothing; and a backup that straddles filesystems
-  is copied for a file
-  and recreated for a link rather than refused; that copy keeps the old stamp
-  without `-t`, where stock stamps it with the time of the run (issue 184; the
-  `--inplace` copy does follow `-t`, see `Backup#copy_across`).
+  is copied for a file and recreated for a link rather than refused. The copy
+  takes the stamp of the run without `-t` and the old one with it, as stock does
+  (issues 184 and 204), and the group of the old file under `-g` (`Backup#owner`,
+  set by `Receiver#build_backup`; see `Backup#copy_across`).
   `RSYNC_BACKUP_SUFFIX` is not read, because rsync 3.5.0 ignores it too.
   **The directories `--backup-dir` makes (issue 70).** A copy at `dir/a/b/f`
   needs `dir/a` and `dir/a/b`, and stock dresses each one it makes like the

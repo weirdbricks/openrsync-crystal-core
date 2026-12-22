@@ -457,6 +457,57 @@ class BackupTest < Minitest::Test
     end
   end
 
+  # Without `-t` a copy made across filesystems takes the time of the run, as a
+  # copy does (issue 204). A same-filesystem rename keeps the old stamp, which
+  # is why only the copy is checked here.
+  def test_a_copy_across_filesystems_without_times_takes_the_time_of_the_run
+    other = other_filesystem
+    return unless other
+
+    source = path("a.txt")
+    File.write(source, "across\n" * 5000)
+    stamp = Time.unix(1_500_000_000)
+    File.utime(stamp, stamp, source)
+
+    dir = File.join(other, "openrsync-backup-#{Random::Secure.hex(6)}")
+    begin
+      started = Time.utc.to_unix
+      backup = Backup.new(@sink, dir, "", preserve_times: false)
+      assert backup.keep("a.txt", source)
+
+      copy = File.join(dir, "a.txt")
+      assert File.info(copy).modification_time.to_unix >= started
+    ensure
+      FileUtils.rm_rf(dir)
+    end
+  end
+
+  # The copy takes the group the owner proc gives, which is the old file's under
+  # `-g` (issue 204). The check needs a group this process belongs to besides
+  # its own, and passes without one.
+  def test_a_copy_across_filesystems_takes_the_group_it_is_given
+    other = other_filesystem
+    return unless other
+
+    other_gid = `id -G`.split.map(&.to_u32).find { |gid| gid != LibC.getegid }
+    return unless other_gid
+
+    source = path("a.txt")
+    File.write(source, "across\n" * 5000)
+    assert_equal 0, LibC.chown(source, Backup::NO_ID, other_gid)
+
+    dir = File.join(other, "openrsync-backup-#{Random::Secure.hex(6)}")
+    begin
+      backup = Backup.new(@sink, dir, "")
+      backup.owner = ->(held : FileStat::Info) { {Backup::NO_ID, held.gid} }
+      assert backup.keep("a.txt", source)
+
+      assert_equal other_gid, FileStat.of(File.join(dir, "a.txt")).gid
+    ensure
+      FileUtils.rm_rf(dir)
+    end
+  end
+
   private def path(name : String) : String
     File.join(@sink, name)
   end

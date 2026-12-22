@@ -149,6 +149,57 @@ class InteropBackupTest < Minitest::Test
     end
   end
 
+  # A backup directory on another filesystem takes a copy, not a rename, and the
+  # copy is stamped as stock stamps one: with the time of the run unless `-t`
+  # keeps the old stamp (issue 204; measured with stock rsync 3.5.0 at protocol
+  # 31, the port as the receiver of a pull and of a push). Skipped when /dev/shm
+  # is not on another filesystem than the temporary directory.
+  def test_a_backup_directory_on_another_filesystem_is_stamped_like_a_copy
+    other = other_filesystem
+    return unless other
+
+    with_pair do |source, dest, _reference|
+      outside = File.join(other, "openrsync-bak-#{Random::Secure.hex(6)}")
+      begin
+        started = Time.utc.to_unix
+        pull(options(backup: true, backup_dir: outside, preserve_times: false), source, dest, 31)
+
+        assert_equal "seeded hello\n", File.read(File.join(outside, "hello.txt"))
+        assert_stamped_after(File.join(outside, "hello.txt"), started,
+          "a pull without -t, backup directory on another filesystem")
+      ensure
+        FileUtils.rm_rf(outside)
+      end
+    end
+
+    with_pair do |source, dest, _reference|
+      outside = File.join(other, "openrsync-bak-#{Random::Secure.hex(6)}")
+      begin
+        started = Time.utc.to_unix
+        run_rsync(["-r", "-b", "--backup-dir=#{outside}", "--protocol=31", "-e", stand_in,
+                   "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+
+        assert_equal "seeded hello\n", File.read(File.join(outside, "hello.txt"))
+        assert_stamped_after(File.join(outside, "hello.txt"), started,
+          "a push without -t, backup directory on another filesystem")
+      ensure
+        FileUtils.rm_rf(outside)
+      end
+    end
+
+    with_pair do |source, dest, _reference|
+      outside = File.join(other, "openrsync-bak-#{Random::Secure.hex(6)}")
+      begin
+        pull(options(backup: true, backup_dir: outside), source, dest, 31)
+
+        assert_equal OLD.to_unix, stamp_of(File.join(outside, "hello.txt")),
+          "with -t the copy keeps the old stamp, on another filesystem"
+      ensure
+        FileUtils.rm_rf(outside)
+      end
+    end
+  end
+
   # An in-place copy makes a directory's stamp unknowable — the copy is written
   # inside it — so rsync forces `--omit-dir-times` on for this form. A backup
   # directory writes elsewhere and leaves the stamp alone.
@@ -667,6 +718,18 @@ class InteropBackupTest < Minitest::Test
 
   # A source tree and two identical sinks: one this side writes, one the
   # reference run writes.
+  # A directory on /dev/shm when that is a filesystem other than the temporary
+  # directory's, or nil.
+  private def other_filesystem : String?
+    candidate = "/dev/shm"
+    info = File.info?(candidate)
+    return unless info && info.directory? && (info.permissions.value & 0o200) != 0
+
+    mine = FileIdentity.of(Dir.tempdir).first
+    theirs = FileIdentity.of(candidate).first
+    mine == theirs ? nil : candidate
+  end
+
   private def with_pair(&)
     root = File.join(Dir.tempdir, "openrsync-bak-#{Random::Secure.hex(6)}")
     Dir.mkdir_p(root)

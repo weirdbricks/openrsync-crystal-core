@@ -79,6 +79,12 @@ module OpenRsyncCrystalCore
     # what the directory is in the list and in the sink; this class does not.
     property dress : Proc(String, Dress?)?
 
+    # The owner and group a copy of a regular file is given, from the stat of
+    # the file it copies: `NO_ID` for an id not to set. Only a copy that is
+    # written rather than renamed takes one (see #copy_across). The receiver
+    # knows `-o`, `-g` and the rules for a non-root run; this class does not.
+    property owner : Proc(FileStat::Info, Tuple(UInt32, UInt32))?
+
     # The scheme `options` describes for a transfer whose destination is
     # `sink`, or nil when the caller asked for no copies. `--backup-dir` alone
     # is enough: it implies `--backup`, which is what rsync's own parser
@@ -324,7 +330,10 @@ module OpenRsyncCrystalCore
       if info.symlink?
         replace_with_symlink(File.readlink(from), to)
       elsif info.file?
-        copy_across(from, to, info, stamp: true)
+        # The copy keeps the old file's stamp only under `-t`: without it stock
+        # stamps a copy with the time of the run, as it does for `--inplace`
+        # (issue 204; the rename above keeps the old stamp for free).
+        copy_across(from, to, info, stamp: @preserve_times)
       else
         raise error
       end
@@ -379,10 +388,20 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # A regular file's bytes and the two things a copy has to keep beyond them,
-    # which `File.rename` would have kept for free: the mode and the stamp. The
-    # owner is not copied, since only a superuser can set one and a copy is
-    # this side's own bookkeeping rather than a transfer.
+    # The owner and group the receiver gives a copy (#owner), set before the
+    # mode, since a chown clears the set-id bits. As for the directories
+    # (#dress_directory), a refused chown is not reported.
+    private def give_owner(fd : Int32, held : FileStat::Info) : Nil
+      return unless owner = @owner
+
+      uid, gid = owner.call(held)
+      LibC.fchown(fd, uid, gid) unless uid == NO_ID && gid == NO_ID
+    end
+
+    # A regular file's bytes and what a copy has to keep beyond them, which
+    # `File.rename` would have kept for free: the owner and group the receiver
+    # gives (`#owner`), the mode and, under `-t`, the stamp. A user may set only
+    # the group it belongs to, so the owner is set only as the receiver decides.
     #
     # The copy is built under an exclusive, no-follow name beside `to` and then
     # renamed over it: opening `to` itself would follow a symlink planted at the
@@ -392,8 +411,8 @@ module OpenRsyncCrystalCore
     # in which the new copy could be swapped for a link before it is stamped.
     #
     # *stamp* gives the copy the source's stamp. Without it the copy keeps the
-    # time it was made, which is what stock writes for an in-place copy when
-    # `-t` is off (measured, issue 184).
+    # time it was made, which is what stock writes for a copy when `-t` is off
+    # (measured, issues 184 and 204).
     private def copy_across(from : String, to : String, info : File::Info, stamp : Bool) : Nil
       # The raw stat is read before the copy: a `Time` holds only the years 1 to
       # 9999, and the source may carry any 64-bit count.
@@ -415,6 +434,7 @@ module OpenRsyncCrystalCore
           begin
             Chunks.each(from) { |piece| file.write(piece) }
             file.flush
+            give_owner(fd, held)
             # The mode goes on with `fchmod` rather than with the open, which
             # the umask would narrow: a rename keeps the bits exactly, so a
             # copy has to as well or the two forms of one option would differ.
