@@ -1258,7 +1258,12 @@ module OpenRsyncCrystalCore
       entry.mode = flag?(flag, MODE_SAME) ? previous.try(&.mode) || 0_u32 : wire.read_uint
       check_name_shape!(entry)
       entry.top_level = entry.directory? && flag?(flag, TOP_LEVEL)
-      entry.implied_dir = options.protocol >= 30 && (flag & NO_CONTENT_DIR) != 0
+      # `NO_CONTENT_DIR` alone is a directory the list names without its
+      # content (`-d`, or a `--files-from` name): stock reads only the pair
+      # with `TOP_LEVEL` as an implied parent (`FLAG_IMPLIED_DIR`), and a
+      # named one keeps its attributes under `--no-implied-dirs` (issue 179).
+      entry.implied_dir = options.protocol >= 30 && (flag & NO_CONTENT_DIR) != 0 &&
+                          entry.top_level?
       read_atime(wire, flag, state, options, entry)
       refuse_stray_owner_name!(flag, options)
       read_ownership(wire, flag, previous, options, entry)

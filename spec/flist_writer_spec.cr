@@ -479,6 +479,7 @@ class FlistWriterTest < Minitest::Test
     writer, io = writer_for
     src = directory("src")
     src.entry.implied_dir = true
+    src.entry.top_level = true
     writer.write([src], nil)
     writer.write([node("src/a.txt")], writer.directories[0])
     writer.eof!

@@ -1051,6 +1051,22 @@ class FileListTest < Minitest::Test
     end
   end
 
+  # The writer marks a directory it has no content for with `NO_CONTENT_DIR`,
+  # and without `TOP_DIR` that is a directory the list names (`-d`, or a
+  # `--files-from` name), not an implied parent: stock reads only the pair as
+  # `FLAG_IMPLIED_DIR`. Under `--no-implied-dirs` only an implied parent keeps the
+  # sink's attributes, so a named one must not read as implied (issue 179).
+  def test_a_named_directory_without_content_is_not_implied
+    named = OpenRsyncCrystalCore::FileEntry.new("p/n", size: 4096_i64,
+      mode: OpenRsyncCrystalCore::FileEntry::FORMAT_DIR | 0o700_u32, implied_dir: true)
+
+    [30, 31].each do |protocol|
+      sub = round_trip(OpenRsyncCrystalCore::FileList.new([named]), protocol: protocol).entries.first
+      refute sub.top_level?, "no top dir bit was written, at #{protocol}"
+      refute sub.implied_dir?, "a named directory read as implied at #{protocol}"
+    end
+  end
+
   private def implied_root : OpenRsyncCrystalCore::FileEntry
     OpenRsyncCrystalCore::FileEntry.new(".", size: 4096_i64,
       mode: OpenRsyncCrystalCore::FileEntry::FORMAT_DIR | 0o755_u32,

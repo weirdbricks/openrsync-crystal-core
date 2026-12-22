@@ -24,6 +24,39 @@ class InteropDirModesTest < Minitest::Test
     run_shapes(UMASKS.map { |umask| backup(umask) })
   end
 
+  # A directory the list names without its content (`-d`, or a name a
+  # `--files-from` list gives) is marked `NO_CONTENT_DIR` alone, and that is not
+  # an implied parent: under `--no-implied-dirs` it still takes the sender's mode
+  # and time (issue 179). Only a stock sender marks it this way here, so the
+  # shapes run stock on the sending side.
+  def test_a_named_directory_without_content_takes_the_senders_attributes
+    run_shapes([named_directory("a named directory under an implied parent",
+      ["@SRC@/./p/n"], [30, 31]),
+                named_directory("named directories with the parent named too",
+                  ["@SRC@/./p", "@SRC@/./p/n"], [27, 30, 31]),
+                named_directory("the lines of a named directory under an implied parent",
+                  ["@SRC@/./p/n"], [30, 31], itemized: true)])
+  end
+
+  # `itemized` compares the lines a pulling client prints: an implied parent
+  # under `--no-implied-dirs` keeps the sink's attributes, so it prints none.
+  private def named_directory(label : String, sources : Array(String),
+                              protocols : Array(Int32), itemized : Bool = false) : Shape
+    words = ["-dpt", "-R", "--no-implied-dirs"]
+    words << "-i" if itemized
+    Shape.new(label,
+      ->(s : String, _d : String, _x : String) {
+        put(File.join(s, "p", "n", "f"), "fff\n")
+        File.chmod(File.join(s, "p"), 0o750)
+        File.chmod(File.join(s, "p", "n"), 0o700)
+        File.utime(Time.unix(946_684_800), Time.unix(946_684_800), File.join(s, "p"))
+        File.utime(Time.unix(978_307_200), Time.unix(978_307_200), File.join(s, "p", "n"))
+      },
+      words, sources,
+      ->(_x : String) { base(recursive: false, dirs: true, relative: true, noimpdirs: true) },
+      status: 0, protocols: protocols, times: true, itemized: itemized)
+  end
+
   # A pull cut off in the middle of a file leaves the holding directory behind
   # in stock, and its mode is what is compared.
   def test_holding_directories_are_private

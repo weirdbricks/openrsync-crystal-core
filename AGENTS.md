@@ -1634,6 +1634,13 @@ tree its runs leave behind — and each has a spec of its own in
   and its 64-byte `user.*` attribute on the listed directory, which is why the
   ACL path and `request_entry_xattrs` take the same gate. The per-chunk delete
   scan still skips a marked directory: it has no content to carry it.
+  "Implied" is the pair, not the bit alone: an implied parent carries
+  `TOP_LEVEL` beside `NO_CONTENT_DIR`, and a directory the list *names* without
+  its content (`-d`, or a `--files-from` name, which stock sends the same way)
+  carries `NO_CONTENT_DIR` alone and is read as named. Under
+  `--no-implied-dirs` a named one still takes the sender's mode and time, as
+  under any other option (issue 179). An implied parent under the option prints
+  no `-i` line.
 - **The delete scan under `-d` compares one level.** `Delete.scan` runs when
   `Options#deletes_directories?` (`-r` or `-d`) and scans a top directory with
   `one_level: !recursive`: a directory the list *names* is never entered (its

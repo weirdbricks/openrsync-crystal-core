@@ -80,6 +80,10 @@ module OpenRsyncCrystalCore
       # A name the list carries but does not describe — a pruned directory, a
       # missing argument — is not something this run did, so it earns no line.
       return true if undescribed?(entry)
+      # An implied parent under `--no-implied-dirs` keeps the sink's own
+      # attributes, so this run changes nothing in it and reports nothing
+      # (stock prints no line for it; issue 179).
+      return true if entry.implied_dir? && @options.noimpdirs
       return true if entry.symlink? && ignored_link?(entry)
       return true if entry.regular? && left_alone?(entry)
       # A special entry this side cannot make is not reported as made.
