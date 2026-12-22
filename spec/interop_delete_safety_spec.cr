@@ -21,6 +21,16 @@ class InteropDeleteSafetyTest < Minitest::Test
 
   # === a stock client, this shard's server ===
 
+  # Below protocol 29 the port's sender has to put the root "." first on the
+  # wire: a name sorting below "." (`*s`) sent ahead of it made the stock
+  # receiver keep `*s/x/core/ex2` and `*s/z~/-dash/q` under `--delete`
+  # (measured against stock 3.5.0 at protocols 27 and 28, seed 2220204's shape).
+  def test_a_sending_server_puts_the_root_first_below_29_so_names_below_it_are_deleted
+    [27, 28].each do |protocol|
+      assert_matches_stock(:pull, ["-r", "-x", "--delete"], protocol, :below_root)
+    end
+  end
+
   # A stock client pulls from this server and a source directory is unreadable:
   # the sink keeps its copy of it, at every protocol and every delete timing.
   def test_a_stock_client_pull_keeps_the_copy_of_an_unreadable_directory
@@ -388,6 +398,12 @@ class InteropDeleteSafetyTest < Minitest::Test
       when :stale
         File.write(File.join(dest, "x1"), "x\n")
         File.write(File.join(dest, "x2"), "x\n")
+      when :below_root
+        [File.join(source, "*s", "q"), File.join(source, "*s", "z", "r"),
+         File.join(dest, "*s", "x", "core", "ex2"), File.join(dest, "*s", "z~", "-dash", "q")].each do |path|
+          Dir.mkdir_p(File.dirname(path))
+          File.write(path, "x\n")
+        end
       end
       yield source, dest
     ensure

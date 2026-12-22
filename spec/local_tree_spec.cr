@@ -124,10 +124,12 @@ class LocalTreeTest < Minitest::Test
   end
 
   # With --recursive every named directory is a delete scan root, while
-  # --dirs only marks the ones whose contents were asked for.
+  # --dirs only marks the ones whose contents were asked for. A name given
+  # below another name is top too: stock marks `sub/deep` for this list
+  # (measured at protocols 27, 30 and 31).
   def test_top_directories_follow_the_recursive_rule
     recursive = from_list("sub", "sub/deep", "other/", recursive: true)
-    assert_equal ["other", "sub"], top_names(recursive)
+    assert_equal ["other", "sub", "sub/deep"], top_names(recursive).uniq
 
     dirs = from_list("sub", "sub/deep", "other/")
     assert_equal ["other"], top_names(dirs)
@@ -404,11 +406,24 @@ class LocalTreeTest < Minitest::Test
     refute_includes names(nodes), "mnt/old.txt"
   end
 
-  def test_a_walked_source_keeps_its_root_top_level
-    nodes = LocalTree.scan(["#{@root}/"], recursive: true, rules: nil)
+  # A trailing slash sends the root's contents without marking them: stock marks
+  # only `.` (measured at protocols 27, 30 and 31, with and without
+  # inc-recursive), so a receiver's -x resets its device at the root alone and
+  # a mount point below it is left to the walk.
+  def test_a_walked_source_marks_only_its_root
+    assert_equal ["."], top_names(LocalTree.scan(["#{@root}/"], recursive: true, rules: nil))
+    assert_equal ["."], top_names(LocalTree.scan(["#{@root}/."], recursive: true, rules: nil))
+    assert_equal ["."], top_names(LocalTree.scan(["#{@root}/"], recursive: false, dirs: true, rules: nil))
+  end
 
-    assert_includes top_names(nodes), "."
-    assert_equal [".", "other", "sub"], top_names(nodes)
+  # An argument that names a directory beside the root is top in its own right
+  # (stock: `s/ s/a` marks `./` and `a/`), and the root's contents below it are
+  # not.
+  def test_a_named_directory_beside_the_root_is_top_level
+    nodes = LocalTree.scan(["#{@root}/", "#{@root}/sub"], recursive: true, rules: nil)
+
+    # Two nodes are named `sub`, one per argument; the wire merges them.
+    assert_equal [".", "sub"], top_names(nodes).uniq
   end
 
   def test_a_source_without_a_slash_is_not_a_delete_root_in_dirs_mode
@@ -756,6 +771,20 @@ class LocalTreeTest < Minitest::Test
       assert_includes names(nodes), "."
       assert_includes top_names(nodes), "."
       refute nodes.find! { |node| node.entry.name == "." }.entry.implied_dir?
+    end
+  end
+
+  # The root's contents are the first chunk's, and only the root is top in it:
+  # stock marks the contents of `.` with no top-dir bit (measured with and
+  # without inc-recursive), so a directory below the root is not a delete root.
+  def test_the_walk_marks_only_the_root_top_level
+    in_root do
+      chunks = walk_chunks(["."])
+      first = chunks.first.entries
+
+      assert_equal ["."], first.select(&.entry.top_level?).map(&.entry.name)
+      assert_includes chunk_names(chunks.first), "sub"
+      refute first.find! { |node| node.entry.name == "sub" }.entry.top_level?
     end
   end
 

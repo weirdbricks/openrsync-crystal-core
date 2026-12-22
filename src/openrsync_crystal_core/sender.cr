@@ -1137,7 +1137,7 @@ module OpenRsyncCrystalCore
     # capability. Errors met while answering come too late to travel and stay
     # in `#errors` for the caller.
     private def send_file_list(nodes : Array(LocalTree::Node)) : Nil
-      list = FileList.new(nodes.map(&.entry))
+      list = FileList.new(wire_order(nodes).map(&.entry))
       list.resolve_idents(flist_options)
 
       before = @session.wire.total_write
@@ -1146,6 +1146,23 @@ module OpenRsyncCrystalCore
       # Below protocol 30 the count is a word of its own after the id lists.
       @session.wire.write_int(error_flag) if @session.protocol < 30
       @stats.file_list_size = @session.wire.total_write - before
+    end
+
+    # The order the one-piece list goes out in. The peer sorts what it receives
+    # before it uses an index (`sort_by_name!`), and the indexes this side sends
+    # name positions in its own sorted list, so the wire order is free. Below
+    # protocol 29 stock sends the transfer root first, and a name that sorts
+    # below "." (`*s`) sent ahead of it lost its deletions under `--delete` for
+    # a stock receiver (measured at 27 and 28). The rest keep their sorted order.
+    # Hard-link leaders are numbered only from protocol 30, where this does not
+    # change the order.
+    private def wire_order(nodes : Array(LocalTree::Node)) : Array(LocalTree::Node)
+      return nodes if @session.protocol >= 29
+
+      root = nodes.index { |node| node.entry.name == "." }
+      return nodes unless root
+
+      [nodes[root]] + nodes[0...root] + nodes[(root + 1)..]
     end
 
     # What shapes the list: the negotiated protocol plus the `f` capability

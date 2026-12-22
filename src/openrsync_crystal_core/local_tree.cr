@@ -7,8 +7,10 @@ module OpenRsyncCrystalCore
   module LocalTree
     extend self
 
-    # One entry and where it lives on this machine.
-    record Node, entry : FileEntry, path : String
+    # One entry and where it lives on this machine. `named` is set on a
+    # directory the caller named (an argument or a `--files-from` name), as
+    # opposed to one a walk reached below another directory.
+    record Node, entry : FileEntry, path : String, named : Bool = false
 
     # Where a walk records what it could not read, as "path: reason" lines.
     #
@@ -456,20 +458,29 @@ module OpenRsyncCrystalCore
         # of `-R sub/deep`) look like something below a marked directory and
         # drop its own `TOP_LEVEL` bit, which left every receiver below
         # protocol 30 with no top to scan (issue 163).
-        dirs = nodes.select { |node| node.entry.directory? && !node.entry.implied_dir? }
-          .map(&.entry.name)
+        candidates = nodes.select { |node| node.entry.directory? && !node.entry.implied_dir? }
+        dirs = candidates.map(&.entry.name)
         dirs.sort! { |a, b| FileList.compare_names(a, b) }
+        # The transfer root is decided first: it covers every name below it,
+        # whatever order those names sort in.
+        if dirs.delete(".")
+          dirs.unshift(".")
+        end
+        named = candidates.select(&.named).map(&.entry.name).to_set
 
         dirs.each do |name|
           # Every marked directory is checked, not just the newest. Under the
           # byte ordering the names are sorted in a directory's descendants are
           # contiguous, so the newest check would do for anything below the
           # transfer root; keeping the whole set makes the invariant explicit
-          # and does not depend on that ordering. The root "." is not treated as
-          # an ancestor by #subdir?, and the delete scan collapses a "." top
-          # into a single walk, which is what keeps a tree from being scanned
-          # twice when both it and the root are marked.
-          next if marked.any? { |parent| subdir?(name, parent) }
+          # and does not depend on that ordering. A directory the caller named
+          # is not covered by a marked one above it: stock marks each argument
+          # or list name top (`s/ s/a` marks `a` beside `.`, `-R s/./a s/./a/b`
+          # marks both), while what a walk reaches below a marked directory,
+          # the root's contents included, stays unmarked. The delete scan
+          # collapses a "." top into a single walk, which is what keeps a tree
+          # from being scanned twice.
+          next if !named.includes?(name) && marked.any? { |parent| subdir?(name, parent) }
           next unless recursive || contents.includes?(name)
 
           marked << name
@@ -486,8 +497,11 @@ module OpenRsyncCrystalCore
         end
       end
 
-      # Whether `name` sits inside the directory `parent`.
+      # Whether `name` sits inside the directory `parent`. The transfer root "."
+      # holds every other name, whatever its spelling, so anything but "." is
+      # inside it.
       private def subdir?(name : String, parent : String) : Bool
+        return name != "." if parent == "."
         return false unless name.bytesize > parent.bytesize
         return false unless name.starts_with?(parent)
 
@@ -514,7 +528,8 @@ module OpenRsyncCrystalCore
       # The identity and the access time come out of the same read, which is
       # where the `-H` grouping, the walk's own ancestor guard and `-U`'s field
       # all get them: a name is stated once.
-      private def node(name : String, path : String, stat : FileStat::Info) : Node?
+      private def node(name : String, path : String, stat : FileStat::Info,
+                       named : Bool = false) : Node?
         link = stat.symlink? ? link_target(path) : nil
         return if stat.symlink? && link.nil?
         size = link ? link.bytesize.to_i64 : stat.size
@@ -536,6 +551,7 @@ module OpenRsyncCrystalCore
             nlink: stat.links,
           ),
           path,
+          named,
         )
       end
 
@@ -688,7 +704,7 @@ module OpenRsyncCrystalCore
         add_implied_dirs(nodes, source, name)
       end
 
-      if entry = node(name, source, stat)
+      if entry = node(name, source, stat, named: true)
         # A directory argument's entry wins over an implied description of the
         # same name, whichever order the two arguments are given in: the argument
         # is what the caller asked for, and the implied copy is a parent that
@@ -938,7 +954,7 @@ module OpenRsyncCrystalCore
     private def add_listed_entry(nodes : Array(Node), seen : Set({String, Bool}),
                                  wire : String, path : String, stat : FileStat::Info) : Nil
       replace_implied(nodes, seen, wire, stat.directory?)
-      if seen.add?({wire, stat.directory?}) && (entry = node(wire, path, stat))
+      if seen.add?({wire, stat.directory?}) && (entry = node(wire, path, stat, named: true))
         nodes << entry
       end
     end
@@ -1652,7 +1668,7 @@ module OpenRsyncCrystalCore
       private def list_argument(entries : Array(Node), contents : Set(String),
                                 source : String, name : String, stat : FileStat::Info,
                                 root : Bool) : Node?
-        entry = node(name, source, stat)
+        entry = node(name, source, stat, named: true)
         return unless entry
 
         if root
