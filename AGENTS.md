@@ -1177,7 +1177,16 @@ rules below are all `am_root` tests upstream.
   behaviour: this port used to swallow `EPERM` and go on to set the mode and
   the times. The line is stock's, `chown "PATH" failed: Operation not permitted
   (1)` with PATH in full, once per name, and `chgrp` when the uid is not being
-  changed (issue 231).
+  changed (issue 231). A directory this run makes keeps the mode stock gives it
+  although its owner was refused (issue 237, `Receiver#apply_made_mode`): stock
+  makes it with the sender's mode before the chown (`mkdirat`, then `fchownat`),
+  and a refused owner does not take it back. The exception is `-t` under
+  incremental recursion without `-O`, at protocols 30 and 31: the directory is
+  made `mode & 0700` and the rest is set by a later `fchmod` that the refused
+  owner skips, so `--chmod` does not reach it. With `--no-inc-recursive`, with
+  `-O`, below protocol 30 or without `-t` the sent mode (`--chmod` included)
+  stands (measured, 120 cases). A directory that already held its name keeps
+  its own mode (issue 110).
 - **`--super` and `--fake-super` together are refused by name.** They are one
   value upstream, so a command line carrying both means whichever came last
   (measured: `--super --fake-super` lands a stored mode, `--fake-super --super`

@@ -471,6 +471,7 @@ module OpenRsyncCrystalCore
       @failed_dirs = Set(String).new
       @held_dirs = Set(String).new
       @owner_refusals = Set(String).new
+      @made_dirs = Set(String).new
       @wanted = {} of String => Bool
       @unreachable = Set(String).new
       @quiet = false
@@ -3585,8 +3586,10 @@ module OpenRsyncCrystalCore
       kept = info && !info.directory? && keep_backup(entry.name, path, deleting: true)
       if info && !info.directory? && !kept
         make_directory_over(path)
+        @made_dirs << entry.name
       else
         Dir.mkdir_p(path)
+        @made_dirs << entry.name unless info
       end
       true
     rescue error : File::Error
@@ -7923,12 +7926,39 @@ module OpenRsyncCrystalCore
       if owned
         apply_acls(entry, path)
         apply_mode(entry, path)
+      elsif @made_dirs.includes?(entry.name)
+        apply_made_mode(entry, path)
       end
       close_directory(entry, path, restore: !owned)
       return unless owned
 
       apply_fake_stat(entry, path)
       stamp_directory(entry, path)
+    end
+
+    # The mode of a directory this run made whose owner was refused (issue 237).
+    # Stock makes it with the sender's mode before it asks for the owner, so a
+    # refused owner leaves that mode (`mkdirat`, measured, with no later chmod).
+    # The one exception is `-t` under incremental recursion without `-O`
+    # (measured at 30 and 31): stock makes the directory with the owner's bits
+    # only and sets the rest last, with an `fchmod` that the refused owner
+    # skips, so what is left is `mode & 0700`, masked as a new name's mode is.
+    # Below 30, without incremental recursion, with `-O`, or without `-t`, the
+    # sent mode (`--chmod` included) stands. A directory that already held its
+    # name is not here: it keeps its mode (issue 110).
+    private def apply_made_mode(entry : FileEntry, path : String) : Nil
+      return apply_mode(entry, path) unless masks_made_mode?
+
+      mode = entry.mode & 0o700_u32 & @default_perms
+      return if current_mode(path).try { |held| (held & Permissions::CHMOD_BITS) == mode }
+
+      change_mode(entry, path, mode)
+    end
+
+    # Whether stock keeps only the owner's bits of a directory it made with a
+    # refused owner: `-t` under incremental recursion, without `-O` (issue 237).
+    private def masks_made_mode? : Bool
+      @options.preserve_times && !@options.omit_dir_times && @session.inc_recurse?
     end
 
     # A directory's modification time, unless the run keeps the sink's own.

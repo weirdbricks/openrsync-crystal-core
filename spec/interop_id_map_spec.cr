@@ -220,6 +220,52 @@ class InteropIdMapTest < Minitest::Test
     end
   end
 
+  # A directory this run makes is given the mode stock gives it when its owner
+  # cannot be set (issue 237). Stock makes it with the sender's mode before the
+  # chown (`mkdirat` then `fchownat`), and a refused chown does not take it
+  # back. The one exception is `-t` under incremental recursion without `-O`,
+  # at protocols 30 and 31: the directory is made `mode & 0700` and the rest is
+  # set last by a chmod the refused owner skips (measured in the cases below).
+  # A directory that already held its name keeps its own mode (issue 110).
+  def test_super_gives_a_new_directory_the_senders_mode_after_a_failed_chown
+    [[] of String, ["--chmod=D751"], ["--no-inc-recursive"], ["--omit-dir-times"],
+     ["--omit-dir-times", "--chmod=D751"], ["--no-inc-recursive", "--chmod=D751"],
+     ["--no-times"], ["--no-times", "--chmod=D751"],
+     ["--no-times", "--no-perms"], ["--no-times", "--no-perms", "--chmod=D751"]].each do |extra|
+      [27, 29, 30, 31].each do |protocol|
+        with_pair do |source, dest, reference|
+          shape_new_directories(source)
+          shape_new_directories(File.join(File.dirname(dest), "twin"))
+          args = ["--super", "--usermap=*:root"] + extra
+          label = "#{extra.join(" ")} at protocol #{protocol}"
+
+          status = run_rsync_status(["-rltpg"] + args + ["--protocol=#{protocol}",
+                                                         "-e", stand_in,
+                                                         "--rsync-path=#{server_binary}",
+                                                         "#{source}/", "host:#{dest}/"])
+          stock_status, _ = stock_push_output(reference, args, protocol)
+
+          assert_equal stock_status, status, "the exit status differs from stock (#{label})"
+          assert_equal 23, status, "a refused chown is not a clean run (#{label})"
+          assert_equal mode_of(reference), mode_of(dest),
+            "the transfer root mode differs from stock (#{label})"
+          masked = protocol >= 30 && !extra.includes?("--no-times") &&
+                   !extra.includes?("--no-inc-recursive") &&
+                   !extra.includes?("--omit-dir-times")
+          chmod = extra.any?(&.starts_with?("--chmod"))
+          {"sub" => 0o755, "sub/inner" => 0o750, "ro" => 0o555}.each do |name, sent|
+            base = chmod ? 0o751 : sent
+            expected = masked ? base & 0o700 : base
+            assert_equal mode_of(File.join(reference, name)), mode_of(File.join(dest, name)),
+              "#{name} differs from stock (#{label})"
+            assert_equal expected, mode_of(File.join(dest, name)),
+              "#{name} is not the mode stock gives it (#{label})"
+          end
+        end
+      end
+    end
+  end
+
   # Without `--super` the same map is applied to the *description* but never
   # attempted, so the run is clean and the sink keeps its owner: that is the
   # pair of behaviours the option turns on.
@@ -487,6 +533,20 @@ class InteropIdMapTest < Minitest::Test
     File.write(File.join(root, "sub", "nested.txt"), "nested\n")
     old = Time.unix(1_600_000_000)
     %w[. sub].each { |dir| File.utime(old, old, File.join(root, dir)) }
+  end
+
+  # The modes of the directories a refused-chown run makes: a nested one, and an
+  # empty one the owner cannot write. Built the same way in the source and in
+  # the stock twin, so the reference is the same tree.
+  private def shape_new_directories(root : String) : Nil
+    sub = File.join(root, "sub")
+    inner = File.join(sub, "inner")
+    ro = File.join(root, "ro")
+    Dir.mkdir(inner)
+    Dir.mkdir(ro)
+    File.chmod(sub, 0o755)
+    File.chmod(inner, 0o750)
+    File.chmod(ro, 0o555)
   end
 
   # A group this process is a member of and that its files do not already carry,
