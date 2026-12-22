@@ -489,6 +489,12 @@ module OpenRsyncCrystalCore
       found.folded_at(index) || @entries[found.position(index)]
     end
 
+    # How many entries the list holds before the one a wire index names. The two
+    # differ because every chunk leaves a gap in the wire indexes.
+    def position_of(index : Int32) : Int32
+      find_chunk(index).try(&.position(index)) || 0
+    end
+
     # The entry a hard-link reference names, or nil when nothing sits there.
     #
     # A reference is numbered by where its group's first entry *arrived* in its

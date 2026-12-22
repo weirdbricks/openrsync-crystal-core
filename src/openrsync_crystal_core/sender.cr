@@ -264,6 +264,7 @@ module OpenRsyncCrystalCore
     # one message before the first byte moves, or the walk's own output spread
     # across the transfer (`CF_INC_RECURSE`).
     def run : Nil
+      settle_stats
       # The peer throttles what it sends itself (the flag is on its command
       # line); this keeps our own writes under the same cap.
       @session.wire.bwlimit = @options.bwlimit
@@ -1251,6 +1252,11 @@ module OpenRsyncCrystalCore
         raise ProtocolError.new("peer requested unknown file index #{index}")
       end
 
+      # A name the peer marks as new is one its run creates (stock's ITEM_IS_NEW,
+      # which a protocol-29 peer sends with every request). Below 29 nothing says
+      # so, and the created line is left out of the report.
+      @stats.count_created(node.entry) if @session.protocol >= 29 && (flags & ITEM_IS_NEW) != 0
+
       # A chunked transfer's one index space says how far the receiving side has
       # come, which is what the lookahead is measured against.
       @chunks.try(&.note_served(index))
@@ -1511,6 +1517,20 @@ module OpenRsyncCrystalCore
       wire.write_varlong30(@stats.file_list_xfer_ms, 3, @session.protocol)
     end
 
+    # Tells the statistics what this run is: the protocol the peers settled on,
+    # that this side sent the list, and the note the summary ends with.
+    private def settle_stats : Nil
+      @stats.protocol = @session.protocol
+      @stats.sending = true
+      @stats.summary_note = if @options.dry_run.full?
+                              " (DRY RUN)"
+                            elsif @options.only_write_batch
+                              " (BATCH ONLY)"
+                            else
+                              ""
+                            end
+    end
+
     # How many end-of-phase markers close the transfer: the two a protocol-27
     # peer sends, the one the delay-updates round of 29 adds, and the one the
     # deletion round of 31 adds. Each of those gets an answer, which is why the
@@ -1524,13 +1544,16 @@ module OpenRsyncCrystalCore
 
     # One index from the peer, reading past a deletion report, which names
     # itself instead of an index (`NDX_DEL_STATS`) and carries the counts the
-    # generator removed before the marker that closes its round.
+    # generator removed before the marker that closes its round. A server echoes
+    # it at once, as stock's does: a stock client takes the count it prints from
+    # the echo, and shows 0 without it (measured at 31 and 32).
     private def read_request_index : Int32
       loop do
         index = @session.wire.read_ndx(@session.protocol)
         return index unless index == Wire::NDX_DEL_STATS
 
         @stats.read_delete_stats(@session.wire)
+        @stats.write_delete_stats(@session.wire, @session.protocol) if @server
       end
     end
 
@@ -1666,6 +1689,7 @@ module OpenRsyncCrystalCore
         return
       end
 
+      @progress.try(&.start)
       begin
         @session.wire.coalesced_writes do
           @stats.files_transferred += 1
@@ -1697,8 +1721,14 @@ module OpenRsyncCrystalCore
       # what it has sent.
       @sent << index if @options.appending?
 
-      left = @stats.total_files - @stats.files_transferred
-      @progress.try(&.update(node.entry.size, node.entry.size, true, left))
+      # Stock counts the entries up to this one, directories included, so what
+      # is left is the list's size less the position of this name in it.
+      entries = @stats.total_files
+      chunks = @chunks
+      position = chunks ? chunks.position_of(index) : index
+      left = Math.max(entries - (position + 1), 0_i64)
+      incremental = chunks ? !chunks.eof? : false
+      @progress.try(&.update(node.entry.size, node.entry.size, true, left, entries, incremental))
     end
 
     # Counts a file this side will not answer, and tells the peer so. A name

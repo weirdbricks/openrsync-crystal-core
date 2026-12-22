@@ -612,6 +612,7 @@ module OpenRsyncCrystalCore
 
     # Reads the file list and writes everything the sender offers.
     def run : Nil
+      settle_stats
       @session.wire.bwlimit = @options.bwlimit
       # `--max-alloc` bounds every allocation this process makes from a
       # length the peer named, so it is set before the first message is read.
@@ -1054,6 +1055,7 @@ module OpenRsyncCrystalCore
 
       open_directories(list) if timing.deletes_first?
       create_implied_dirs(list)
+      count_created(list.entries, links)
       report_items(list, links)
       report_names_below_29(list, links)
       prepare_directories(list)
@@ -1406,6 +1408,7 @@ module OpenRsyncCrystalCore
       # leader it names may be in a chunk this one never carried.
       links = @options.hard_links ? elect_leaders(HardLinks.build(view)) : nil
       create_implied_dirs(view)
+      count_created(view.entries, links)
       report_items(view, links)
       prepare_directories(view)
       prepare_ways(view, links)
@@ -2600,8 +2603,23 @@ module OpenRsyncCrystalCore
       @session.wire.read_varlong30(3, @session.protocol) # the sender's own total size
       return if @session.protocol < 29
 
-      @session.wire.read_varlong30(3, @session.protocol) # how long the peer spent building its list
-      @session.wire.read_varlong30(3, @session.protocol) # and how long that list took to cross
+      @stats.file_list_build_ms = @session.wire.read_varlong30(3, @session.protocol)
+      @stats.file_list_xfer_ms = @session.wire.read_varlong30(3, @session.protocol)
+    end
+
+    # Tells the statistics what this run is: the protocol the peers settled on,
+    # that this side received the list, and the note the summary ends with. A
+    # dry run and a batch-only run make no change, and say so on the summary.
+    private def settle_stats : Nil
+      @stats.protocol = @session.protocol
+      @stats.sending = false
+      @stats.summary_note = if @options.dry_run.full?
+                              " (DRY RUN)"
+                            elsif @options.only_write_batch
+                              " (BATCH ONLY)"
+                            else
+                              ""
+                            end
     end
 
     # What one round of requests shares between the fiber that writes them and
@@ -5196,6 +5214,10 @@ module OpenRsyncCrystalCore
         # A dry run still works out what it would do, but asks for nothing:
         # there is no file to write, and the sender is told -n too.
         if @options.dry_run.full?
+          # Nothing is asked for, but stock counts the files a real run would
+          # have moved, so the transferred lines count them too.
+          @stats.files_transferred += 1
+          @stats.add_transferred(entry.size)
           # A receiving server's client still prints the name: the request is
           # its flags alone, and no data follows it or answers it.
           if @server && (item = @wire_items[entry.name]?)
@@ -6356,6 +6378,55 @@ module OpenRsyncCrystalCore
       inline_ids ? options.with_inline_ids : options
     end
 
+    # Counts the names this run makes, which stock calls created: a name the sink
+    # does not hold, or holds as another kind, that the run is neither refused
+    # nor told to leave alone. A dry run counts what a real run would make.
+    # Asked before the list is applied, so the sink still holds what it held.
+    private def count_created(entries : Array(FileEntry), links : HardLinks?) : Nil
+      # A server prints no report: its client counts from the change flags.
+      return if @server
+
+      entries.each do |entry|
+        @stats.count_created(entry) if created_by_this_run?(entry, links)
+      rescue File::Error
+        # A name that cannot be looked at is not counted; the run reports it.
+      end
+    end
+
+    private def created_by_this_run?(entry : FileEntry, links : HardLinks?) : Bool
+      return false if undescribed?(entry) || (entry.regular? && left_alone?(entry))
+      return false if skipped_special?(entry) || (entry.symlink? && ignored_link?(entry))
+
+      path = path_for(entry)
+      path = root_path(path) if entry.name == "."
+      stat = replaced_below?(entry.name) ? nil : File.info?(path, follow_symlinks: false)
+      return false if stat && same_kind?(entry, stat)
+      !refused_entry?(entry, stat, path, links)
+    end
+
+    # The `--progress` line of a file that landed. Stock counts the entries up to
+    # this one, directories included, so what is left is the list's size less the
+    # position of this name in it.
+    private def report_progress(entry : FileEntry, index : Int32) : Nil
+      progress = @progress
+      return unless progress
+
+      chunks = @chunks
+      entries = listed_entries
+      position = chunks ? chunks.position_of(index) : index
+      left = Math.max(entries - (position + 1), 0_i64)
+      progress.update(entry.size, entry.size, true, left, entries,
+        chunks ? !chunks.eof? : false)
+    end
+
+    # How many entries the list holds so far: every chunk received, or the whole
+    # of a single list. Stock's `to-chk` counts against this.
+    private def listed_entries : Int64
+      chunks = @chunks
+      count = chunks ? chunks.entries.size : (@list.try(&.entries.size) || 0)
+      count.to_i64
+    end
+
     # Rebuilds one file from the sender's token stream and reports whether it
     # arrived intact. A file that fails its checksum is dropped rather than
     # written: the redo phase asks for it again.
@@ -6366,6 +6437,7 @@ module OpenRsyncCrystalCore
     # the numbers say afterwards — is the same on both paths, which is why the
     # second half of this method is shared.
     private def receive_file(entry : FileEntry, index : Int32) : Landing
+      @progress.try(&.start)
       # The temporary file, the destination and the rename into place all open
       # the name again, so the parent path is checked once more here rather than
       # trusted from the request that asked for the file.
@@ -6425,8 +6497,7 @@ module OpenRsyncCrystalCore
       # once a transfer finishes. A staged copy is not one: it is the file
       # itself, waiting for its rename.
       clear_partial(entry, path) unless @staged_path
-      left = @stats.total_files - @stats.files_transferred
-      @progress.try(&.update(entry.size, entry.size, true, left))
+      report_progress(entry, index)
       Landing::Landed
     end
 

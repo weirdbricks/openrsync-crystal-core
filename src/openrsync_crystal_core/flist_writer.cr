@@ -267,6 +267,13 @@ module OpenRsyncCrystalCore
       find_chunk(index).try(&.node_at(index))
     end
 
+    # How many entries the list holds before the one a wire index names. The two
+    # differ because every chunk leaves a gap in the wire indexes.
+    def position_of(index : Int32) : Int32
+      chunk = find_chunk(index)
+      chunk ? Math.max(chunk.entries_before + index - chunk.ndx_start, 0) : 0
+    end
+
     # The chunk a wire index belongs to, of the ones written so far. A binary
     # search, because a transfer has a chunk per directory.
     private def find_chunk(index : Int32) : Chunk?

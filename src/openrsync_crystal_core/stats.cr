@@ -78,7 +78,31 @@ module OpenRsyncCrystalCore
     # The same measurement for the list's own crossing.
     property file_list_xfer_ms : Int64
 
+    # The entries of the list by kind, for the breakdown `--stats` prints after
+    # the count, and the entries this side made (or, in a dry run, would have
+    # made) by kind, which is what the created line counts.
+    property listed : Kinds
+    property created : Kinds
+
+    # The protocol the peers settled on. Which lines the report has depends on
+    # it: created names from 29, deletions from 31 (stock prints neither before).
+    property protocol : Int32
+
+    # Whether this side sent the transfer. A sender prints the file-list times
+    # it measured at every protocol; a receiver prints the ones its peer sent,
+    # which exist from 29.
+    property? sending : Bool
+
+    # What the summary says after its speedup: ` (DRY RUN)` or ` (BATCH ONLY)`,
+    # or nothing.
+    property summary_note : String
+
     def initialize
+      @listed = Kinds.new
+      @created = Kinds.new
+      @protocol = DEFAULT_PROTOCOL
+      @sending = false
+      @summary_note = ""
       @total_files = 0_i64
       @files_transferred = 0_i64
       @total_size = 0_i64
@@ -98,6 +122,85 @@ module OpenRsyncCrystalCore
       @touched_blocks_4k = 0_i64
       @file_list_build_ms = 0_i64
       @file_list_xfer_ms = 0_i64
+    end
+
+    # The protocol a report assumes until the run settles one. It is the newest
+    # this port speaks, so a report built without a run has every line.
+    DEFAULT_PROTOCOL = 32
+
+    # Entry counts by kind, in the order stock prints them: regular files, then
+    # directories, symbolic links, devices (character and block) and specials
+    # (fifos and sockets). `breakdown` is what follows a count on the line.
+    class Kinds
+      property regular : Int64
+      property directories : Int64
+      property links : Int64
+      property devices : Int64
+      property specials : Int64
+
+      def initialize(@regular = 0_i64, @directories = 0_i64, @links = 0_i64,
+                     @devices = 0_i64, @specials = 0_i64)
+      end
+
+      # Counts one entry, by the file type bits of its `mode`. A mode with no
+      # type bits is a regular file, as the file list reads it.
+      def add(mode : UInt32) : Nil
+        case mode & FileEntry::FORMAT_MASK
+        when FileEntry::FORMAT_DIR                            then @directories += 1
+        when FileEntry::FORMAT_LINK                           then @links += 1
+        when FileEntry::FORMAT_CHAR, FileEntry::FORMAT_BLOCK  then @devices += 1
+        when FileEntry::FORMAT_FIFO, FileEntry::FORMAT_SOCKET then @specials += 1
+        else                                                       @regular += 1
+        end
+      end
+
+      def total : Int64
+        @regular + @directories + @links + @devices + @specials
+      end
+
+      # ` (reg: 3, dir: 2)`, naming only the kinds that have an entry, or an
+      # empty string when there is none, as stock leaves the breakdown out.
+      def breakdown : String
+        return "" if total.zero?
+
+        parts = [] of String
+        parts << "reg: #{TransferStats.grouped(@regular)}" unless @regular.zero?
+        parts << "dir: #{TransferStats.grouped(@directories)}" unless @directories.zero?
+        parts << "link: #{TransferStats.grouped(@links)}" unless @links.zero?
+        parts << "dev: #{TransferStats.grouped(@devices)}" unless @devices.zero?
+        parts << "special: #{TransferStats.grouped(@specials)}" unless @specials.zero?
+        " (#{parts.join(", ")})"
+      end
+    end
+
+    # A count with a comma between every three digits, as stock's `comma_num()`
+    # prints it. It works on the decimal text, so `Int64::MAX` needs no wider
+    # type.
+    def self.grouped(value : Int64) : String
+      group_digits(value.to_s)
+    end
+
+    # The same grouping for the decimal text of a whole number, with an
+    # optional leading minus.
+    def self.group_digits(text : String) : String
+      sign = text.starts_with?('-') ? "-" : ""
+      digits = sign.empty? ? text : text[1..]
+      head = digits.size % 3
+      String.build do |io|
+        io << sign
+        digits.each_char.with_index do |char, index|
+          io << ',' if index > 0 && index >= head && (index - head) % 3 == 0
+          io << char
+        end
+      end
+    end
+
+    # A value with two decimals and its whole part grouped, as stock's
+    # `comma_dnum(value, 2)` prints a rate or a speedup. A float this large is
+    # formatted as text, so no integer width is passed.
+    def self.grouped_fixed(value : Float64) : String
+      whole, fraction = ("%.2f" % value).split('.')
+      "#{group_digits(whole)}.#{fraction}"
     end
 
     # Per-category ceiling for a deletion count a peer reports, rsync's
@@ -139,6 +242,16 @@ module OpenRsyncCrystalCore
                         @deleted_devices + @deleted_specials
     end
 
+    # The deletions by kind, for the breakdown of the deleted line. The
+    # regular files are what the total holds beyond the other four kinds.
+    def deleted_kinds : Kinds
+      Kinds.new(
+        regular: @deleted_files - @deleted_dirs - @deleted_symlinks -
+                 @deleted_devices - @deleted_specials,
+        directories: @deleted_dirs, links: @deleted_symlinks,
+        devices: @deleted_devices, specials: @deleted_specials)
+    end
+
     private def read_delete_count(wire : Wire) : Int64
       value = wire.read_varint.to_i64
       if value < 0 || value > MAX_WIRE_DEL_STAT
@@ -148,13 +261,25 @@ module OpenRsyncCrystalCore
       value
     end
 
-    # Counts the entries of a file list, which is where `total_files` and
-    # `total_size` come from.
+    # Counts the entries of a file list, which is where `total_files`, the
+    # breakdown by kind and `total_size` come from. The total is every entry's
+    # length except a directory's: stock leaves a directory's own size out, and
+    # counts a symbolic link's length (the target's) and a hard link's name each
+    # time (measured with rsync 3.5.0, `--stats` on a tree of 3 files, 3
+    # directories, 2 links and 2 specials: 4,043 bytes).
     def count_list(entries : Enumerable(FileEntry)) : Nil
       entries.each do |entry|
         @total_files += 1
+        @listed.add(entry.mode)
+        next if entry.directory?
+
         @total_size = TransferStats.saturate(@total_size, entry.size)
       end
+    end
+
+    # Counts one entry this side made, or would have made in a dry run.
+    def count_created(entry : FileEntry) : Nil
+      @created.add(entry.mode)
     end
 
     # Adds a transferred file's length to the running total. A hostile list can
@@ -178,35 +303,72 @@ module OpenRsyncCrystalCore
       @received = wire.total_read
     end
 
-    # The `--stats` block, one line per counter, in openrsync's order.
+    # The `--stats` block, as stock rsync 3.5.0 prints it: a blank line, then
+    # one line per counter in stock's order and wording, with the counts
+    # grouped by commas. A line stock does not print at this protocol is left
+    # out: created names below 29, deletions below 31. A breakdown is left out
+    # when its count is zero, and the file-list times when neither this side
+    # sent the list nor the peer sent its times (below 29).
     def report(io : IO) : Nil
-      io.puts "Number of files: #{@total_files}"
-      io.puts "Number of files transferred: #{@files_transferred}"
-      io.puts "Total file size: #{@total_size} bytes"
-      io.puts "Total transferred file size: #{@transferred_size} bytes"
-      io.puts "Unmatched data: #{@unmatched} bytes"
-      io.puts "Matched data: #{@matched} bytes"
-      io.puts "File list size: #{@file_list_size} bytes"
-      io.puts "Total sent: #{@sent} bytes"
-      io.puts "Total received: #{@received} bytes"
+      io.puts
+      io.puts "Number of files: #{TransferStats.grouped(@total_files)}#{@listed.breakdown}"
+      if @protocol >= 29
+        io.puts "Number of created files: #{TransferStats.grouped(@created.total)}#{@created.breakdown}"
+      end
+      if @protocol >= 31
+        deleted = deleted_kinds
+        io.puts "Number of deleted files: #{TransferStats.grouped(@deleted_files)}#{deleted.breakdown}"
+      end
+      io.puts "Number of regular files transferred: #{TransferStats.grouped(@files_transferred)}"
+      io.puts "Total file size: #{TransferStats.grouped(@total_size)} bytes"
+      io.puts "Total transferred file size: #{TransferStats.grouped(@transferred_size)} bytes"
+      io.puts "Literal data: #{TransferStats.grouped(@unmatched)} bytes"
+      io.puts "Matched data: #{TransferStats.grouped(@matched)} bytes"
+      # A sender prints no list size: stock counts the list it receives, so its
+      # own list is 0 here whatever the bytes were (measured at 27 to 31).
+      list_size = @sending ? 0_i64 : @file_list_size
+      io.puts "File list size: #{TransferStats.grouped(list_size)}"
+      if @sending || @protocol >= 29
+        io.puts "File list generation time: #{seconds_text(@file_list_build_ms)} seconds"
+        io.puts "File list transfer time: #{seconds_text(@file_list_xfer_ms)} seconds"
+      end
+      io.puts "Total bytes sent: #{TransferStats.grouped(@sent)}"
+      io.puts "Total bytes received: #{TransferStats.grouped(@received)}"
     end
 
-    # The two lines every verbose run ends with, `stats_log()`.
+    # The two lines every verbose run ends with, `stats_log()`: a blank line,
+    # the bytes moved and the rate, then the size and the speedup, which gets
+    # the summary note (` (DRY RUN)`) after it. Sums are taken as floats so a
+    # peer's large counts cannot overflow.
     def summary(io : IO, elapsed : Time::Span) : Nil
+      io.puts
       seconds = elapsed.total_seconds
-      rate = seconds > 0 ? ((@sent + @received) / seconds).to_i64 : 0_i64
-      io.puts "sent #{@sent} bytes  received #{@received} bytes  #{rate} bytes/sec"
+      moved = @sent.to_f + @received.to_f
+      rate = seconds > 0 ? moved / seconds : 0.0
+      io.puts "sent #{TransferStats.grouped(@sent)} bytes  received " \
+              "#{TransferStats.grouped(@received)} bytes  " \
+              "#{TransferStats.grouped_fixed(rate)} bytes/sec"
 
-      total = @sent + @received
-      speedup = total > 0 ? @total_size.to_f / total : 0.0
-      io.puts "total size is #{@total_size}  speedup is #{"%.2f" % speedup}"
+      speedup = moved > 0 ? @total_size.to_f / moved : 0.0
+      io.puts "total size is #{TransferStats.grouped(@total_size)}  " \
+              "speedup is #{TransferStats.grouped_fixed(speedup)}#{@summary_note}"
+    end
+
+    # A time in milliseconds as stock prints a file-list time: seconds to three
+    # places.
+    private def seconds_text(milliseconds : Int64) : String
+      "%.3f" % (milliseconds / 1000.0)
     end
   end
 
-  # The `--progress` line, ported from `rsync_progress()` in openrsync
-  # `client.c`: bytes so far, the percentage of the file, the rate, the time
-  # taken and how many files are left. A line is written at most once per
-  # interval, so a fast transfer does not drown the terminal.
+  # The `--progress` line, as stock rsync 3.5.0 prints it: bytes so far, the
+  # percentage of the file, the rate, the time and, when a file ends, its
+  # number and how many entries are left (`(xfr#1, to-chk=3/5)`). Every line
+  # starts with a carriage return and an update within a file ends with two
+  # spaces, so the next one overwrites it; the last line of a file ends the
+  # line. A line is written at most once per interval, so a fast transfer does
+  # not drown the terminal. Stock writes the same bytes to a pipe and a
+  # terminal.
   class Progress
     # The longest time left the progress line works with, in seconds.
     MAX_SPAN_SECONDS = 9.0e18
@@ -222,6 +384,14 @@ module OpenRsyncCrystalCore
       @count = 0_i64
     end
 
+    # Starts the clock of the file about to move, so its line measures its own
+    # rate and time (stock starts them when the file's data begins to move).
+    def start : Nil
+      @started = @clock.call
+      @last_time = nil
+      @last_bytes = 0_i64
+    end
+
     # Reports `so_far` of `total` bytes of the current file. `finished` is the
     # end of that file, and `remaining` how many files are still to come.
     #
@@ -231,8 +401,15 @@ module OpenRsyncCrystalCore
     # most once per interval within a file. Both roles report a file once,
     # at its end, so an update can be the first and the last of its file;
     # such a line prints at once instead of arming a clock nobody reads.
+    #
+    # `remaining` is how many entries of the list come after this one, and
+    # `entries` how many the list holds so far: stock prints them as
+    # `to-chk=REMAINING/ENTRIES` at the end of a file. `incremental` says the
+    # list is still arriving (incremental recursion), which stock prints as
+    # `ir-chk`.
     def update(so_far : Int64, total : Int64, finished : Bool,
-               remaining : Int64) : Nil
+               remaining : Int64, entries : Int64 = remaining,
+               incremental : Bool = false) : Nil
       now = @clock.call
       started = @started
       if started.nil?
@@ -245,14 +422,38 @@ module OpenRsyncCrystalCore
       return if !finished && now - last < @interval
 
       elapsed = finished ? now - started : now - last
-      rate = rate_of(finished ? so_far : so_far - @last_bytes, elapsed)
-      owed = finished ? elapsed : remaining_time(rate, total - so_far)
+      bytes = finished ? so_far : so_far - @last_bytes
+      owed = finished ? elapsed : remaining_time(bytes_per_second(bytes, elapsed), total - so_far)
       @count += 1 if finished
 
       percent = total > 0 ? (so_far * 100.0 / total).to_i64 : 0_i64
-      @io.puts "#{so_far} #{percent}% #{rate}B/s #{clock_text(owed)} " \
-               "(xfer##{@count}, to-check=#{remaining})"
+      # One write per line, so a caller that reacts to a write sees a whole line.
+      tail = finished ? finish_text(remaining, entries, incremental) : "  "
+      @io << progress_text(so_far, percent, bytes, elapsed, owed) << tail
+      remember(now, so_far, finished)
+    end
 
+    # The part of a progress line before the file's end: the count, the
+    # percentage, the rate and the clock.
+    private def progress_text(so_far : Int64, percent : Int64, bytes : Int64,
+                              elapsed : Time::Span, owed : Time::Span) : String
+      String.build do |io|
+        io << '\r' << TransferStats.grouped(so_far).rjust(15)
+        io << ' ' << ("%3d%%" % percent) << ' ' << rate_text(bytes, elapsed)
+        io << ' ' << clock_text(owed)
+      end
+    end
+
+    # What a finished file's line ends with: the file's number and what is left
+    # to check, `to-chk` or `ir-chk` while the list is still arriving.
+    private def finish_text(remaining : Int64, entries : Int64, incremental : Bool) : String
+      check = incremental ? "ir" : "to"
+      " (xfr##{@count}, #{check}-chk=#{remaining}/#{entries})\n"
+    end
+
+    # Starts the next file's clock when this file is finished, otherwise notes
+    # where this file's clock and byte counter stand.
+    private def remember(now : Time::Instant, so_far : Int64, finished : Bool) : Nil
       if finished
         @started = nil
         @last_time = nil
@@ -264,7 +465,7 @@ module OpenRsyncCrystalCore
     end
 
     # Seconds left at `rate`, or zero when there is no rate to go on.
-    private def remaining_time(rate : Int64, left : Int64) : Time::Span
+    private def remaining_time(rate : Float64, left : Int64) : Time::Span
       return Time::Span.zero unless rate > 0 && left > 0
 
       # A peer's length of 2^63-1 at one byte a second is a span `Time::Span`
@@ -273,26 +474,35 @@ module OpenRsyncCrystalCore
       Math.min(left / rate, MAX_SPAN_SECONDS).seconds
     end
 
-    # A rate as bytes per second. openrsync switches to KB/s and MB/s past a
-    # thousand; a raw count is the same information without a rounding that a
-    # caller cannot undo.
-    private def rate_of(bytes : Int64, elapsed : Time::Span) : Int64
-      seconds = elapsed.total_seconds
-      return 0_i64 unless seconds > 0
-
-      # A file of a few terabytes inside a few microseconds is a rate past 64
-      # bits, and `to_i64` would raise on it.
-      rate = bytes / seconds
-      rate >= Int64::MAX.to_f ? Int64::MAX : rate.to_i64
+    # A rate in stock's units: bytes a second in kB/s (1024 bytes), switching to
+    # MB/s above 1 MiB a second and to GB/s above 1 GiB, with two decimals in a
+    # field of seven. Measured with `--bwlimit`: 1000.98kB/s stays in kB and
+    # 1.01MB/s is past the switch.
+    private def rate_text(bytes : Int64, elapsed : Time::Span) : String
+      rate = bytes_per_second(bytes, elapsed)
+      if rate > 1024.0 * 1024 * 1024
+        "%7.2fGB/s" % (rate / (1024.0 * 1024 * 1024))
+      elsif rate > 1024.0 * 1024
+        "%7.2fMB/s" % (rate / (1024.0 * 1024))
+      else
+        "%7.2fkB/s" % (rate / 1024.0)
+      end
     end
 
-    # A duration as `mm:ss`, or `hh:mm:ss` once it runs past an hour.
+    # Bytes a second over `elapsed`, or zero when no time has passed.
+    private def bytes_per_second(bytes : Int64, elapsed : Time::Span) : Float64
+      seconds = elapsed.total_seconds
+      seconds > 0 ? bytes.to_f / seconds : 0.0
+    end
+
+    # A duration as stock prints it: `h:mm:ss` with the hours in a field of four,
+    # so `   0:00:03`.
     private def clock_text(span : Time::Span) : String
       total = span.total_seconds.to_i64.abs
-      hours = total // 3600
+      hours = (total // 3600).to_s.rjust(4)
       minutes = ((total % 3600) // 60).to_s.rjust(2, '0')
       seconds = (total % 60).to_s.rjust(2, '0')
-      hours.zero? ? "#{minutes}:#{seconds}" : "#{hours}:#{minutes}:#{seconds}"
+      "#{hours}:#{minutes}:#{seconds}"
     end
   end
 end

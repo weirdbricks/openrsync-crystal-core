@@ -14,8 +14,22 @@ class StatsTest < Minitest::Test
     end
   end
 
-  def test_the_report_names_every_counter_in_openrsync_order
+  REG  = 0o100644_u32
+  DIR  = 0o040755_u32
+  LINK = 0o120777_u32
+  CHAR = 0o020666_u32
+  FIFO = 0o010644_u32
+  SOCK = 0o140755_u32
+
+  def entry(name : String, mode : UInt32, size : Int64 = 0_i64) : OpenRsyncCrystalCore::FileEntry
+    OpenRsyncCrystalCore::FileEntry.new(name, size: size, mode: mode)
+  end
+
+  # The block as stock prints it at protocol 31 for a receiver: the blank line
+  # first, the counters in stock's order, and the file-list times the peer sent.
+  def test_the_report_names_every_counter_in_stock_order
     stats = OpenRsyncCrystalCore::TransferStats.new
+    stats.protocol = 31
     stats.total_files = 3_i64
     stats.files_transferred = 2_i64
     stats.total_size = 4096_i64
@@ -30,18 +44,106 @@ class StatsTest < Minitest::Test
     stats.report(io)
 
     expected = [
+      "",
       "Number of files: 3",
-      "Number of files transferred: 2",
-      "Total file size: 4096 bytes",
-      "Total transferred file size: 2048 bytes",
-      "Unmatched data: 100 bytes",
+      "Number of created files: 0",
+      "Number of deleted files: 0",
+      "Number of regular files transferred: 2",
+      "Total file size: 4,096 bytes",
+      "Total transferred file size: 2,048 bytes",
+      "Literal data: 100 bytes",
       "Matched data: 900 bytes",
-      "File list size: 42 bytes",
-      "Total sent: 7 bytes",
-      "Total received: 11 bytes",
+      "File list size: 42",
+      "File list generation time: 0.000 seconds",
+      "File list transfer time: 0.000 seconds",
+      "Total bytes sent: 7",
+      "Total bytes received: 11",
     ].join('\n') + "\n"
 
     assert_equal expected, io.to_s
+  end
+
+  # Stock prints a created line from 29 and a deleted line only from 31, and
+  # the file-list times of a receiver only from 29 (a sender prints its own at
+  # every protocol).
+  def test_the_lines_a_protocol_does_not_know_are_left_out
+    stats = OpenRsyncCrystalCore::TransferStats.new
+    stats.protocol = 27
+    io = IO::Memory.new
+    stats.report(io)
+    lines = io.to_s.lines
+    refute lines.any?(&.starts_with?("Number of created files"))
+    refute lines.any?(&.starts_with?("Number of deleted files"))
+    refute lines.any?(&.starts_with?("File list generation time"))
+
+    stats.sending = true
+    io = IO::Memory.new
+    stats.report(io)
+    assert io.to_s.includes?("File list generation time: 0.000 seconds\n")
+    refute io.to_s.includes?("Number of created files")
+  end
+
+  def test_a_count_of_zero_leaves_its_breakdown_out
+    stats = OpenRsyncCrystalCore::TransferStats.new
+    stats.protocol = 31
+    io = IO::Memory.new
+    stats.report(io)
+    assert io.to_s.includes?("\nNumber of files: 0\nNumber of created files: 0\n" \
+                             "Number of deleted files: 0\n")
+  end
+
+  def test_the_breakdown_names_each_kind_that_has_an_entry
+    stats = OpenRsyncCrystalCore::TransferStats.new
+    stats.protocol = 31
+    stats.count_list([
+      entry(".", DIR), entry("a", DIR), entry("f", REG, 1000_i64),
+      entry("l", LINK, 2_i64), entry("p", FIFO), entry("s", SOCK),
+    ])
+    stats.count_created(entry("f", REG))
+    stats.count_created(entry("p", FIFO))
+
+    io = IO::Memory.new
+    stats.report(io)
+    lines = io.to_s.lines
+    assert_equal "Number of files: 6 (reg: 1, dir: 2, link: 1, special: 2)", lines[1]
+    assert_equal "Number of created files: 2 (reg: 1, special: 1)", lines[2]
+    assert_equal "Number of deleted files: 0", lines[3]
+  end
+
+  # The total is every entry's length but a directory's: stock counts a link's
+  # target length and each name of a hard link, and nothing for a directory.
+  def test_the_total_size_leaves_directories_out
+    stats = OpenRsyncCrystalCore::TransferStats.new
+    stats.count_list([
+      entry(".", DIR, 4096_i64), entry("f", REG, 1000_i64),
+      entry("h", REG, 1000_i64), entry("l", LINK, 33_i64),
+      entry("p", FIFO, 0_i64), entry("c", CHAR, 0_i64),
+    ])
+    assert_equal 6_i64, stats.total_files
+    assert_equal 2033_i64, stats.total_size
+  end
+
+  def test_the_total_size_saturates_and_the_count_is_grouped_without_overflow
+    stats = OpenRsyncCrystalCore::TransferStats.new
+    stats.protocol = 31
+    stats.count_list([
+      entry("a", REG, Int64::MAX), entry("b", REG, Int64::MAX),
+    ])
+    assert_equal Int64::MAX, stats.total_size
+
+    io = IO::Memory.new
+    stats.report(io)
+    assert io.to_s.includes?("Total file size: 9,223,372,036,854,775,807 bytes\n")
+  end
+
+  def test_counts_are_grouped_by_threes
+    assert_equal "0", OpenRsyncCrystalCore::TransferStats.grouped(0_i64)
+    assert_equal "999", OpenRsyncCrystalCore::TransferStats.grouped(999_i64)
+    assert_equal "1,000", OpenRsyncCrystalCore::TransferStats.grouped(1000_i64)
+    assert_equal "12,345,678", OpenRsyncCrystalCore::TransferStats.grouped(12_345_678_i64)
+    assert_equal "-1,234", OpenRsyncCrystalCore::TransferStats.grouped(-1234_i64)
+    assert_equal "1,234.50", OpenRsyncCrystalCore::TransferStats.grouped_fixed(1234.5)
+    assert_equal "0.00", OpenRsyncCrystalCore::TransferStats.grouped_fixed(0.0)
   end
 
   def test_the_summary_reports_the_rate_and_the_speedup
@@ -53,8 +155,20 @@ class StatsTest < Minitest::Test
     io = IO::Memory.new
     stats.summary(io, 1.second)
 
-    assert_equal "sent 100 bytes  received 200 bytes  300 bytes/sec\n" \
-                 "total size is 3000  speedup is 10.00\n", io.to_s
+    assert_equal "\nsent 100 bytes  received 200 bytes  300.00 bytes/sec\n" \
+                 "total size is 3,000  speedup is 10.00\n", io.to_s
+  end
+
+  def test_a_dry_run_says_so_after_the_speedup
+    stats = OpenRsyncCrystalCore::TransferStats.new
+    stats.total_size = 3000_i64
+    stats.sent = 100_i64
+    stats.received = 200_i64
+    stats.summary_note = " (DRY RUN)"
+
+    io = IO::Memory.new
+    stats.summary(io, 1.second)
+    assert io.to_s.ends_with?("total size is 3,000  speedup is 10.00 (DRY RUN)\n")
   end
 
   def test_counting_a_list_and_the_wire
@@ -75,7 +189,8 @@ class StatsTest < Minitest::Test
   end
 
   # The first update only starts the clock, and a line is written no more
-  # often than the interval allows.
+  # often than the interval allows. Within a file a line ends with two spaces
+  # and a carriage return at its start, so the next one overwrites it.
   def test_progress_waits_for_the_interval
     io = IO::Memory.new
     clock = FakeClock.new
@@ -89,7 +204,7 @@ class StatsTest < Minitest::Test
 
     clock.advance(1.second)
     progress.update(500_i64, 1000_i64, false, 3_i64)
-    assert_equal "500 50% 500B/s 00:01 (xfer#0, to-check=3)\n", io.to_s
+    assert_equal "\r            500  50%    0.49kB/s    0:00:01  ", io.to_s
   end
 
   def test_a_finished_file_reports_the_whole_run
@@ -99,9 +214,10 @@ class StatsTest < Minitest::Test
 
     progress.update(0_i64, 2000_i64, false, 2_i64)
     clock.advance(2.seconds)
-    progress.update(2000_i64, 2000_i64, true, 1_i64)
+    progress.update(2000_i64, 2000_i64, true, 1_i64, 2_i64)
 
-    assert_equal "2000 100% 1000B/s 00:02 (xfer#1, to-check=1)\n", io.to_s
+    assert_equal "\r          2,000 100%    0.98kB/s    0:00:02 (xfr#1, to-chk=1/2)\n",
+      io.to_s
   end
 
   # Each file starts from zero: its rate is its own bytes over its own time,
@@ -116,18 +232,28 @@ class StatsTest < Minitest::Test
     clock.advance(1.second)
     progress.update(500_i64, 1000_i64, false, 1_i64)
     clock.advance(1.second)
-    progress.update(1000_i64, 1000_i64, true, 1_i64)
+    progress.update(1000_i64, 1000_i64, true, 1_i64, 2_i64)
 
     progress.update(0_i64, 2000_i64, false, 0_i64)
     clock.advance(1.second)
     progress.update(1000_i64, 2000_i64, false, 0_i64)
     clock.advance(1.second)
-    progress.update(2000_i64, 2000_i64, true, 0_i64)
+    progress.update(2000_i64, 2000_i64, true, 0_i64, 2_i64)
 
-    lines = io.to_s.lines
-    assert_equal "500 50% 500B/s 00:01 (xfer#0, to-check=1)", lines[0]
-    assert_equal "1000 100% 500B/s 00:02 (xfer#1, to-check=1)", lines[1]
-    assert_equal "1000 50% 1000B/s 00:01 (xfer#1, to-check=0)", lines[2]
-    assert_equal "2000 100% 1000B/s 00:02 (xfer#2, to-check=0)", lines[3]
+    chunks = io.to_s.split('\r').reject(&.empty?)
+    assert_equal "            500  50%    0.49kB/s    0:00:01  ", chunks[0]
+    assert_equal "          1,000 100%    0.49kB/s    0:00:02 (xfr#1, to-chk=1/2)\n", chunks[1]
+    assert_equal "          1,000  50%    0.98kB/s    0:00:01  ", chunks[2]
+    assert_equal "          2,000 100%    0.98kB/s    0:00:02 (xfr#2, to-chk=0/2)\n", chunks[3]
+  end
+
+  # Incremental recursion prints `ir-chk` while the list is still arriving.
+  def test_a_list_still_arriving_is_marked_ir_chk
+    io = IO::Memory.new
+    clock = FakeClock.new
+    progress = OpenRsyncCrystalCore::Progress.new(io, 0.5.seconds, -> { clock.now })
+
+    progress.update(10_i64, 10_i64, true, 4_i64, 5_i64, incremental: true)
+    assert io.to_s.ends_with?(" (xfr#1, ir-chk=4/5)\n")
   end
 end

@@ -30,15 +30,16 @@ class RulesFixTest < Minitest::Test
 
     [1000, 2000, 3000].each_with_index do |size, index|
       clock.advance(1.second)
-      progress.update(size.to_i64, size.to_i64, true, 2 - index)
+      progress.update(size.to_i64, size.to_i64, true, 2 - index, 3_i64)
     end
 
     lines = io.to_s.lines
     assert_equal 3, lines.size
-    [1000, 2000, 3000].each_with_index do |size, index|
-      assert_equal "#{size} 100% 0B/s 00:00 (xfer##{index + 1}, to-check=#{2 - index})",
-        lines[index]
-    end
+    assert_equal [
+      "\r          1,000 100%    0.00kB/s    0:00:00 (xfr#1, to-chk=2/3)",
+      "\r          2,000 100%    0.00kB/s    0:00:00 (xfr#2, to-chk=1/3)",
+      "\r          3,000 100%    0.00kB/s    0:00:00 (xfr#3, to-chk=0/3)",
+    ], lines
   end
 
   # A file reported in one update has no time of its own yet, so its rate is
@@ -50,9 +51,10 @@ class RulesFixTest < Minitest::Test
     progress = Progress.new(io, 0.5.seconds, -> { clock.now })
 
     clock.advance(1.second)
-    progress.update(4096_i64, 4096_i64, true, 0_i64)
+    progress.update(4096_i64, 4096_i64, true, 0_i64, 1_i64)
 
-    assert_equal "4096 100% 0B/s 00:00 (xfer#1, to-check=0)", io.to_s.lines.first
+    assert_equal "\r          4,096 100%    0.00kB/s    0:00:00 (xfr#1, to-chk=0/1)\n",
+      io.to_s
   end
 
   def test_a_progress_line_between_files_waits_for_the_interval

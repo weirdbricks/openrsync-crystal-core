@@ -2347,7 +2347,10 @@ at all. What the server does that the client does not:
   the transfer and the answer `read_final_goodbye()` sends, which from
   protocol 31 is one marker later than the rounds below it — `Sender` counts
   that in `stats_at`. One marker early and every later read lands in the
-  middle of a varlong.
+  middle of a varlong. From 31 a deletion report the client sends
+  (`NDX_DEL_STATS` and the counts) is echoed as soon as it is read
+  (`Sender#read_request_index`), as stock's sending server does; a stock client
+  takes the deletion count it prints from the echo.
 - **A receiving server resolves its destination from the list**
   (`Receiver#dest`), the way `get_local_name()` does: an existing directory is
   the sink, a path that has to become one is made, and a transfer of a single
@@ -2967,8 +2970,49 @@ entry points, so change the list in both places together.
   `Progress` hold and print the numbers openrsync keeps in `struct sess`, but
   nothing prints unless a caller hands them an `IO` (`Sender#progress`,
   `Receiver#itemize_io`). This shard has no terminal. `Progress` restarts its
-  clock and byte counter at every file, so a line describes the file it names
-  instead of the run behind it.
+  clock and byte counter at every file (`Progress#start` when the data begins
+  to move), so a line describes the file it names instead of the run behind it.
+
+- **The `--stats` block and the summary are stock's text (issue 246).**
+  `TransferStats#report` starts with a blank line and prints stock's lines in
+  stock's order and wording, with counts grouped by commas (`5,008 bytes`).
+  Measured with rsync 3.5.0 for pulls, pushes and dry runs at 27, 29, 30 and 31.
+  - **Total file size** counts every entry's length except a directory's. A
+    symbolic link counts its target's length, a hard link counts each name it
+    has, and a fifo, socket or device counts its size (0 on Linux). A sender's
+    `File list size` is 0, as stock's is, because stock only counts the list
+    it receives.
+  - **Breakdowns** (`(reg: 3, dir: 2, link: 2, dev: 1, special: 2)`) name only
+    the kinds with an entry, in that order, and are left out when the count is
+    0. `Number of files` counts the list; `created` counts the names this run
+    made (a dry run counts the names a real run would make); `deleted` counts
+    what was removed.
+  - **Which lines a protocol prints:** `created` from 29 and `deleted` from 31,
+    as stock does. The file-list generation and transfer times are printed by a
+    sender at every protocol and by a receiver from 29 (the peer's values).
+  - **Created** on a sender comes from the request flags a peer sends
+    (`ITEM_IS_NEW`, protocol 29 and up). Push tests against stock match, so
+    this is how the port learns it. On a receiver a name is created when the sink does not hold
+    it or holds another kind, and the run is not refused and does not leave the
+    name alone (`--existing`, `--update`, a skipped special, an ignored link).
+  - **Deletions** on a pull: a stock client prints the count its server echoes
+    (see "The server role"), and 0 when there is no echo.
+  - **Summary:** a blank line, then `sent N bytes  received M bytes  R bytes/sec`
+    with R in comma format and two decimals, then `total size is T  speedup is
+    S` with ` (DRY RUN)` after S for a dry run.
+  - **Progress lines** start with a carriage return and keep stock's columns:
+    the count in 15 places, the percentage in 3, the rate as kB/s, MB/s past
+    1 MiB/s (`%7.2f`), and the time as `h:mm:ss` with the hours in 4 places. A
+    file's last line ends with `(xfr#N, to-chk=R/T)`, and `ir-chk` when the
+    list is still arriving (incremental recursion). R comes from the entry's
+    position in the list (`position_of`), not its wire index, which has a gap
+    at every chunk. Stock writes the same bytes
+    to a pipe and to a pty. This port writes one line per file, at its end (no
+    line within a file), and the file-name line stays with the CLI.
+  - **Not matched:** while an incremental list is still arriving, stock's
+    `ir-chk` numerator is 1000 for most files (measured on 3,000 entries), not
+    the file's position. In the measured runs (3,000 entries, pulls and pushes)
+    this port printed `to-chk`, never `ir-chk`, so that case is not matched.
 
 - **No per-file success ack.** openrsync's receiver sends an `IT_SUCCESS`
   message after each file, but at protocol 27 the client does not multiplex
