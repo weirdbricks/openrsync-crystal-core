@@ -159,6 +159,12 @@ module OpenRsyncCrystalCore
     # created but keeps the sink's own attributes.
     property? implied_dir : Bool = false
 
+    # Whether this directory is listed without its content: the peer marked it
+    # `NO_CONTENT_DIR` (from protocol 30), which a sender does for a mount point
+    # it does not enter under `-x`, and which an implied parent carries too. Its
+    # children are not in the list, so a deletion scan must not search it.
+    property? no_content : Bool = false
+
     # Whether the peer sent this entry as a missing named source rather than as
     # a name it holds, which is how `--delete-missing-args` asks for the
     # receiving side's copy to go. Such an entry carries no type bits at all
@@ -1271,6 +1277,9 @@ module OpenRsyncCrystalCore
              (emptied.top_level? && !emptied.implied_dir?)
       emptied.folded = true
       keeper.implied_dir = keeper.implied_dir? && emptied.implied_dir?
+      # Content travels if either copy carries it, so the merged entry is
+      # without content only when both are.
+      keeper.no_content = keeper.no_content? && emptied.no_content?
       # An implied entry is top (a parent the list reaches through), as read off
       # the wire; a merged entry that is no longer implied is top only as a root.
       keeper.top_level = root || keeper.implied_dir?
@@ -1349,6 +1358,11 @@ module OpenRsyncCrystalCore
       # named one keeps its attributes under `--no-implied-dirs` (issue 179).
       entry.implied_dir = options.protocol >= 30 && (flag & NO_CONTENT_DIR) != 0 &&
                           entry.top_level?
+      # The mark alone, without `TOP_LEVEL`, is what stock reads as a directory
+      # with no content (a mount point under `-x`); the deletion scan honours it
+      # wherever the directory is, not only as an implied parent.
+      entry.no_content = options.protocol >= 30 && (flag & NO_CONTENT_DIR) != 0 &&
+                         entry.directory?
       read_atime(wire, flag, state, options, entry)
       refuse_stray_owner_name!(flag, options)
       read_ownership(wire, flag, previous, options, entry)
@@ -1907,7 +1921,7 @@ module OpenRsyncCrystalCore
       flag = NAME_LONG
       flag |= TOP_LEVEL if entry.top_level? && FileList.writes_top_level?(entry, options)
       flag |= MOD_NSEC if options.protocol >= 31 && !entry.mtime_nsec.zero?
-      flag |= NO_CONTENT_DIR if options.protocol >= 30 && entry.implied_dir?
+      flag |= NO_CONTENT_DIR if options.protocol >= 30 && (entry.implied_dir? || entry.no_content?)
       flag
     end
 

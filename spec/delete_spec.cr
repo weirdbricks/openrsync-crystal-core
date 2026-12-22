@@ -275,6 +275,22 @@ class DeleteTest < Minitest::Test
     assert File.exists?(File.join(@sink, "mnt", "old.txt"))
   end
 
+  # A directory the list holds without its content (a mount point the sender
+  # marks `NO_CONTENT_DIR`) is kept whole, wherever it is in the list: what it
+  # holds is not the transfer's to delete, as stock keeps it.
+  def test_a_directory_listed_without_content_keeps_its_contents
+    Dir.mkdir_p(File.join(@sink, "mnt"))
+    File.write(File.join(@sink, "mnt", "old.txt"), "old\n")
+    File.write(File.join(@sink, "stale.txt"), "stale\n")
+    mnt = FileEntry.new("mnt", mode: FileEntry::FORMAT_DIR)
+    mnt.no_content = true
+    entries = [FileEntry.new(".", mode: FileEntry::FORMAT_DIR, top_level: true), mnt]
+
+    candidates = Delete.scan(@sink, FileList.new(entries), Rules.new, scan_options)
+
+    assert_equal ["stale.txt"], candidates.map(&.name)
+  end
+
   # A sink deeper than the scan's ceiling raises instead of exhausting the
   # fiber stack; the small cap stands in for the real bound, which no tree
   # that fits PATH_MAX can reach.

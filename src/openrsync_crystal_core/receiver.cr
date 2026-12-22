@@ -1583,7 +1583,9 @@ module OpenRsyncCrystalCore
                     entries.find { |entry| entry.name == "." }
                   end
       return unless directory
-      return if directory.implied_dir?
+      # A directory the list holds without content has an empty chunk, which
+      # says nothing about what is inside it: the sink keeps it whole.
+      return if directory.implied_dir? || directory.no_content?
 
       view = FileList.new(entries)
       deletions = Delete.scan_one(@sink, directory.name, view, @rules, @options,

@@ -66,6 +66,21 @@ class InteropOptionCoverageTest < Minitest::Test
       source_arg: "/dev/"))
   end
 
+  # The mount point /dev/shm is sent with no content, so a sink's copy of it
+  # keeps what it holds under --delete (stock does so at protocol 30 and up;
+  # at 27 stock itself deletes, and this port must match whatever stock does).
+  def test_one_file_system_keeps_a_mount_points_contents_under_delete
+    return skip("/dev/shm is not a separate file system here") unless separate_mount?
+
+    run_case(Case.new("one-file-system delete", ["-x", "--delete", "--include=/shm/", "--exclude=/*"],
+      base(one_file_system: 1, del: DeleteMode::During), ->(_s : String, d : String) {
+      Dir.mkdir_p(File.join(d, "shm"))
+      junk = File.join(d, "shm", "junk")
+      File.write(junk, "junk\n")
+      File.utime(OLD, OLD, junk)
+    }, rules: ["+ /shm/", "- /*"], source_arg: "/dev/"))
+  end
+
   def test_ignore_errors_deletes_beside_an_unreadable_file
     return skip("root reads every file") if root?
 

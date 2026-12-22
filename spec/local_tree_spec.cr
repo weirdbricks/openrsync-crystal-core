@@ -406,6 +406,44 @@ class LocalTreeTest < Minitest::Test
     refute_includes names(nodes), "mnt/old.txt"
   end
 
+  # A mount point under -x is listed with its no-content mark (stock's
+  # `NO_CONTENT_DIR`, from protocol 30), so a receiving side keeps what it holds.
+  # Under -xx it is not listed at all, as stock does not list it.
+  def test_one_file_system_marks_a_mount_point_as_having_no_content
+    Dir.mkdir_p(File.join(@root, "mnt"))
+    File.write(File.join(@root, "mnt", "old.txt"), "old\n")
+    stand_in = FileIdentity.of(@root).first + 1
+
+    nodes = LocalTree.scan(["#{@root}/"], recursive: true, one_file_system: true,
+      walk_device: stand_in)
+    assert nodes.find { |node| node.entry.name == "mnt" }.try(&.entry.no_content?)
+
+    skipped = LocalTree.scan(["#{@root}/"], recursive: true, one_file_system: true,
+      walk_device: stand_in, skip_mounts: true)
+    refute_includes names(skipped), "mnt"
+  end
+
+  # The chunked walk sends a mount point an empty chunk, as stock does for a
+  # directory it marks without content: its contents never come, and stock's
+  # receiver waits for a chunk for every directory it is sent.
+  def test_a_chunked_walk_sends_a_mount_point_an_empty_chunk
+    Dir.mkdir_p(File.join(@root, "mnt"))
+    File.write(File.join(@root, "mnt", "old.txt"), "old\n")
+
+    walk = LocalTree::Walk.new(["#{@root}/"], true, one_file_system: true,
+      walk_device: FileIdentity.of(@root).first + 1)
+    listed = names(walk.start)
+    mount_sizes = [] of Int32
+    while step = walk.next_chunk
+      listed.concat(names(step.entries))
+      mount_sizes << step.entries.size if step.parent.entry.name == "mnt"
+    end
+
+    assert_includes listed, "mnt"
+    refute_includes listed, "mnt/old.txt"
+    assert_equal [0], mount_sizes
+  end
+
   # A trailing slash sends the root's contents without marking them: stock marks
   # only `.` (measured at protocols 27, 30 and 31, with and without
   # inc-recursive), so a receiver's -x resets its device at the root alone and

@@ -1069,6 +1069,25 @@ class FileListTest < Minitest::Test
     end
   end
 
+  # A directory the sender lists without its content carries `NO_CONTENT_DIR`
+  # alone (a mount point under `-x`). From protocol 30 it reads back with no
+  # content, and it is not an implied parent; below 30 there is no mark to read.
+  def test_a_directory_without_content_reads_back_without_content
+    mount = OpenRsyncCrystalCore::FileEntry.new("m", size: 4096_i64,
+      mode: OpenRsyncCrystalCore::FileEntry::FORMAT_DIR | 0o777_u32)
+    mount.no_content = true
+
+    [30, 31].each do |protocol|
+      read = round_trip(OpenRsyncCrystalCore::FileList.new([mount]), protocol: protocol).entries.first
+      assert read.no_content?, "the mark travels from 30, at #{protocol}"
+      refute read.implied_dir?, "a mount point read as an implied parent at #{protocol}"
+      refute read.top_level?, "no top dir bit was written, at #{protocol}"
+    end
+
+    low = round_trip(OpenRsyncCrystalCore::FileList.new([mount]), protocol: 29).entries.first
+    refute low.no_content?, "there is no no-content mark below protocol 30"
+  end
+
   # Below protocol 30 a single list must name the parent of each entry, and
   # stock's receiver refuses `a/b/c/f` alone with "invalid path from sender"
   # (`-R --no-implied-dirs` leaves the parents out, issue 209). From 30 the

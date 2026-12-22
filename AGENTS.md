@@ -1739,6 +1739,12 @@ tree its runs leave behind — and each has a spec of its own in
   no `-i` line. The sender marks a `--files-from` name that is not walked the
   same way (`LocalTree.from_list`, `bare_dirs`; issue 205): unmarked, a receiver
   took the directory as complete and deleted what it does not hold.
+- **A mount point under `-x` is listed with no content (issue 223).** The
+  sender marks it `NO_CONTENT_DIR` alone from 30, sends it an empty chunk under
+  inc-recursion, and does not enter it; the receiver's `no_content?` keeps it
+  whole in the delete scan and per chunk, wherever it sits in the list, as stock
+  does. Under `-xx` it is left out of the list, as stock leaves it out. Below
+  30 there is no mark, so stock (and so this port) deletes inside it.
 - **The delete scan under `-d` compares one level.** `Delete.scan` runs when
   `Options#deletes_directories?` (`-r` or `-d`) and scans a top directory with
   `one_level: !recursive`: a directory the list *names* is never entered (its

@@ -137,7 +137,9 @@ module OpenRsyncCrystalCore
         wanted << normalise(entry.name)
       end
 
-      kept = kept.map { |name| normalise(name) }.to_set
+      # A directory the list holds without its content (`no_content_names`) is
+      # kept whole, as stock keeps it, so the scan does not search below it.
+      kept = (kept.map { |name| normalise(name) } + no_content_names(list)).to_set
       # A top-level root drives the recursive scan below, so one the list does
       # not describe must not seed it: a pruned top-level directory's contents
       # are not the transfer's to delete (issue 89).
@@ -564,6 +566,14 @@ module OpenRsyncCrystalCore
       return verdict == -1 unless backup.try(&.delete_protected?(name))
 
       verdict != 1
+    end
+
+    # The names of the directories the list holds without their content: a
+    # mount point under `-x`, which the sender marks `NO_CONTENT_DIR`. The list
+    # names what is in such a directory and nothing is, so it is kept whole.
+    private def no_content_names(list : FileList) : Array(String)
+      list.entries.select { |entry| entry.directory? && entry.no_content? && described?(entry) }
+        .map { |entry| normalise(entry.name) }
     end
 
     # Whether the list's entry describes a name this scan should know about.

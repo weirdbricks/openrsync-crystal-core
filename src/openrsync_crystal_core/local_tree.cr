@@ -626,7 +626,8 @@ module OpenRsyncCrystalCore
              protocol : Int32 = Session::DEFAULT_PROTOCOL,
              failures : Array(String)? = nil,
              vanished : Array(String)? = nil,
-             diagnostics : IO? = nil) : Array(Node)
+             diagnostics : IO? = nil,
+             skip_mounts : Bool = false) : Array(Node)
       nodes = [] of Node
       contents = Set(String).new
       problems = Problems.new(errors, failures, vanished, follow, diagnostics)
@@ -641,6 +642,8 @@ module OpenRsyncCrystalCore
         problems.argument(source, error)
       end
 
+      # -xx leaves a mount point out of the list altogether, as stock does.
+      nodes.reject!(&.entry.no_content?) if skip_mounts
       mark_top_dirs(nodes, recursive, contents)
       bare_dirs(nodes, contents) if settings.bare_directories?
       prune_empty_dirs(nodes, settings.rules) if settings.prune_empty
@@ -840,6 +843,12 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # Whether a directory the walk lists is a mount point under -x: it lies on
+    # another filesystem than the walk's own, so it is listed and not entered.
+    def mount_point?(stat : FileStat::Info, recursive : Bool, device : Int64?) : Bool
+      recursive && stat.directory? && !device.nil? && stat.device != device
+    end
+
     # The filesystem the walk stays on under -x, or nil when -x is off, read
     # from the stat the argument was already described by.
     private def walk_device_for(stat : FileStat::Info, settings : Settings) : Int64?
@@ -870,7 +879,8 @@ module OpenRsyncCrystalCore
                   failures : Array(String)? = nil,
                   vanished : Array(String)? = nil,
                   diagnostics : IO? = nil,
-                  relative : Bool = true) : Array(Node)
+                  relative : Bool = true,
+                  skip_mounts : Bool = false) : Array(Node)
       problems = Problems.new(errors, failures, vanished, follow, diagnostics)
       nodes = [] of Node
       seen = Set({String, Bool}).new
@@ -886,6 +896,7 @@ module OpenRsyncCrystalCore
         problems.argument(name.path.empty? ? root : File.join(root, name.path), error)
       end
 
+      nodes.reject!(&.entry.no_content?) if skip_mounts
       mark_top_dirs(nodes, recursive, contents)
       # A listed directory that is not walked (no `-r`, no trailing slash) is a
       # bare entry, as `-d` makes one: its own entry, with no content in this
@@ -1129,6 +1140,10 @@ module OpenRsyncCrystalCore
 
         entry = node(name, child_path, stat)
         next if entry.nil?
+        # -x: a mount point is listed without its content, as stock marks it
+        # (`NO_CONTENT_DIR`, from protocol 30), so the receiving side keeps what
+        # it holds.
+        entry.entry.no_content = true if mount_point?(stat, recursive, device)
         nodes << entry
         next unless recursive && stat.directory?
         # -x: the entry is listed, but another filesystem is not walked.
@@ -1346,6 +1361,7 @@ module OpenRsyncCrystalCore
       @rules : Rules?
       @follow : Follow
       @one_file_system : Bool
+      @skip_mounts : Bool
       @walk_device : Int64?
       @relative : Bool
       @protocol : Int32
@@ -1406,7 +1422,7 @@ module OpenRsyncCrystalCore
                      @missing : Array(String) = [] of String,
                      @vanished : Array(String)? = nil,
                      @failures : Array(String)? = nil,
-                     @diagnostics : IO? = nil)
+                     @diagnostics : IO? = nil, @skip_mounts : Bool = false)
         @problems = Problems.new(@errors, @failures, @vanished, @follow, @diagnostics)
         @roots = [] of Frame
         @stack = [] of Frame
@@ -1932,7 +1948,8 @@ module OpenRsyncCrystalCore
           return existing
         end
 
-        frame = Frame.new(node, prefix, origin, content: !looped, closes_loop: looped)
+        frame = Frame.new(node, prefix, origin, content: !looped && !node.entry.no_content?,
+          closes_loop: looped)
         @frames[prefix] = frame
         frame
       end
@@ -1985,7 +2002,7 @@ module OpenRsyncCrystalCore
       # chunk is this one: the walk lists its contents here, so it carries them
       # and is not visited a second time.
       private def descend(child : Frame) : Nil
-        child.content = true unless child.closes_loop?
+        child.content = true unless child.closes_loop? || child.node.entry.no_content?
         @roots.delete(child)
         @stack << child
       end
@@ -2019,12 +2036,17 @@ module OpenRsyncCrystalCore
 
           entry = node(name, child_path, stat)
           next unless entry
+
+          # -x: a mount point is listed with no content (`NO_CONTENT_DIR`) and
+          # its chunk is empty; under -xx it is not listed at all.
+          mount = LocalTree.mount_point?(stat, @recursive, device)
+          next if mount && @skip_mounts
+          entry.entry.no_content = true if mount
           entries << entry
           next unless @recursive && stat.directory?
 
-          # -x: the entry is listed, but another filesystem is not walked.
-          next if device && stat.device != device
-
+          # -x: the entry is listed, but another filesystem is not walked. It
+          # still gets a frame, so that its empty chunk is sent.
           dirs << entry
         end
 

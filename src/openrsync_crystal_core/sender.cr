@@ -500,6 +500,7 @@ module OpenRsyncCrystalCore
       LocalTree::Walk.new(sources, @options.recursive, @rules,
         @options.link_following, @options.one_file_system > 0,
         relative: @options.relative, protocol: @session.protocol,
+        skip_mounts: @options.one_file_system > 1,
         errors: @skipped, dirs: @options.lists_dirs?,
         prune_empty: @options.prune_empty,
         missing: @options.delete_missing_args ? missing : [] of String,
@@ -829,7 +830,8 @@ module OpenRsyncCrystalCore
           LocalTree.from_list(@sources.first, names, @options.recursive, @rules,
             follow, @options.one_file_system > 0, errors: skipped,
             failures: @io_failures, vanished: @vanished_names,
-            diagnostics: @diagnostics, relative: keeps_paths?)
+            diagnostics: @diagnostics, relative: keeps_paths?,
+            skip_mounts: @options.one_file_system > 1)
         else
           sources, missing = present_sources
           @missing = missing
@@ -838,7 +840,8 @@ module OpenRsyncCrystalCore
             no_implied_dirs: @options.noimpdirs, errors: skipped,
             dirs: @options.lists_dirs?, prune_empty: @options.prune_empty,
             protocol: @session.protocol, failures: @io_failures,
-            vanished: @vanished_names, diagnostics: @diagnostics)
+            vanished: @vanished_names, diagnostics: @diagnostics,
+            skip_mounts: @options.one_file_system > 1)
           walked.concat(missing_nodes(walked))
         end
 
