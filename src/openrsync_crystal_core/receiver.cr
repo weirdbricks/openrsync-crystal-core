@@ -1694,9 +1694,14 @@ module OpenRsyncCrystalCore
       if @server && @session.protocol < 29
         # Below 29 a server tells its client in a line of text, in the
         # `--log-format` it was given (`*deleting  ` for `%i`, which names
-        # nothing) or as `deleting NAME`.
-        report = InfoLines.new(@session.wire)
-        options = options.copy_with(out_format: options.out_format || "%n")
+        # nothing) or as `deleting NAME`, and only when the client asked for
+        # such lines (`deletion_lines_asked?`).
+        if deletion_lines_asked?
+          report = InfoLines.new(@session.wire)
+          options = options.copy_with(out_format: options.out_format || "%n")
+        else
+          report = nil
+        end
       end
       counts = Delete.apply(deletions, options, report, backup: @backup, warn: refused,
         announce: deletion_announcer, interrupt: -> { @session.wire.check_stopped! },
@@ -1727,6 +1732,28 @@ module OpenRsyncCrystalCore
       def read(slice : Bytes) : Int32
         raise IO::Error.new("write only")
       end
+    end
+
+    # Whether a receiving server below protocol 29 prints its deletions for its
+    # client. Stock's does when the client passed `-v`, a log format (`-i` and
+    # `--out-format` both send one) or an `--info` level for deletions (`DEL` or
+    # `ALL`, 1 or more): measured with rsync 3.5.0, `--delete` alone and `-n`
+    # print nothing, `--info=nonreg` prints nothing, and `--info=del`,
+    # `--info=name` or `-v` print the names.
+    private def deletion_lines_asked? : Bool
+      return true if @options.verbose > 0 || @options.out_format
+      return false unless info = @options.info
+
+      info.split(',').any? { |word| deletion_info_level?(word) }
+    end
+
+    # Whether one `--info` word asks for deletions: `DEL` or `ALL`, with no
+    # level or a level above zero.
+    private def deletion_info_level?(word : String) : Bool
+      return false unless word.starts_with?("DEL") || word.starts_with?("ALL")
+
+      level = word[3..]
+      level.empty? || (level.to_i?.try { |number| number > 0 } || false)
     end
 
     # What a receiving server tells its client about each name it removes: the

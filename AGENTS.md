@@ -3354,6 +3354,12 @@ used for everything else.
   `--log-format=%i`, a format with `%o` and no `%i` asks for `--log-format=%o`,
   one with neither asks for `--log-format=X` when the run is not verbose, and a
   pull asks for nothing, because its peer sends and never reports.
+- **Below 29 a receiving server prints its deletions only when asked** (issue
+  206, measured with rsync 3.5.0). `deleting NAME` (or the line a log format
+  gives) goes to the client when the client passed `-v`, a log format (`-i` and
+  `--out-format` both send one) or an `--info` level for `DEL` or `ALL`. `--delete`
+  alone, `-n` alone and `--info=nonreg` print nothing. From 29 the names are
+  messages (`announce_deletion`) and the client prints them by its own verbosity.
 
 - **`--secluded-args` (`-s`, once called `--protect-args`) moves the tail of
   the command line onto the connection, and the words arrive first.** Measured

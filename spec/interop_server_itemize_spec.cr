@@ -34,6 +34,49 @@ class InteropServerItemizeTest < Minitest::Test
       }, status: status, itemized: true, push_lines: true, links: false, times: true)
   end
 
+  # Below protocol 29 a receiving server prints its deletions for its client
+  # only when the client asked for them: `-v`, a log format (`-i`, or
+  # `--out-format`, which the client sends as `--log-format`), or a deletion
+  # `--info` level. Stock prints nothing for `--delete` or `-n` alone, and
+  # the lines of each case below are the client's own output, compared.
+  def test_deletion_lines_below_29_follow_what_the_client_asked_for
+    list = [] of Shape
+    ["--delete", "--delete-before", "--delete-after", "--delete-delay"].each do |timing|
+      list << deletion_shape("-a #{timing}", ["-a", timing], ["-rlogDtpr", timing], [27, 28, 29, 30, 31])
+    end
+    list << deletion_shape("-an --delete", ["-an", "--delete"], ["-nlogDtpr", "--delete"], [27, 28, 29, 30, 31])
+    list << deletion_shape("-a --delete --info=nonreg", ["-a", "--delete", "--info=nonreg"],
+      ["-rlogDtpr", "--delete", "--info=NONREG"], [27, 28, 29, 30, 31])
+    list << deletion_shape("-av --delete", ["-av", "--delete"], ["-vrlogDtpr", "--delete"], [27, 28, 29])
+    list << deletion_shape("-a --delete --info=del", ["-a", "--delete", "--info=del"],
+      ["-rlogDtpr", "--delete", "--info=DEL"], [27, 28, 29])
+    list << deletion_shape("-a --delete --out-format=%n", ["-a", "--delete", "--out-format=%n"],
+      ["-rlogDtpr", "--log-format=X", "--delete"], [27, 28, 29])
+    run_shapes(list)
+  end
+
+  private def deletion_shape(label : String, words : Array(String), server : Array(String),
+                             protocols : Array(Int32)) : Shape
+    Shape.new("#{label} to a receiving server", deletion_setup, words, ["@SRC@/"],
+      ->(_x : String) { ServerArgv.parse(["--server", *server, ".", "dest"]).options },
+      protocols: protocols, status: 0, itemized: true, push_lines: true, links: false)
+  end
+
+  private def deletion_setup : Proc(String, String, String, Nil)
+    ->(s : String, d : String, _x : String) {
+      put(File.join(s, "keep"), "new\n")
+      File.utime(STAMP, STAMP, File.join(s, "keep"))
+      put(File.join(d, "keep"), "old\n", old: true)
+      put(File.join(s, "sub", "f"), "same\n")
+      put(File.join(d, "sub", "f"), "same\n")
+      File.utime(STAMP, STAMP, File.join(s, "sub", "f"))
+      File.utime(STAMP, STAMP, File.join(d, "sub", "f"))
+      put(File.join(d, "old", "o1"))
+      put(File.join(d, "gone"))
+      put(File.join(d, "sub", "stale"))
+    }
+  end
+
   private def setup : Proc(String, String, String, Nil)
     ->(s : String, d : String, _x : String) {
       stamp = STAMP

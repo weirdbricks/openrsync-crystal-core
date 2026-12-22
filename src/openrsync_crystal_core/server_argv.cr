@@ -367,6 +367,11 @@ module OpenRsyncCrystalCore
       @max_alloc_arg : String?
       @itemize_all : Bool
 
+      # The count of `-v` on the command line. Verbosity changes nothing on
+      # the wire, but a receiving server below protocol 29 tells its client
+      # what it deleted only when the client asked for it (see `Options#verbose`).
+      @verbose : Int32
+
       # The alternate basis directories, in the order they were given, and the
       # family they belong to. They are the one thing on this command line that
       # repeats, so they do not live in `@values` with the single-valued ones:
@@ -421,6 +426,7 @@ module OpenRsyncCrystalCore
         @max_alloc = nil
         @max_alloc_arg = nil
         @itemize_all = false
+        @verbose = 0
         @append_mode = AppendMode::Off
         @recursive = false
         @relative = nil
@@ -958,8 +964,13 @@ module OpenRsyncCrystalCore
             else          @values["block-size"] = argument
             end
             return rest.empty?
-          when 'v', 'q', '8'
-            # Verbosity, quiet and 8-bit output change nothing on the wire.
+          when 'v'
+            # Verbosity changes nothing on the wire; the count is kept for the
+            # one thing a receiving server does with it (`Options#verbose`).
+            @verbose += 1
+            index += 1
+          when 'q', '8'
+            # Quiet and 8-bit output change nothing on the wire.
             index += 1
           else
             enable(letter)
@@ -1411,6 +1422,8 @@ module OpenRsyncCrystalCore
           log_format: @values["log-file-format"]?,
           out_format: @values["out-format"]?,
           itemize_all: @itemize_all,
+          verbose: @verbose,
+          info: @values["info"]?,
           preallocate: switch?("preallocate"),
           open_noatime: @open_noatime,
           append: @append_mode,

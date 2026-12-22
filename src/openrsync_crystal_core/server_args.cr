@@ -251,6 +251,14 @@ module OpenRsyncCrystalCore
     # receiving server says by asking for `--log-format=%i%I`.
     itemize_all : Bool = false,
 
+    # How many `-v` the peer's command line carries. A receiving server below
+    # protocol 29 prints the names it deletes for its client only when this is
+    # above zero, or a log format or a deletion `--info` level is asked for.
+    verbose : Int32 = 0,
+
+    # The peer's `--info=` value, as it was sent (`DEL`, `ALL`, ...).
+    info : String? = nil,
+
     # `--compare/copy/link-dest` directories, in the order given.
     basedir : Array(String) = [] of String,
 
