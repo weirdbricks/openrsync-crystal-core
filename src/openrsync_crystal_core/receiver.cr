@@ -1907,14 +1907,12 @@ module OpenRsyncCrystalCore
     end
 
     # The line `--max-delete` stopped the run with, once, with the count of
-    # names the cap kept (`Delete::Counts#skipped`). Stock says it on stderr,
-    # so it goes the way the other notices of this side go: a server sends it
-    # as an error message from protocol 29 (measured: a stock client shows it
-    # on stderr); at 27 stock's receiver sends no such line (measured), and a
-    # client role keeps it in #problems and writes it to #diagnostics.
+    # names the cap kept (`Delete::Counts#skipped`). It goes the way the other
+    # notices of this side go (#report_notice): a stock client shows it on
+    # stderr from protocol 29 and on stdout below, as with a stock server
+    # (measured at 27, 28 and 29).
     private def announce_delete_limit : Nil
       return if @limit_announced || @deletions_skipped.zero?
-      return if @server && @session.protocol < 29
 
       @limit_announced = true
       report_notice("Deletions stopped due to --max-delete limit (#{@deletions_skipped} skipped)")

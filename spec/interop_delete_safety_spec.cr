@@ -229,6 +229,7 @@ class InteropDeleteSafetyTest < Minitest::Test
           assert_equal reference.exit_code, ours.exit_code, what
           assert_equal reference.dest, ours.dest, what
           assert_equal limit_lines(reference.diagnostics), limit_lines(ours.diagnostics), what
+          assert_equal limit_lines(reference.output), limit_lines(ours.output), "stdout, #{what}"
           assert_equal directory_lines(reference.output), directory_lines(ours.output), what
         end
       end
@@ -249,6 +250,7 @@ class InteropDeleteSafetyTest < Minitest::Test
           assert_equal reference.exit_code, ours.exit_code, what
           assert_equal reference.dest, ours.dest, what
           assert_equal limit_lines(reference.diagnostics), limit_lines(ours.diagnostics), what
+          assert_equal limit_lines(reference.output), limit_lines(ours.output), "stdout, #{what}"
           assert_equal directory_lines(reference.output), directory_lines(ours.output), what
         end
       end
@@ -266,6 +268,7 @@ class InteropDeleteSafetyTest < Minitest::Test
         assert_equal reference.exit_code, ours.exit_code, what
         assert_equal reference.dest, ours.dest, what
         assert_equal limit_lines(reference.diagnostics), limit_lines(ours.diagnostics), what
+        assert_equal limit_lines(reference.output), limit_lines(ours.output), "stdout, #{what}"
         assert_equal directory_lines(reference.output), directory_lines(ours.output), what
       end
     end

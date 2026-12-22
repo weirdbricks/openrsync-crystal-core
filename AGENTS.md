@@ -1296,9 +1296,10 @@ a local run, a pull and a push.
   an error and the cap exit 23, vanished and the cap exit 24; at 27 stock lets
   25 win in a local run). The "Deletions stopped due to --max-delete limit (N
   skipped)" line goes through `Receiver#announce_delete_limit`: a server sends
-  it once as an error message from protocol 29 (stock's own stream), sent before
-  the final NDX_DONE because a stock client drops anything after it; at 27 a
-  server sends none, as stock's push does not. A pulling client writes it to
+  it once, as an error message from protocol 29 and as an info message below, so
+  a stock client shows it on stderr or on stdout as it does with a stock server.
+  It is sent before the final NDX_DONE because a stock client drops anything
+  after it. A pulling client writes it to
   `diagnostics`, as its other notices. The CLI does not set `diagnostics`, so the
   CLI does not print it (not changed).
   Known differences, not fixed: a run with `--delete-during` (single list at
