@@ -826,6 +826,112 @@ class WalkShapeInteropTest < Minitest::Test
     end
   end
 
+  # --- a relative transfer and its deletions (issue 181) -------------------
+
+  # A `-R` run below protocol 30 deletes what the named directory holds and
+  # nothing beside it. Below 30 under `--relative` the sender's list says whether
+  # a directory below the named one has content of its own only through the
+  # name-prefix bit (stock's receiver reads it that way), so a list without it
+  # left the names under that directory out of the sink's delete scan. Every
+  # run here has `h/e` and its extraneous names under the named `h`, and the two
+  # names outside the transfer root that must survive: `keep` beside `h` and
+  # `k/keep` in another directory.
+  RELATIVE_DELETE_PROTOCOLS = [27, 29, 30, 31]
+
+  # Our client sends `-R src/./h` (and with a trailing slash) to a stock receiver.
+  def test_a_relative_push_deletes_under_the_named_directory
+    timings = [DeleteMode::Before, DeleteMode::During, DeleteMode::After, DeleteMode::Delay]
+    RELATIVE_DELETE_PROTOCOLS.each do |protocol|
+      ["", "/"].each do |slash|
+        timings.each do |timing|
+          with_relative_trees do |source, dest|
+            push(options(relative: true, del: timing), ["#{source}/./h#{slash}"], dest, protocol)
+
+            assert_relative_deletes(dest, "our push at #{protocol} (#{timing}, slash #{slash.inspect})")
+          end
+        end
+      end
+    end
+  end
+
+  # A stock client pushes `-R src/./h` to this side's server, the receiving side.
+  def test_a_stock_client_relative_push_deletes_under_the_named_directory
+    RELATIVE_DELETE_PROTOCOLS.each do |protocol|
+      ["--delete-before", "--delete-during", "--delete-after", "--delete-delay"].each do |timing|
+        with_relative_trees do |source, dest|
+          outcome = stock_run("#{source}/./h", dest, protocol, ["-aR", timing],
+            served: true, push: true)
+
+          assert outcome.status.success?, outcome.diagnostics
+          assert_relative_deletes(dest, "a stock push at #{protocol} (#{timing})")
+        end
+      end
+    end
+  end
+
+  # Our client pulls `-R src/./h` from a stock sender.
+  def test_a_relative_pull_by_our_client_deletes_under_the_named_directory
+    timings = [DeleteMode::Before, DeleteMode::During, DeleteMode::After, DeleteMode::Delay]
+    RELATIVE_DELETE_PROTOCOLS.each do |protocol|
+      timings.each do |timing|
+        with_relative_trees do |source, dest|
+          pull(options(relative: true, del: timing), source, dest, protocol, nil,
+            sources: ["#{source}/./h"])
+
+          assert_relative_deletes(dest, "our pull at #{protocol} (#{timing})")
+        end
+      end
+    end
+  end
+
+  # A stock client pulls `-R src/./h` from this side's server, the sending side
+  # whose list is the one that lost the names.
+  def test_a_stock_client_relative_pull_from_our_server_deletes_under_the_named_directory
+    RELATIVE_DELETE_PROTOCOLS.each do |protocol|
+      ["--delete-before", "--delete-during", "--delete-after", "--delete-delay"].each do |timing|
+        with_relative_trees do |source, dest|
+          outcome = stock_run("#{source}/./h", dest, protocol, ["-aR", timing],
+            served: true, push: false)
+
+          assert outcome.status.success?, outcome.diagnostics
+          assert_relative_deletes(dest, "a stock pull at #{protocol} (#{timing})")
+        end
+      end
+    end
+  end
+
+  # A source with an empty `h/e`, and a destination holding `h/e/g` and
+  # `h/e/c/f` (the names the delete must remove, `h/e/c` included), plus two
+  # names outside the transfer root: `keep` beside `h`, and `k/keep` in another
+  # directory of the destination.
+  private def with_relative_trees(&)
+    root = File.join(Dir.tempdir, "openrsync-relative-delete-#{Random::Secure.hex(6)}")
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    begin
+      Dir.mkdir_p(File.join(source, "h", "e"))
+      Dir.mkdir_p(File.join(dest, "h", "e", "c"))
+      File.write(File.join(dest, "h", "e", "g"), "old\n")
+      File.write(File.join(dest, "h", "e", "c", "f"), "old\n")
+      Dir.mkdir_p(File.join(dest, "k"))
+      File.write(File.join(dest, "keep"), "keep\n")
+      File.write(File.join(dest, "k", "keep"), "keep\n")
+      yield source, dest
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # What a `-R src/./h` run must leave: `h/e` still there, the names under it
+  # gone, and both names outside the transfer root untouched.
+  private def assert_relative_deletes(dest : String, context : String) : Nil
+    assert File.directory?(File.join(dest, "h", "e")), "#{context}: h/e was removed"
+    refute File.exists?(File.join(dest, "h", "e", "g")), "#{context}: h/e/g was kept"
+    refute File.exists?(File.join(dest, "h", "e", "c")), "#{context}: h/e/c was kept"
+    assert File.exists?(File.join(dest, "keep")), "#{context}: keep beside h was deleted"
+    assert File.exists?(File.join(dest, "k", "keep")), "#{context}: k/keep was deleted"
+  end
+
   # --- the harness ---------------------------------------------------------
 
   # The options of a run in the client role. `-r` is what every run carries

@@ -779,19 +779,50 @@ module OpenRsyncCrystalCore
       entries.each_with_index do |entry, index|
         flagged = FileList.entry_flag(entry, chunk.list, options, chunk.groups,
           first_index + index, names_inline: names_inline, names: chunk.names)
+        shared = FileList.prefix_shared?(options) ? FileList.shared_prefix(chunk.list.last_name, entry.name) : 0
+        flagged = EntryFlag.new(flagged.flag | NAME_SAME, flagged.leader) if shared > 0
         FileList.write_entry(wire, options, entry, flagged, chunk, first_index,
-          names_inline)
+          names_inline, shared)
+        chunk.list.last_name = entry.name
       end
+    end
+
+    # Whether the names of a list share their prefix with the one before, the
+    # way stock rsync writes them. Below protocol 30 a stock receiver under
+    # `--relative` reads a directory below a top directory as having content of
+    # its own only when its entry carries `NAME_SAME`: one without it is taken
+    # for an implied parent, so its names are left out of `--delete`'s reach
+    # (issue 181). Only that case is compressed, so other lists keep their bytes.
+    protected def self.prefix_shared?(options : Options) : Bool
+      options.relative && options.protocol < 30
+    end
+
+    # The bytes two names have in common, at most 255 (the one byte the wire
+    # gives the count), for the name-prefix compression of #prefix_shared?.
+    protected def self.shared_prefix(previous : String, name : String) : Int32
+      limit = {previous.bytesize, name.bytesize, 255}.min
+      count = 0
+      while count < limit && previous.byte_at(count) == name.byte_at(count)
+        count += 1
+      end
+      count
     end
 
     # One entry: its flag word, its name, and then either the abbreviated
     # follower form or every field it carries.
     protected def self.write_entry(wire : Wire, options : Options, entry : FileEntry,
                                    flagged : EntryFlag, chunk : ChunkState,
-                                   first_index : Int32, names_inline : Bool) : Nil
+                                   first_index : Int32, names_inline : Bool,
+                                   shared : Int32 = 0) : Nil
       FileList.write_flag(wire, flagged.flag, entry, options)
-      wire.write_varint30(entry.name.bytesize, options.protocol)
-      wire.write_bytes(entry.name.to_slice)
+      if shared > 0
+        wire.write_byte(shared.to_u8)
+        wire.write_varint30(entry.name.bytesize - shared, options.protocol)
+        wire.write_bytes(entry.name.to_slice[shared..])
+      else
+        wire.write_varint30(entry.name.bytesize, options.protocol)
+        wire.write_bytes(entry.name.to_slice)
+      end
 
       # A follower's entry stops at the reference: everything else about it is
       # the first entry's, which the reader copies. Its attribute set and its

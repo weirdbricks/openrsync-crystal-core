@@ -140,6 +140,12 @@ What 30 changes, in the order a transfer meets it:
   no semantic bit for an implied `.` at protocol 27, so
   `FileList.writes_top_level?` drops the top-dir bit below 30 for an entry the
   walk marked implied and leaves every other entry's bit alone.
+  Below 30 a stock receiver under `--relative` also reads a directory below a
+  top directory as having content only when its entry carries `NAME_SAME`
+  (stock always shares the previous name's prefix); without it the names under
+  that directory are out of `--delete`'s reach (issue 181). So a `--relative`
+  list below 30 is written with the prefix shared (`FileList.prefix_shared?`),
+  and only that.
   `--no-implied-dirs` therefore *omits* the parents below 30
   (`LocalTree::Settings#implies_parents?`) — no bit exists to carry the option
   there, and a peer below 30 refuses a name whose parent is not in the list
