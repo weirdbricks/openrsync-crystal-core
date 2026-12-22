@@ -470,6 +470,7 @@ module OpenRsyncCrystalCore
       @diagnostics = nil
       @failed_dirs = Set(String).new
       @held_dirs = Set(String).new
+      @owner_refusals = Set(String).new
       @wanted = {} of String => Bool
       @unreachable = Set(String).new
       @quiet = false
@@ -5938,7 +5939,7 @@ module OpenRsyncCrystalCore
 
       @stats.files_transferred += 1
       @stats.add_transferred(entry.size)
-      apply_metadata(entry, path, acls: false, accurate_time: true)
+      apply_metadata(entry, path, acls: false, accurate_time: true, who: "receiver")
       @landed_files << entry.name
     end
 
@@ -6372,7 +6373,8 @@ module OpenRsyncCrystalCore
       # Under `--delay-updates` it goes on the copy waiting in the holding
       # directory, which the rename into place later carries along with the
       # bytes.
-      apply_metadata(entry, @staged_path || path, acls: false, accurate_time: true)
+      apply_metadata(entry, @staged_path || path, acls: false, accurate_time: true,
+        who: "receiver")
       @landed_files << entry.name unless @staged_path
       # A partial copy that has served its purpose goes now the file is in
       # place, which is what rsync's `handle_partial_dir(PDIR_DELETE)` does
@@ -7310,10 +7312,11 @@ module OpenRsyncCrystalCore
     private def apply_metadata(entry : FileEntry, path : String,
                                acls : Bool = true,
                                accurate_time : Bool = false,
-                               exact_time : Bool = false) : Nil
+                               exact_time : Bool = false,
+                               who : String = "generator") : Nil
       return unless @options.dry_run.disabled?
 
-      return unless apply_owner(entry, path)
+      return unless apply_owner(entry, path, who)
 
       # The ACL goes on before the chmod and never after it: setting an access
       # ACL also sets the mode's group bits to the ACL's mask, so a chmod that
@@ -7733,7 +7736,8 @@ module OpenRsyncCrystalCore
     # file away, so a non-root run never sets the uid; the group is set
     # whenever `-g` asked for it. A permission failure is not fatal: it means
     # this host cannot express the id, which the reference only warns about.
-    private def apply_owner(entry : FileEntry, path : String) : Bool
+    private def apply_owner(entry : FileEntry, path : String,
+                            who : String = "generator") : Bool
       # `--fake-super` never gives a file away: the owner it describes is the
       # owner the sink's `rsync.%stat` records, and a receiving side that could
       # apply it would not have needed the encoding at all.
@@ -7760,7 +7764,8 @@ module OpenRsyncCrystalCore
       # time, so stock rsync compares against the stat and skips it. A skip
       # is a success like any other: the ids are the sender's already, so the
       # rest of the file's metadata goes on and `-i` has nothing to report.
-      return true if owner_held?(uid, gid, FileStat.of?(path))
+      held = FileStat.of?(path)
+      return true if owner_held?(uid, gid, held)
 
       status = LibC.lchown(path, uid, gid)
       return true if status.zero?
@@ -7770,8 +7775,33 @@ module OpenRsyncCrystalCore
       # metadata and settles the run's status on 23. Measured with `--super` as
       # a non-root user, where the file keeps the temporary mode and the stamp
       # it was created with.
-      @errors += 1
+      owner_refused(who, entry, path, uid, held,
+        File::Error.from_errno("chown", file: path))
       false
+    end
+
+    # Counts an owner change the system refused, and describes it the way stock
+    # does (issue 231): `rsync: [WHO] chown "PATH" failed: MESSAGE (ERRNO)`,
+    # through #entry_failed like the other failures of an entry. `who` is
+    # the role that asked: the generator for a directory, a link, a special or
+    # an unchanged file, the receiver for a file it received.
+    #
+    # Stock words the refusal `chown` only when it was asking for a new owner
+    # (its `change_uid`: a uid that differs from the name's own), and `chgrp`
+    # otherwise, so a `-o` whose uid is already the name's says `chgrp`
+    # (measured). The transfer root is named `PATH/.`, as stock names it.
+    # A directory is asked for its owner twice, once when it is usable and once
+    # in the closing pass, so a path is counted and described only the first
+    # time; stock makes one refusal of each name.
+    private def owner_refused(who : String, entry : FileEntry, path : String,
+                              uid : UInt32, held : FileStat::Info?,
+                              error : File::Error) : Nil
+      what = uid != NO_ID && (held.nil? || held.uid != uid) ? "chown" : "chgrp"
+      shown = entry.name == "." ? File.join(path, ".") : path
+      full = shown.starts_with?('/') ? shown : File.join(Dir.current, shown)
+      return unless @owner_refusals.add?(full)
+
+      entry_failed(who, %(#{what} "#{problem_text(full)}" failed), error)
     end
 
     # Whether the name already holds every id this run may attempt: a `NO_ID`

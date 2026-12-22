@@ -1162,11 +1162,13 @@ rules below are all `am_root` tests upstream.
   that test, and it is why the group map is measurable without any privilege.
 - **A chown that was attempted and refused fails the file and the run.**
   Measured with `--super` and `--usermap=*:root` as a non-root user: the file
-  keeps the temporary mode `0600` and the stamp it was created with, the
-  diagnostic names the chown, and the status is 23. `apply_owner` returns false
-  and `apply_metadata` stops there, which is rsync's `goto cleanup` after a
-  failed `lchown`. A removal of the old behaviour: this port used to swallow
-  `EPERM` and go on to set the mode and the times.
+  keeps the temporary mode `0600` and the stamp it was created with, and the
+  status is 23. `apply_owner` returns false and `apply_metadata` stops there,
+  which is rsync's `goto cleanup` after a failed `lchown`. A removal of the old
+  behaviour: this port used to swallow `EPERM` and go on to set the mode and
+  the times. The line is stock's, `chown "PATH" failed: Operation not permitted
+  (1)` with PATH in full, once per name, and `chgrp` when the uid is not being
+  changed (issue 231).
 - **`--super` and `--fake-super` together are refused by name.** They are one
   value upstream, so a command line carrying both means whichever came last
   (measured: `--super --fake-super` lands a stored mode, `--fake-super --super`

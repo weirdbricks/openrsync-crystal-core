@@ -236,6 +236,71 @@ class InteropIdMapTest < Minitest::Test
     end
   end
 
+  # A refused chown is described as stock describes it (issue 231): one
+  # `chown "PATH" failed: ... (1)` line for each name it refused, the transfer
+  # root as `PATH/.`, and the run still ends on 23. The lines are compared
+  # with stock's as a set, since the two sides name the entries in different
+  # orders.
+  def test_a_refused_chown_is_described_as_stock_describes_it
+    PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, reference|
+        status, output = push_into_server_output(source, dest, protocol,
+          "--super", "--usermap=*:root")
+        stock_status, stock_output = stock_push_output(reference,
+          ["--super", "--usermap=*:root"], protocol)
+        ours = refused_owner_lines(output, dest)
+        theirs = refused_owner_lines(stock_output, reference)
+
+        assert_equal stock_status, status, "the exit status differs from stock at protocol #{protocol}"
+        assert_equal 23, status, "a refused chown is not a clean run"
+        refute_empty theirs, "stock described no refused chown at protocol #{protocol}"
+        assert_equal theirs.sort, ours.sort,
+          "the refused chowns are described differently from stock at protocol #{protocol}"
+      end
+    end
+  end
+
+  # With only a group asked for, stock names the refusal `chgrp`, not `chown`.
+  def test_a_refused_group_change_is_described_as_chgrp
+    PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, reference|
+        status, output = push_into_server_output(source, dest, protocol,
+          "--super", "--groupmap=*:root")
+        stock_status, stock_output = stock_push_output(reference,
+          ["--super", "--groupmap=*:root"], protocol)
+        ours = refused_owner_lines(output, dest)
+        theirs = refused_owner_lines(stock_output, reference)
+
+        assert_equal stock_status, status, "the exit status differs from stock at protocol #{protocol}"
+        refute_empty theirs, "stock described no refused chgrp at protocol #{protocol}"
+        assert theirs.all?(&.includes?(" chgrp \"")), "stock did not say chgrp"
+        assert_equal theirs.sort, ours.sort,
+          "the refused group changes are described differently from stock at protocol #{protocol}"
+      end
+    end
+  end
+
+  # An owner the name already holds is not asked for again, so a refused group
+  # change next to it is still a `chgrp` (stock's `change_uid` test).
+  def test_a_refused_group_change_beside_an_owner_already_held_is_chgrp
+    PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, reference|
+        status, output = push_into_server_output(source, dest, protocol,
+          "-o", "--super", "--groupmap=*:root")
+        stock_status, stock_output = stock_push_output(reference,
+          ["-o", "--super", "--groupmap=*:root"], protocol)
+        ours = refused_owner_lines(output, dest)
+        theirs = refused_owner_lines(stock_output, reference)
+
+        assert_equal stock_status, status, "the exit status differs from stock at protocol #{protocol}"
+        refute_empty theirs, "stock described no refused chgrp at protocol #{protocol}"
+        assert theirs.all?(&.includes?(" chgrp \"")), "stock did not say chgrp"
+        assert_equal theirs.sort, ours.sort,
+          "the refused group changes are described differently from stock at protocol #{protocol}"
+      end
+    end
+  end
+
   private def options(groupmap : String? = nil, numeric_ids : NumericIds = NumericIds::Off,
                       usermap : String? = nil) : Options
     Options.new(recursive: true, preserve_times: true, preserve_perms: true,
@@ -272,10 +337,26 @@ class InteropIdMapTest < Minitest::Test
 
   private def push_into_server_status(source : String, dest : String,
                                       protocol : Int32, *args : String) : Int32
-    run_rsync_status(["-rltpg"] + args.to_a + ["--protocol=#{protocol}",
+    push_into_server_output(source, dest, protocol, *args)[0]
+  end
+
+  private def push_into_server_output(source : String, dest : String,
+                                      protocol : Int32, *args : String) : {Int32, String}
+    run_rsync_output(["-rltpg"] + args.to_a + ["--protocol=#{protocol}",
                                                "-e", stand_in,
                                                "--rsync-path=#{server_binary}",
                                                "#{source}/", "host:#{dest}/"])
+  end
+
+  # The lines a run printed about a chown or chgrp it could not make, whole,
+  # with the prefix and the role's tag as stock prints them. Only the tree's
+  # own path (as `ROOT`) and a file's random temporary name are taken out, so
+  # that a missing prefix or tag still shows.
+  private def refused_owner_lines(text : String, root : String) : Array(String)
+    text.lines.select { |line| line.includes?("chown \"") || line.includes?("chgrp \"") }
+      .map do |line|
+        line.gsub(root, "ROOT").gsub(/\/\.([^\/"]+)\.[A-Za-z0-9]{6}"/, "/\\1\"")
+      end
   end
 
   private def perform(&block : -> Nil) : Nil
@@ -310,11 +391,31 @@ class InteropIdMapTest < Minitest::Test
   end
 
   private def stock_status(dest : String, args : Array(String)) : Int32
+    stock_output(dest, args)[0]
+  end
+
+  private def stock_output(dest : String, args : Array(String)) : {Int32, String}
     source = File.join(File.dirname(dest), "twin")
-    run_rsync_status(["-rltpg"] + args + ["#{source}/", "#{dest}/"])
+    run_rsync_output(["-rltpg"] + args + ["#{source}/", "#{dest}/"])
+  end
+
+  # The same tree pushed between two stock rsync processes, so that the lines
+  # stock prints are the ones a remote run prints (a local copy words them
+  # differently).
+  private def stock_push_output(dest : String, args : Array(String),
+                                protocol : Int32) : {Int32, String}
+    source = File.join(File.dirname(dest), "twin")
+    run_rsync_output(["-rltpg"] + args + ["--protocol=#{protocol}",
+                                          "-e", stand_in,
+                                          "#{source}/", "host:#{dest}/"])
   end
 
   private def run_rsync_status(argv : Array(String)) : Int32
+    run_rsync_output(argv)[0]
+  end
+
+  # The exit status and everything the run printed, stderr included.
+  private def run_rsync_output(argv : Array(String)) : {Int32, String}
     output = IO::Memory.new
     process = Process.new("rsync", argv, output: output, error: output)
     finished = Channel(Process::Status).new(1)
@@ -322,7 +423,7 @@ class InteropIdMapTest < Minitest::Test
 
     select
     when result = finished.receive
-      result.exit_code
+      {result.exit_code, output.to_s}
     when timeout(2.minutes)
       process.terminate(graceful: false)
       raise Error.new("rsync did not finish: #{argv}")
