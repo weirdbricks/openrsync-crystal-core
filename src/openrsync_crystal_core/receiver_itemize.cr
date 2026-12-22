@@ -29,9 +29,9 @@ module OpenRsyncCrystalCore
     private record ItemReading, said : ItemSaid?, wire : {UInt16, String?}?
 
     # A name a removal may refuse (see #pending_way?): its reading as the list gives
-    # it, its reading as a link of its own when it is a follower (`plain`), and
-    # whether this run makes it.
-    private record ItemPending, entry : FileEntry, leader : String?,
+    # it, its reading as a link of its own when it is a follower (`plain`), whether
+    # this run makes it, and the index its request is written under.
+    private record ItemPending, entry : FileEntry, index : Int32, leader : String?,
       taken : ItemReading, plain : ItemReading?, created : Bool
 
     # One slot of the report, in the list's order.
@@ -49,9 +49,10 @@ module OpenRsyncCrystalCore
     private def survey_items(list : FileList, links : HardLinks?) : Array(ItemSlot)
       slots = [] of ItemSlot
       quietly do
-        list.entries.each do |entry|
+        list.entries.each_with_index do |entry, position|
           if pending_way?(entry, links)
-            slots << pending_item(entry, links)
+            index = @chunks ? entry.wire_index : position
+            slots << pending_item(entry, index, links)
           elsif said = survey_entry(entry, links)
             slots << said
           end
@@ -72,8 +73,43 @@ module OpenRsyncCrystalCore
 
     # Settles the slots #report_ready returned, once the removals made by
     # #prepare_ways and #check_follower_ways have been tried, and says what stays.
-    private def report_settled(rest : Array(ItemSlot)) : Nil
-      emit_said(rest.compact_map { |slot| slot.is_a?(ItemPending) ? settle_item(slot) : slot })
+    # A regular file's way is decided only when its request is written, and so
+    # is a follower's of a regular leader: those are returned for #settle_late,
+    # and such a follower's wire item waits for it too (#request_entry).
+    private def report_settled(rest : Array(ItemSlot)) : Array(ItemPending)
+      late = [] of ItemPending
+      saids = [] of ItemSaid
+      rest.each do |slot|
+        case slot
+        when ItemSaid
+          saids << slot
+        else
+          if slot.entry.regular?
+            late << slot
+            @late_names << slot.entry.name if slot.leader
+          elsif said = settle_item(slot)
+            saids << said
+          end
+        end
+      end
+      emit_said(saids)
+      late
+    end
+
+    # Settles the names #report_settled held back, once the requests of their
+    # round are written (so a leader's refusal is known), and sends the wire
+    # item of a follower that is still linked. It goes out in the round, before
+    # its marker, as stock's does after the leader's data.
+    private def settle_late(late : Array(ItemPending), requests : Requests) : Nil
+      saids = [] of ItemSaid
+      late.each do |item|
+        @late_names.delete(item.entry.name)
+        if said = settle_item(item)
+          saids << said
+        end
+        request_item(item.index, item.entry, requests) if item.leader
+      end
+      emit_said(saids)
     end
 
     # Writes the lines of the given names to the caller's output and to the log
@@ -134,22 +170,31 @@ module OpenRsyncCrystalCore
 
     # The readings of a pending name: as the list gives it, and, for a follower,
     # as a link of its own, which is what it is when its leader is refused.
-    private def pending_item(entry : FileEntry, links : HardLinks?) : ItemPending
+    private def pending_item(entry : FileEntry, index : Int32, links : HardLinks?) : ItemPending
       leader = links.try(&.followers[entry.name]?)
-      ItemPending.new(entry, leader, read_entry(entry, links),
+      taken = read_entry(entry, links)
+      # A regular file's request (or its follower's) is written before its own
+      # settling, and it carries the flags kept here.
+      if entry.regular? && (wire = taken.wire)
+        @wire_items[entry.name] = wire
+      end
+      ItemPending.new(entry, index, leader, taken,
         leader ? read_entry(entry, nil) : nil, created_by_this_run?(entry, links))
     end
 
     # Whether a name's way is one a removal may refuse, and so whose reading waits
     # for the removal (issue 247). Only a run that deletes or forces can have one
-    # refused, and only a symlink or a special (a directory or a regular file is
-    # refused later, when its data is asked for, or at link time) that something
-    # holds: or a follower whose leader is such a name and holds something.
+    # refused. A symlink or a special waits when something holds its name, or,
+    # as a follower, when its leader is such a name. A regular file waits when a
+    # directory holds its name, or, as a follower, its leader's name: that way is
+    # made when the data is asked for (#request_file). A follower's own name is
+    # made at link time (#link_followers), and is not waited for here.
     private def pending_way?(entry : FileEntry, links : HardLinks?) : Bool
       return false unless @options.force_delete || deleting?
-      return false if entry.directory? || entry.regular?
+      return false if entry.directory?
 
       leader = links.try(&.followers[entry.name]?)
+      return held_directory?(leader || entry.name) if entry.regular?
       return held_name?(entry.name) unless leader
 
       leader_entry = links.try(&.member(leader))
@@ -163,17 +208,26 @@ module OpenRsyncCrystalCore
       true
     end
 
+    # Whether a directory is at *name* in the sink.
+    private def held_directory?(name : String) : Bool
+      info = File.info?(path_for_name(name), follow_symlinks: false)
+      !info.nil? && info.directory?
+    rescue File::Error
+      true
+    end
+
     # The slot of a pending name once its way has been tried: nothing when the
-    # removal refused the name, its plain reading when its leader's name was
-    # refused, and its own reading otherwise.
+    # removal refused the name, or when a regular follower's leader was refused
+    # (stock links nothing then, and says nothing); the plain reading of a link
+    # or special follower whose leader was refused; and its own reading otherwise.
     private def settle_item(item : ItemPending) : ItemSaid?
       name = item.entry.name
-      if @refused_ways.includes?(name)
+      leader = item.leader
+      if @refused_ways.includes?(name) || (leader && item.entry.regular? && @refused_ways.includes?(leader))
         @wire_items.delete(name)
         return
       end
 
-      leader = item.leader
       plain = item.plain
       if leader && plain && @refused_ways.includes?(leader)
         settle_reading(item.entry, plain, item.created)

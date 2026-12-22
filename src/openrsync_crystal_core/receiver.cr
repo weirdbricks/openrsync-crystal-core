@@ -416,6 +416,10 @@ module OpenRsyncCrystalCore
     # #make_special): a name a pending report line waits on (issue 247).
     @refused_ways : Set(String)
 
+    # The followers of a regular leader whose item waits for the leader's request
+    # (#settle_late).
+    @late_names : Set(String)
+
     # The leader elected for each hard-link group, by the name the list gave its
     # leader (see #elect_leaders).
     @group_leaders : Hash(String, String)
@@ -507,6 +511,7 @@ module OpenRsyncCrystalCore
       @group_leaders = {} of String => String
       @wire_items = {} of String => {UInt16, String?}
       @refused_ways = Set(String).new
+      @late_names = Set(String).new
       @failed_files = Set(String).new
       @backup_failure = nil
       @opened_dirs = {} of String => UInt32
@@ -1140,10 +1145,11 @@ module OpenRsyncCrystalCore
       prepare_directories(list)
       prepare_ways(list, links)
       check_follower_ways(links) if links
-      report_settled(rest)
+      deferred = report_settled(rest)
 
       failed = exchange_requests do |requests|
         request_files(list, links, requests)
+        settle_late(deferred, requests)
         @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
       end
       # The round is over, so the values it fetched are in hand: a file whose
@@ -1509,9 +1515,10 @@ module OpenRsyncCrystalCore
       prepare_directories(view)
       prepare_ways(view, links)
       check_follower_ways(links) if links
-      report_settled(rest)
-      entries.each_slice(WINDOW) do |window|
-        request_window(window.to_a, links, failed)
+      deferred = report_settled(rest)
+      windows = entries.each_slice(WINDOW).to_a
+      windows.each_with_index do |window, i|
+        request_window(window, links, failed, i == windows.size - 1 ? deferred : [] of ItemPending)
       end
       link_chunk_followers(entries, links) if links && @options.modern_removal?
     end
@@ -1542,11 +1549,12 @@ module OpenRsyncCrystalCore
     # those requests and the window's attribute reports asked for, written and
     # read at the same time.
     private def request_window(entries : Array(FileEntry), links : HardLinks?,
-                               failed : Array(Int32)) : Nil
+                               failed : Array(Int32), late : Array(ItemPending)) : Nil
       failed.concat(exchange_requests do |requests|
         entries.each do |entry|
           request_entry(entry.wire_index, entry, links, requests)
         end
+        settle_late(late, requests)
       end)
     end
 
@@ -2163,7 +2171,10 @@ module OpenRsyncCrystalCore
     end
 
     # The round protocol 31 gives the generator's deletions. The report of what
-    # was removed travels in front of the marker that ends it.
+    # was removed travels in front of the marker that ends it. `--force` alone
+    # sends it too: what it removes to make way is counted (measured with stock
+    # 3.5.0 at 31, pushing and pulling, with and without a removal and with -n;
+    # without `--delete` or `--force` nothing is sent).
     private def deletion_phase : Nil
       @stats.write_delete_stats(@session.wire, @session.protocol) if deleting? || @options.force_delete
       @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
@@ -4558,6 +4569,8 @@ module OpenRsyncCrystalCore
     # is not a server.
     private def request_item(index : Int32, entry : FileEntry, requests : Requests) : Nil
       return unless @wire_items.has_key?(entry.name)
+      # A follower whose leader's way is not settled yet is sent by #settle_late.
+      return if @late_names.includes?(entry.name)
 
       request(index, entry, transfer: false)
       request_sent(requests)
@@ -6489,8 +6502,16 @@ module OpenRsyncCrystalCore
       path = path_for(entry)
       path = root_path(path) if entry.name == "."
       stat = replaced_below?(entry.name) ? nil : File.info?(path, follow_symlinks: false)
-      return false if stat && same_kind?(entry, stat)
+      return false if stat && (same_kind?(entry, stat) || symlink_follower?(entry, links))
       !refused_entry?(entry, stat, path, links)
+    end
+
+    # Whether an entry is a hard link of a symlink. Stock says such a link `hL...p`
+    # over anything the sink holds at its name, and counts none of those as
+    # created (measured at 31 pulling: over an empty directory, a file or a
+    # symlink; issue 254).
+    private def symlink_follower?(entry : FileEntry, links : HardLinks?) : Bool
+      entry.symlink? && !links.try(&.followers[entry.name]?).nil?
     end
 
     # The `--progress` line of a file that landed. Stock counts the entries up to

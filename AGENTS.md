@@ -601,7 +601,12 @@ What 31 changes, in the order a transfer meets it:
   regular files first) in front of the marker that ends it, and the sender
   answers that marker like any other. The marker after it is the goodbye, which
   the sender reads and leaves unanswered. `Session#delete_phase?` is that rule
-  and `TransferStats#write_delete_stats`/`#read_delete_stats` the message.
+  and `TransferStats#write_delete_stats`/`#read_delete_stats` the message. The
+  report goes out under `--delete` and under `--force` alone, counting what
+  `--force` removes to make way (issue 254). Measured with stock 3.5.0 at 31,
+  pushing and pulling: a `--force` run sends it with zeros when nothing was
+  removed, `-n --force` sends it too, and a run with neither option sends
+  nothing. At 30 there is no round, so nothing is sent.
 - **A symlink gets its own stamp.** `File.utime` follows a link, so the
   receiving side uses `utimensat` with `AT_SYMLINK_NOFOLLOW` instead.
 
@@ -2045,11 +2050,22 @@ tree its runs leave behind — and each has a spec of its own in
   link of its own, `cL+++++++++ b -> x`, and counted as one name (measured with
   3.5.0 under `--no-inc-recursive`, pushing and pulling: stock prints no line
   for the leader). A regular follower of such a leader is refused with it and
-  earns no line or count, as stock does (issue 228 shape). Still read before the
-  removal, and so still itemized and counted when the removal refuses it: a
-  regular file a pull receives (`>f+++`), and a follower whose own name holds a
-  directory the link removes (`hf+++`), whose refusal comes at its link after
-  the transfer. Stock prints neither there.
+  earns no line or count, as stock does (issue 228 shape). A symlink that is a
+  hard link of a symlink, over a name the sink holds (a directory, a file or a
+  symlink), says `hL...p` and is not counted as created (pulling, measured at 31
+  over each; issue 254). A regular file whose name holds a directory, and a
+  regular follower of a leader whose name holds one, wait for their request
+  (`#settle_late`, issue 254): a regular file's way is made when its data is
+  asked for, so its `>f+++` line, its count and the follower's `hf` line and
+  wire item come once that request is written, and a refused one earns none of
+  them. Measured at 31 with `--delete -b`, `--max-delete=0`, `--force -b` and
+  `-n`: the port prints the follower's line in the round, where stock prints it
+  at the link, so their order differs. A dry run of a follower over a symlink
+  still says `hf+++` and counts it, where stock says `hf...p` and counts nothing
+  (not fixed). Still read before the removal, and so still itemized and counted when
+  the removal refuses it: a follower whose own name holds a directory that the
+  link removes, whose refusal comes at its link after the transfer. Stock prints
+  nothing for it there, which is not fixed (issue 254).
   Otherwise a link is made beside its name first and
   moved in once the directory is gone (`link_beside`), and a directory that
   replaces a file moves the file aside first (`make_directory_over`), so a

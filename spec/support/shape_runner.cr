@@ -786,6 +786,7 @@ module ShapeRunner
     verdicts = {} of String => Tuple(Int32, Hash(String, String), Hash(String, String), Array(String))
     raised = {} of String => String
     created = {} of String => Int64?
+    deleted = {} of String => Int64?
     @tree_times = shape.times
     @tree_groups = shape.groups
     @tree_root = shape.root
@@ -796,6 +797,7 @@ module ShapeRunner
       with_roots(shape) do |source, dest, aux, program|
         @report = IO::Memory.new
         @pulled_created = nil
+        @pulled_deleted = nil
         status = begin
           run(mode, shape, source, dest, aux, program, protocol, chunked)
         rescue File::Error
@@ -806,6 +808,7 @@ module ShapeRunner
         end
         verdicts[mode] = {status, tree_of(dest), tree(source), report_lines(shape)}
         created[mode] = created_count(mode)
+        deleted[mode] = deleted_count(mode)
       end
     end
 
@@ -816,7 +819,7 @@ module ShapeRunner
       problems << "stock itself exited #{control[0]}, expected #{shape.status}: #{where}"
     end
     {"pull", "push"}.each do |mode|
-      compare_run(shape, mode, protocol, chunked, where, verdicts, created, raised[mode]?, problems)
+      compare_run(shape, mode, protocol, chunked, where, verdicts, created, deleted, raised[mode]?, problems)
     end
     problems << "stock printed no created count: #{where}" if shape.stats && protocol >= 29 && created["control"].nil?
   end
@@ -826,8 +829,8 @@ module ShapeRunner
   private def compare_run(shape : Shape, mode : String, protocol : Int32, chunked : Bool,
                           where : String,
                           verdicts : Hash(String, Tuple(Int32, Hash(String, String), Hash(String, String), Array(String))),
-                          created : Hash(String, Int64?), raised_note : String?,
-                          problems : Array(String)) : Nil
+                          created : Hash(String, Int64?), deleted : Hash(String, Int64?),
+                          raised_note : String?, problems : Array(String)) : Nil
     control = verdicts["control"]
     ours = verdicts[mode]
     unless same_status?(shape.status, ours[0], control[0])
@@ -850,6 +853,18 @@ module ShapeRunner
     if shape.stats && protocol >= 29 && created[mode] != created["control"]
       problems << "#{mode} created count #{created[mode]}, stock #{created["control"]}: #{where}"
     end
+    # A stock sender prints a deleted count from protocol 31 only, when the
+    # receiver reports its removals (`NDX_DEL_STATS`).
+    if shape.stats && protocol >= 31 && deleted[mode] != deleted["control"]
+      problems << "#{mode} deleted count #{deleted[mode]}, stock #{deleted["control"]}: #{where}"
+    end
+  end
+
+  # The deleted count a run's `--stats` gives, read the same way as #created_count.
+  private def deleted_count(mode : String) : Int64?
+    return @pulled_deleted if mode == "pull"
+
+    @report.to_s[/Number of deleted files: (\d+)/, 1]?.try(&.to_i64)
   end
 
   # The created count a run's `--stats` gives: this port's pulling client counts
@@ -966,6 +981,7 @@ module ShapeRunner
       receiver.diagnostics = @report
       receiver.run
       @pulled_created = receiver.stats.created.total
+      @pulled_deleted = receiver.stats.deleted_files
       receiver.errors.zero? ? 0 : PARTIAL
     ensure
       child.close_write rescue nil
@@ -1108,6 +1124,7 @@ module ShapeRunner
   @inode_ranks : Hash(UInt64, Int32)?
   # The created count of this port's own pulling client, for a shape with `stats`.
   @pulled_created : Int64? = nil
+  @pulled_deleted : Int64? = nil
 
   private def stand_in : String
     @stand_in ||= begin
