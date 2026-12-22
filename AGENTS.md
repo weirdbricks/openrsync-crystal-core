@@ -2847,19 +2847,22 @@ used for everything else.
   `dir` twice in the first chunk and `dir/file` twice in the chunk of `dir`,
   and `-aR a/b/c.txt a/b` does the same for `a/b` — and its own receiving side
   clears the repeat (`flist.c`, `flist_sort_and_clean()`). Both readers here do
-  the same: `FileChunks#fold` for a chunk, `FileList.fold_repeat` for one list.
+  the same: `FileChunks#fold` for a chunk, `FileList.settle_repeat` for one list.
   The copy that arrived first keeps the name, the repeat keeps its place in the
   index space (a wire index is a position in the list the peer numbered — in a
   chunk the chunk's own, one past which the next chunk starts, and in a single
   list the *sorted* position, which the peer's own list keeps for the repeat
   too), and everything that creates, dresses, reports or deletes a name skips
   it (`FileEntry#folded?`, folded into `Receiver#undescribed?`). Two copies of
-  one directory fold with the marks of both, since a name the command line gave
-  is one the transfer has content for — including the implied mark, which the
-  single-list fold clears when either copy was named, so a `-aR` sink takes the
-  source's mode and stamp whichever order the two arguments came in (measured;
-  both folds clear the mark when either copy was named, so the reversed order's
-  directory takes the source's attributes too). A request or a hard-link
+  one directory fold by the marks a scan reads: the merged entry is a scan root
+  (top and not implied) when either copy is one, and implied only when both
+  copies are. So a bare name (`NO_CONTENT_DIR` alone) beside the implied parent
+  of a file below it is neither, in either order, and `--delete` scans it only
+  when a copy gives it content, as stock does (issue 208: the implied copy's top
+  mark used to make it a root). Any named copy clears the implied mark, so a
+  `-aR` sink takes the source's mode and stamp whichever order the two arguments
+  came in (measured; the reversed order's directory takes the source's
+  attributes too). A request or a hard-link
   reference that names an emptied index is answered with the copy that
   survived, and a
   single list's requests never name one: its fold leaves the survivor in the

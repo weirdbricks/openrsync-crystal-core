@@ -199,6 +199,42 @@ class ReceiverFixTest < Minitest::Test
     assert list.entries[1].folded?
   end
 
+  # Two copies of one directory name fold by what a scan reads (issue 208). A
+  # bare name (`NO_CONTENT_DIR` alone, named and not implied) is no scan root,
+  # and neither is the implied parent of a file below it, which is top but
+  # implied. So a bare name beside an implied parent is no root, in either
+  # order, and it is named: stock scans a name only when one copy gives it
+  # content.
+  def test_a_bare_name_beside_an_implied_parent_is_neither_a_root_nor_implied
+    [[dir_entry(false, false), dir_entry(true, true)],
+     [dir_entry(true, true), dir_entry(false, false)]].each do |pair|
+      keeper = OpenRsyncCrystalCore::FileList.settle_repeat(pair[0], pair[1])
+      refute keeper.top_level?, "a bare name beside an implied parent became a scan root"
+      refute keeper.implied_dir?, "a bare name beside an implied parent stayed implied"
+    end
+  end
+
+  # A root beside an implied parent is still a root and named, in either order,
+  # and two implied parents of one name stay implied.
+  def test_a_root_beside_an_implied_parent_stays_a_root_and_named
+    [[dir_entry(true, false), dir_entry(true, true)],
+     [dir_entry(true, true), dir_entry(true, false)]].each do |pair|
+      keeper = OpenRsyncCrystalCore::FileList.settle_repeat(pair[0], pair[1])
+      assert keeper.top_level?, "a root beside an implied parent lost its root"
+      refute keeper.implied_dir?, "a root beside an implied parent was left implied"
+    end
+
+    keeper = OpenRsyncCrystalCore::FileList.settle_repeat(dir_entry(true, true),
+      dir_entry(true, true))
+    assert keeper.top_level?, "two implied parents lost their top mark"
+    assert keeper.implied_dir?, "two implied parents were not implied"
+  end
+
+  private def dir_entry(top : Bool, implied : Bool) : OpenRsyncCrystalCore::FileEntry
+    OpenRsyncCrystalCore::FileEntry.new("p/n", mode: 0o040755_u32,
+      top_level: top, implied_dir: implied)
+  end
+
   # A name can never be its own follower: the receiver would clear the leader's
   # path before trying to link it to itself.
   def test_a_leader_never_follows_itself

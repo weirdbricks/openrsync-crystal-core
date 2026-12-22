@@ -1199,7 +1199,13 @@ module OpenRsyncCrystalCore
     # Two directories fold with the marks of both, since a name the command line
     # gave is one the transfer has content for whichever order the two copies
     # came in (measured: stock gives the destination directory the source's mode
-    # and stamp for `-aR dir/ dir/file` in both orders).
+    # and stamp for `-aR dir/ dir/file` in both orders). The marks fold by what
+    # a scan reads, not by copying every flag: the merged entry is a scan root
+    # only when one copy is a root (top, not implied), and it is implied only when
+    # both copies are. An implied parent's top mark is no root: a listed bare
+    # name (`p/n`) beside the implied parent of `p/n/f` leaves `p/n` unscanned
+    # in both orders, which is how stock keeps the names beside what the list
+    # gives (measured at protocols 30 and 31, issue 208).
     #
     # A directory and something else: the directory keeps the name whichever
     # copy came first, and the other is emptied and never created. Measured on
@@ -1217,9 +1223,16 @@ module OpenRsyncCrystalCore
           {survivor, repeat}
         end
 
+      # A scan root is top and not implied (`delete.cr` reads it that way). The
+      # emptied copy's top mark counts only when that copy is a root itself: an
+      # implied copy's top mark must not make the merged entry one.
+      root = (keeper.top_level? && !keeper.implied_dir?) ||
+             (emptied.top_level? && !emptied.implied_dir?)
       emptied.folded = true
-      keeper.top_level = true if emptied.top_level?
-      keeper.implied_dir = false unless emptied.implied_dir?
+      keeper.implied_dir = keeper.implied_dir? && emptied.implied_dir?
+      # An implied entry is top (a parent the list reaches through), as read off
+      # the wire; a merged entry that is no longer implied is top only as a root.
+      keeper.top_level = root || keeper.implied_dir?
       keeper
     end
 

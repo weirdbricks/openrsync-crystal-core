@@ -974,6 +974,192 @@ class WalkShapeInteropTest < Minitest::Test
     end
   end
 
+  # --- a directory named bare and a file in it (issue 208) ----------------
+
+  # The two orders a list can name a directory and a file in it. The directory
+  # is named bare, and the implied parent of the file names it again: one name
+  # written twice on the wire, which the receiving side folds into one entry.
+  BARE_LISTS = ["p/n\np/n/f\n", "p/n/f\np/n\n"]
+
+  # A stock client pushes the list to this side's server with the flags that
+  # keep the directory bare: no `-r`, so the names beside it and outside the
+  # transfer root must survive, at each protocol, with one list and with
+  # incremental recursion, under each delete timing.
+  def test_a_stock_client_push_keeps_the_names_beside_a_bare_directory_and_its_file
+    BARE_LISTS.each do |text|
+      PROTOCOLS.each do |protocol|
+        inc_modes(protocol).each do |inc|
+          ["--delete", "--delete-before", "--delete-after", "--delete-delay"].each do |timing|
+            context = "list #{text.inspect}, protocol #{protocol}, #{inc}, #{timing}"
+            bare_push(text, protocol, ["-tpR", timing, inc]) do |dest, reference, outside|
+              assert_bare_names_kept(dest, reference, outside, context)
+            end
+          end
+        end
+      end
+    end
+  end
+
+  # The same names under `-d`, which marks every listed directory bare.
+  def test_a_stock_client_push_keeps_the_names_beside_a_bare_directory_under_dirs
+    BARE_LISTS.each do |text|
+      PROTOCOLS.each do |protocol|
+        bare_push(text, protocol, ["-tpRd", "--delete"]) do |dest, reference, outside|
+          assert_bare_names_kept(dest, reference, outside,
+            "list #{text.inspect}, protocol #{protocol}, -d")
+        end
+      end
+    end
+  end
+
+  # `--delete-excluded` scans only what the list does not keep bare: a name the
+  # exclusion covers beside the bare directory stays, as stock keeps it.
+  def test_a_stock_client_push_keeps_an_excluded_name_beside_a_bare_directory
+    BARE_LISTS.each do |text|
+      PROTOCOLS.each do |protocol|
+        bare_push(text, protocol, ["-tpR", "--delete", "--delete-excluded", "--exclude=extra"]) do |dest, reference, outside|
+          assert_bare_names_kept(dest, reference, outside,
+            "list #{text.inspect}, protocol #{protocol}, --delete-excluded")
+        end
+      end
+    end
+  end
+
+  # `--no-implied-dirs` names the parent of a file from protocol 30, marked as
+  # the bare pair is. Below 30 stock's own receiver refuses such a list, so only
+  # 30 and 31 are compared here.
+  def test_a_stock_client_push_keeps_the_names_beside_a_bare_directory_without_implied_dirs
+    BARE_LISTS.each do |text|
+      [30, 31].each do |protocol|
+        bare_push(text, protocol, ["-tpR", "--delete", "--no-implied-dirs"]) do |dest, reference, outside|
+          assert_bare_names_kept(dest, reference, outside,
+            "list #{text.inspect}, protocol #{protocol}, --no-implied-dirs")
+        end
+      end
+    end
+  end
+
+  # A dry run reports the deletions a run would make: none beside the bare
+  # directory, the same lines stock prints.
+  def test_a_dry_run_of_a_bare_directory_reports_what_stock_reports
+    BARE_LISTS.each do |text|
+      PROTOCOLS.each do |protocol|
+        bare_push(text, protocol, ["-tpRd", "--delete", "-n", "-v"]) do |dest, reference, outside, ours, theirs|
+          context = "list #{text.inspect}, protocol #{protocol}, -n"
+          assert_bare_names_kept(dest, reference, outside, context)
+          assert_equal deletions(theirs), deletions(ours), context
+        end
+      end
+    end
+  end
+
+  # This side's own sender pushing the same names to this side's server: the
+  # list it writes holds the directory once, so the names stay, as stock keeps them.
+  def test_a_push_from_this_port_keeps_the_names_beside_a_bare_directory
+    BARE_LISTS.each do |text|
+      PROTOCOLS.each do |protocol|
+        inc_modes(protocol).each do |inc|
+          with_bare_trees(text) do |source, dest, reference, list, outside|
+            push_to_our_receiver(options(dirs: true, relative: true,
+              del: DeleteMode::Before), source, FilesFrom.parse_all(text), dest,
+              protocol, chunked: inc == "--inc-recursive")
+            theirs = stock_run(source, reference, protocol,
+              ["-tpRd", "--delete", inc, "--files-from=#{list}"], served: false, push: true)
+
+            assert theirs.status.success?, "protocol #{protocol}: #{theirs.diagnostics}"
+            assert_bare_names_kept(dest, reference, outside,
+              "list #{text.inspect}, protocol #{protocol}, #{inc}, this port pushes")
+          end
+        end
+      end
+    end
+  end
+
+  # The modes a run is tried in: one list always, and incremental recursion
+  # from protocol 30, which is where stock's client asks for it.
+  private def inc_modes(protocol : Int32) : Array(String)
+    protocol >= 30 ? ["--no-inc-recursive", "--inc-recursive"] : ["--no-inc-recursive"]
+  end
+
+  # One stock client push of the bare trees with *flags* and the list, once to
+  # this side's server and once to stock rsync. Both must succeed, and the block
+  # gets the two destinations, the name outside the transfer root and the two
+  # outcomes.
+  private def bare_push(text : String, protocol : Int32, flags : Array(String), &)
+    with_bare_trees(text) do |source, dest, reference, list, outside|
+      full = flags + ["--files-from=#{list}"]
+      ours = stock_run(source, dest, protocol, full, served: true, push: true)
+      theirs = stock_run(source, reference, protocol, full, served: false, push: true)
+
+      assert ours.status.success?, "protocol #{protocol}: #{ours.diagnostics}"
+      assert theirs.status.success?, "protocol #{protocol}: #{theirs.diagnostics}"
+      yield dest, reference, outside, ours, theirs
+    end
+  end
+
+  # The trees for a bare list: a source with a file under the listed directory
+  # and a name beside it, and destinations (this side's and the stock reference)
+  # holding extra names under the directory, beside it and in another directory,
+  # plus a name outside the transfer root.
+  private def with_bare_trees(text : String, &)
+    root = File.join(Dir.tempdir, "openrsync-bare-interop-#{Random::Secure.hex(6)}")
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    reference = File.join(root, "reference")
+    list = File.join(root, "list")
+    outside = File.join(root, "outside")
+    begin
+      {"p/n/f" => "f\n", "p/other/g" => "g\n"}.each do |name, body|
+        Dir.mkdir_p(File.dirname(File.join(source, name)))
+        File.write(File.join(source, name), body)
+      end
+      [dest, reference].each do |tree|
+        {"p/n/extra" => "extra\n", "p/other/keep" => "keep\n", "z/keep" => "keep\n"}.each do |name, body|
+          Dir.mkdir_p(File.dirname(File.join(tree, name)))
+          File.write(File.join(tree, name), body)
+        end
+      end
+      File.write(outside, "outside\n")
+      File.write(list, text)
+      yield source, dest, reference, list, outside
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # The deletions a dry run announces, the `deleting` lines of its output.
+  private def deletions(outcome : RunOutcome) : Array(String)
+    outcome.stdout.lines.select(&.starts_with?("deleting"))
+  end
+
+  # What a bare-listed push must leave: the names under the directory, beside it,
+  # in another directory and outside the transfer root survive, and the tree is
+  # the one stock leaves.
+  private def assert_bare_names_kept(dest : String, reference : String,
+                                     outside : String, context : String) : Nil
+    assert File.file?(File.join(dest, "p", "n", "extra")),
+      "#{context}: a name the listed directory holds was deleted"
+    assert File.file?(File.join(dest, "p", "other", "keep")),
+      "#{context}: a name beside the listed directory was deleted"
+    assert File.file?(File.join(dest, "z", "keep")),
+      "#{context}: a name in another directory was deleted"
+    assert File.file?(outside), "#{context}: a name outside the transfer root was deleted"
+    assert_equal names(reference), names(dest), context
+  end
+
+  # This side's client pushing to this side's own server role: the argv the
+  # client would hand a stock server, with this port's server in place of `rsync`.
+  private def push_to_our_receiver(options : Options, source : String,
+                                   names : Array(FilesFrom::Name), dest : String,
+                                   protocol : Int32, chunked : Bool) : Nil
+    argv = ServerArgs.build(options, :sender, sink: dest, protocol: protocol,
+      inc_recurse: chunked)
+    argv[0] = server_binary
+    run_client(argv, protocol, chunked) do |session|
+      Sender.new(session, options, ["#{source}/"], names: names).run
+    end
+  end
+
   # The flags a stock run takes the list with: `--delete` and the list itself,
   # which the client reads and forwards.
   private def listed_delete_flags(list : String) : Array(String)
