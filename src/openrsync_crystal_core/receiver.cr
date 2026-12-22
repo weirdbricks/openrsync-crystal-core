@@ -1126,9 +1126,20 @@ module OpenRsyncCrystalCore
     private def close_after_deleting(deletions : Array(Delete::Candidate)?, list : FileList,
                                      late : Bool, redone : Bool) : Nil
       waits = late && why_pending?(redone)
-      close_transfer if waits
+      # The line for a removal the bit holds back is said before the final
+      # request, if the bit is in by then: the sender stops reading after its
+      # goodbye, so a line written after it never reaches a stock sender.
+      close_transfer(-> { announce_held_back(deletions) }) if waits
       delete_then_close(deletions, list) if late
       close_transfer unless waits
+    end
+
+    # The skip line for a `--delete-after` run that waits (see
+    # #close_after_deleting), said only when the bits already say the removals
+    # are held back. The bits only accumulate, so the removals are held back
+    # too when they are judged after the goodbye.
+    private def announce_held_back(deletions : Array(Delete::Candidate)?) : Nil
+      announce_skipped_deletions if deletions && deletions_blocked?(true)
     end
 
     # A `--delete-after` run removes what the sink holds beyond the list while
@@ -1704,16 +1715,27 @@ module OpenRsyncCrystalCore
     # when the removal is about to happen and not once at the start.
     private def apply_deletions(deletions : Array(Delete::Candidate),
                                 blocked : Bool? = nil, late : Bool = false) : Nil
-      return if blocked.nil? ? deletions_blocked?(late) : blocked
+      if blocked.nil? ? deletions_blocked?(late) : blocked
+        # Stock says so at the point it would have removed, even with nothing
+        # to remove and in a dry run (measured at 27 to 31, every timing).
+        announce_skipped_deletions
+        return
+      end
 
       deletions, skipped = without_unsearched(deletions)
       perform_deletions(deletions)
       # Stock says so when it reaches the first directory it skips, which is
       # after the removals of the directories before it.
-      if skipped && !@skip_announced
-        tell_peer("IO error encountered -- skipping file deletion")
-        @skip_announced = true
-      end
+      announce_skipped_deletions if skipped
+    end
+
+    # The one line both skips print, once per run: stock's receiver says it
+    # when a removal is held back by an I/O error, from either side.
+    private def announce_skipped_deletions : Nil
+      return if @skip_announced
+
+      tell_peer("IO error encountered -- skipping file deletion")
+      @skip_announced = true
     end
 
     # The removals stock keeps when its own delete scan could not read a
@@ -1916,7 +1938,7 @@ module OpenRsyncCrystalCore
     # answers, and then the goodbye. Protocol 29 adds the delay-updates round
     # and 31 the deletion round; the marker after the last of them is the
     # goodbye, which the sender reads and leaves unanswered.
-    private def close_transfer : Nil
+    private def close_transfer(before_final : Proc(Nil)? = nil) : Nil
       delay_phase if @session.protocol >= 29
       # Only a server sender reports its totals (`handle_stats()` writes them
       # for `am_server && am_sender`), so only a client receiver has anything
@@ -1924,6 +1946,7 @@ module OpenRsyncCrystalCore
       # reports nothing.
       read_peer_stats unless @server
       deletion_phase if @session.delete_phase?
+      before_final.try &.call
       @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
       report_stats_messages
     end

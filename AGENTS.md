@@ -1232,6 +1232,15 @@ a local run, a pull and a push.
   (its check runs once, before its scan), `--ignore-errors` deletes anyway, and
   `-n` prints the same lines. A removal the filesystem refuses (`unlink`,
   `rmdir`) is not an error here: the run goes on past it (measured).
+- **A removal the sender's I/O error holds back says the same line (issue 229).**
+  When the general bit blocks a removal (`deletions_blocked?`), stock prints
+  `IO error encountered -- skipping file deletion` where it would have removed,
+  once per run, through the same `#announce_skipped_deletions` as the #221 line.
+  It prints with nothing to remove and under `-n`, and not with
+  `--ignore-errors` (measured at 27 to 31). A `--delete-after` run that waits
+  for the goodbye (`#close_after_deleting`) says it before its final request when
+  the bit is already in: a line written after that request never reaches a stock
+  sender, which has stopped reading.
 - **The order of the removals is stock's** (issue 59, measured at 27, 29, 30 and
   31 in every timing, one list and chunked). A directory's names go in reverse
   sorted order, which decides what `--max-delete` keeps and the order of the

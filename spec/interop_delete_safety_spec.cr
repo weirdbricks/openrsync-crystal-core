@@ -125,6 +125,28 @@ class InteropDeleteSafetyTest < Minitest::Test
     end
   end
 
+  # Stock says "IO error encountered -- skipping file deletion" once per run,
+  # at the point where it holds a removal back for the sender's I/O error, and
+  # the line reaches the client from a receiving server too (a stock client
+  # shows what our server says). Measured with the unreadable trees at 27 to 31.
+  def test_a_removal_held_back_by_an_io_error_is_announced_once
+    return if root?
+
+    [27, 29, 30, 31].each do |protocol|
+      %w[--delete-before --delete-after].each do |timing|
+        [:unreadable, :unreadable_both].each do |shape|
+          reference = stock_run(:push, [timing], protocol, shape, ours: false)
+          ours = stock_run(:push, [timing], protocol, shape, ours: true)
+          what = "push #{timing} at #{protocol} (#{shape})"
+
+          assert_equal 1, skip_count(reference.output), "stock's line: #{what}"
+          assert_equal reference.exit_code, ours.exit_code, what
+          assert_equal 1, skip_count(ours.output), "our line: #{what}: #{ours.output}"
+        end
+      end
+    end
+  end
+
   # `--max-delete=0` deletes nothing and ends with exit 25, and a positive cap
   # deletes up to it. The count of what was removed is the one thing the order
   # stock walks in could change, so the caps here are 0 and "more than there is".
@@ -250,7 +272,14 @@ class InteropDeleteSafetyTest < Minitest::Test
   # === what a run is held to ===
 
   private record Outcome, exit_code : Int32, dest : Hash(String, String),
-    diagnostics : String
+    diagnostics : String, output : String
+
+  # The line stock prints for a removal an I/O error holds back.
+  SKIP_LINE = "IO error encountered -- skipping file deletion"
+
+  private def skip_count(output : String) : Int32
+    output.lines.count(SKIP_LINE)
+  end
 
   private def assert_matches_stock(direction : Symbol, words : Array(String),
                                    protocol : Int32, shape : Symbol) : Nil
@@ -298,7 +327,7 @@ class InteropDeleteSafetyTest < Minitest::Test
       end
       outcome = run_stock(argv)
       open_up(dest)
-      Outcome.new(outcome.exit_code, tree(dest), outcome.diagnostics)
+      Outcome.new(outcome.exit_code, tree(dest), outcome.diagnostics, outcome.output)
     end
   end
 
@@ -313,6 +342,8 @@ class InteropDeleteSafetyTest < Minitest::Test
   # * `:missing_arg`: as `:stale`, with a second source argument that is not there.
   # * `:unreadable_sink`: the source has no `locked` and `a/locked/precious` is
   #   in the sink, unreadable: an extraneous directory inside the listed `a`.
+  # * `:unreadable_both`: `:unreadable`, and `a/locked` in the sink is
+  #   unreadable as well (an I/O error on each side of the same run).
   # * `:stale`: nothing is unreadable; the sink holds `x1` and `x2` too.
   private def with_tree(shape : Symbol, &)
     root = File.join(Dir.tempdir, "openrsync-delete-safety-#{Random::Secure.hex(6)}")
@@ -335,13 +366,18 @@ class InteropDeleteSafetyTest < Minitest::Test
       if shape == :unreadable_sink
         FileUtils.rm_rf(File.join(source, "locked"))
         FileUtils.rm_rf(File.join(dest, "locked"))
+      end
+      if shape == :unreadable_sink || shape == :unreadable_both
         Dir.mkdir_p(File.join(dest, "a", "locked"))
         File.write(File.join(dest, "a", "locked", "precious"), "precious\n")
       end
       stamp(source)
       stamp(dest)
       case shape
-      when :unreadable      then File.chmod(File.join(source, "locked"), 0o000)
+      when :unreadable then File.chmod(File.join(source, "locked"), 0o000)
+      when :unreadable_both
+        File.chmod(File.join(source, "locked"), 0o000)
+        File.chmod(File.join(dest, "a", "locked"), 0o000)
       when :unreadable_file then File.chmod(File.join(source, "a", "f"), 0o000)
       when :unreadable_sink then File.chmod(File.join(dest, "a", "locked"), 0o000)
       when :barred_arg
@@ -414,18 +450,19 @@ class InteropDeleteSafetyTest < Minitest::Test
 
   # === a stock client's run ===
 
-  private record Run, exit_code : Int32, diagnostics : String
+  private record Run, exit_code : Int32, diagnostics : String, output : String
 
   private def run_stock(argv : Array(String)) : Run
     diagnostics = IO::Memory.new
-    process = Process.new("rsync", argv, output: Process::Redirect::Close,
+    output = IO::Memory.new
+    process = Process.new("rsync", argv, output: output,
       error: diagnostics, env: {} of String => String)
     finished = Channel(Process::Status).new(1)
     spawn { finished.send(process.wait) }
 
     select
     when status = finished.receive
-      Run.new(status.exit_code, diagnostics.to_s)
+      Run.new(status.exit_code, diagnostics.to_s, output.to_s)
     when timeout(DEADLINE)
       process.terminate(graceful: false)
       flunk "rsync did not finish: #{argv}"
