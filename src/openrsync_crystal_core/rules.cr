@@ -74,6 +74,13 @@ module OpenRsyncCrystalCore
     @cvs_marker : Int32?
     @cvs_directive : Int32?
 
+    # Whether the command line gave this list's `--filter=-C` before its
+    # `--protocol`. Stock's client refuses that rule when it sends its list below
+    # protocol 30 (`Sender#send_rules`), and accepts the same rule given after the
+    # protocol, so the order decides it. The rule text does not carry the order:
+    # the caller that parsed the command line sets this.
+    property? cvs_before_protocol : Bool = false
+
     # Where the built-in names begin (the marker's own index, or the first name
     # below protocol 29), and whether this list is a client receiver's own. A
     # client receiver keeps those names under `--delete-excluded` (#193); the
@@ -828,14 +835,23 @@ module OpenRsyncCrystalCore
       {rule.wire_command(protocol >= 30), rule}
     end
 
+    # Whether a rule has no spelling below protocol 29, so the list leaves it off.
+    # A clear rule takes the whole line to say "forget what came before", and the
+    # only prefixes below 29 are the two old ones; stock never sends one either,
+    # since its parser clears the list it holds instead of storing a rule. The
+    # `-C` rule of `--filter=-C` carries the C letter, which no pre-29 spelling
+    # has: the built-in names it stands for are already in the list as plain
+    # excludes (`apply_directive` expanded them), and those go as they are (#198).
+    private def unspellable_below_29?(rule : FilterRule, protocol : Int32) : Bool
+      return false if protocol >= 29
+
+      rule.type.clear? || (rule.type.exclude? && rule.original_modifiers.cvs_exclude?)
+    end
+
     # How one rule is written, or nil when it is not.
     private def wire_spelling(rule : FilterRule, index : Int32, side : Side,
                               protocol : Int32, delta_excluded : Bool) : String?
-      # A clear rule has no spelling an older peer can read: it takes the
-      # whole line to say "forget what came before", and the only prefixes
-      # below 29 are the two old ones. Stock rsync never sends one either,
-      # since its parser clears the list it holds instead of storing a rule.
-      return if protocol < 29 && rule.type.clear?
+      return if unspellable_below_29?(rule, protocol)
       return if index == @cvs_marker
       # Below 29 the per-directory half stays on this side (stock's sender
       # applies the `.cvsignore` files it finds and sends the names only).
@@ -1076,10 +1092,14 @@ module OpenRsyncCrystalCore
                 RuleType::Risk}.includes?(rule.type)
       end
 
-      # A merge directive that neither excludes nor includes is passed through
-      # for compatibility.
-      return true unless rule.type.merge?
-      !(rule.modifiers.merge_exclude? || rule.modifiers.merge_include?)
+      # A merge directive is never sent: this side read its file in place when
+      # it parsed the list, and stock's client does the same, so the peer gets
+      # only the rules the file holds. A directive sent on would be read from
+      # the peer's own disk (measured: this port pulling at 29 and 30 with
+      # `. rules` whose file is only on the client, the stock sender fails
+      # "failed to open exclude file"), and below protocol 29 it cannot be
+      # spelled at all (#198).
+      !rule.type.merge?
     end
 
     # Whether a sender hands a receiver this per-directory directive: the

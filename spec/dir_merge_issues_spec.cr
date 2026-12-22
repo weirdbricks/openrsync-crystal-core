@@ -227,6 +227,126 @@ class DirMergeIssuesTest < Minitest::Test
     end
   end
 
+  # Issue #198: a pull whose filter is a merge file below protocol 29. This
+  # port's client reads the file in place and sends the rules it holds, as
+  # stock's client does, so a stock sender at 27 and 28 runs the transfer and
+  # leaves out what the file excludes.
+  def test_a_client_pull_with_a_merge_file_runs_below_29
+    skip "rsync is not installed" unless Process.find_executable("rsync")
+    [27, 28, 29, 30].each do |protocol|
+      source = File.join(@root, "merge-source-#{protocol}")
+      dest = File.join(@root, "merge-dest-#{protocol}")
+      rules_file = File.join(@root, "merge-rules-#{protocol}")
+      Dir.mkdir_p(source)
+      Dir.mkdir_p(dest)
+      File.write(File.join(source, "keep.txt"), "keep\n")
+      File.write(File.join(source, "drop.skip"), "skip\n")
+      File.write(rules_file, "- *.skip\n")
+
+      rules = Rules.new
+      rules.add(". #{rules_file}")
+      options = Options.new(recursive: true, preserve_times: true,
+        preserve_perms: true, preserve_links: true)
+      argv = ServerArgs.build(options, :receiver, sources: ["#{source}/"],
+        protocol: protocol, inc_recurse: false)
+      child = Transport::Child.new(argv)
+      begin
+        session = Session.new(Wire.new(child), local_version: protocol)
+        Handshake.client(session)
+        Receiver.new(session, options, dest, rules, sources: ["#{source}/"]).run
+        child.close_write
+        stderr = child.stderr.gets_to_end
+        status = child.wait(30.seconds)
+        assert_equal 0, status, "rsync exited #{status}: #{stderr}"
+      ensure
+        child.close_write rescue nil
+        child.wait(2.seconds) rescue nil
+      end
+
+      assert_equal "keep\n", File.read(File.join(dest, "keep.txt")),
+        "pull at protocol #{protocol}"
+      refute File.exists?(File.join(dest, "drop.skip")),
+        "pull at protocol #{protocol}"
+    end
+  end
+
+  # Issue #198: a push whose per-directory rule the peer cannot read is refused
+  # below protocol 29 even without a delete, as stock refuses it, before any
+  # file moves.
+  def test_a_client_push_with_a_dir_merge_is_refused_below_29
+    skip "rsync is not installed" unless Process.find_executable("rsync")
+    [27, 28].each do |protocol|
+      source = File.join(@root, "dirmerge-source-#{protocol}")
+      dest = File.join(@root, "dirmerge-dest-#{protocol}")
+      Dir.mkdir_p(source)
+      Dir.mkdir_p(dest)
+      File.write(File.join(source, "keep.txt"), "keep\n")
+
+      rules = Rules.new
+      rules.add(": .rules")
+      options = Options.new(recursive: true, preserve_times: true,
+        preserve_perms: true, preserve_links: true)
+      argv = ServerArgs.build(options, :sender, sink: dest, protocol: protocol)
+      child = Transport::Child.new(argv)
+      begin
+        session = Session.new(Wire.new(child), local_version: protocol)
+        Handshake.client(session)
+        error = assert_raises(FilterError) do
+          Sender.new(session, options, ["#{source}/"], rules).run
+        end
+        assert_match "protocol 29", error.message.to_s, "push at protocol #{protocol}"
+      ensure
+        child.close_write rescue nil
+        child.wait(2.seconds) rescue nil
+      end
+
+      refute File.exists?(File.join(dest, "keep.txt")), "push at protocol #{protocol}"
+    end
+  end
+
+  # Issue #198: stock's client refuses a `--filter=-C` given before `--protocol`
+  # when it sends the list below 30, and runs the same push when the protocol
+  # comes first or from 30 up. The caller reports that order (`cvs_before_protocol`).
+  def test_a_client_push_with_a_cvs_filter_before_the_protocol_is_refused_below_30
+    skip "rsync is not installed" unless Process.find_executable("rsync")
+    [{27, true}, {28, true}, {29, true}, {30, true}, {27, false}].each do |protocol, before|
+      label = "push at protocol #{protocol} (-C before --protocol: #{before})"
+      source = File.join(@root, "cvs-source-#{protocol}-#{before}")
+      dest = File.join(@root, "cvs-dest-#{protocol}-#{before}")
+      Dir.mkdir_p(source)
+      Dir.mkdir_p(dest)
+      File.write(File.join(source, "keep.txt"), "keep\n")
+      File.write(File.join(source, "core"), "core\n")
+
+      rules = Rules.new
+      rules.add("-C")
+      rules.cvs_before_protocol = before
+      options = Options.new(recursive: true, preserve_times: true,
+        preserve_perms: true, preserve_links: true)
+      argv = ServerArgs.build(options, :sender, sink: dest, protocol: protocol)
+      child = Transport::Child.new(argv)
+      begin
+        session = Session.new(Wire.new(child), local_version: protocol)
+        Handshake.client(session)
+        sender = Sender.new(session, options, ["#{source}/"], rules)
+        if before && protocol < 30
+          error = assert_raises(FilterError) { sender.run }
+          assert_match "protocol #{protocol}", error.message.to_s, label
+        else
+          sender.run
+          child.close_write
+          status = child.wait(30.seconds)
+          assert_equal 0, status, label
+          assert_equal "keep\n", File.read(File.join(dest, "keep.txt")), label
+          refute File.exists?(File.join(dest, "core")), label
+        end
+      ensure
+        child.close_write rescue nil
+        child.wait(2.seconds) rescue nil
+      end
+    end
+  end
+
   private def read_rule(line : String, protocol : Int32) : Rules
     io = IO::Memory.new
     wire = Wire.new(io)

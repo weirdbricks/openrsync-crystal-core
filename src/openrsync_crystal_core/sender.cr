@@ -859,11 +859,23 @@ module OpenRsyncCrystalCore
     # the list to itself, since it is only needed where the entries are
     # filtered.
     private def send_rules : Nil
+      # Stock's client refuses a `--filter=-C` given before `--protocol` when it
+      # sends its list below 30, whether or not a delete asks for the list. Given
+      # after the protocol, the same rule is accepted, and so is a pull at any
+      # protocol (measured at 27, 28, 29 and 30; #198).
+      if @rules.cvs_before_protocol? && @session.protocol < 30
+        raise FilterError.new("filter rules are too modern for protocol #{@session.protocol}")
+      end
+
       unless receiver_wants_list?
         # Nothing is written, but stock still refuses a rule an old peer could
-        # not read when `--delete-excluded` makes the two spellings differ.
-        if @session.protocol < 29 && @options.del_excl
-          @rules.write(Wire.new(IO::Memory.new), Side::Sender, @session.protocol, true)
+        # not read, with or without `--delete-excluded` (which changes the
+        # spelling of some): a per-directory rule is refused by a push even
+        # without a delete (#198, measured at 27 and 28 with stock pushing
+        # `: .rules`).
+        if @session.protocol < 29
+          @rules.write(Wire.new(IO::Memory.new), Side::Sender, @session.protocol,
+            @options.del_excl)
         end
         return
       end

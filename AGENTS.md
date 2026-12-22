@@ -816,6 +816,18 @@ lists, and the block is `src/openrsync_crystal_core/xattrs.cr`.
   `+r`, `R`, refused under `--delete-excluded` even when no list is asked for;
   `-p` and a per-directory rule that travels (`: .f`, and `:- .f` without
   `--delete-excluded`) are refused (#54; measured pushing at 27).
+  A plain merge (`. FILE`) is never written: this side read the file in place
+  when it parsed the list, and the peer gets only its rules, as stock's client
+  sends them. A merge sent on was read from the peer's disk (measured pulling at
+  29 and 30 with the file only on the client). Below 29 a `-C` rule is left off
+  the list, since no pre-29 spelling carries its letter, and the names it
+  expanded go as plain excludes (#198, measured pulling and pushing at 27 and 28).
+  The one exception is a push below 30 whose `--filter=-C` came *before*
+  `--protocol` on the command line: stock's client refuses it, with or without a
+  delete, and runs it when the protocol comes first (measured at 27 to 29, locally
+  and over ssh; a pull and `--cvs-exclude` are not refused). The rule text does not
+  carry that order, so the command-line parser sets `Rules#cvs_before_protocol`
+  and `Sender#send_rules` refuses.
 - **`-C` in a sending server and the perishable list** (#51, #53): for
   `--cvs-exclude` a stock pulling client writes no `-C` rule (it sends the `C`
   letter), so `Sender` expands them for itself (after the list it read, at

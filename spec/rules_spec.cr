@@ -924,6 +924,40 @@ class RulesTest < Minitest::Test
     output << "POP|" << query << '\n'
   end
 
+  # A merge file is read in place when the list is parsed, so a receiving side
+  # (a client pulling) sends the rules the file holds and never the directive:
+  # stock does the same, and a directive sent on is read from the peer's own
+  # disk, and below 29 it cannot be spelled at all (#198).
+  def test_a_receiving_side_sends_the_rules_of_a_merge_file_not_the_directive
+    file = File.join(@root, "merge-198")
+    File.write(file, "- n\n")
+    [27, 28, 29, 30].each do |protocol|
+      rules = Rules.new
+      rules.add(". #{file}")
+
+      received = round_trip(rules, Side::Receiver, protocol)
+
+      assert_equal [{"n", RuleType::Exclude}],
+        received.rules.map { |rule| {rule.pattern, rule.type} }, "protocol #{protocol}"
+    end
+  end
+
+  # `-C` has no spelling below 29, so a receiving side leaves its marker off and
+  # sends the built-in names it stands for as plain excludes, as stock's client
+  # does for a pull at 27 and 28 (#198).
+  def test_a_receiving_side_sends_the_cvs_names_and_no_marker_below_29
+    [27, 28].each do |protocol|
+      rules = Rules.new
+      rules.add("-C")
+
+      received = round_trip(rules, Side::Receiver, protocol)
+      patterns = received.rules.map(&.pattern)
+
+      assert_includes patterns, "core", "protocol #{protocol}"
+      assert received.rules.all?(&.type.exclude?), "protocol #{protocol}"
+    end
+  end
+
   private def replay_rule(rules : Rules, rule : String, output : String::Builder) : Nil
     rules.add(rule)
     output << "RULE_OK|" << rule << '\n'
