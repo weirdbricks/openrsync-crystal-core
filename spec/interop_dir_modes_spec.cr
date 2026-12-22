@@ -79,6 +79,44 @@ class InteropDirModesTest < Minitest::Test
     assert_empty problems, problems.join("\n")
   end
 
+  # A source directory the sender could not read (no search or no read for its
+  # owner) is made with the owner's `rwx` when its sent mode gives the owner
+  # write, and with the sent mode when it does not (issue 214). A destination
+  # that already holds the directory gets the same mode under `-a`.
+  def test_an_unreadable_source_directory_keeps_the_owners_rwx_where_it_may_write
+    run_shapes([0o644, 0o600, 0o311, 0o200, 0o400, 0o000].map { |mode| unreadable_source(mode) } +
+               [unreadable_source(0o600, held: 0o755), unreadable_source(0o644, perms: false)])
+  end
+
+  # A readable directory is put back as sent once its contents are written, and
+  # an unreadable one inside it keeps its own owner bits.
+  def test_a_readable_directory_holding_an_unreadable_one_keeps_its_mode
+    run_shapes([Shape.new("a readable 500 directory holding an unreadable 600 one",
+      ->(s : String, _d : String, _x : String) {
+        put(File.join(s, "x", "z", "f"), "fff\n")
+        File.chmod(File.join(s, "x", "z"), 0o600)
+        File.chmod(File.join(s, "x"), 0o500)
+      },
+      ["-a"], ["@SRC@/"], ->(_x : String) { base }, status: 23)])
+  end
+
+  private def unreadable_source(mode : Int32, held : Int32? = nil, perms : Bool = true) : Shape
+    label = "an unreadable source directory at #{mode.to_s(8)}" \
+            "#{held ? ", held at #{held.to_s(8)}" : ""}#{perms ? "" : ", without -p"}"
+    Shape.new(label,
+      ->(s : String, d : String, _x : String) {
+        put(File.join(s, "a"), "aaa\n")
+        put(File.join(s, "x", "f"), "fff\n")
+        File.chmod(File.join(s, "x"), mode)
+        if held
+          Dir.mkdir_p(File.join(d, "x"))
+          File.chmod(File.join(d, "x"), held)
+        end
+      },
+      perms ? ["-a"] : ["-rt"], ["@SRC@/"], ->(_x : String) { base(preserve_perms: perms) },
+      status: 23)
+  end
+
   private def implied(umask : Int32) : Shape
     Shape.new("--no-implied-dirs parents under umask #{umask.to_s(8)}",
       ->(s : String, _d : String, _x : String) {

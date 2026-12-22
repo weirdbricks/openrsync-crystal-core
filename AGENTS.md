@@ -2311,7 +2311,10 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   the closing pass, children before parents. Under `-p` that is the sender's
   mode; without it the old mode comes back if the owner could not write it, and
   a directory that could write but lacked `r`/`x` stays at its mode `| 0700`
-  (measured: `0300` ends `0700`). The chunked pull holds every opened directory
+  (measured: `0300` ends `0700`). A new directory whose sent mode gives the
+  owner write ends `| 0700` the same way, under `-p` and without it, from a
+  sender that could not read it (issue 214: `644` ends `744`, `200` `700`);
+  `receiver.cr`'s `directory_final_mode`. The chunked pull holds every opened directory
   to the closing pass (later chunks reach through it, and deletions, delayed
   renames and links come last). A run that raises leaves them open, as stock
   does after exit 11. Deletions at protocol 27 and `--delete-before` run before

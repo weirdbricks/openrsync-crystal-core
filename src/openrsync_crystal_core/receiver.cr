@@ -1663,6 +1663,7 @@ module OpenRsyncCrystalCore
              else
                Permissions.dest_mode(entry.mode, nil, @options.executability, @default_perms)
              end
+      mode = directory_final_mode(mode) if entry.directory?
       (mode & 0o300_u32) == 0o300_u32
     end
 
@@ -7110,6 +7111,17 @@ module OpenRsyncCrystalCore
       times
     end
 
+    # The mode a directory is left with once its contents are written. A
+    # directory whose sent mode gives the owner write keeps the owner's `rwx`
+    # (stock's receiver does this: measured at 3.5.0 from a sender that could
+    # not read the directory, protocols 27 to 31, a pull and a receiving server,
+    # `-a` and `-rt`, `644` ends `744`, `600` `700`, `311` `711`, `300` `700`,
+    # `200` `700`). A mode without owner write is left as sent (`500`, `400`,
+    # `100` and `000` stay as they are). Only the owner's bits are added.
+    private def directory_final_mode(mode : UInt32) : UInt32
+      (mode & 0o200_u32).zero? ? mode : mode | 0o700_u32
+    end
+
     # The permission bits a landed entry carries.
     #
     # `--fake-super` narrows the mask to `0777`: the setuid, setgid and sticky
@@ -7121,6 +7133,7 @@ module OpenRsyncCrystalCore
       if @options.preserve_perms?
         mask = @options.fake_super ? 0o777 : 0o7777
         mode = entry.mode & mask
+        mode = directory_final_mode(mode) if entry.directory?
         # Only when it really moves: a chmod that changes nothing still costs
         # a syscall and, on a file system that keeps a change time, still
         # moves it. Stock rsync compares against the stat and skips the same
@@ -7157,6 +7170,7 @@ module OpenRsyncCrystalCore
       # leaves a name that already has it, as an in-place update does.
       mode = Permissions.dest_mode(entry.mode, prior, @options.executability,
         @default_perms)
+      mode = directory_final_mode(mode) if entry.directory?
       # Only when it really moves: a chmod that changes nothing still costs a
       # syscall and, on a file system that keeps a change time, still moves it.
       # Both sides are compared under `CHMOD_BITS`, as in the `-p` branch
