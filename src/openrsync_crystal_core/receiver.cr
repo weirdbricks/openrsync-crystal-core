@@ -2062,6 +2062,13 @@ module OpenRsyncCrystalCore
     # A non-empty directory without `--force` or a delete timing is left as it
     # is and reported in stock's own words, with exit 0 rather than a counted
     # failure (issue 161).
+    #
+    # A name a rule protects stays, and so does a directory a rule protects
+    # with everything in it. Which rules count is the receiver's own list, as
+    # for any deletion: a pulling client's own rules, and for a server the list
+    # its client sent when `peer_sends_rules?`. A stock client sends no list
+    # for this option alone, so a push without `--delete` removes a name its
+    # client's protect rule names, as stock's server does (issue 232).
     private def delete_missing(list : FileList) : Nil
       list.entries.each do |entry|
         next unless entry.missing?
@@ -2071,16 +2078,10 @@ module OpenRsyncCrystalCore
         next unless info
 
         guard_parents!(entry.name)
+        next if Delete.protected?(entry.name, info, @rules, @options, false, backup_protect)
+
         if info.directory? && !info.symlink?
-          if Dir.empty?(path)
-            Dir.delete(path) if @options.dry_run.disabled?
-            report_deletion(entry, true)
-          elsif @options.force_delete || deleting?
-            remove_tree(entry.name, path)
-          else
-            # rsync's own answer for a non-empty directory without either.
-            tell_peer("cannot delete non-empty directory: #{entry.name}")
-          end
+          delete_missing_directory(entry, path)
           next
         end
 
@@ -2092,6 +2093,20 @@ module OpenRsyncCrystalCore
         # A name that would not go is a counted error, which is how every other
         # removal here reports one.
         @errors += 1
+      end
+    end
+
+    # The directory a missing argument names: removed when empty, removed with
+    # its contents under `--force` or a delete timing, and otherwise left with
+    # rsync's own answer for a non-empty directory (which a dry run gives too).
+    private def delete_missing_directory(entry : FileEntry, path : String) : Nil
+      if Dir.empty?(path)
+        Dir.delete(path) if @options.dry_run.disabled?
+        report_deletion(entry, true)
+      elsif @options.force_delete || deleting?
+        remove_tree(entry.name, path)
+      else
+        tell_peer("cannot delete non-empty directory: #{entry.name}")
       end
     end
 
@@ -2114,42 +2129,52 @@ module OpenRsyncCrystalCore
     # then `*deleting gone/`). A dry run walks the same tree and reports what
     # would go without removing anything. A file below is backed up as it is
     # removed; a directory is not copied, as in `Delete.apply`.
-    private def remove_tree(name : String, path : String) : Nil
+    #
+    # Returns whether the directory is gone, or would be. A protected name
+    # below keeps it, and so does what keeps something below it: a dry run
+    # cannot ask the filesystem, so it answers from what it walked, and reports
+    # the directory as deleted only when nothing in it stays.
+    private def remove_tree(name : String, path : String) : Bool
       children = begin
         Dir.children(path)
       rescue File::Error
         [] of String
       end
 
+      emptied = true
       children.each do |child|
         child_path = File.join(path, child)
         child_name = "#{name}/#{child}"
         info = File.info?(child_path, follow_symlinks: false)
         next unless info
 
-        if info.directory? && !info.symlink?
-          remove_tree(child_name, child_path)
-        elsif !@options.dry_run.disabled?
-          report_deletion_name(child_name)
-        else
-          begin
-            remove_missing(child_name, child_path)
-            report_deletion_name(child_name)
-          rescue error : File::Error
-            raise error if error.same?(@backup_failure)
+        # A protected child stays, and so does the directory above it, which
+        # then reports as non-empty (stock's answer, as for a protected name
+        # in a directory it deletes).
+        if Delete.protected?(child_name, info, @rules, @options, false, backup_protect)
+          emptied = false
+          next
+        end
 
-            @errors += 1
-          end
+        if info.directory? && !info.symlink?
+          emptied = false unless remove_tree(child_name, child_path)
+        else
+          remove_tree_name(child_name, child_path)
         end
       end
 
       unless @options.dry_run.disabled?
-        report_deletion_name(name, true)
-        return
+        if emptied
+          report_deletion_name(name, true)
+        else
+          tell_peer("cannot delete non-empty directory: #{name}")
+        end
+        return emptied
       end
       begin
         Dir.delete(path)
         report_deletion_name(name, true)
+        true
       rescue error : File::Error
         # A protected name, or a copy `--backup` left in it, keeps the directory
         # alive: stock says so in the same words as for a directory it never
@@ -2159,6 +2184,26 @@ module OpenRsyncCrystalCore
         else
           @errors += 1
         end
+        false
+      end
+    end
+
+    # A name below a directory `remove_tree` takes apart that is not a
+    # directory: a dry run reports it, and a real run removes it, after the copy
+    # `--backup` keeps, and reports it.
+    private def remove_tree_name(name : String, path : String) : Nil
+      unless @options.dry_run.disabled?
+        report_deletion_name(name)
+        return
+      end
+
+      begin
+        remove_missing(name, path)
+        report_deletion_name(name)
+      rescue error : File::Error
+        raise error if error.same?(@backup_failure)
+
+        @errors += 1
       end
     end
 

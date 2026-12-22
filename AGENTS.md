@@ -1819,9 +1819,11 @@ tree its runs leave behind — and each has a spec of its own in
   the directory, `--max-delete` stops the removal part way (the rest stays,
   exit 23), `--backup` keeps each file beside its place (which keeps the
   directory too: exit 23) and `--backup-dir` moves it away. `--force` alone
-  honours only the rules a side holds (a receiving server is sent none for it,
-  so it removes everything). Each name removed is reported as a deletion, the
-  directory itself neither counted nor reported. Without the option the entry
+  honours only the rules a side holds: a pulling client its own, and a
+  receiving server the list its client sent for a delete, so without `--delete`
+  it removes everything (issue 232). Each name removed is reported as a
+  deletion, the directory itself neither counted nor reported. Without the
+  option the entry
   counts one error and is left alone, with stock's "cannot delete non-empty
   directory: x" line to the client, and such a name is not itemized either
   (`#way_refused?`, issue 228: nothing is made beside it, so the parent keeps
@@ -1939,9 +1941,14 @@ tree its runs leave behind — and each has a spec of its own in
   `--delete-missing-args` goes on both command lines (measured). A receiving
   side refuses a typeless entry unless its own options asked for one. The
   deletion honours rsync's own limits: a non-empty directory goes only under
-  `--force` or a delete timing, and a dry run removes nothing. A file it removes
-  is kept as a backup first under `-b` (issue 224), through `Backup#keep` as
-  `Delete.apply` does; the removal reuses `remove_missing` in `receiver.cr`.
+  `--force` or a delete timing, and a dry run removes nothing. A name a rule
+  protects stays, as for any deletion (`Delete.protected?` with the receiver's
+  own `Rules`); a protected directory stays whole, and a protected name keeps
+  the directory above it (`cannot delete non-empty directory`). A pulling client
+  has its own rules; a server has the list it holds (issue 232). A file it
+  removes is kept as a backup first under `-b` (issue 224), through
+  `Backup#keep` as `Delete.apply` does; the removal reuses `remove_missing` in
+  `receiver.cr`.
   **The writing half is carried in both roles and both list shapes.** A push's
   typeless entry is the one stock rsync's receiving server reads as a deletion
   request, and the two things it needs are the option on the peer's *command

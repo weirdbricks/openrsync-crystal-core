@@ -554,10 +554,11 @@ module OpenRsyncCrystalCore
     # because a pull's receiver has no such rule in its own list (a stock
     # client receiver never sends one; only a sender that pushes puts it on its
     # list, issue 169). A directory either of them hides is not walked into
-    # either.
-    private def protected?(name : String, info : File::Info, rules : Rules,
-                           options : Options, perishing : Bool,
-                           backup : Backup?) : Bool
+    # either. `--delete-missing-args` asks the same question of a name the
+    # sender does not have (`Receiver#delete_missing`), so it is public.
+    def protected?(name : String, info : File::Info, rules : Rules,
+                   options : Options, perishing : Bool,
+                   backup : Backup?) : Bool
       verdict = rules.match(name, info.directory?, Side::Receiver, perishing,
         protections_only: options.del_excl)
       return verdict == -1 unless backup.try(&.delete_protected?(name))

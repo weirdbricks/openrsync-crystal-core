@@ -551,6 +551,91 @@ class InteropBackupTest < Minitest::Test
     end
   end
 
+  # A protect rule on the pulling side keeps a missing argument it names, and
+  # the copy `-b` would make is not made either: stock's client judges its own
+  # rules for this option (issue 232).
+  def test_a_pull_keeps_a_missing_argument_a_protect_rule_protects
+    [27, 29, 30, 31].each do |protocol|
+      with_pair do |source, dest|
+        File.write(File.join(dest, "vanished.txt"), "old\n")
+        rules = Rules.new
+        rules.add("P vanished.txt")
+
+        pull(options(backup: true, delete_missing_args: true), source, dest, protocol,
+          rules: rules, sources: ["#{source}/vanished.txt"])
+
+        assert File.exists?(File.join(dest, "vanished.txt")),
+          "the pull removed a missing argument a protect rule keeps at #{protocol}"
+        assert_equal "old\n", File.read(File.join(dest, "vanished.txt"))
+        refute File.exists?(File.join(dest, "vanished.txt~")),
+          "the pull backed up a missing argument a protect rule keeps at #{protocol}"
+      end
+    end
+  end
+
+  # A receiver-side exclude (`-r`) protects the same way on a pull.
+  def test_a_pull_keeps_a_missing_argument_a_receiver_exclude_protects
+    with_pair do |source, dest|
+      File.write(File.join(dest, "vanished.txt"), "old\n")
+      rules = Rules.new
+      rules.add("-r vanished.txt")
+
+      pull(options(backup: true, delete_missing_args: true), source, dest, 31,
+        rules: rules, sources: ["#{source}/vanished.txt"])
+
+      assert File.exists?(File.join(dest, "vanished.txt")), "the pull removed a receiver-side exclude's name"
+      assert_equal "old\n", File.read(File.join(dest, "vanished.txt"))
+    end
+  end
+
+  # Under `--force` a protected file in a missing directory keeps the file and
+  # the directory above it; the other file is backed up as before.
+  def test_a_pull_keeps_a_protected_file_in_a_missing_directory_under_force
+    [27, 29, 30, 31].each do |protocol|
+      with_pair do |source, dest|
+        Dir.mkdir_p(File.join(dest, "dd"))
+        File.write(File.join(dest, "dd", "keep"), "kept\n")
+        File.write(File.join(dest, "dd", "in"), "old\n")
+        rules = Rules.new
+        rules.add("P keep")
+
+        pull(options(backup: true, delete_missing_args: true, force_delete: true),
+          source, dest, protocol, rules: rules, sources: ["#{source}/dd"])
+
+        assert File.exists?(File.join(dest, "dd", "keep")),
+          "the pull removed a protected file of a missing directory at #{protocol}"
+        assert_equal "kept\n", File.read(File.join(dest, "dd", "keep")),
+          "the pull removed a protected file of a missing directory at #{protocol}"
+        refute File.exists?(File.join(dest, "dd", "in")),
+          "the pull left an unprotected file of a missing directory at #{protocol}"
+        assert_equal "old\n", File.read(File.join(dest, "dd", "in~")),
+          "the unprotected file went without its backup at #{protocol}"
+        assert File.directory?(File.join(dest, "dd")),
+          "the directory holding a protected file was removed at #{protocol}"
+      end
+    end
+  end
+
+  # A dry run reports what it would remove and not a directory that a protected
+  # file keeps: stock's `-i` names the file and then says the directory is not
+  # empty (issue 232).
+  def test_a_dry_run_reports_no_directory_a_protected_file_keeps
+    with_pair do |source, dest|
+      Dir.mkdir_p(File.join(dest, "dd"))
+      File.write(File.join(dest, "dd", "keep"), "kept\n")
+      File.write(File.join(dest, "dd", "in"), "old\n")
+      rules = Rules.new
+      rules.add("P keep")
+      report = IO::Memory.new
+
+      pull(options(backup: true, delete_missing_args: true, force_delete: true,
+        dry_run: DryRun::Full), source, dest, 31, rules: rules,
+        sources: ["#{source}/dd"], itemize: report)
+
+      assert_equal "*deleting   dd/in\ncannot delete non-empty directory: dd\n", report.to_s
+    end
+  end
+
   # A dry run keeps nothing and removes nothing, backups included.
   def test_a_dry_run_keeps_nothing_for_a_missing_argument
     with_pair do |source, dest|
@@ -587,6 +672,38 @@ class InteropBackupTest < Minitest::Test
       run_rsync(["-a", "-b", "--delete-missing-args", "--protocol=31", "-e", stand_in,
                  "--rsync-path=#{server_binary}", "#{source}/vanished.txt",
                  "#{source}/hello.txt", "host:#{dest}/"])
+
+      refute File.exists?(File.join(dest, "vanished.txt"))
+      assert_equal "old\n", File.read(File.join(dest, "vanished.txt~"))
+    end
+  end
+
+  # The server role: a stock client sends its protect rules when it asks for a
+  # delete, and this side's server then keeps the protected missing argument.
+  # Without `--delete` the client sends none, and the copy is made and removed
+  # as before (stock's receiver does the same, measured; issue 232).
+  def test_a_stock_push_with_delete_keeps_a_protected_missing_argument_on_our_server
+    with_pair do |source, dest|
+      File.write(File.join(dest, "vanished.txt"), "old\n")
+
+      run_rsync(["-a", "-b", "--delete", "--delete-missing-args", "--filter=P vanished.txt",
+                 "--protocol=31", "-e", stand_in, "--rsync-path=#{server_binary}",
+                 "#{source}/vanished.txt", "#{source}/hello.txt", "host:#{dest}/"])
+
+      assert File.exists?(File.join(dest, "vanished.txt")),
+        "the server removed a missing argument a client's protect rule keeps"
+      assert_equal "old\n", File.read(File.join(dest, "vanished.txt"))
+      refute File.exists?(File.join(dest, "vanished.txt~"))
+    end
+  end
+
+  def test_a_stock_push_without_delete_removes_a_protected_missing_argument_on_our_server
+    with_pair do |source, dest|
+      File.write(File.join(dest, "vanished.txt"), "old\n")
+
+      run_rsync(["-a", "-b", "--delete-missing-args", "--filter=P vanished.txt",
+                 "--protocol=31", "-e", stand_in, "--rsync-path=#{server_binary}",
+                 "#{source}/vanished.txt", "#{source}/hello.txt", "host:#{dest}/"])
 
       refute File.exists?(File.join(dest, "vanished.txt"))
       assert_equal "old\n", File.read(File.join(dest, "vanished.txt~"))
@@ -863,14 +980,17 @@ class InteropBackupTest < Minitest::Test
   private def pull(options : Options, source : String, dest : String,
                    protocol : Int32 = Session::DEFAULT_PROTOCOL,
                    rules : Rules = Rules.new,
-                   sources : Array(String)? = nil) : Nil
+                   sources : Array(String)? = nil,
+                   itemize : IO? = nil) : Nil
     sources ||= ["#{source}/"]
     argv = ServerArgs.build(options, :receiver, sources: sources,
       protocol: protocol)
     child = Transport::Child.new(argv)
     session = Session.new(Wire.new(child), local_version: protocol)
     Handshake.client(session)
-    Receiver.new(session, options, dest, rules, sources: sources).run
+    receiver = Receiver.new(session, options, dest, rules, sources: sources)
+    receiver.itemize_io = itemize
+    receiver.run
     child.close_write
     stderr = child.stderr.gets_to_end
     status = child.wait(30.seconds)
