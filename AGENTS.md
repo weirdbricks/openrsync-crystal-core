@@ -369,10 +369,12 @@ connection changes, so it is the one to be careful with.
   directory. A directory whose final mode lacks owner write or search waits for
   the closing pass while this run still has work inside it: a follower not yet
   linked (linked at the retire when its leader has landed and the directory is
-  writable), a delayed update, or a removal after the last chunk (a pull's
-  `--delete`, `--delete-delay`, `--delete-after`). Without such work it goes on at
-  the retire, as stock's does, so a run cut short leaves the directory read-only
-  (issues 153 and 172).
+  writable), a delayed update, or a removal still to come in the directory: a
+  push's `--delete-delay`, which holds its removals to the end of the transfer,
+  or a pull's `--delete`, `--delete-delay`, `--delete-after`. A push's
+  `--delete-during` has made its removals by the retire, so it is no work. Without
+  such work it goes on at the retire, as stock's does, so a run cut short leaves
+  the directory read-only (issues 153 and 172).
 - **The one-entry case**: if the first chunk holds exactly one entry, the
   receiving side reads one more message before the transfer starts, which is
   either `NDX_FLIST_EOF` or the next chunk's marker. A single-file or
@@ -452,14 +454,19 @@ connection changes, so it is the one to be careful with.
   beside the sorted one and `LeaderLookup#leader_at` asks for it: a reference is
   an arrival position and a request is a sorted one, and only a chunked transfer
   can tell the two apart.
-- **Deletions follow the chunks on the receiving side of a push.** There
-  `--delete-during` removes a directory's extraneous names when that directory's
-  chunk retires (`Receiver#delete_chunk_directory`, rsync's `delete_in_dir()`),
-  comparing that one directory against the chunk that describes it
-  (`Delete.scan_one`), and an untimed `--delete` is that same timing from
-  protocol 30 (`DeleteMode#settled`). A chunked *pull* still deletes once the
-  whole tree is known; the entries reached and the result are the same, only the
-  moment differs (see "Deliberate divergences").
+- **Deletions follow the chunks on the receiving side of a push.** There a
+  directory's extraneous names are decided when that directory's chunk retires
+  (`Receiver#delete_chunk_directory`, rsync's `delete_in_dir()`), comparing that
+  one directory against the chunk that describes it (`Delete.scan_one`).
+  `--delete-during` removes them then. `--delete-delay` removes them once the
+  transfer's data is in, before the directories are closed
+  (`Receiver#apply_held_deletions`), which is where stock removes them. An
+  untimed `--delete` is the during-run from protocol 30 (`DeleteMode#settled`).
+  The directory's own line is compared before its names are removed and printed
+  after them, so a removal does not make its time look changed (issue 245). A
+  chunked *pull* still deletes once the whole tree is known; the entries reached
+  and the result are the same, only the moment differs (see "Deliberate
+  divergences").
 - **The name stream comes before the first chunk.** `-i` changes nothing about
   *when* a `--files-from` list is read: a push whose list lives on the far end
   reads every forwarded name first, and only then writes the first chunk, so
@@ -534,9 +541,10 @@ here.
   never read, a second chunk for one directory, an index that is not a chunk
   marker and the two duplicate-pathname shapes a fold cannot take (see "A
   pathname named twice is folded") — the same refusals a client's pull makes.
-  `--delete-during` and `--delete-delay` are the timings that clean per chunk
-  (`Receiver#delete_chunk_directory`), and an untimed `--delete` is that same
-  timing from protocol 30, where the flag is a during-run
+  `--delete-during` and `--delete-delay` are the timings that decide per chunk
+  (`Receiver#delete_chunk_directory`): the first removes as the chunk retires,
+  the second holds its removals to the end of the transfer. An untimed `--delete`
+  is the during-run from protocol 30, where the flag is a during-run
   (`DeleteMode#settled`); below 30 it is a before-run, whose chunked push is
   narrowed away and answered with one whole list.
 - **`-A` works in both directions.** See the `-A` bullet above: the block a
@@ -1278,7 +1286,7 @@ a local run, a pull and a push.
   (`FileChunks#io_error_through`, `Receiver#chunk_blocked?`). A directory the
   sender's error comes after is cleaned; the error's own directory and the ones
   after it are kept. This holds for `--delete-during` and `--delete-delay` in
-  both roles (a push cleans per chunk, a pull judges each candidate by its own
+  both roles (a push decides per chunk, a pull judges each candidate by its own
   chunk in `Receiver#apply_chunked_deletions`), and the skip line is said once
   when the run's last chunk is held back. Measured at 31 with a looping `-k`
   link, a dangling `-L` link and an unreadable directory, placed before, in and
@@ -2478,10 +2486,10 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   filesystem refuses ends the run in 23 at every timing, and, measured, does
   not count against `--max-delete` (three refused names under
   `--max-delete=1` are all tried, none is a skip). A name that is already gone
-  is neither. `--delete-after` and `--delete-delay` remove after the second
-  marker, so the directories are still open then: the closing pass (modes,
-  stamps) runs after them, which is what leaves a directory's own stamp the
-  sender's. `--delete-before` and, below protocol 30, plain `--delete` run
+  is neither. `--delete-after` removes after the second marker and
+  `--delete-delay` after the transfer's data, so the directories are still open
+  then: the closing pass (modes, stamps) runs after them, which is what leaves a
+  directory's own stamp the sender's. `--delete-before` and, below protocol 30, plain `--delete` run
   before the directories are opened, as stock's do, and fail in a read-only
   one (23, the file stays).
 - **A stamp or a mode that cannot be set is that entry's failure**
@@ -3261,10 +3269,19 @@ entry points, so change the list in both places together.
 - **`--delete-during` deletes after the transfer on a pull.** openrsync
   interleaves the scan with the uploader's per-directory state machine. This
   port has no uploader, so on a *pull* the scan runs up front and the deletions
-  land at the end; the entries reached are the same, and the receiving side of a
-  *push* does clean per chunk under `--delete-during` and `--delete-delay`
-  (`Receiver#delete_chunk_directory`). `--delete-before` and `--delete-after`
-  keep their timing, and so does `--delete-delay` on a pull. An
+  land at the end; the entries reached are the same. The receiving side of a
+  *push* does not have this: it decides each directory's removals as its chunk
+  retires (`Receiver#delete_chunk_directory`), removes them then under
+  `--delete-during`, and holds them to the end of the transfer under
+  `--delete-delay`. A single list (`--no-inc-recursive`, and protocols 27 and
+  29) is different on a push too: its `--delete-during` names are removed after
+  the transfer, so `*deleting` comes last where stock prints it first. The root's
+  own line is right there, since it is compared before its names go. Moving the
+  removal ahead of the transfer was tried and not kept: it removed backup copies
+  inside a directory the list names as a special file, which stock keeps
+  (`bin/fuzz srv 5268`, `-a --no-inc-recursive --delete-excluded -b`). A
+  single-list *pull* does the same, as described here. `--delete-before` and
+  `--delete-after` keep their timing, and so does `--delete-delay` on a pull. An
   unqualified `--delete` carries no timing, so it goes out as the one the
   protocol settles it to (`DeleteMode#settled`): `--delete-before` below 30 and
   `--delete-during` from 30, where the reference's own server reads the bare flag
@@ -3277,6 +3294,22 @@ entry points, so change the list in both places together.
   (`Receiver#run_chunked`), because that is the first moment the whole list is in
   hand, and nothing a chunk describes is up for deletion, so the entries reached
   and the tree left behind are the ones an up-front scan would have taken.
+
+- **A subdirectory's own line comes before its removals on a push (issue 245).**
+  A directory's line is sent with its entry, in the chunk that names the
+  directory, so it is printed before the chunk that holds the directory's
+  names retires and its extraneous names go. Stock prints a directory's line
+  after its own removals under `--delete-during` (subdirectory whose time
+  differs, extraneous name in it, measured at 30 and 31: `*deleting sub/z2`
+  came before `.d..t...... sub/` in six runs of six). Under `--delete-delay`
+  the port's order is stock's, since the removal waits for the end. The root's
+  line is not
+  affected: it comes after the root's own removals, as stock's does. Also, the
+  order of a subdirectory's removal against the root's files is a race in stock:
+  it came before the root's files in five runs of six for a subdirectory whose
+  time matches, and in four of six for a read-only one. The port puts it after
+  the root's files, which is the other of stock's two orders. The same lines and
+  the same tree result.
 
 - **`-8` is not `--dirs`.** openrsync `fargs.c` emits `--dirs` for `bit8` as
   well as `-8`; `-8` is `--8-bit-output` and `--dirs` is `-d`, so the duplicate

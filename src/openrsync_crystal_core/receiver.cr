@@ -388,6 +388,10 @@ module OpenRsyncCrystalCore
     # LOOK_FAILED), and whether the skip message for them is out yet.
     @scan_failures : Array(String)
     @skip_announced : Bool
+    # The removals a `--delete-delay` push decided chunk by chunk and holds
+    # until the transfer's data is in, each with the I/O-error answer it was
+    # decided under (#delete_chunk_directory, #apply_held_deletions).
+    @held_deletions : Array({Array(Delete::Candidate), Bool})
 
     # What a receiving server sends its sender about each name for `-i`: the
     # change flags and, for a hard link, the leader's name (#collect_wire_items).
@@ -495,6 +499,7 @@ module OpenRsyncCrystalCore
       @dry_named = Set(String).new
       @scan_failures = [] of String
       @skip_announced = false
+      @held_deletions = [] of {Array(Delete::Candidate), Bool}
       @wire_io_seen = 0
       @marker_seen = false
       @replayed = Set(Int32).new
@@ -1312,6 +1317,10 @@ module OpenRsyncCrystalCore
       # reached and the tree left behind are the ones the reference's own
       # during-run reaches.
       apply_delayed_updates
+      # A delay-run's removals, decided as each chunk retired, land here: after
+      # the data is in and before the directories are closed (as the single
+      # list's delay-run does in #run_single).
+      apply_held_deletions
       deletions = deleting? && !deletes_per_chunk? ? Delete.scan(@sink, chunks.list, @rules, @options, backup: backup_protect, trouble: delete_trouble,
         protocol: @session.protocol, kept: names_left_alone(chunks.list)) : nil
       # Only `--delete-after` looks again after the transfer (see #run_single).
@@ -1399,17 +1408,23 @@ module OpenRsyncCrystalCore
       entries = chunk_entries(chunks, chunk)
       capture_rule_files(chunks, chunk, entries)
       open_directories(entries)
-      delete_chunk_directory(chunks, chunk, entries, position)
-      return if entries.empty?
-
       view = FileList.new(entries)
       # The chunk says which of its names are one file, so the group is built
       # once for the chunk: a follower needs no request of its own, and the
       # leader it names may be in a chunk this one never carried.
       links = @options.hard_links ? elect_leaders(HardLinks.build(view)) : nil
+      # The chunk's lines are worked out before its directory's extraneous names
+      # go: the directory's own line compares its time, and a removal moves
+      # that. Stock compares first, removes, and then says the line, so the
+      # lines are printed after the removals (measured: `*deleting` first, then
+      # `.d..t ./` where the root's time really differs).
+      lines = examine_items(view, links)
+      delete_chunk_directory(chunks, chunk, entries, position)
+      return if entries.empty?
+
       create_implied_dirs(view)
       count_created(view.entries, links)
-      report_items(view, links)
+      print_items(lines)
       prepare_directories(view)
       prepare_ways(view, links)
       check_follower_ways(links) if links
@@ -1534,15 +1549,17 @@ module OpenRsyncCrystalCore
       @options.delete_timing.settled(@session.protocol)
     end
 
-    # Whether the deletions of this transfer happen as each chunk retires,
+    # Whether the deletions of this transfer are decided as each chunk retires,
     # which is the receiving side of a *push* under a during- or delay-run: the
-    # peer is a stock client's sender, and its generator deletes a directory the
-    # moment that directory's chunk is done (`delete_in_dir()`), not once the
-    # whole tree is known. A delay-run does the same with a chunked list
-    # (measured at 30 and 31: a directory before the sender's I/O error is
-    # cleaned, and the ones after it are not).
+    # peer is a stock client's sender, and its generator decides a directory's
+    # removals the moment that directory's chunk is done (`delete_in_dir()`),
+    # not once the whole tree is known. A during-run removes them then; a
+    # delay-run holds them until the transfer's data is in
+    # (#apply_held_deletions), as stock does. The I/O-error answer is taken as
+    # the chunk retires for both (measured at 30 and 31: a directory before the
+    # sender's I/O error is cleaned, and the ones after it are not).
     #
-    # Only this side's *server* role cleans per chunk. A chunked *pull* still
+    # Only this side's *server* role decides per chunk. A chunked *pull* still
     # scans once the last chunk is in, because its requests go out a window at
     # a time and a window is not a promise that a directory is complete; the
     # entries reached and the tree left behind are the same either way.
@@ -1597,7 +1614,27 @@ module OpenRsyncCrystalCore
       deletions = Delete.scan_one(@sink, directory.name, view, @rules, @options,
         backup: backup_protect, known: chunks.list, trouble: delete_trouble,
         protocol: @session.protocol)
-      apply_deletions(deletions, chunk_blocked?(chunks, position))
+      blocked = chunk_blocked?(chunks, position)
+      # A delay-run decides its names here, as the chunk retires, and removes
+      # them once the transfer's data is in (#apply_held_deletions), where stock
+      # removes them. The I/O-error answer is taken here too: the bits read so
+      # far decide, below 31 as well (`nil` means `deletions_blocked?` now).
+      if delete_timing.delay?
+        blocked = deletions_blocked? if blocked.nil?
+        @held_deletions << {deletions, blocked}
+      else
+        apply_deletions(deletions, blocked)
+      end
+    end
+
+    # Removes what #delete_chunk_directory held back for a delay-run, in the
+    # order the chunks were scanned. Called once the transfer's data is in and
+    # before the directories are closed, so a directory's time and mode are set
+    # after its last removal, as stock sets them.
+    private def apply_held_deletions : Nil
+      held = @held_deletions
+      @held_deletions = [] of {Array(Delete::Candidate), Bool}
+      held.each { |deletions, blocked| apply_deletions(deletions, blocked) }
     end
 
     # A directory's own attributes go on when the chunk it owns retires, which
@@ -1634,10 +1671,12 @@ module OpenRsyncCrystalCore
 
     # Whether this run still has to write, link or remove inside a directory once
     # its chunk has retired: a follower of a hard link that is not linked yet, a
-    # delayed update's renames, and the removals a pull makes after its last
-    # chunk (`--delete`, `--delete-delay`, `--delete-after`) of a name the
-    # directory holds that the list does not name. Conservative where it cannot
-    # tell: a directory it cannot list counts as having work left.
+    # delayed update's renames, and the removals still to come inside the
+    # directory of a name the list does not name (a push's `--delete-delay`
+    # holds them to the end of the transfer, a pull makes them after its last
+    # chunk). A push's `--delete-during` removal is already made by now.
+    # Conservative where it cannot tell: a directory it cannot list counts as
+    # having work left.
     private def work_left_in?(chunks : FileChunks, chunk : FileChunks::Chunk,
                               entry : FileEntry) : Bool
       entries = chunk_entries(chunks, chunk)
@@ -1648,7 +1687,7 @@ module OpenRsyncCrystalCore
       end
       return true if @options.delay_updates && entries.any?(&.regular?)
       return false unless deleting?
-      return false if deletes_per_chunk?
+      return false if delete_timing.during? && deletes_per_chunk?
 
       named = entries.map { |member| File.basename(member.name) }.to_set
       Dir.children(path).any? { |name| !named.includes?(name) }

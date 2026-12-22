@@ -32,23 +32,39 @@ module OpenRsyncCrystalCore
     # eleven change characters, the name, and a link's ` -> target` or a hard
     # link's ` => leader`.
     private def report_items(list : FileList, links : HardLinks?) : Nil
+      print_items(examine_items(list, links))
+    end
+
+    # The first half of #report_items: what the sink holds against the list,
+    # which is taken now, and the lines the entries earn. A caller that removes
+    # names from the sink first takes this before it does, and prints with
+    # #print_items after it (see #process_chunk).
+    private def examine_items(list : FileList, links : HardLinks?) : Array(LogFile::Line)
       collect_wire_items(list, links)
+      return [] of LogFile::Line unless @itemize_io || @log
+
+      lines = [] of LogFile::Line
+      quietly do
+        list.entries.each do |entry|
+          next unless line = examined_line(entry, links)
+
+          lines << line
+        rescue File::Error
+          # Nothing is printed for it here (see #examined_line).
+        end
+      end
+      lines
+    end
+
+    # The second half of #report_items: the lines #examine_items took, written
+    # to the caller's output and to the log file.
+    private def print_items(lines : Array(LogFile::Line)) : Nil
       io = @itemize_io
       log = @log
       return unless io || log
       io_format = LogFile::Format.parse(@options.out_format || LogFile::DEFAULT_FORMAT, "--out-format")
 
-      lines = [] of {FileEntry, LogFile::Line}
-      quietly do
-        list.entries.each do |entry|
-          next unless line = examined_line(entry, links)
-
-          lines << {entry, line}
-        rescue File::Error
-          # Nothing is printed for it here (see #examined_line).
-        end
-      end
-      lines.each do |_entry, line|
+      lines.each do |line|
         io.try { |sink| sink.puts(LogFile.escaped(io_format.render(line))) }
         log.try(&.item(line))
       end

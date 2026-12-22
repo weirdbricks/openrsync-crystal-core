@@ -48,7 +48,7 @@ module ShapeRunner
     tail : String = "", ordered : Bool = false,
     filters : Array(String) = [] of String, links : Bool = false,
     chunked : Bool = true, lines_chunked : Bool = true, push_lines : Bool = false,
-    counts : Bool = false, messages : Bool = false
+    counts : Bool = false, messages : Bool = false, in_order : Bool = false
 
   # A fixture file with an old stamp, so a rewrite shows in the tree.
   private def put(path : String, text : String = "x\n", old : Bool = false) : Nil
@@ -798,10 +798,11 @@ module ShapeRunner
 
   # The itemized lines a run printed, sorted (the order a stock sender and
   # receiver interleave them is not what is being compared), or none for a
-  # shape that does not look at them. The messages stock prints about errors
-  # are its own words. The banners of a run (the command it opens, its
-  # `--mkpath` and `-vv` notes) are left out: they name the programs run, and
-  # the port does not print the `-vv` notes (issue 203 left them as they are).
+  # shape that does not look at them. A shape with `in_order` keeps them in the
+  # order they came. The messages stock prints about errors are its own words.
+  # The banners of a run (the command it opens, its `--mkpath` and `-vv` notes)
+  # are left out: they name the programs run, and the port does not print the
+  # `-vv` notes (issue 203 left them as they are).
   private def report_lines(shape : Shape) : Array(String)
     # A shape about the order of the deletions reads the `*deleting` lines in
     # the order they came.
@@ -815,9 +816,9 @@ module ShapeRunner
     # `rsync: ` prefix that stock's client prints on a server's, and stock's local
     # run prints none, so both are compared bare.
     lines = lines.map(&.sub(/\Arsync: /, "")) if shape.messages
-    lines
+    kept = lines
       .reject { |line| line.empty? || line.starts_with?("rsync") || line.matches?(/\A(sent |total size|sending |created (1 )?director|opening connection|delta-transmission enabled|building file list|done\z)/) }
-      .sort!
+    shape.in_order ? kept : kept.sort!
   end
 
   private def same_status?(wanted : Int32, got : Int32, stock : Int32? = nil) : Bool
