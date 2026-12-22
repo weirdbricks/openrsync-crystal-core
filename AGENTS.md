@@ -525,7 +525,7 @@ here.
   never read, a second chunk for one directory, an index that is not a chunk
   marker and the two duplicate-pathname shapes a fold cannot take (see "A
   pathname named twice is folded") — the same refusals a client's pull makes.
-  `--delete-during` is the timing that cleans per chunk
+  `--delete-during` and `--delete-delay` are the timings that clean per chunk
   (`Receiver#delete_chunk_directory`), and an untimed `--delete` is that same
   timing from protocol 30, where the flag is a during-run
   (`DeleteMode#settled`); below 30 it is a before-run, whose chunked push is
@@ -1208,8 +1208,9 @@ a local run, a pull and a push.
 - **Chunked during-runs are racy in stock, and here.** A directory handled
   before the chunk that carries the error arrives is cleaned in both (stock
   deleted `topold` locally and kept it over ssh). Nothing at or after the
-  unreadable directory is deleted. A chunked pull keeps the whole-list scan, so
-  it deletes nothing once the bit is known.
+  unreadable directory is deleted. A chunked pull keeps the whole-list scan: at
+  30 it deletes nothing once the bit is known, and at 31 it judges each
+  directory by its own chunk (the bullet after the next one).
 - **`Options#max_delete` is `Int64?`.** nil is no cap, 0 and any negative number
   delete nothing, a positive number is the cap for the whole run (a per-chunk
   run is handed what is left). A peer's `--max-delete=-1` reads as 0; ours spells
@@ -1241,6 +1242,21 @@ a local run, a pull and a push.
   for the goodbye (`#close_after_deleting`) says it before its final request when
   the bit is already in: a line written after that request never reaches a stock
   sender, which has stopped reading.
+- **A chunked list at 31 is judged per directory (issue 233).** Stock removes a
+  directory's names when its chunk is reached, so the bits that hold a removal
+  back are the ones the chunks up to and including that directory's own carried
+  (`FileChunks#io_error_through`, `Receiver#chunk_blocked?`). A directory the
+  sender's error comes after is cleaned; the error's own directory and the ones
+  after it are kept. This holds for `--delete-during` and `--delete-delay` in
+  both roles (a push cleans per chunk, a pull judges each candidate by its own
+  chunk in `Receiver#apply_chunked_deletions`), and the skip line is said once
+  when the run's last chunk is held back. Measured at 31 with a looping `-k`
+  link, a dangling `-L` link and an unreadable directory, placed before, in and
+  after the stale directories. An unreadable file is not in any chunk's word,
+  so it is judged as before. At 30 stock's answer depends on the direction (a
+  pull keeps every directory once the bit is in the list; a push cleans what the
+  root chunk holds, unless the root's own chunk carries the bit), and the port
+  keeps the bits read so far, which is what matches it there.
 - **The order of the removals is stock's** (issue 59, measured at 27, 29, 30 and
   31 in every timing, one list and chunked). A directory's names go in reverse
   sorted order, which decides what `--max-delete` keeps and the order of the
@@ -2718,10 +2734,11 @@ used for everything else.
   are read), and a chunk's requests go out a window at a time
   (`Receiver::WINDOW`) so that only so much of one chunk is ever in flight
   unanswered. One consequence of the one process remains: a chunked pull's
-  deletions are applied after the last chunk instead of per directory. The
-  entries reached and the result are the same; the moment differs. The
-  receiving side of a *push* is not affected: its peer is a stock client's
-  sender and it deletes per chunk, as the reference does. (The other
+  deletions are applied after the last chunk instead of per directory. At 31
+  each removal is judged by the bits of its own directory's chunk, so the result
+  is stock's (issue 233); the moment differs. The receiving side of a *push* is
+  not affected: its peer is a stock client's sender and it deletes per chunk, as
+  the reference does. (The other
   consequence, a skipped file leaving the window's reader waiting, is closed by
   `MSG_NO_SEND`; see "Incremental recursion".)
 
@@ -3069,8 +3086,9 @@ used for everything else.
   interleaves the scan with the uploader's per-directory state machine. This
   port has no uploader, so on a *pull* the scan runs up front and the deletions
   land at the end; the entries reached are the same, and the receiving side of a
-  *push* does clean per chunk (`Receiver#delete_chunk_directory`).
-  `--delete-before`, `--delete-after` and `--delete-delay` keep their timing. An
+  *push* does clean per chunk under `--delete-during` and `--delete-delay`
+  (`Receiver#delete_chunk_directory`). `--delete-before` and `--delete-after`
+  keep their timing, and so does `--delete-delay` on a pull. An
   unqualified `--delete` carries no timing, so it goes out as the one the
   protocol settles it to (`DeleteMode#settled`): `--delete-before` below 30 and
   `--delete-during` from 30, where the reference's own server reads the bare flag

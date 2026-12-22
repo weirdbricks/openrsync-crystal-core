@@ -157,6 +157,33 @@ class InteropDeleteSafetyTest < Minitest::Test
     end
   end
 
+  # With an incremental list, stock decides each directory when its chunk
+  # comes: a directory the sender's I/O error comes after is cleaned, and the
+  # ones from the error on are kept (issue 233). Our server (a stock client
+  # pushing) and our receiver (pulling from a stock sender) must leave the tree
+  # stock leaves, which is measured at 31 for both timings and at 30 for
+  # --delete-delay, which stock treats as --delete-during.
+  def test_an_incremental_list_removes_by_the_directory_the_error_came_in
+    return if root?
+
+    [{30, "--delete-delay"}, {30, "--delete-during"},
+     {31, "--delete-delay"}, {31, "--delete-during"}].each do |protocol, timing|
+      what = "#{timing} at #{protocol}"
+      reference = stock_run(:push, [timing, "--inc-recursive"], protocol, :unreadable, ours: false)
+      ours = stock_run(:push, [timing, "--inc-recursive"], protocol, :unreadable, ours: true)
+      assert_equal reference.dest, ours.dest, "push #{what}"
+      assert_equal reference.exit_code, ours.exit_code, "push #{what}"
+
+      pull_reference = stock_run(:pull, [timing, "--inc-recursive"], protocol, :unreadable, ours: false)
+      with_tree(:unreadable) do |source, dest|
+        run_client(:pull, source, dest, protocol, delete_mode(timing), peer: :stock,
+          inc_recurse: true)
+        open_up(dest)
+        assert_equal pull_reference.dest, tree(dest), "pull #{what}"
+      end
+    end
+  end
+
   # `--max-delete=0` deletes nothing and ends with exit 25, and a positive cap
   # deletes up to it. The count of what was removed is the one thing the order
   # stock walks in could change, so the caps here are 0 and "more than there is".
@@ -490,24 +517,33 @@ class InteropDeleteSafetyTest < Minitest::Test
   private record ClientRun, errors : Int64, limit_reached : Bool, peer_status : Int32
 
   # One run of this shard's client against the peer: it pulls (receives) or
-  # pushes (sends) `source/` into `dest`, deleting under `mode`.
+  # pushes (sends) `source/` into `dest`, deleting under `mode`. *inc_recurse*
+  # asks for an incremental list where the options allow one (the default is
+  # a single list).
   private def run_client(direction : Symbol, source : String, dest : String,
                          protocol : Int32, mode : OpenRsyncCrystalCore::DeleteMode,
-                         peer : Symbol, max_delete : Int64? = nil) : ClientRun
+                         peer : Symbol, max_delete : Int64? = nil,
+                         inc_recurse : Bool = false) : ClientRun
     transfer = OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
       preserve_perms: true, del: mode, max_delete: max_delete)
+    role = if direction == :pull
+             OpenRsyncCrystalCore::TransferRole::Receiver
+           else
+             OpenRsyncCrystalCore::TransferRole::Sender
+           end
+    asks = inc_recurse && OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(transfer, protocol, role)
     argv = if direction == :pull
              OpenRsyncCrystalCore::ServerArgs.build(transfer, :receiver,
-               sources: ["#{source}/"], protocol: protocol)
+               sources: ["#{source}/"], protocol: protocol, inc_recurse: asks)
            else
              OpenRsyncCrystalCore::ServerArgs.build(transfer, :sender,
-               sources: ["#{source}/"], sink: dest, protocol: protocol)
+               sources: ["#{source}/"], sink: dest, protocol: protocol, inc_recurse: asks)
            end
     argv = [server_binary] + argv[1..] if peer == :ours
 
     child = OpenRsyncCrystalCore::Transport::Child.new(argv)
     session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
-      local_version: protocol)
+      local_version: protocol, inc_recurse_requested: asks)
     done = Channel({Int64, Bool} | Exception).new(1)
     spawn do
       OpenRsyncCrystalCore::Handshake.client(session)

@@ -1313,7 +1313,13 @@ module OpenRsyncCrystalCore
       timing = delete_timing
       deletions = without_copies_made(deletions, timing)
       blocked_at_scan = deletions_blocked?
-      apply_deletions(deletions, blocked_at_scan) if deletions && !timing.after?
+      if deletions && !timing.after?
+        if @session.protocol >= 31
+          apply_chunked_deletions(deletions, chunks)
+        else
+          apply_deletions(deletions, blocked_at_scan)
+        end
+      end
 
       apply_reported_xattrs(chunks.list)
       # With -H the whole list says which names are one file, including the
@@ -1352,8 +1358,9 @@ module OpenRsyncCrystalCore
       index = 0
       while index < chunks.chunks.size
         chunk = chunks.chunks[index]
+        position = index
         index += 1
-        process_chunk(chunks, chunk, failed)
+        process_chunk(chunks, chunk, position, failed)
         close_chunk_round(chunks, failed)
         stamp_chunk_directory(chunks, chunk)
       end
@@ -1383,11 +1390,11 @@ module OpenRsyncCrystalCore
     # Makes what one chunk describes and asks for its files, a window of
     # requests at a time.
     private def process_chunk(chunks : FileChunks, chunk : FileChunks::Chunk,
-                              failed : Array(Int32)) : Nil
+                              position : Int32, failed : Array(Int32)) : Nil
       entries = chunk_entries(chunks, chunk)
       capture_rule_files(chunks, chunk, entries)
       open_directories(entries)
-      delete_chunk_directory(chunks, chunk, entries)
+      delete_chunk_directory(chunks, chunk, entries, position)
       return if entries.empty?
 
       view = FileList.new(entries)
@@ -1522,17 +1529,19 @@ module OpenRsyncCrystalCore
     end
 
     # Whether the deletions of this transfer happen as each chunk retires,
-    # which is the receiving side of a *push* under a during-run: the peer is
-    # a stock client's sender, and its generator deletes a directory the
+    # which is the receiving side of a *push* under a during- or delay-run: the
+    # peer is a stock client's sender, and its generator deletes a directory the
     # moment that directory's chunk is done (`delete_in_dir()`), not once the
-    # whole tree is known.
+    # whole tree is known. A delay-run does the same with a chunked list
+    # (measured at 30 and 31: a directory before the sender's I/O error is
+    # cleaned, and the ones after it are not).
     #
     # Only this side's *server* role cleans per chunk. A chunked *pull* still
     # scans once the last chunk is in, because its requests go out a window at
     # a time and a window is not a promise that a directory is complete; the
     # entries reached and the tree left behind are the same either way.
     private def deletes_per_chunk? : Bool
-      @server && deleting? && delete_timing.during?
+      @server && deleting? && (delete_timing.during? || delete_timing.delay?)
     end
 
     # Remembers the rule files of the directory a chunk is about as the sink holds
@@ -1560,7 +1569,7 @@ module OpenRsyncCrystalCore
     # whole-list scan: nothing a later chunk describes is up for deletion,
     # because none of it is in this directory.
     private def delete_chunk_directory(chunks : FileChunks, chunk : FileChunks::Chunk,
-                                       entries : Array(FileEntry)) : Nil
+                                       entries : Array(FileEntry), position : Int32) : Nil
       return unless deletes_per_chunk?
 
       # The chunk's parent is the directory its contents came from; the first
@@ -1580,7 +1589,7 @@ module OpenRsyncCrystalCore
       deletions = Delete.scan_one(@sink, directory.name, view, @rules, @options,
         backup: backup_protect, known: chunks.list, trouble: delete_trouble,
         protocol: @session.protocol)
-      apply_deletions(deletions)
+      apply_deletions(deletions, chunk_blocked?(chunks, position))
     end
 
     # A directory's own attributes go on when the chunk it owns retires, which
@@ -1703,6 +1712,51 @@ module OpenRsyncCrystalCore
         end
         entry_failed(what, name, error)
       end
+    end
+
+    # Whether a removal in the chunk at *position* is held back by the sender's
+    # I/O error bits. From protocol 31 the bits are the ones the chunks up to
+    # and including that one carried, and what the wire has reported: stock's
+    # generator removes a directory's names when it reaches that directory,
+    # before a later chunk's bits are read, so a directory the error comes
+    # after is cleaned (measured at 31 in every timing). Below 31 the bits read
+    # so far decide, as before (`nil`, see #apply_deletions).
+    private def chunk_blocked?(chunks : FileChunks, position : Int32) : Bool?
+      return if @session.protocol < 31
+
+      absorb_wire_io_error
+      return false if @options.ignore_errors
+
+      bits = @wire_io_seen | chunks.io_error_through(position)
+      !(bits & (FileList::IOERR_GENERAL | FileList::IOERR_DEL_LIMIT)).zero?
+    end
+
+    # The removals of a chunked pull at protocol 31: each candidate is judged by
+    # the bits of its own directory's chunk (see #chunk_blocked?). The bits only
+    # accumulate, so the skip line is said once if the run's last chunk is held
+    # back, which is the same as any chunk being held back.
+    private def apply_chunked_deletions(deletions : Array(Delete::Candidate),
+                                        chunks : FileChunks) : Nil
+      positions = chunks.positions_by_directory
+      held = {} of Int32 => Bool
+      kept = deletions.reject do |candidate|
+        position = chunk_position(candidate, positions)
+        held.fetch(position) { held[position] = chunk_blocked?(chunks, position) || false }
+      end
+      apply_deletions(kept, false)
+      announce_skipped_deletions if chunk_blocked?(chunks, chunks.chunks.size - 1)
+    end
+
+    # The position of the chunk that carries a candidate's directory: the
+    # nearest ancestor that has one, and the transfer root's chunk otherwise.
+    private def chunk_position(candidate : Delete::Candidate,
+                               positions : Hash(String, Int32)) : Int32
+      dir = FileList.clean_name(candidate.name)
+      dir = dir.rindex('/').try { |slash| dir[0, slash] } || ""
+      until positions.has_key?(dir) || dir.empty?
+        dir = dir.rindex('/').try { |slash| dir[0, slash] } || ""
+      end
+      positions.fetch(dir, 0)
     end
 
     # Removes what a scan found, unless an I/O error on the sending side says

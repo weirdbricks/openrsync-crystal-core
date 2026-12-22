@@ -84,6 +84,12 @@ module OpenRsyncCrystalCore
       # wire index only exists once the chunk has been sorted.
       getter drops : Array(Tuple(FileEntry, FileEntry))
 
+      # The I/O error bits this chunk's own end-of-list word carried (zero when
+      # it carried none). #io_error_through reads them chunk by chunk, so a
+      # removal can be judged by the bits the sender had sent by its directory's
+      # chunk and not by the ones a later chunk brought.
+      property io_error : Int32 = 0
+
       def initialize(@parent : Int32?, @ndx_start : Int32, @first : Int32,
                      @count : Int32 = 0)
         @arrival = [] of FileEntry
@@ -438,6 +444,30 @@ module OpenRsyncCrystalCore
     # is what rsync's `io_error |= err` collects across chunks.
     private def record_io_error(errors : Int32) : Nil
       @list.io_error |= errors
+      @current.try { |chunk| chunk.io_error |= errors }
+    end
+
+    # The I/O error bits the chunks up to and including *position* carried, in
+    # the order the chunks were read.
+    def io_error_through(position : Int32) : Int32
+      bits = 0
+      @chunks.each_with_index do |chunk, index|
+        break if index > position
+
+        bits |= chunk.io_error
+      end
+      bits
+    end
+
+    # The position in #chunks of the chunk each directory name belongs to: the
+    # transfer root's chunk is the empty name. A directory a chunk does not
+    # carry (an implied one) has no entry here.
+    def positions_by_directory : Hash(String, Int32)
+      positions = {} of String => Int32
+      @chunks.each_with_index do |chunk, index|
+        positions[chunk_directory(chunk)] ||= index
+      end
+      positions
     end
 
     # The entry a wire index names, or nil when nothing sits there. The chunk
