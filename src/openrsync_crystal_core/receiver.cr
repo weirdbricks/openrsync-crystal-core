@@ -3587,9 +3587,13 @@ module OpenRsyncCrystalCore
       if info && !info.directory? && !kept
         make_directory_over(path)
         @made_dirs << entry.name
+        settle_made_owner(entry, path)
       else
         Dir.mkdir_p(path)
-        @made_dirs << entry.name unless info
+        unless info
+          @made_dirs << entry.name
+          settle_made_owner(entry, path)
+        end
       end
       true
     rescue error : File::Error
@@ -3597,6 +3601,18 @@ module OpenRsyncCrystalCore
       @failed_dirs << entry.name
       report_problem("*** Skipping any contents from this failed directory ***")
       false
+    end
+
+    # A directory this run has just made asks for its owner now, as stock does
+    # (`mkdirat`, then `fchownat`, issue 242). When the owner is refused, the
+    # directory takes the mode stock gives it at once: its contents are then
+    # made under that mode, so a read-only directory holds no new child, where
+    # a directory left with the default mode until the end of the run filled
+    # up. An owner that is set leaves the mode to the closing pass as before.
+    private def settle_made_owner(entry : FileEntry, path : String) : Nil
+      return if apply_owner(entry, path)
+
+      apply_made_mode(entry, path)
     end
 
     # Makes a directory where the sink holds something that is not one. The
@@ -7935,23 +7951,39 @@ module OpenRsyncCrystalCore
       stamp_directory(entry, path)
     end
 
-    # The mode of a directory this run made whose owner was refused (issue 237).
-    # Stock makes it with the sender's mode before it asks for the owner, so a
-    # refused owner leaves that mode (`mkdirat`, measured, with no later chmod).
-    # The one exception is `-t` under incremental recursion without `-O`
-    # (measured at 30 and 31): stock makes the directory with the owner's bits
-    # only and sets the rest last, with an `fchmod` that the refused owner
-    # skips, so what is left is `mode & 0700`, masked as a new name's mode is.
-    # Below 30, without incremental recursion, with `-O`, or without `-t`, the
-    # sent mode (`--chmod` included) stands. A directory that already held its
-    # name is not here: it keeps its mode (issue 110).
+    # The mode of a directory this run made whose owner was refused (issues 237
+    # and 242). Stock makes it with the sender's mode before it asks for the
+    # owner, so a refused owner leaves that mode (`mkdirat`, measured, with no
+    # later chmod). The one exception is `-t` under incremental recursion
+    # without `-O` (measured at 30 and 31): stock makes the directory with the
+    # owner's bits only and sets the rest last, with an `fchmod` that the refused
+    # owner skips, so what is left is `mode & 0700`. Below 30, without
+    # incremental recursion, with `-O`, or without `-t`, the sent mode
+    # (`--chmod` included) stands. A directory that already held its name is not
+    # here: it keeps its mode (issue 110).
+    #
+    # The mode is the one `mkdir` gives: the umask applies, so `-p` masks the
+    # sent bits with the default permissions too (measured under umask 022: 777
+    # lands as 755), and a directory the sender left with owner write but no
+    # owner execute keeps that mode (measured: 600), where `apply_mode` would
+    # widen it for a directory that has its owner's write bit.
     private def apply_made_mode(entry : FileEntry, path : String) : Nil
-      return apply_mode(entry, path) unless masks_made_mode?
-
-      mode = entry.mode & 0o700_u32 & @default_perms
-      return if current_mode(path).try { |held| (held & Permissions::CHMOD_BITS) == mode }
+      mode = made_dir_mode(entry)
+      wanted = mode & Permissions::CHMOD_BITS
+      return if current_mode(path).try { |held| (held & Permissions::CHMOD_BITS) == wanted }
 
       change_mode(entry, path, mode)
+    end
+
+    # The mode `mkdir` gives a new directory the sender described, for a
+    # directory whose owner was refused (see #apply_made_mode).
+    private def made_dir_mode(entry : FileEntry) : UInt32
+      return entry.mode & 0o700_u32 & @default_perms if masks_made_mode?
+      # Under `-p` the special bits the sender named are kept except the set-id
+      # ones, which `mkdir` does not take (the sticky bit it does).
+      return entry.mode & (0o1000_u32 | @default_perms) if @options.preserve_perms?
+
+      Permissions.dest_mode(entry.mode, nil, false, @default_perms)
     end
 
     # Whether stock keeps only the owner's bits of a directory it made with a

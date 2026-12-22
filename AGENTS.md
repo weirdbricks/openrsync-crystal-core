@@ -1179,17 +1179,24 @@ rules below are all `am_root` tests upstream.
   (1)` with PATH in full, once per name, and `chgrp` when the uid is not being
   changed (issue 231). A directory this run makes keeps the mode stock gives it
   although its owner was refused (issue 237, `Receiver#apply_made_mode`): stock
-  makes it with the sender's mode before the chown (`mkdirat`, then `fchownat`),
-  and a refused owner does not take it back. The exception is `-t` under
-  incremental recursion without `-O`, at protocols 30 and 31: the directory is
-  made `mode & 0700` and the rest is set by a later `fchmod` that the refused
-  owner skips, so `--chmod` does not reach it. With `--no-inc-recursive`, with
-  `-O`, below protocol 30 or without `-t` the sent mode (`--chmod` included)
-  stands (measured, 120 cases). A directory that already held its name keeps
-  its own mode (issue 110). A refused owner does not stop a directory's time:
-  under `-t` stock stamps the transfer root, the directories the run makes and
-  an existing one with the sender's time (issue 241), but not a file's or a
-  symlink's, which keep the time the run gave them.
+  makes it with the sender's mode before the chown (`mkdirat`, then
+  `fchownat`), and a refused owner does not take it back. The port sets that
+  mode when it makes the directory (`settle_made_owner`, issue 242), so the
+  contents are made under it: a read-only directory holds no new child, where
+  stock's `mkstemp` or `mkdir` fails and everything below is skipped. That mode
+  is `mkdir`'s, so the umask applies under `-p` too (measured under umask 022:
+  777 lands as 755), and a directory with owner write but no owner execute
+  keeps its mode (600), with no `u+x` added as `apply_mode` does for an
+  accepted owner. The exception is `-t` under incremental recursion without
+  `-O`, at protocols 30 and 31: the directory is made `mode & 0700` and the
+  rest is set by a later `fchmod` that the refused owner skips, so `--chmod`
+  does not reach it. With `--no-inc-recursive`, with `-O`, below protocol 30 or
+  without `-t` the sent mode (`--chmod` included) stands (measured, 120 cases).
+  A directory that already held its name keeps its own mode (issue 110). A
+  refused owner does not stop a directory's time: under `-t` stock stamps the
+  transfer root, the directories the run makes and an existing one with the
+  sender's time (issue 241), but not a file's or a symlink's, which keep the
+  time the run gave them.
 - **`--super` and `--fake-super` together are refused by name.** They are one
   value upstream, so a command line carrying both means whichever came last
   (measured: `--super --fake-super` lands a stored mode, `--fake-super --super`

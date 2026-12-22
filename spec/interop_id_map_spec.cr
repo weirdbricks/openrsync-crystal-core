@@ -313,6 +313,98 @@ class InteropIdMapTest < Minitest::Test
     end
   end
 
+  # A directory this run makes whose owner cannot be set takes its mode as it
+  # is made, so what goes inside it is made under that mode (issue 242). Stock
+  # makes the directory with the sender's mode before the chown, so a read-only
+  # one holds no new child: a file's temporary name is refused (`mkstemp`), a
+  # directory's `mkdir` is refused and everything below it skipped, and a child
+  # of a directory without owner execute (`--chmod=D600`) is not even statted.
+  # The run goes on with its siblings and ends in 23.
+  def test_super_makes_nothing_inside_a_new_read_only_directory_after_a_failed_chown
+    [[] of String, ["-t"], ["-t", "--omit-dir-times"], ["--no-inc-recursive"],
+     ["--chmod=D600"], ["-t", "--chmod=D600"]].each do |extra|
+      [27, 29, 30, 31].each do |protocol|
+        with_pair do |source, dest, reference|
+          twin = File.join(File.dirname(dest), "twin")
+          shape_read_only_children(source)
+          shape_read_only_children(twin)
+          begin
+            args = ["--super", "--usermap=*:root"] + extra
+            label = "#{extra.join(" ")} at protocol #{protocol}"
+
+            status = run_rsync_status(["-rltpg"] + args + ["--protocol=#{protocol}",
+                                                           "-e", stand_in,
+                                                           "--rsync-path=#{server_binary}",
+                                                           "#{source}/", "host:#{dest}/"])
+            stock_status, _ = stock_push_output(reference, args, protocol)
+
+            assert_equal stock_status, status, "the exit status differs from stock (#{label})"
+            assert_equal 23, status, "a refused chown is not a clean run (#{label})"
+            assert_equal mode_of(File.join(reference, "ro")), mode_of(File.join(dest, "ro")),
+              "the read-only directory's mode differs from stock (#{label})"
+            refute File.exists?(File.join(dest, "ro", "child.txt")),
+              "a file was made inside a read-only directory whose owner was refused (#{label})"
+            refute File.exists?(File.join(dest, "ro", "deep")),
+              "a directory was made inside a read-only directory whose owner was refused (#{label})"
+            assert File.exists?(File.join(dest, "hello.txt")),
+              "a sibling of the read-only directory did not transfer (#{label})"
+            hut_child = File.join(dest, "hut", "child.txt")
+            assert_equal File.exists?(File.join(reference, "hut", "child.txt")),
+              File.exists?(hut_child), "a child of hut differs from stock (#{label})"
+            assert_equal !extra.any?(&.starts_with?("--chmod")), File.exists?(hut_child),
+              "a child of hut is made under the wrong mode (#{label})"
+            assert_equal mode_of(File.join(reference, "hut")), mode_of(File.join(dest, "hut")),
+              "hut's mode differs from stock (#{label})"
+          ensure
+            [source, twin, dest, reference].each { |root| reopen_read_only(root) }
+          end
+        end
+      end
+    end
+  end
+
+  # Stock's `mkdir` applies the umask to the mode a new directory is made with,
+  # so under `-p` a refused owner leaves the sender's 0777 as 0755 at umask 022
+  # (measured, issue 242). The port used to keep the sender's bits there.
+  def test_super_applies_the_umask_to_a_new_directory_after_a_failed_chown
+    with_pair do |source, dest, reference|
+      twin = File.join(File.dirname(dest), "twin")
+      [source, twin].each do |tree|
+        wide = File.join(tree, "wide")
+        Dir.mkdir(wide)
+        File.chmod(wide, 0o777)
+      end
+      # `--no-times`: under `-t` with incremental recursion stock keeps only the
+      # owner's bits of a new directory (issue 237), which is not the umask.
+      args = ["--super", "--usermap=*:root", "--no-times"]
+
+      previous = LibC.umask(0o022)
+      begin
+        status = run_rsync_status(["-rltpg"] + args + ["--protocol=30",
+                                                       "-e", stand_in,
+                                                       "--rsync-path=#{server_binary}",
+                                                       "#{source}/", "host:#{dest}/"])
+        stock_status, _ = stock_push_output(reference, args, 30)
+      ensure
+        LibC.umask(previous)
+      end
+
+      assert_equal stock_status, status, "the exit status differs from stock"
+      assert_equal 23, status, "a refused chown is not a clean run"
+      assert_equal 0o755, mode_of(File.join(reference, "wide")),
+        "stock did not apply the umask to the new directory (the premise of this test)"
+      assert_equal mode_of(File.join(reference, "wide")), mode_of(File.join(dest, "wide")),
+        "a new directory's mode under -p and a refused owner ignores the umask"
+    end
+  end
+
+  # The read-only directory the fixture makes cannot be emptied by a non-root
+  # process, so it is opened again before the fixture is removed.
+  private def reopen_read_only(root : String) : Nil
+    ro = File.join(root, "ro")
+    File.chmod(ro, 0o755) if File.directory?(ro)
+  end
+
   private def date_directories(root : String) : Nil
     old = Time.unix(OLD_TIME)
     %w[. sub sub/inner ro ex].each do |name|
@@ -605,6 +697,22 @@ class InteropIdMapTest < Minitest::Test
     File.chmod(sub, 0o755)
     File.chmod(inner, 0o750)
     File.chmod(ro, 0o555)
+  end
+
+  # A read-only directory with a file and a directory inside it, written before
+  # its mode is set, and a directory of mode 700 with a file in it. Built the
+  # same way in the source and in the stock twin (issue 242).
+  private def shape_read_only_children(root : String) : Nil
+    ro = File.join(root, "ro")
+    Dir.mkdir(ro)
+    File.write(File.join(ro, "child.txt"), "child\n")
+    Dir.mkdir(File.join(ro, "deep"))
+    File.chmod(ro, 0o555)
+
+    hut = File.join(root, "hut")
+    Dir.mkdir(hut)
+    File.write(File.join(hut, "child.txt"), "child\n")
+    File.chmod(hut, 0o700)
   end
 
   # A group this process is a member of and that its files do not already carry,
