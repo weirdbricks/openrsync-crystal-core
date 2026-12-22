@@ -216,6 +216,27 @@ class RulesFixTest < Minitest::Test
     assert_match "cannot read rules", error.message.to_s
   end
 
+  # A per-directory rule file that cannot be read is no rules for a sending
+  # walk, as stock rsync reads it: the walk goes on, and the file itself is what
+  # fails to send (#211). A delete scan keeps the refusal, so the directory it
+  # sits in is kept whole.
+  def test_an_unreadable_dir_merge_file_is_no_rules_for_a_sending_walk
+    tree = File.join(@root, "unreadable-rules")
+    Dir.mkdir_p(tree)
+    File.write(File.join(tree, ".excl"), "*.o\n")
+    File.chmod(File.join(tree, ".excl"), 0o000)
+
+    rules = Rules.new
+    rules.add("dir-merge .excl")
+    rules.dir_push(tree, 0, sending: true)
+    assert_equal 0, rules.match("a.o", false, Side::Sender)
+    rules.dir_pop(tree)
+
+    scan = Rules.new
+    scan.add("dir-merge .excl")
+    assert_raises(FilterError) { scan.dir_push(tree) }
+  end
+
   # A --relative source named with a trailing slash walks under the same
   # wire prefix as one without, and its per-directory rule file still loads
   # and still matches the names the walk sends.

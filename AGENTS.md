@@ -781,6 +781,11 @@ lists, and the block is `src/openrsync_crystal_core/xattrs.cr`.
   (#157): stock takes it as a directory holding none of its own, so both
   sending roles skip it in `LocalTree`'s walk. The delete scan below keeps its
   refusal of a rule file that is not a regular file.
+- **A per-directory rule file a sending walk cannot read is no rules** (#211).
+  Stock reads it as none, silently, and the file itself then fails to send
+  (exit 23, the walk goes on; with `:e` or `-FF` the file is excluded and the
+  exit is 0). `dir_push(sending: true)` does the same; the delete scan keeps its
+  refusal (`UnreadableRuleFile`, a `FilterError`), so the directory stays whole.
 - **The delete scan reads the sink's per-directory rule files** (`Delete.scan`,
   `scan_one`; #49). Each directory's files are pushed and popped around its
   scan like the sending walk does (`n` stops inheritance, the pop is in an

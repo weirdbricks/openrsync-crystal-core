@@ -249,6 +249,13 @@ module OpenRsyncCrystalCore
       false
     end
 
+    # A per-directory rule file this side cannot open or stat: a mode with no
+    # read bit, a name that leads nowhere it can read, or one behind a directory
+    # it cannot search. A sending walk takes it as no rules, as stock rsync
+    # does (#211); a delete scan keeps the refusal, so the directory stays whole.
+    class UnreadableRuleFile < FilterError
+    end
+
     # Largest per-directory rule file read: bigger is refused rather than read
     # whole, since the file lives in a tree a peer may have written.
     MAX_RULE_FILE = 8 << 20
@@ -280,7 +287,7 @@ module OpenRsyncCrystalCore
 
       File.open(file, &.gets_to_end)
     rescue error : File::Error
-      raise FilterError.new("cannot read rules from #{file}: #{error.message}")
+      raise UnreadableRuleFile.new("cannot read rules from #{file}: #{error.message}")
     end
 
     # Largest total of rule-file text a snapshot keeps; a file that would pass it
@@ -703,10 +710,12 @@ module OpenRsyncCrystalCore
     # A sending walk treats a directory named like the rule file as a directory
     # with no rules of its own, which is what stock rsync does (#157), and asks
     # for that with `ignore_directory`; a delete scan keeps the refusal of a
-    # rule file that is not a regular file.
+    # rule file that is not a regular file. `sending` marks that walk too: a rule
+    # file it cannot read is no rules for it, as stock reads it (#211).
     def dir_push(path : String, strip_dir : Int32 = 0,
                  delimiter : Char = '\n', *,
-                 ignore_directory : Bool = false) : Nil
+                 ignore_directory : Bool = false,
+                 sending : Bool = false) : Nil
       @state.depth += 1
 
       begin
@@ -714,7 +723,7 @@ module OpenRsyncCrystalCore
           next Iteration::Skip if ruleset.cleared?(index)
 
           ruleset.dir_push_rule(rule, index, path, strip_dir, delimiter,
-            ignore_directory)
+            ignore_directory, sending)
           Iteration::Continue
         end
       rescue error
@@ -1179,35 +1188,17 @@ module OpenRsyncCrystalCore
     # link. See #confined_rule_file.
     protected def dir_push_rule(rule : FilterRule, index : Int32, path : String,
                                 strip_dir : Int32, delimiter : Char,
-                                ignore_directory : Bool = false) : Nil
+                                ignore_directory : Bool = false,
+                                sending : Bool = false) : Nil
       key = File.expand_path(File.join(path, rule.pattern))
       canonical = rule_file_key(key)
       return if rule_file_blocked?(canonical)
 
       snapshot = @state.bypass? ? nil : @state.snapshot
-      file = key
-      text = nil
-      if snapshot
-        raise FilterError.new("rule file #{key} cannot be used") if @state.failed.includes?(key)
-        if snapshot.has_key?(key)
-          # Seen before: the file as it was, which is nothing when it was not there.
-          text = snapshot[key]
-          return unless text
-        end
-      end
+      found = dir_rule_file(path, rule.pattern, key, snapshot, ignore_directory, sending)
+      return unless found
 
-      if text.nil?
-        begin
-          file = confined_rule_file(path, rule.pattern)
-          return unless rule_file_present?(file, key, snapshot, ignore_directory)
-
-          text = remember(key, snapshot) { read_rule_text(file) } if snapshot
-        rescue error : FilterError
-          @state.failed << key if snapshot
-          raise error
-        end
-      end
-
+      file, text = found
       merged = Rules.new(@state)
       merged.bounded = true
       chain = MergeRule.new(merged, path.byte_slice(strip_dir), @state.depth,
@@ -1219,6 +1210,37 @@ module OpenRsyncCrystalCore
       # `modifiers`, but the rules its file holds inherit them (`:rs`).
       merged.load_file(file, rule.modifiers | (rule.original_modifiers & FilterRule::SEND_RECV_MASK),
         delimiter, text)
+    end
+
+    # The file a directive names in `path` and its text, or nil when there is no
+    # file to load: it is absent, it is a directory a sending walk takes as no
+    # rules, or a sending walk cannot read it (#211). Every other refusal is a
+    # FilterError, which a delete scan keeps.
+    private def dir_rule_file(path : String, pattern : String, key : String,
+                              snapshot : Hash(String, String?)?,
+                              ignore_directory : Bool, sending : Bool) : Tuple(String, String)?
+      if snapshot
+        if @state.failed.includes?(key)
+          return if sending
+
+          raise FilterError.new("rule file #{key} cannot be used")
+        end
+        if snapshot.has_key?(key)
+          # Seen before: the file as it was, which is nothing when it was not there.
+          text = snapshot[key]
+          return text ? {key, text} : nil
+        end
+      end
+
+      file = confined_rule_file(path, pattern)
+      return unless rule_file_present?(file, key, snapshot, ignore_directory)
+
+      {file, snapshot ? remember(key, snapshot) { read_rule_text(file) } : read_rule_text(file)}
+    rescue error : FilterError
+      @state.failed << key if snapshot
+      raise error unless sending && error.is_a?(UnreadableRuleFile)
+
+      nil
     end
 
     # A directory without the rule file is normal; anything else stat reports is
@@ -1236,13 +1258,13 @@ module OpenRsyncCrystalCore
       true
     rescue error : File::NotFoundError
       unless error.os_error == Errno::ENOENT
-        raise FilterError.new("cannot read rules from #{file}: #{error.message}")
+        raise UnreadableRuleFile.new("cannot read rules from #{file}: #{error.message}")
       end
 
       snapshot[key] = nil if snapshot
       false
     rescue error : File::Error
-      raise FilterError.new("cannot read rules from #{file}: #{error.message}")
+      raise UnreadableRuleFile.new("cannot read rules from #{file}: #{error.message}")
     end
 
     # Resolves a dir-merge pattern against the directory being walked and

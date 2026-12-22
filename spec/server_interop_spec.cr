@@ -52,6 +52,32 @@ class ServerInteropTest < Minitest::Test
     end
   end
 
+  # #211: a per-directory rule file this server cannot read is no rules, so the
+  # pull still sends everything else. Stock's own sender ends such a run with
+  # exit 23 for the file it could not open, and a directory's rule file that
+  # cannot be read stays out of the sink.
+  def test_a_pull_from_our_server_sends_the_rest_when_a_rule_file_cannot_be_read
+    [29, 30, 31].each do |protocol|
+      with_trees do |source, dest, program|
+        File.write(File.join(source, ".excl"), "hello\n")
+        File.chmod(File.join(source, ".excl"), 0o000)
+        File.write(File.join(source, "sub", ".excl"), "*.o\n")
+        File.chmod(File.join(source, "sub", ".excl"), 0o000)
+
+        status = Process.run("rsync", ["-a", "--filter=: .excl", "--protocol=#{protocol}",
+                                       "-e", program, "--rsync-path=#{server_binary}",
+                                       "host:#{source}/", "#{dest}/"],
+          output: IO::Memory.new, error: IO::Memory.new).exit_code
+
+        assert_equal 23, status, "protocol #{protocol}"
+        assert_equal "hello\n", File.read(File.join(dest, "hello.txt"))
+        assert_equal NESTED_TEXT, File.read(File.join(dest, "sub", "nested.txt"))
+        refute File.exists?(File.join(dest, ".excl")), "protocol #{protocol}"
+        refute File.exists?(File.join(dest, "sub", ".excl")), "protocol #{protocol}"
+      end
+    end
+  end
+
   # A stock client's `-R` pull of an absolute source path: the client asks the
   # server for the whole path and the list travels with stock's leading-slash wire
   # names, which this side's reader strips to sink-relative names. The destination
