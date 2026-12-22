@@ -1608,6 +1608,16 @@ asked for `--no-relative`, and must remember the other half of rsync's rule:
 1) recurse = 0`, which leaves an *explicit* `-r` standing), so a list that names
 a directory is only walked into when `recursive` was asked for.
 
+**Without `--relative` a sender's names lose their place (issue 216).**
+`LocalTree.from_list(relative: false)` sends each name's last component and no
+implied parent: stock's sender lists `a/b/f` as `f`, and a stock client refuses
+a parent it did not ask for. `a/b/` puts the contents at the top with no entry
+for `b`. Known, not fixed: `a/b/.` is parsed without the contents mark
+(`Name#contents?` sees only a trailing slash), so without `-R` the port sends
+`b` and `b/f` where stock sends `f`; with `-R` stock's `-t` list of `a/b/.` is
+`a/b` and its contents where the port sends `a/b` alone. Both are left as they
+were, because the `-R` behaviour is the guard here.
+
 **An empty list ends a sending server's run, and a client receiver's.** Both are
 rsync's own rule and both sides of it are here. `do_server_sender()` returns as
 soon as the first file list holds nothing, so the reference's server writes the

@@ -1004,9 +1004,10 @@ class LocalTreeTest < Minitest::Test
     assert_includes error.message, "deeper than"
   end
 
-  private def from_list(*paths : String, recursive : Bool = false, rules : Rules? = nil)
+  private def from_list(*paths : String, recursive : Bool = false, rules : Rules? = nil,
+                        relative : Bool = true)
     names = paths.flat_map { |path| FilesFrom.parse_all(path) }
-    LocalTree.from_list(@root, names, recursive, rules)
+    LocalTree.from_list(@root, names, recursive, rules, relative: relative)
   end
 
   # Runs *block* with this process standing in the test tree, which is what an
@@ -1035,6 +1036,37 @@ class LocalTreeTest < Minitest::Test
       assert chunks.any? { |chunk| (parent = chunk.parent) && parent.entry.name == "p" && parent.entry.directory? },
         "the directory's own contents chunk is written for it"
     end
+  end
+
+  # Without --relative a `--files-from` name keeps only its last component: the
+  # directories it hangs off are not sent, so a receiver never sees a parent it
+  # did not ask for (stock's sender lists `a/b/f` as `f`).
+  def test_without_relative_a_name_is_its_last_component
+    assert_equal ["c.txt"], names(from_list("sub/deep/c.txt", relative: false))
+  end
+
+  # `dir/` without --relative puts the directory's contents at the top of the
+  # list and adds no entry for the directory: one level without -r, and the
+  # whole subtree with it (measured against stock: `a/b/` is `f`, not `b`).
+  def test_without_relative_a_trailing_slash_puts_the_contents_at_the_top
+    assert_equal ["b.txt", "deep"], names(from_list("sub/", relative: false))
+    assert_equal ["b.txt", "deep", "deep/c.txt"],
+      names(from_list("sub/", recursive: true, relative: false))
+  end
+
+  # Two names with one last component are one entry, as stock keeps one of them.
+  def test_without_relative_names_sharing_a_last_component_are_one_entry
+    File.write(File.join(@root, "other", "b.txt"), "o\n")
+
+    assert_equal ["b.txt"], names(from_list("sub/b.txt\nother/b.txt\n", relative: false))
+  end
+
+  # A listed directory without -r is a single bare entry under its own name.
+  def test_without_relative_a_bare_directory_is_its_own_entry
+    nodes = from_list("sub/deep\n", relative: false)
+
+    assert_equal ["deep"], names(nodes)
+    assert nodes.first.entry.implied_dir?
   end
 
   # One chunk of a walk: the directory whose contents it holds, or nil for the

@@ -806,6 +806,14 @@ module OpenRsyncCrystalCore
     # cannot be examined is left out of the list with an error counted, which
     # is what the reference records in `flist_gen()` and reports to the peer
     # as the io-error word below.
+    # Whether a name list keeps the paths it was written with. Only a list read
+    # from `--files-from` is flattened by `--no-relative` (issue 216, stock's
+    # sender lists the last components); a list the caller hands over in hand
+    # keeps its paths whatever `relative` says.
+    private def keeps_paths? : Bool
+      @options.relative || !@options.files_from
+    end
+
     private def local_nodes : Array(LocalTree::Node)
       names = @names
       follow = @options.link_following
@@ -821,7 +829,7 @@ module OpenRsyncCrystalCore
           LocalTree.from_list(@sources.first, names, @options.recursive, @rules,
             follow, @options.one_file_system > 0, errors: skipped,
             failures: @io_failures, vanished: @vanished_names,
-            diagnostics: @diagnostics)
+            diagnostics: @diagnostics, relative: keeps_paths?)
         else
           sources, missing = present_sources
           @missing = missing

@@ -654,6 +654,41 @@ class ServerInteropFilesFromRemoteTest < Minitest::Test
     end
   end
 
+  # A list the client holds and a pull with --no-relative: the names lose their
+  # place, so this sender lists only their last components. Its parents must
+  # not be sent, because stock's client refuses a name it did not ask for. The
+  # same list with rsync's default of -R (which `--files-from` implies) keeps
+  # the parents, as it always did.
+  def test_a_stock_client_pull_of_a_no_relative_list_gets_no_parents
+    PROTOCOLS.each do |protocol|
+      with_trees do |source, dest, program|
+        list = File.join(File.dirname(source), "no-relative-list")
+        File.write(list, "sub/deep/more.txt\nsub/nested.txt\nhello.txt\n")
+
+        run_rsync(["-r", "-t", "--no-inc-recursive", "--no-relative",
+                   "--protocol=#{protocol}", "-e", program,
+                   "--rsync-path=#{server_binary}", "--files-from=#{list}",
+                   "host:#{source}/", "#{dest}/"])
+
+        assert_equal ["hello.txt", "more.txt", "nested.txt"], tree_names(dest),
+          "at protocol #{protocol}"
+        assert_equal NESTED_TEXT, File.read(File.join(dest, "nested.txt"))
+      end
+
+      with_trees do |source, dest, program|
+        list = File.join(File.dirname(source), "relative-list")
+        File.write(list, "sub/deep/more.txt\nsub/nested.txt\nhello.txt\n")
+
+        run_rsync(["-r", "-t", "--no-inc-recursive", "--protocol=#{protocol}", "-e", program,
+                   "--rsync-path=#{server_binary}", "--files-from=#{list}",
+                   "host:#{source}/", "#{dest}/"])
+
+        assert_equal ["hello.txt", "sub", "sub/deep", "sub/deep/more.txt", "sub/nested.txt"],
+          tree_names(dest), "at protocol #{protocol}"
+      end
+    end
+  end
+
   # A stock client that asks for a chunked list is answered with one whole
   # list, because this server never announces `CF_INC_RECURSE` — and it still
   # forwards the names it was told to read.

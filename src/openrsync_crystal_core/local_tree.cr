@@ -826,6 +826,12 @@ module OpenRsyncCrystalCore
     # brings them along. `max_depth` is the walk's depth ceiling, `MAX_DEPTH`
     # by default; a tree deeper than it raises instead of exhausting the
     # fiber stack.
+    #
+    # Without `relative` (`--no-relative`) the names lose their place: each
+    # entry is the name's last component, no parent is added, and a name that
+    # asked for a directory's contents (`dir/`) puts them at the top of the
+    # list. Measured against stock 3.5.0's sender, `a/b/f` and `a/g` are `f`
+    # and `g`, and `a/b/` is `f`, with no entry for `b`.
     def from_list(root : String, names : Array(FilesFrom::Name), recursive : Bool,
                   rules : Rules? = nil, follow : Follow = Follow.new,
                   one_file_system : Bool = false, walk_device : Int64? = nil,
@@ -833,7 +839,8 @@ module OpenRsyncCrystalCore
                   errors : Array(String)? = nil,
                   failures : Array(String)? = nil,
                   vanished : Array(String)? = nil,
-                  diagnostics : IO? = nil) : Array(Node)
+                  diagnostics : IO? = nil,
+                  relative : Bool = true) : Array(Node)
       problems = Problems.new(errors, failures, vanished, follow, diagnostics)
       nodes = [] of Node
       seen = Set({String, Bool}).new
@@ -844,7 +851,7 @@ module OpenRsyncCrystalCore
 
       names.each do |name|
         add_listed_name(nodes, seen, walked, contents, root, name,
-          recursive, rules, follow, device, max_depth, problems)
+          recursive, rules, follow, device, max_depth, problems, relative)
       rescue error : File::Error
         problems.argument(name.path.empty? ? root : File.join(root, name.path), error)
       end
@@ -866,45 +873,79 @@ module OpenRsyncCrystalCore
                                 root : String, name : FilesFrom::Name,
                                 recursive : Bool, rules : Rules?,
                                 follow : Follow, device : Int64?,
-                                max_depth : Int32, problems : Problems) : Nil
-      wire = name.path.empty? ? "." : name.path
+                                max_depth : Int32, problems : Problems,
+                                relative : Bool) : Nil
+      wire = listed_wire(name, relative)
       path = name.path.empty? ? root : File.join(root, name.path)
       stat = resolved(path, wire, follow, rules, argument: true)
 
-      contents << wire if name.contents?
+      contents << wire if name.contents? && (relative || wire == ".")
       return if hidden?(rules, wire, stat)
-      if name.implies_root? && !name.path.empty?
-        return unless add_listed_root(nodes, seen, root, rules, follow)
-      end
-      return unless add_parents(nodes, seen, root, name.path, rules, follow)
+      return if relative && !add_listed_parents(nodes, seen, root, name, rules, follow)
 
-      # A name the list spells out is the argument's own entry, whichever
-      # order it comes in: an implied copy of the same name described only
-      # the path through it, and the explicit name is what says whether its
-      # contents or its top-dir bit are the caller's.
+      top = listed_top?(name, relative, wire, stat)
+      add_listed_entry(nodes, seen, wire, path, stat) unless top
+
+      walk_listed(nodes, walked, path, name, top ? "" : wire,
+        recursive, rules, follow, stat, device, max_depth, problems)
+    end
+
+    # The entry a list name becomes: its path under the root with `relative`,
+    # its last component without it, and "." for the root itself.
+    private def listed_wire(name : FilesFrom::Name, relative : Bool) : String
+      return "." if name.path.empty?
+
+      relative ? name.path : name.path.rpartition('/')[2]
+    end
+
+    # Whether a `dir/` name without `relative` is the directory's contents at
+    # the top of the list, which leaves the directory itself out of the list.
+    private def listed_top?(name : FilesFrom::Name, relative : Bool,
+                            wire : String, stat : FileStat::Info) : Bool
+      !relative && name.contents? && stat.directory? && wire != "."
+    end
+
+    # The directories a list name's path hangs off, and the root when the name
+    # asked for it (`./a`), kept only for a list that is relative. Reports
+    # whether they all survived the rules.
+    private def add_listed_parents(nodes : Array(Node), seen : Set({String, Bool}),
+                                   root : String, name : FilesFrom::Name,
+                                   rules : Rules?, follow : Follow) : Bool
+      if name.implies_root? && !name.path.empty?
+        return false unless add_listed_root(nodes, seen, root, rules, follow)
+      end
+      add_parents(nodes, seen, root, name.path, rules, follow)
+    end
+
+    # A name the list spells out is the argument's own entry, whichever order
+    # it comes in: an implied copy of the same name described only the path
+    # through it, and the explicit name is what says whether its contents or
+    # its top-dir bit are the caller's.
+    private def add_listed_entry(nodes : Array(Node), seen : Set({String, Bool}),
+                                 wire : String, path : String, stat : FileStat::Info) : Nil
       replace_implied(nodes, seen, wire, stat.directory?)
       if seen.add?({wire, stat.directory?}) && (entry = node(wire, path, stat))
         nodes << entry
       end
-
-      walk_listed(nodes, walked, path, wire, recursive, name.contents?, rules,
-        follow, stat, device, max_depth, problems)
     end
 
     # A listed directory is walked only when recursion asks for its whole
     # subtree or a trailing slash asked for its contents; a bare name without
     # `-r` is its own entry and nothing else. Only a walk marks the name as
-    # walked, so a later `dir/` entry still brings the contents.
+    # walked, so a later `dir/` entry still brings the contents. The walk is
+    # keyed by the cleaned path of the name, so two names that share a last
+    # component are walked apart without `relative`; `prefix` is where the
+    # walk's entries hang ("" for the top of the list).
     private def walk_listed(nodes : Array(Node), walked : Set(String),
-                            path : String, wire : String, recursive : Bool,
-                            contents : Bool, rules : Rules?, follow : Follow,
+                            path : String, name : FilesFrom::Name, prefix : String,
+                            recursive : Bool, rules : Rules?, follow : Follow,
                             stat : FileStat::Info, device : Int64?,
                             max_depth : Int32, problems : Problems) : Nil
       return unless stat.directory?
-      return unless recursive || contents
-      return unless walked.add?(wire)
+      return unless recursive || name.contents?
+      return unless walked.add?(name.path.empty? ? "." : name.path)
 
-      walk(nodes, path, wire == "." ? "" : wire, recursive, rules, follow,
+      walk(nodes, path, prefix == "." ? "" : prefix, recursive, rules, follow,
         Ancestors.new, {stat.device, stat.inode}, device, 0, max_depth, problems)
     end
 
