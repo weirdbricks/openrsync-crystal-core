@@ -2527,7 +2527,11 @@ module OpenRsyncCrystalCore
       reports = 0
 
       until requests.finished? && !answers_outstanding?(requests)
-        unless answers_outstanding?(requests)
+        # A dry run's echo still owed (see #echoes_owed?) counts as an answer to
+        # read: nothing else takes it off the wire while the writer runs. Left
+        # there, the echoes fill the pipe back to the peer, the peer stops taking
+        # our requests, and the writer blocks behind it (issue 202).
+        unless answers_outstanding?(requests) || echoes_owed?
           # Nothing asked for is unanswered, so there is no answer to read and
           # the round's marker is not this loop's to take. Asleep here, the
           # writer's next request going out (or its end) is what wakes this.
@@ -2626,6 +2630,15 @@ module OpenRsyncCrystalCore
     # yet, or a report-only request whose attribute values have not arrived.
     private def answers_outstanding?(requests : Requests) : Bool
       requests.outstanding? || awaiting_xattrs?
+    end
+
+    # Whether the peer still owes the echo of a request written without a
+    # transfer (see #collect_answers). Only a receiving server's full dry run
+    # writes those for names nothing is pending on, and its sender always
+    # echoes them; a replayed recording or a pull's attribute request may never
+    # be echoed, so waiting for one there would wait for ever.
+    private def echoes_owed? : Bool
+      @server && @options.dry_run.full? && @echoes_owed.get > 0
     end
 
     # The entry a wire index names. One list's index is a position in the list
@@ -3084,6 +3097,8 @@ module OpenRsyncCrystalCore
     # wakes this side; once it is done the answers are the only thing coming.
     private def redo_answer_due?(requests : Requests, asked : Array(Int32), cursor : Int32) : Bool
       return true if cursor < asked.size
+      # An echo still owed is read now, for the reason #collect_answers gives.
+      return true if echoes_owed?
       return true unless requests.finished?
 
       requests.wait

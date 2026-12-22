@@ -3725,6 +3725,14 @@ it did when every answer took the second pass.
   `asked.size + 1 + owed` where `owed` is read as the redo begins; the redo's own
   requests are transfers and add none. A peer still cannot stream reports: the
   bound is the requests this side really wrote.
+- **Echoes are read while the requests go out (issue 202).** A receiving
+  server's full dry run echoes each request for a name with nothing pending, and
+  the answer loop reads those echoes even when no data answer is pending
+  (`#echoes_owed?`, used by `#collect_answers` and `#redo_answer_due?`).
+  Otherwise a push of 60,000 names left the echoes on the wire, the stock sender
+  stopped reading our requests, and the writer blocked behind them. Only that
+  case is waited on: a replayed recording or a pull's attribute request may never
+  be echoed.
 
 - **`--delay-updates` stages files and renames them at the end.** Every received
   file is written into a holding directory — `--partial-dir` when the caller

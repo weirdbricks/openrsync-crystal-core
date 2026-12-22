@@ -193,6 +193,42 @@ class ReceiverTest < Minitest::Test
     end
   end
 
+  # The sending half of a full dry run at protocol 29, for a list of names with
+  # no data behind them. A receiving server asks about each new name with its
+  # change flags alone, and the sender echoes every request back (index and
+  # flags) without a byte of data, the way rsync's sender does (issue 202). The
+  # list is the argument, so no tree is built.
+  class DryEchoSender
+    getter echoes : Int32 = 0
+
+    def initialize(@wire : OpenRsyncCrystalCore::Wire,
+                   @entries : Array(OpenRsyncCrystalCore::FileEntry),
+                   @options : OpenRsyncCrystalCore::FileList::Options)
+    end
+
+    def run : Nil
+      OpenRsyncCrystalCore::FileList.new(@entries).write(@wire, @options)
+      @wire.write_int(0)
+
+      loop do
+        index = @wire.read_int
+        break if index == -1
+
+        flags = @wire.read_short
+        @echoes += 1
+        @wire.write_int(index)
+        @wire.write_short(flags)
+      end
+      # The first two phases end with the sender's own marker, and the delay
+      # phase at 29 with one more, after which the receiver's goodbye arrives.
+      @wire.write_int(-1)
+      @wire.write_int(-1)
+      raise "expected the delay phase to end" unless @wire.read_int == -1
+      @wire.write_int(-1)
+      raise "expected the goodbye" unless @wire.read_int == -1
+    end
+  end
+
   # A sender that records the prologue of the one request it answers, so the
   # spec can see whether a partial copy outside the sink was offered as a
   # basis, and then answers the file with its content.
@@ -1713,5 +1749,69 @@ class ReceiverTest < Minitest::Test
     owner, peer = scripted_pair(options, dest, [entry])
     run_scripted(owner, peer)
     assert_equal 0, owner.errors, "the attributes-only update was reported as failed"
+  end
+
+  # A receiving server in a full dry run asks its sender about every new name,
+  # and the sender echoes each request back. Those echoes have to be read while
+  # the requests are still going out: left on the wire they fill the pipe to the
+  # sender, which stops reading requests, so the server blocks writing one that
+  # nothing reads (issue 202). Both pipes are narrowed to a page; the peer reads
+  # ahead only as far as the pipe lets it, so 20,000 names (about 120 KB each
+  # way, in memory, no files) are far more than the two pipes hold. The run has
+  # its own deadline, so a regression fails here rather than hanging the suite.
+  DRY_ECHO_NAMES = 20_000
+  DRY_ECHO_PIPE  =   4096
+
+  def test_a_dry_run_server_reads_echoes_while_its_requests_are_still_going_out
+    with_dest do |dest|
+      entries = (1..DRY_ECHO_NAMES).map do |number|
+        OpenRsyncCrystalCore::FileEntry.new("n#{number.to_s.rjust(5, '0')}", size: 0_i64,
+          mtime: 1_700_000_000_u32, mode: 0o100644_u32)
+      end
+      options = OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
+        preserve_perms: true, dry_run: OpenRsyncCrystalCore::DryRun::Full)
+      receiver, peer = dry_echo_pair(dest, options, entries)
+
+      receiver_done = spawn_watching { receiver.run }
+      peer_done = spawn_watching { peer.run }
+      await_watched(receiver_done, "the dry-run server")
+      await_watched(peer_done, "the dry-run sender")
+
+      assert_equal DRY_ECHO_NAMES, peer.echoes, "the sender was not asked about every name"
+      assert_equal 0_i64, receiver.errors
+      assert_empty Dir.children(dest), "a dry run made something in the sink"
+    end
+  end
+
+  # Both ends of a dry run of a receiving server at protocol 29, over pipes
+  # narrowed to a page each.
+  private def dry_echo_pair(dest : String, options : OpenRsyncCrystalCore::Options,
+                            entries : Array(OpenRsyncCrystalCore::FileEntry)) : {OpenRsyncCrystalCore::Receiver, DryEchoSender}
+    seed = 0x1234_5678
+    ours_in, peer_out = IO.pipe
+    peer_in, ours_out = IO.pipe
+    narrow_pipe(ours_in, DRY_ECHO_PIPE)
+    narrow_pipe(peer_in, DRY_ECHO_PIPE)
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(ours_in, ours_out)), local_version: 29)
+    session.negotiate(29, seed)
+
+    receiver = OpenRsyncCrystalCore::Receiver.new(session, options, dest,
+      sources: nil, server: true, dest: dest)
+    peer = DryEchoSender.new(OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer_in, peer_out)),
+      entries, options.flist_options(29))
+    {receiver, peer}
+  end
+
+  # Waits for a fiber started by #spawn_watching, and fails rather than waiting
+  # for ever on one that is stuck.
+  private def await_watched(done : Channel(Exception?), what : String) : Nil
+    error = select
+    when value = done.receive
+      value
+    when timeout(20.seconds)
+      flunk "#{what} never finished: its requests and the echoes it has not read are waiting on each other"
+    end
+    raise error if error
   end
 end
