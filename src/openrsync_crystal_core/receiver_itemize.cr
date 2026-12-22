@@ -189,6 +189,17 @@ module OpenRsyncCrystalCore
       log_line(entry, flags, !leader.nil?, leader)
     end
 
+    # Whether the entry is refused before anything is made: its own name holds
+    # a non-empty directory this run may not empty, or its leader's name does,
+    # so the link to it is refused too (issue 228).
+    private def refused_entry?(entry : FileEntry, stat : File::Info?, path : String,
+                               links : HardLinks?) : Bool
+      return true if stat && stat.directory? && !entry.directory? && way_refused?(path)
+
+      leader = links.try(&.followers[entry.name]?)
+      !leader.nil? && refused_name?(leader)
+    end
+
     # What an entry changes, with the name of the leader it is linked to when it
     # is a hard-link follower, or nil when the sink already agrees with it
     # (*unchanged* keeps an item that changes nothing, which `-ii` names too).
@@ -200,6 +211,9 @@ module OpenRsyncCrystalCore
       # follows it, so its line describes the directory rather than the link.
       path = root_path(path) if entry.name == "."
       stat = replaced_below?(entry.name) ? nil : File.info?(path, follow_symlinks: false)
+      # A name make_way! refuses earns no line, and nor does a follower of one
+      # (issue 228).
+      return if refused_entry?(entry, stat, path, links)
       # A follower of a hard-link group has no data of its own to move: the
       # name is linked to its leader at the end, which is what `h` says.
       follower = !link_leader(entry, links).nil?

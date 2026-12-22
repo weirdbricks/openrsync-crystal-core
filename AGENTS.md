@@ -1823,7 +1823,9 @@ tree its runs leave behind — and each has a spec of its own in
   so it removes everything). Each name removed is reported as a deletion, the
   directory itself neither counted nor reported. Without the option the entry
   counts one error and is left alone, with stock's "cannot delete non-empty
-  directory: x" line to the client. A link is made beside its name first and
+  directory: x" line to the client, and such a name is not itemized either
+  (`#way_refused?`, issue 228: nothing is made beside it, so the parent keeps
+  its time). Otherwise a link is made beside its name first and
   moved in once the directory is gone (`link_beside`), and a directory that
   replaces a file moves the file aside first (`make_directory_over`), so a
   failure loses only one of the two. A deletion pass that finds a name below

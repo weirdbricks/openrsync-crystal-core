@@ -3866,6 +3866,13 @@ module OpenRsyncCrystalCore
     private def place_link(entry : FileEntry, path : String, target : String) : Nil
       info = File.info?(path, follow_symlinks: false)
       if info && info.directory? && !keep_dirlink?(path)
+        # A directory this run may not empty refuses the link as it stands.
+        # Nothing is made beside the name then: a temporary there would
+        # change the parent's time, which stock leaves alone (issue 228).
+        if way_refused?(path)
+          make_way!(entry, path, info)
+          return
+        end
         temp = link_beside(path, target)
         begin
           if make_way!(entry, path, info) && @options.dry_run.disabled?
@@ -4792,6 +4799,26 @@ module OpenRsyncCrystalCore
       # What is left in the directory (or a refusal to remove it) is the
       # caller's "cannot make way".
       false
+    end
+
+    # Whether `make_way!` refuses the directory at *path* before it removes
+    # anything: a run that neither forces nor deletes does not empty a
+    # non-empty one, so a non-directory cannot take its name. A directory that
+    # cannot be listed is refused too, as #clear_replaced_directory finds it.
+    private def way_refused?(path : String) : Bool
+      return false if @options.force_delete || deleting?
+
+      !Dir.empty?(path)
+    rescue File::Error
+      true
+    end
+
+    # Whether the name in the transfer holds a directory that #way_refused?
+    # refuses, which is what a link to that name would be refused by.
+    private def refused_name?(name : String) : Bool
+      path = path_for_name(name)
+      info = File.info?(path, follow_symlinks: false)
+      !info.nil? && info.directory? && way_refused?(path)
     end
 
     # The per-file report `--remove-source-files` is built on: the index of a

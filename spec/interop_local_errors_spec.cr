@@ -50,7 +50,7 @@ module ShapeRunner
     tail : String = "", ordered : Bool = false,
     filters : Array(String) = [] of String, links : Bool = false,
     chunked : Bool = true, lines_chunked : Bool = true, push_lines : Bool = false,
-    counts : Bool = false
+    counts : Bool = false, messages : Bool = false
 
   # A fixture file with an old stamp, so a rewrite shows in the tree.
   private def put(path : String, text : String = "x\n", old : Bool = false) : Nil
@@ -82,6 +82,41 @@ module ShapeRunner
         put(File.join(d, "ff", "inner"))
       },
       ["-a"], ["@SRC@/"], ->(_x : String) { base(specials: true) })
+
+    # Issue 228: a refused name is neither itemized nor a reason to touch the
+    # directory it sits in (the link used to be made beside the name first).
+    # The destination root is stamped old and compared, without `-t` (a run
+    # that keeps times sets the root's from the source's, which hides a touch).
+    # Stock hangs in a local copy of a refused hard link under incremental
+    # recursion, so that shape runs without it.
+    [false, true].each do |pushing|
+      list << Shape.new("a symlink where a non-empty directory is, itemized",
+        ->(s : String, d : String, _x : String) {
+          File.symlink("target", File.join(s, "a_link"))
+          put(File.join(d, "a_link", "inner"))
+          File.utime(Time.unix(1_600_000_000), Time.unix(1_600_000_000), d)
+        },
+        ["-rli"], ["@SRC@/"], ->(_x : String) { base(preserve_times: false) },
+        itemized: true, root: true, push_lines: pushing, messages: true)
+
+      list << Shape.new("a regular file where a non-empty directory is, itemized",
+        ->(s : String, d : String, _x : String) {
+          put(File.join(s, "a_file"), "new\n")
+          put(File.join(d, "a_file", "inner"))
+          File.utime(Time.unix(1_600_000_000), Time.unix(1_600_000_000), d)
+        },
+        ["-rli"], ["@SRC@/"], ->(_x : String) { base(preserve_times: false) },
+        itemized: true, root: true, push_lines: pushing, messages: true)
+
+      list << Shape.new("a hard link whose name is a non-empty directory, itemized",
+        ->(s : String, d : String, _x : String) {
+          put(File.join(s, "a"), "aaa\n")
+          File.link(File.join(s, "a"), File.join(s, "b"))
+          put(File.join(d, "b", "inner"))
+        },
+        ["-aiH"], ["@SRC@/"], ->(_x : String) { base(hard_links: true) },
+        itemized: true, links: true, chunked: false, push_lines: pushing, messages: true)
+    end
 
     list << Shape.new("a temporary directory nobody can write",
       ->(s : String, _d : String, x : String) {
@@ -777,7 +812,12 @@ module ShapeRunner
     end
     return [] of String unless shape.itemized
 
-    @report.to_s.lines.map(&.chomp)
+    lines = @report.to_s.lines.map(&.chomp)
+    # A shape about refusals compares the messages too: the port's own carry the
+    # `rsync: ` prefix that stock's client prints on a server's, and stock's local
+    # run prints none, so both are compared bare.
+    lines = lines.map(&.sub(/\Arsync: /, "")) if shape.messages
+    lines
       .reject { |line| line.empty? || line.starts_with?("rsync") || line.matches?(/\A(sent |total size|sending |created (1 )?director|opening connection|delta-transmission enabled|building file list|done\z)/) }
       .sort!
   end
@@ -843,6 +883,7 @@ module ShapeRunner
       filters.each { |line| rules.add(line) }
       receiver = Receiver.new(session, options, dest, rules, nil, sources: sources)
       receiver.itemize_io = @report
+      receiver.diagnostics = @report
       receiver.run
       receiver.errors.zero? ? 0 : PARTIAL
     ensure
