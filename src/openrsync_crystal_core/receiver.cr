@@ -4730,7 +4730,7 @@ module OpenRsyncCrystalCore
       # purpose without being used, and rsync drops it here too.
       clear_partial(entry, path)
       if positions.empty? && !pending
-        apply_metadata(entry, path)
+        apply_metadata(entry, path, exact_time: @options.checksum)
         apply_xattrs(entry, path)
         request_item(index, entry, requests)
       else
@@ -6764,10 +6764,14 @@ module OpenRsyncCrystalCore
     # have just written the file, where the sender's stamp is written exactly
     # whatever `--modify-window` says, and left off by the generator's own
     # attribute-only updates, where a stamp the window already calls the same is
-    # not a change and must not be written.
+    # not a change and must not be written. *exact_time* is the generator's
+    # attribute-only update of a file `--checksum` found identical: there the
+    # stamp is compared with its nanoseconds, as stock's `set_file_attrs()` does,
+    # whatever the window says.
     private def apply_metadata(entry : FileEntry, path : String,
                                acls : Bool = true,
-                               accurate_time : Bool = false) : Nil
+                               accurate_time : Bool = false,
+                               exact_time : Bool = false) : Nil
       return unless @options.dry_run.disabled?
 
       return unless apply_owner(entry, path)
@@ -6779,7 +6783,7 @@ module OpenRsyncCrystalCore
       apply_acls(entry, path) if acls
       apply_mode(entry, path)
       apply_fake_stat(entry, path)
-      stamp_entry(entry, path, accurate: accurate_time)
+      stamp_entry(entry, path, accurate: accurate_time, exact: exact_time)
     end
 
     # The two stamps a landed entry carries, written with one `utimensat` so the
@@ -6796,8 +6800,9 @@ module OpenRsyncCrystalCore
     # sets its access time to the moment of the read. A stamp written before a
     # read would be the value the run itself had just destroyed.
     private def stamp_entry(entry : FileEntry, path : String,
-                            link : Bool = false, accurate : Bool = false) : Nil
-      times = entry_times(entry, path, accurate)
+                            link : Bool = false, accurate : Bool = false,
+                            exact : Bool = false) : Nil
+      times = entry_times(entry, path, accurate, exact)
       return unless times
 
       flags = link ? LibC::AT_SYMLINK_NOFOLLOW : 0
@@ -6821,10 +6826,20 @@ module OpenRsyncCrystalCore
     # other way round, and that is where the window decides: a sink copy whose
     # stamp is inside it is left with the stamp it had, which is why a run with
     # `--modify-window` does not rewrite times that "differ" by a second.
-    private def mtime_moves?(entry : FileEntry, path : String, accurate : Bool) : Bool
+    #
+    # `--checksum`'s own attribute-only update (*exact*) is the exception: stock
+    # compares the stamps with their nanoseconds there, so a copy whose content
+    # matches and whose stamp differs only in nanoseconds is stamped. Below
+    # protocol 31 the sender's nanoseconds are not sent, so they count as zero.
+    private def mtime_moves?(entry : FileEntry, path : String, accurate : Bool,
+                             exact : Bool = false) : Bool
       return true if accurate
 
-      return true unless File.info?(path, follow_symlinks: false)
+      held = FileStat.of?(path)
+      return true unless held
+
+      return !Timestamps.same?(held.mtime_sec, held.mtime_nsec, entry.mtime,
+        entry.mtime_nsec, -1) if exact
 
       !same_stamp?(entry, path)
     end
@@ -6834,9 +6849,9 @@ module OpenRsyncCrystalCore
     # field for it and writing a child puts it back anyway, which is why the
     # reference carries none either.
     private def entry_times(entry : FileEntry, path : String,
-                            accurate : Bool) : LibC::Timespec[2]?
+                            accurate : Bool, exact : Bool = false) : LibC::Timespec[2]?
       atime = @options.preserve_atimes? && !entry.directory?
-      mtime = @options.preserve_times && mtime_moves?(entry, path, accurate)
+      mtime = @options.preserve_times && mtime_moves?(entry, path, accurate, exact)
       return unless atime || mtime
 
       times = uninitialized LibC::Timespec[2]
@@ -7076,7 +7091,7 @@ module OpenRsyncCrystalCore
         next unless @xattr_deferred.includes?(index)
 
         guard_parents!(entry.name)
-        apply_metadata(entry, path)
+        apply_metadata(entry, path, exact_time: @options.checksum && entry.regular?)
         apply_xattrs(entry, path)
       end
     end

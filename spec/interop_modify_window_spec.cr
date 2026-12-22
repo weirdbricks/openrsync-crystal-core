@@ -173,6 +173,106 @@ class InteropModifyWindowTest < Minitest::Test
     end
   end
 
+  # `--checksum` decides a file by its content, and then compares its stamp with
+  # the sender's, nanoseconds included: a copy whose content matches and whose
+  # stamp differs only in nanoseconds is given the sender's stamp, as stock's
+  # attribute update does (measured against stock rsync 3.5.0). Below protocol
+  # 31 the sender's nanoseconds are not on the wire, so they count as zero. The
+  # sender's stamp is the same second in every case, so only the nanoseconds
+  # decide. Without `--checksum` the same copy is left alone.
+  NANO_SECOND = 1_640_000_000_i64
+  NANO_CASES  = {
+    "the sink has nanoseconds the sender lacks" => {0_u32, 123_456_789_u32},
+    "the sender has nanoseconds the sink lacks" => {987_654_321_u32, 0_u32},
+    "both have the same nanoseconds"            => {123_456_789_u32, 123_456_789_u32},
+  }
+
+  def test_checksum_stamps_a_nanosecond_difference_when_pulling
+    PROTOCOLS.each do |protocol|
+      [nil, 1].each do |window|
+        NANO_CASES.each do |name, (sender_nsec, sink_nsec)|
+          with_nano_pair(sender_nsec, sink_nsec) do |source, dest|
+            pull(nano_options(checksum: true, window: window), source, dest, protocol)
+            assert_equal wire_nanos(sender_nsec, protocol),
+              nanos(File.join(dest, "same.txt")),
+              "#{name}, window #{window.inspect}, pulled at protocol #{protocol}"
+          end
+        end
+      end
+    end
+  end
+
+  def test_checksum_stamps_a_nanosecond_difference_when_pushing
+    PROTOCOLS.each do |protocol|
+      NANO_CASES.each do |name, (sender_nsec, sink_nsec)|
+        with_nano_pair(sender_nsec, sink_nsec) do |source, dest|
+          run_rsync(["-rtc", "--protocol=#{protocol}", "-e", stand_in,
+                     "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+          assert_equal wire_nanos(sender_nsec, protocol),
+            nanos(File.join(dest, "same.txt")),
+            "#{name}, pushed at protocol #{protocol}"
+        end
+      end
+    end
+  end
+
+  def test_without_checksum_a_nanosecond_difference_is_left_alone
+    PROTOCOLS.each do |protocol|
+      NANO_CASES.each do |name, (sender_nsec, sink_nsec)|
+        with_nano_pair(sender_nsec, sink_nsec) do |source, dest|
+          pull(nano_options(checksum: false), source, dest, protocol)
+          assert_equal sink_nsec, nanos(File.join(dest, "same.txt")),
+            "#{name}, pulled at protocol #{protocol}"
+        end
+      end
+    end
+  end
+
+  private def nano_options(checksum : Bool, window : Int32? = nil) : Options
+    Options.new(recursive: true, preserve_times: true, preserve_links: true,
+      preserve_perms: true, checksum: checksum, modify_window: window)
+  end
+
+  # A source and a sink holding one identical file each, the sink's and the
+  # sender's stamps in the same second and with the given nanoseconds.
+  private def with_nano_pair(sender_nsec : UInt32, sink_nsec : UInt32, &)
+    root = File.join(Dir.tempdir, "openrsync-nanos-#{Random::Secure.hex(6)}")
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    begin
+      [source, dest].each do |dir|
+        Dir.mkdir_p(dir)
+        File.write(File.join(dir, "same.txt"), "same\n")
+      end
+      set_nanos(File.join(source, "same.txt"), sender_nsec)
+      set_nanos(File.join(dest, "same.txt"), sink_nsec)
+      yield source, dest
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # Stamps a path with the fixed second and the given nanoseconds, through
+  # `utimensat` so the nanoseconds are not rounded away.
+  private def set_nanos(path : String, nsec : UInt32) : Nil
+    times = uninitialized LibC::Timespec[2]
+    times[0] = LibC::Timespec.new(tv_sec: NANO_SECOND, tv_nsec: nsec.to_i64)
+    times[1] = times[0]
+    return if LibC.utimensat(LibC::AT_FDCWD, path, times, 0).zero?
+
+    raise Error.new("could not stamp #{path}")
+  end
+
+  private def nanos(path : String) : UInt32
+    File.info(path, follow_symlinks: false).modification_time.nanosecond.to_u32
+  end
+
+  # The nanoseconds a receiver can see: protocol 31 carries them, and below it
+  # the sender's stamp has none.
+  private def wire_nanos(sender_nsec : UInt32, protocol : Int32) : UInt32
+    protocol >= 31 ? sender_nsec : 0_u32
+  end
+
   private def window_args(window : Int32?) : Array(String)
     window ? ["--modify-window=#{window}"] : [] of String
   end

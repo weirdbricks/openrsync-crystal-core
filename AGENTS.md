@@ -1305,6 +1305,13 @@ is how a file system with sub-second stamps is compared at that accuracy.
   (`Receiver#basis_agrees?`), and the `same_attributes?` gate a link has to
   pass. There is no fifth place: this port's sender answers what the receiver
   asks for, so it never makes an up-to-date decision of its own.
+- **`--checksum` is the exception on the stamp.** A file whose content its
+  digest found identical is stamped with the sender's time whenever the two
+  differ, nanoseconds included, and the window does not apply
+  (`Receiver#apply_metadata(exact_time:)`). Stock's `set_file_attrs()` compares
+  that way, and this is measured: `-c` with a nanosecond-only difference clears
+  the sink's nanoseconds below protocol 31, where the sender sends none. Without
+  `-c` the quick check above decides, and nothing is stamped.
 - **The basis rules follow the window, deliberately.** Measured against stock
   rsync 3.5.0: a `--link-dest` copy two seconds off the sender's stamp is linked
   under `--modify-window=5` and left to the delta without it, and
