@@ -1220,6 +1220,18 @@ a local run, a pull and a push.
   settles 23 over 24 over 25 (measured: an error and the cap exit 23, vanished
   and the cap exit 24; at 27 stock lets 25 win in a local run).
 
+- **A receiving side's own scan error stops the later removals (issue 221).**
+  A directory the delete scan cannot read, or an entry in one it cannot look
+  at (`Delete::READ_FAILED`, `LOOK_FAILED`), is stock's I/O error of the delete
+  pass: each listed directory after the failing one is skipped, and
+  `IO error encountered -- skipping file deletion` is printed once, after the
+  removals of the directories before it (`Receiver#without_unsearched`,
+  `Delete.keep_before_failure`). The failing directory's own names still go, as
+  do the names before it. Measured at 27 to 31, single and inc-recursive
+  lists, before, during and after: skipped. `--delete-delay` is not held back
+  (its check runs once, before its scan), `--ignore-errors` deletes anyway, and
+  `-n` prints the same lines. A removal the filesystem refuses (`unlink`,
+  `rmdir`) is not an error here: the run goes on past it (measured).
 - **The order of the removals is stock's** (issue 59, measured at 27, 29, 30 and
   31 in every timing, one list and chunked). A directory's names go in reverse
   sorted order, which decides what `--max-delete` keeps and the order of the

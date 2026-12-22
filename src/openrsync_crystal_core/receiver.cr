@@ -378,6 +378,10 @@ module OpenRsyncCrystalCore
     @held_at_start : Hash(String, Bool)
     # What a dry run has already counted as removed, so no scan counts it twice.
     @dry_named : Set(String)
+    # The names a delete scan could not read or look at (Delete::READ_FAILED and
+    # LOOK_FAILED), and whether the skip message for them is out yet.
+    @scan_failures : Array(String)
+    @skip_announced : Bool
 
     # What a receiving server sends its sender about each name for `-i`: the
     # change flags and, for a hard link, the leader's name (#collect_wire_items).
@@ -486,6 +490,8 @@ module OpenRsyncCrystalCore
       @message_io_error = false
       @deleted_total = 0_i64
       @dry_named = Set(String).new
+      @scan_failures = [] of String
+      @skip_announced = false
       @wire_io_seen = 0
       @marker_seen = false
       @replayed = Set(Int32).new
@@ -1679,6 +1685,9 @@ module OpenRsyncCrystalCore
     # the name (never what a rule file held).
     private def delete_trouble : Delete::Trouble
       ->(what : String, name : String, error : Exception) do
+        if what == Delete::READ_FAILED || what == Delete::LOOK_FAILED
+          @scan_failures << name
+        end
         entry_failed(what, name, error)
       end
     end
@@ -1695,7 +1704,27 @@ module OpenRsyncCrystalCore
                                 blocked : Bool? = nil, late : Bool = false) : Nil
       return if blocked.nil? ? deletions_blocked?(late) : blocked
 
+      deletions, skipped = without_unsearched(deletions)
       perform_deletions(deletions)
+      # Stock says so when it reaches the first directory it skips, which is
+      # after the removals of the directories before it.
+      if skipped && !@skip_announced
+        tell_peer("IO error encountered -- skipping file deletion")
+        @skip_announced = true
+      end
+    end
+
+    # The removals stock keeps when its own delete scan could not read a
+    # directory or look at an entry: it skips each directory it reaches after
+    # that, and says so once. A `--delete-delay` run is not held back by it
+    # (measured at 27, 29, 30 and 31: the delay pass checks once, before it
+    # scans), and `--ignore-errors` deletes anyway.
+    private def without_unsearched(deletions : Array(Delete::Candidate)) : {Array(Delete::Candidate), Bool}
+      return {deletions, false} if @scan_failures.empty? || @options.ignore_errors
+      return {deletions, false} if delete_timing == DeleteMode::Delay
+      return {deletions, false} unless list = @list
+
+      Delete.keep_before_failure(deletions, @scan_failures, list)
     end
 
     # Removes (or, in a dry run, names) the candidates, within what `--max-delete`

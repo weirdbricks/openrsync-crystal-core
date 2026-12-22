@@ -47,6 +47,36 @@ class InteropDeleteSafetyTest < Minitest::Test
     end
   end
 
+  # A destination directory this side cannot read, which the list does not
+  # name, is an I/O error of the delete pass: stock skips the removals in the
+  # directories it reaches after it, and keeps what they hold (issue 221). The
+  # receiving side of a push (this server) and this side's client pulling must
+  # do the same at every timing but --delete-delay, which is not held back.
+  def test_an_unreadable_sink_directory_stops_the_later_removals
+    return if root?
+
+    [27, 29, 30, 31].each do |protocol|
+      TIMINGS.each do |timing|
+        reference = stock_run(:push, [timing], protocol, :unreadable_sink, ours: false)
+        ours = stock_run(:push, [timing], protocol, :unreadable_sink, ours: true)
+        what = "push #{timing} at #{protocol}"
+        assert_equal reference.exit_code, ours.exit_code, what
+        assert_equal reference.dest, ours.dest, what
+        assert_equal timing != "--delete-delay", reference.dest.has_key?("z/old"), what
+        next unless protocol == 27 || protocol == 31
+
+        pull_reference = stock_run(:pull, [timing], protocol, :unreadable_sink, ours: false)
+        with_tree(:unreadable_sink) do |source, dest|
+          outcome = run_client(:pull, source, dest, protocol, delete_mode(timing), peer: :stock)
+
+          assert outcome.errors > 0, "client pull #{timing} at #{protocol}"
+          open_up(dest)
+          assert_equal pull_reference.dest, tree(dest), "client pull #{timing} at #{protocol}"
+        end
+      end
+    end
+  end
+
   # `--ignore-errors` is the way to say "delete anyway".
   def test_ignore_errors_deletes_anyway
     return if root?
@@ -281,6 +311,8 @@ class InteropDeleteSafetyTest < Minitest::Test
   # * `:unreadable`: `source/locked` has mode 0.
   # * `:unreadable_file`: `source/a/f` has mode 0 (a file that cannot be sent).
   # * `:missing_arg`: as `:stale`, with a second source argument that is not there.
+  # * `:unreadable_sink`: the source has no `locked` and `a/locked/precious` is
+  #   in the sink, unreadable: an extraneous directory inside the listed `a`.
   # * `:stale`: nothing is unreadable; the sink holds `x1` and `x2` too.
   private def with_tree(shape : Symbol, &)
     root = File.join(Dir.tempdir, "openrsync-delete-safety-#{Random::Secure.hex(6)}")
@@ -300,11 +332,18 @@ class InteropDeleteSafetyTest < Minitest::Test
       File.write(File.join(dest, "z", "old"), "old\n")
       File.write(File.join(dest, "topold"), "old\n")
       File.write(File.join(source, "a", "f"), "f\n") if shape == :unreadable_file
+      if shape == :unreadable_sink
+        FileUtils.rm_rf(File.join(source, "locked"))
+        FileUtils.rm_rf(File.join(dest, "locked"))
+        Dir.mkdir_p(File.join(dest, "a", "locked"))
+        File.write(File.join(dest, "a", "locked", "precious"), "precious\n")
+      end
       stamp(source)
       stamp(dest)
       case shape
       when :unreadable      then File.chmod(File.join(source, "locked"), 0o000)
       when :unreadable_file then File.chmod(File.join(source, "a", "f"), 0o000)
+      when :unreadable_sink then File.chmod(File.join(dest, "a", "locked"), 0o000)
       when :barred_arg
         Dir.mkdir_p("#{source}-barred/in")
         File.write("#{source}-barred/in/kept", "kept\n")

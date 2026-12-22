@@ -40,6 +40,13 @@ module OpenRsyncCrystalCore
     # held.
     alias Trouble = Proc(String, String, Exception, Nil)
 
+    # The two things a scan reports that stock counts as an I/O error of its
+    # delete pass (its `opendir` and `lstat` failures). Only these stop the
+    # removals of the directories that come after (see #keep_before_failure);
+    # a rule file that cannot be used or a removal the filesystem refuses does not.
+    READ_FAILED = "could not read"
+    LOOK_FAILED = "could not look at"
+
     # One path set for deletion: its transfer-relative name, where it lives
     # in the sink, and whether it is a directory.
     struct Candidate
@@ -171,6 +178,48 @@ module OpenRsyncCrystalCore
       end
 
       candidates
+    end
+
+    # The removals a delete pass keeps once its scan could not read a directory
+    # or look at an entry (*failures* are the names it reported, READ_FAILED or
+    # LOOK_FAILED). Stock checks before each directory of the list whether an
+    # I/O error has come up, and a directory it reaches after one is skipped
+    # whole with "IO error encountered -- skipping file deletion"; the names
+    # before it stay removed, and so do the directory's own names, since the
+    # check is per directory. A removal the filesystem refuses is not in
+    # *failures*: stock goes on past one (measured). *list* orders the
+    # directories, and a name belongs to the nearest directory the list names
+    # at or above it. Returns what stays, and whether a directory was reached
+    # after the failure (the caller says so once).
+    def keep_before_failure(candidates : Array(Candidate), failures : Array(String),
+                            list : FileList) : {Array(Candidate), Bool}
+      return {candidates, false} if failures.empty?
+
+      order = {} of String => Int32
+      list.entries.each_with_index do |entry, index|
+        if entry.directory? && !entry.implied_dir? && described?(entry)
+          order[normalise(entry.name)] ||= index
+        end
+      end
+      limit = failures.min_of { |name| unit_of(name, order) }
+      kept = candidates.select { |candidate| unit_of(candidate.name, order) <= limit }
+      # Stock says so at the first directory it reaches after the failure, empty
+      # or not (measured: a failing directory with nothing after it is silent).
+      {kept, order.any? { |_, index| index > limit }}
+    end
+
+    # The position in the list of the directory a name belongs to: the name
+    # itself when the list names it, else the nearest ancestor it names, and the
+    # root (`.`, or -1 when the list does not name it) for a top-level name.
+    private def unit_of(name : String, order : Hash(String, Int32)) : Int32
+      current = normalise(name)
+      until current == "."
+        return order[current] if order.has_key?(current)
+
+        slash = current.rindex('/')
+        current = slash ? current[0, slash] : "."
+      end
+      order.fetch(".", -1)
     end
 
     # What a directory the sink holds has to lose before a name that is not a
@@ -538,7 +587,7 @@ module OpenRsyncCrystalCore
     private def readable_children(path : String, name : String, trouble : Trouble?) : Array(String)?
       Dir.children(path)
     rescue error : File::Error
-      report_trouble(trouble, "could not read", name, error)
+      report_trouble(trouble, READ_FAILED, name, error)
       nil
     end
 
@@ -548,7 +597,7 @@ module OpenRsyncCrystalCore
     private def child_info(path : String, name : String, trouble : Trouble?) : File::Info?
       File.info(path, follow_symlinks: false)
     rescue error : File::Error
-      report_trouble(trouble, "could not look at", name, error)
+      report_trouble(trouble, LOOK_FAILED, name, error)
       nil
     end
 
