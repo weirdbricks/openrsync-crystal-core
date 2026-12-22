@@ -907,22 +907,25 @@ module OpenRsyncCrystalCore
       true
     end
 
-    # `-H` carries each regular file's device and inode so the peer can group
-    # the names that share one. Every regular file needs a real pair: the
-    # reference groups by inode, and zero is a key it refuses. The link count
-    # is what says the name is one of a group at all, which the encoder reads
-    # when the protocol has room for the flag; a name of a group of one is
+    # `-H` carries each file's device and inode, a regular file's or a link's or
+    # a special's, so the peer can group the names that share one. Every such
+    # file needs a real pair: the reference groups by inode, and zero is a key
+    # it refuses. The link count is what says the name is one of a group at
+    # all, which the encoder reads when the protocol has room for the flag; a
+    # name of a group of one is
     # left exactly as the walk described it.
     #
     # The walk read the pair and the count with the one stat that described
     # the entry (a followed link is known by its target's identity, which is
-    # what that stat saw), so this only says what the count means: a regular
-    # file of a group of more than one is hard-linked, and nothing else is.
+    # what that stat saw), so this only says what the count means: a file that
+    # is not a directory of a group of more than one is hard-linked, and a
+    # directory never is. Stock links a symlink or a special the same way from
+    # protocol 28 (measured; 27 carries identities for regular files only).
     private def fill_identities(nodes : Array(LocalTree::Node)) : Nil
       return unless @options.hard_links
 
       nodes.each do |node|
-        next unless node.entry.regular?
+        next if node.entry.directory?
 
         node.entry.hard_linked = node.entry.nlink > 1
       end

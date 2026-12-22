@@ -202,7 +202,7 @@ module OpenRsyncCrystalCore
         mode: entry.mode,
         length: entry.size,
         mtime: entry.mtime,
-        link: entry.symlink? ? entry.link : leader,
+        link: follower ? leader : (entry.symlink? ? entry.link : nil),
         hard: follower,
         itemized: flags,
         operation: "recv")
@@ -253,7 +253,12 @@ module OpenRsyncCrystalCore
     private def item_flags(entry : FileEntry, stat : File::Info?, moved : Bool,
                            path : String, follower : Bool) : Itemized
       times = @options.preserve_times
-      if stat.nil? || !same_kind?(entry, stat)
+      # A link or a special that is a hard-link follower is compared by its
+      # attributes over whatever kind of name the sink holds (measured: stock
+      # prints `hL...p` for it over a file or a directory, and a regular
+      # follower over the same names is a new name, `+`).
+      replaces = !follower || entry.regular?
+      if stat.nil? || (replaces && !same_kind?(entry, stat))
         # A new file came from the peer, so it is a transfer; a new directory
         # or link was made here, so it is a local change.
         return Itemized.new(new_file: true, transfer: moved, local_change: !moved,

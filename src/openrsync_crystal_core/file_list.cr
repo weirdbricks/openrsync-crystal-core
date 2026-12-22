@@ -1323,7 +1323,7 @@ module OpenRsyncCrystalCore
       entry.xattrs = Xattrs.read(wire, xattrs, options.xattr_policy) if options.preserve_xattrs
       return unless options.protocol >= 30 && (flag & HARDLINKED) != 0
 
-      entry.hard_linked = true if entry.regular?
+      entry.hard_linked = true unless entry.directory?
     end
 
     # The ACL block `-A` puts in an entry: the access ACL, and then the default
@@ -1375,7 +1375,7 @@ module OpenRsyncCrystalCore
       if index < list.wire_base
         read_fields(wire, flag, state, options, entry)
         read_tail(wire, flag, options, entry, xattrs, acls)
-        entry.hard_linked = true if entry.regular?
+        entry.hard_linked = true unless entry.directory?
         entry.hard_link_leader = leader.name
         return entry
       end
@@ -1560,7 +1560,7 @@ module OpenRsyncCrystalCore
 
       entry.device = (flag & DEV_SAME) != 0 ? state.last_dev : (state.last_dev = read_identity_bits(wire))
       entry.inode = read_identity_bits(wire)
-      entry.hard_linked = entry.regular?
+      entry.hard_linked = !entry.directory?
     end
 
     # A device or inode is an identity, not a signed length: the writer sends
@@ -1907,10 +1907,16 @@ module OpenRsyncCrystalCore
     # group's first entry by where it arrived, not by where it sorts, so a
     # group that begins in one chunk can be continued in the next (see
     # FileChunks#leader_at on the reading side).
+    # Whether a name takes part in a hard-link group on the wire: the option is
+    # on, the name is not a directory, and the list marks it as linked.
+    protected def self.grouped?(entry : FileEntry, options : Options) : Bool
+      options.hard_links && !entry.directory? && entry.hard_linked?
+    end
+
     protected def self.identity_flag(entry : FileEntry, state : ListState,
                                      options : Options, groups : Hash({Int64, Int64}, Int32),
                                      index : Int32) : EntryFlag
-      return EntryFlag.new(0_u32, nil) unless options.hard_links && entry.regular? && entry.hard_linked?
+      return EntryFlag.new(0_u32, nil) unless grouped?(entry, options)
 
       if options.protocol >= 30
         key = {entry.device, entry.inode}

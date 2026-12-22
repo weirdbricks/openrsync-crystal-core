@@ -61,7 +61,9 @@ What 28 changes: the file-list flag word gains a second byte (so 0x04 turns
 from "same rdev" into "extended flags"), a device sends its major and minor
 halves apart with `SAME_RDEV_MAJOR` and a one-byte minor when it fits, only an
 entry whose inode is really shared sets `HARDLINKED` and carries an identity,
-and only a regular file carries a list digest. What 29 adds: filter rules may
+and only a regular file carries a list digest. A link or a special sharing an
+identity is hard-linked from 28 (stock makes each name on its own at 27), and a
+directory never is. What 29 adds: filter rules may
 use the modern grammar (modifiers, the four sided types, a merge directive),
 every request carries a change-flag word, one more end-of-phase round is
 exchanged for rsync's delay-updates phase, and the closing statistics carry the
@@ -2370,8 +2372,10 @@ chunked, all four roles; `spec/interop_changing_source_spec.cr`).
 - **Names a run leaves alone** (measured). A special it does not carry, or a
   device node an ordinary user cannot make, is a notice and exits 0; a socket is
   made by any user under `--specials`. Without `-l` a link the sink holds keeps
-  its stamp and group. A hard-link group outside `--max-size`/`--min-size` is
-  not linked either.
+  its stamp and group. A hard-link group of regular files outside
+  `--max-size`/`--min-size` is not linked either; the limits judge regular files
+  only, so a link or a special (and its group) is never ruled out by them
+  (measured: stock makes a symlink under `--max-size=5`).
 - **`-i` against stock** (issue 48). `%i %n%L` is the default, so a link's
   ` -> target` and a hard-link follower's ` => leader` are printed; a link whose
   target is made again earns `cLc........` (the checksum slot) and a name that
@@ -2381,10 +2385,17 @@ chunked, all four roles; `spec/interop_changing_source_spec.cr`).
   `*deleting  `, `%o` is `del.`, and a format with neither prints
   `deleting name`); every line a caller's `itemize_io` gets is escaped (`\#ooo`
   for a control byte, a stray byte and a C1 control; a whole UTF-8 character is
-  kept, which is stock's output under a UTF-8 locale). A hard-link group is led, as in stock, by the first name the sink already holds
-  as a regular file (or that a `--copy-dest`/`--link-dest` settles), else by the
-  last name of the group; names an option leaves alone (`-u`, `--existing`,
-  `--ignore-existing`, size limits) never lead (`HardLinks#elect`, issue 58),
+  kept, which is stock's output under a UTF-8 locale). A hard-link group of regular
+  files is led, as in stock, by the first name the sink already holds as a regular
+  file (or that a `--copy-dest`/`--link-dest` settles), else by the last name of
+  the group; names an option leaves alone (`-u`, `--existing`,
+  `--ignore-existing`, size limits) never lead (`HardLinks#elect`, issue 58). A
+  group that holds a link or a special is led by its first name in the list, not
+  by the name the sender marked (stock does the same, measured with a sender that
+  writes the group in another order; issue 175), and its followers are linked
+  to it whatever kind of name the sink holds at theirs: a link or a special
+  follower over a file or a directory is an attribute change in `-i`, as stock
+  prints it, where a regular follower is a new name;
   nor does a file an append leaves alone for being long enough: it is out of its
   group altogether (`Receiver#kept_by_append?`, issue 75).
   A receiving server tells its client what it would print (issue 56): from

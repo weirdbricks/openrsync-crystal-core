@@ -27,14 +27,41 @@ class HardLinksTest < Minitest::Test
     assert_empty build(entry("a.txt", 0, 0), entry("b.txt", 0, 0)).followers
   end
 
-  # Only regular files carry an identity at this protocol, and a directory
-  # that did carry one would still not be a link target.
-  def test_only_regular_files_join_a_group
+  # A directory is no link target, so it never joins a group, whatever identity
+  # it carries.
+  def test_a_directory_never_joins_a_group
     links = build(entry("a.txt", 7, 11),
-      entry("dir", 7, 11, mode: FileEntry::FORMAT_DIR),
-      entry("link", 7, 11, mode: FileEntry::FORMAT_LINK))
+      entry("dir", 7, 11, mode: FileEntry::FORMAT_DIR))
 
     assert_empty links.followers
+  end
+
+  # A symlink and a fifo with a shared identity are a group like a regular
+  # file's (issue 175: stock links them from protocol 28). A group that holds
+  # one of them is led by its first name, not by the receiver's election.
+  def test_links_and_specials_group_and_lead_with_their_first_name
+    links = build(entry("a.txt", 7, 11, mode: FileEntry::FORMAT_LINK),
+      entry("b.txt", 7, 11, mode: FileEntry::FORMAT_LINK),
+      entry("p", 7, 22, mode: FileEntry::FORMAT_FIFO),
+      entry("q", 7, 22, mode: FileEntry::FORMAT_FIFO))
+
+    assert_equal({"b.txt" => "a.txt", "q" => "p"}, links.followers)
+    elected = links.elect({} of String => String) { |_members| "b.txt" }
+    assert_equal({"b.txt" => "a.txt", "q" => "p"}, elected.followers)
+  end
+
+  # From protocol 30 a stock sender may name a later name of the group as its
+  # leader (the group is written in its own order). The receiver leads a link
+  # group with the first name of the list all the same.
+  def test_a_link_group_leads_with_its_first_name_not_the_named_one
+    follower = entry("a.txt", 0, 0, mode: FileEntry::FORMAT_LINK)
+    follower.hard_link_leader = "b.txt"
+    named = entry("b.txt", 0, 0, mode: FileEntry::FORMAT_LINK)
+    named.hard_linked = true
+
+    links = build(follower, named)
+
+    assert_equal({"b.txt" => "a.txt"}, links.elect({} of String => String) { nil }.followers)
   end
 
   # The leader is the first name of the group in the order the list was

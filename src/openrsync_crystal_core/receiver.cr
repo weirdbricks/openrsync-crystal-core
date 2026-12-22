@@ -1039,9 +1039,7 @@ module OpenRsyncCrystalCore
       create_implied_dirs(list)
       report_items(list, links)
       prepare_directories(list)
-      prepare_links(list)
-      prepare_specials(list)
-      check_ways(list)
+      prepare_ways(list, links)
       check_follower_ways(links) if links
 
       failed = exchange_requests do |requests|
@@ -1349,9 +1347,7 @@ module OpenRsyncCrystalCore
       create_implied_dirs(view)
       report_items(view, links)
       prepare_directories(view)
-      prepare_links(view)
-      prepare_specials(view)
-      check_ways(view)
+      prepare_ways(view, links)
       check_follower_ways(links) if links
       entries.each_slice(WINDOW) do |window|
         request_window(window.to_a, links, failed)
@@ -3606,7 +3602,7 @@ module OpenRsyncCrystalCore
       below_sink?(String.new(path, length))
     end
 
-    private def prepare_links(list : FileList) : Nil
+    private def prepare_links(list : FileList, linked : Set(String)) : Nil
       return unless @options.dry_run.disabled?
       return unless @options.preserve_links
 
@@ -3614,6 +3610,7 @@ module OpenRsyncCrystalCore
         next unless entry.symlink?
         next if undescribed?(entry)
         next if under_failed_dir?(entry.name)
+        next if linked.includes?(entry.name)
         target = entry.link
         raise ProtocolError.new("#{entry.name}: symlink without a target") unless target
 
@@ -3817,13 +3814,14 @@ module OpenRsyncCrystalCore
     # data behind them, so openrsync makes each one in `pre_fifo()`,
     # `pre_sock()` and `pre_dev()` while it walks the list; here they are made
     # with the rest of the tree, before anything is asked for.
-    private def prepare_specials(list : FileList) : Nil
+    private def prepare_specials(list : FileList, linked : Set(String)) : Nil
       return unless @options.dry_run.disabled?
 
       list.entries.each do |entry|
         next unless special?(entry)
         next if undescribed?(entry)
         next if under_failed_dir?(entry.name)
+        next if linked.includes?(entry.name)
 
         # The reference warns "skipping non-regular file" and goes on when the
         # transfer does not carry the kind, or when a node needs a privilege
@@ -3842,10 +3840,11 @@ module OpenRsyncCrystalCore
     # arrives: a link or a special that has to replace a directory the run may
     # not remove fails there, and so does the dry run (exit 23, as stock's).
     # Nothing is removed.
-    private def check_ways(list : FileList) : Nil
+    private def check_ways(list : FileList, linked : Set(String)) : Nil
       return if @options.dry_run.disabled?
 
       list.entries.each do |entry|
+        next if linked.includes?(entry.name)
         next unless way_made?(entry)
 
         path = path_for(entry)
@@ -4238,6 +4237,30 @@ module OpenRsyncCrystalCore
         !File.info?(path_for(entry), follow_symlinks: false).nil?
     end
 
+    # What the list makes before anything is requested: the directories are done
+    # above; here the links, specials and the ways they need are settled, leaving
+    # out the followers that will be linked to their leader (issue 175).
+    private def prepare_ways(list : FileList, links : HardLinks?) : Nil
+      linked = links ? linked_followers(list, links) : Set(String).new
+      prepare_links(list, linked)
+      prepare_specials(list, linked)
+      check_ways(list, linked)
+    end
+
+    # The names of the followers that will be linked to their leader, among the
+    # links and specials of a list: they are not made on their own account first,
+    # since the link replaces them and a directory in the way is dealt with once
+    # (issue 175). Asked before anything is made, so the answers are those a name
+    # gives before this run lands it.
+    private def linked_followers(list : FileList, links : HardLinks) : Set(String)
+      names = Set(String).new
+      list.entries.each do |entry|
+        next if entry.regular? || entry.directory?
+        names << entry.name if link_leader(entry, links)
+      end
+      names
+    end
+
     # The leader a hard-link follower is to be linked to, when it is to be
     # linked at all: the follower and its leader are both wanted. A follower
     # whose leader is skipped is a file of its own (stock asks for it, measured),
@@ -4252,7 +4275,7 @@ module OpenRsyncCrystalCore
       return leader unless @options.ignore_existing || @options.ignore_non_existing
 
       # The leader is asked about by name: a follower can come before it in the
-      # list, and a leader is always a regular file.
+      # list. A link or a special leader is never asked for (it has no data).
       leader if wanted?(entry) && wanted_name?(leader)
     end
 
@@ -4354,7 +4377,8 @@ module OpenRsyncCrystalCore
     # caller can leave the entry alone instead of asking for bytes it has
     # nowhere to put. A dry run removes nothing and answers what a real run
     # would.
-    private def make_way!(entry : FileEntry, path : String, info : File::Info?) : Bool
+    private def make_way!(entry : FileEntry, path : String, info : File::Info?,
+                          noun : String? = nil) : Bool
       return true if entry.directory? || entry.missing? || entry.pruned?
       return true unless info
       return true unless info.directory?
@@ -4366,10 +4390,10 @@ module OpenRsyncCrystalCore
 
       tell_peer("cannot delete non-empty directory: #{entry.name}")
       @errors += 1
-      report_problem("could not make way for new #{way_noun(entry)}: #{problem_text(entry.name)}")
+      report_problem("could not make way for new #{noun || way_noun(entry)}: #{problem_text(entry.name)}")
       false
     rescue error : File::Error
-      entry_failed("could not make way for new #{way_noun(entry)}:", entry.name, error)
+      entry_failed("could not make way for new #{noun || way_noun(entry)}:", entry.name, error)
       false
     end
 
@@ -5701,7 +5725,12 @@ module OpenRsyncCrystalCore
     # Whether `--max-size` or `--min-size` rules the file out. The receiving
     # side decides it: a stock sender lists every file and sends none of the
     # limits to a peer that sends, so a push of a large file reaches this side.
+    # The limits judge a regular file only: a link or a special is made whatever
+    # its size (measured against stock 3.5.0, a symlink under `--max-size=5`
+    # and a fifo under `--min-size=1`), and so is a hard-link follower of one.
     private def outside_size_limits?(entry : FileEntry) : Bool
+      return false unless entry.regular?
+
       (@options.max_size >= 0 && entry.size > @options.max_size) ||
         (@options.min_size >= 0 && entry.size < @options.min_size)
     end
@@ -7383,9 +7412,10 @@ module OpenRsyncCrystalCore
     # openrsync does this once the transfer is done, so a leader that only
     # arrives during this run is already in place.
     #
-    # Nothing is cleared before the leader is known to be there and to be a
-    # regular file. A leader the transfer never wrote (`--ignore-non-existing`
-    # skips one, and a group whose leader was skipped needs no link) would
+    # Nothing is cleared before the leader is known to be there and to be the
+    # kind of name it is (see #same_kind?). A leader the transfer never wrote
+    # (`--ignore-non-existing` skips one, and a group whose leader was skipped
+    # needs no link) would
     # otherwise leave the follower's own path unlinked and the link failing,
     # which lets a peer with `-H` erase any name it cares to call a follower.
     private def link_followers(links : HardLinks,
@@ -7409,10 +7439,12 @@ module OpenRsyncCrystalCore
         follower_path = path_for_name(follower)
         leader_path = path_for_name(leader)
 
-        # The leader has to be a real file, not a link: this is `lstat()`, so a
-        # link the peer made instead is not something to link to.
-        leader_info = File.info?(leader_path, follow_symlinks: false)
-        next unless leader_info && leader_info.file?
+        # The leader has to be what the list says it is, by `lstat()`: a regular
+        # file, or a link or a special of the kind the followers share (issue
+        # 175). A link the peer made where a regular file leads, or a file left
+        # where a link leads, is not something to link to.
+        leader_info = settled_leader(links, follower, leader, leader_path)
+        next unless leader_info
 
         follower_info = File.info?(follower_path, follow_symlinks: false)
         if follower_info && follower_info.same_file?(leader_info)
@@ -7443,6 +7475,43 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # The leader's `lstat()` when the leader is there as the kind the list says
+    # it is, else nil. A link or a special whose leader is not there as its kind
+    # failed to be made (a directory in its way, for one): it is made on its own
+    # account, and only the leader's failure is counted (measured, issue 175).
+    private def settled_leader(links : HardLinks, follower : String, leader : String,
+                               path : String) : File::Info?
+      entry = links.member(leader)
+      info = File.info?(path, follow_symlinks: false)
+      return info if info && (entry ? same_kind?(entry, info, path) : info.file?)
+
+      make_alone(links.member(follower)) unless entry.try(&.regular?)
+      nil
+    end
+
+    # Makes a link or a special that was left to its leader, when the leader is
+    # not there to link it to. Its own copy is made as the list's own entry would
+    # be (#prepare_links, #prepare_specials), so a link refused by --safe-links
+    # stays refused and a special this side does not carry is noticed.
+    private def make_alone(entry : FileEntry?) : Nil
+      return unless entry
+      return if entry.regular? || entry.directory?
+
+      if entry.symlink?
+        target = entry.link
+        return unless target && @options.preserve_links
+        return if @options.safe_links && LinkTarget.unsafe?(target, entry.name)
+
+        make_link(entry, target)
+      elsif special?(entry)
+        if skipped_special?(entry)
+          report_problem("skipping non-regular file #{problem_text(entry.name)}")
+        else
+          make_special(entry)
+        end
+      end
+    end
+
     # Empties the follower's name so the link can take it: openrsync unlinks
     # the path first, and removes a directory only when it is empty. The
     # caller has already checked that the leader exists and that the path
@@ -7461,15 +7530,26 @@ module OpenRsyncCrystalCore
     # Makes way for a follower that stands on a directory, as #make_way! does
     # for an ordinary file at the same name (issue 171): an empty directory
     # always goes, a non-empty one only when the run deletes or forces, and
-    # the same lines and exit status follow. A follower the list does not carry
-    # as a regular file (a link or a special, issue 175) keeps the old path,
-    # which removes no directory.
+    # the same lines and exit status follow. A link or a special follower is
+    # the same (issue 175), and stock names it a regular file in the message
+    # whatever its kind (measured).
     private def make_way_for_follower(links : HardLinks, follower : String,
                                       path : String, info : File::Info?) : Bool
       return true unless info && info.directory?
       return true unless entry = links.member(follower)
 
-      make_way!(entry, path, info)
+      make_way!(entry, path, info, "regular file")
+    end
+
+    # Whether what is at *path* is the kind of file *entry* describes, by its
+    # `lstat()`: a regular file, a symlink, or a special of the same kind (a
+    # fake-super special is a placeholder, see #same_special?).
+    private def same_kind?(entry : FileEntry, info : File::Info, path : String) : Bool
+      return info.file? if entry.regular?
+      return info.symlink? if entry.symlink?
+      return false if entry.directory?
+
+      special?(entry) && same_special?(entry, info, path)
     end
 
     # A dry run's answer for the followers that stand on a directory, which a

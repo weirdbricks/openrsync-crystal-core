@@ -28,6 +28,60 @@ class InteropHardLeaderTest < Minitest::Test
     run_shapes(directory_shapes)
   end
 
+  # A hard-linked symlink and fifo (issue 175). Stock links the names of such a
+  # group from protocol 28 and makes each name on its own at 27 (measured), and
+  # a directory in a follower's way is made way for as a file is, with the
+  # line stock prints for a regular file.
+  def test_a_group_of_a_link_and_a_fifo_is_linked_as_stock_links_it
+    run_shapes([
+      group_shape("nothing held", NONE),
+      group_shape("a symlink to the same target held at m", NONE, ->(_s : String, d : String, _x : String) {
+        File.symlink("../aux/outside/victim", File.join(d, "m"))
+      }),
+      group_shape("a file held at l, the leader's name", NONE, ->(_s : String, d : String, _x : String) {
+        put(File.join(d, "l"), "old\n", old: true)
+      }),
+      group_shape("--delete with a directory at m", ["--delete"], ->(_s : String, d : String, _x : String) {
+        put(File.join(d, "m", "inside"), "x\n")
+      }),
+      group_shape("a directory at m, kept", NONE, ->(_s : String, d : String, _x : String) {
+        put(File.join(d, "m", "inside"), "x\n")
+      }, status: PARTIAL, itemized: false),
+      group_shape("-n with a directory at m", ["-n"], ->(_s : String, d : String, _x : String) {
+        put(File.join(d, "m", "inside"), "x\n")
+      }, status: PARTIAL, itemized: false),
+    ])
+  end
+
+  # A hard-linked symlink to a path outside the destination is linked to its
+  # leader and never followed: the file beyond the link is neither written nor
+  # re-stamped, and nothing appears beside it. From protocol 28 both names are
+  # one link; at 27 stock makes each name a link of its own.
+  def test_a_hard_linked_symlink_to_a_path_outside_is_linked_not_followed
+    [27, 28, 29, 30, 31].each do |protocol|
+      shape = Shape.new("a link outside the destination at #{protocol}",
+        ->(s : String, _d : String, x : String) { group_source(s, x) },
+        ["-aH"], ["@SRC@/"], ->(x : String) { parsed(["-aH"], x) })
+      with_roots(shape) do |source, dest, aux, program|
+        status = run("pull", shape, source, dest, aux, program, protocol, false)
+        outside = File.join(aux, "outside")
+        victim = File.join(outside, "victim")
+        l = File.join(dest, "l")
+        m = File.join(dest, "m")
+
+        assert_equal 0, status, "protocol #{protocol}"
+        assert(File.symlink?(l) && File.symlink?(m), "both names are links, protocol #{protocol}")
+        assert_equal "../aux/outside/victim", File.readlink(m), "protocol #{protocol}"
+        same = File.info(l, follow_symlinks: false).same_file?(File.info(m, follow_symlinks: false))
+        assert_equal protocol >= 28, same, "linked from protocol 28, protocol #{protocol}"
+        assert_equal "keep\n", File.read(victim), "the file beyond the link is not written, protocol #{protocol}"
+        assert_equal Time.unix(1_600_000_000), File.info(victim).modification_time,
+          "the file beyond the link is not re-stamped, protocol #{protocol}"
+        assert_equal ["victim"], Dir.children(outside), "nothing appears beyond the link, protocol #{protocol}"
+      end
+    end
+  end
+
   # A name whose group arrives in a later chunk is no follower when it is left
   # alone, and the links made at the end must still leave it alone.
   def test_a_name_an_option_keeps_is_not_linked_over_later
@@ -195,6 +249,34 @@ class InteropHardLeaderTest < Minitest::Test
     list << shape("--delete with a directory at h1 and z/h3 held", ["--delete"], ["z/h3"], dir_at_h1,
       lines_chunked: false)
     list
+  end
+
+  # The source of the group shapes: a symlink to a file beyond the destination
+  # (`x/outside`, the side directory), a hard link to that link, and a fifo with
+  # a hard link to it.
+  private def group_source(s : String, x : String) : Nil
+    put(File.join(x, "outside", "victim"), "keep\n", old: true)
+    # Relative from the source and from the destination alike (both sit
+    # beside `aux`), so a run's random root never shows in the link's target.
+    File.symlink("../aux/outside/victim", File.join(s, "l"))
+    File.link(File.join(s, "l"), File.join(s, "m"))
+    LibC.mkfifo(File.join(s, "p"), 0o644)
+    File.link(File.join(s, "p"), File.join(s, "q"))
+  end
+
+  # One run of the group source, with the sink made by *held*, at every protocol
+  # a link group is compared at.
+  private def group_shape(label : String, words : Array(String),
+                          held : Proc(String, String, String, Nil)? = nil,
+                          **extra) : Shape
+    setup = ->(s : String, d : String, x : String) {
+      group_source(s, x)
+      held.try(&.call(s, d, x))
+    }
+    all = ["-aHi", *words]
+    Shape.new(label, setup, all, ["@SRC@/"], ->(x : String) { parsed(all, x) },
+      **{status: 0, links: true, itemized: true, lines_chunked: true,
+         protocols: [27, 28, 29, 30, 31]}.merge(extra))
   end
 
   private def option_shapes : Array(Shape)
