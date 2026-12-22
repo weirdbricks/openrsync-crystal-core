@@ -496,7 +496,9 @@ module OpenRsyncCrystalCore
                           cvs_words : Bool = false) : Tuple(FilterRule, Int32)
       field = field_end(line, pos)
       type, modifiers, pattern_start =
-        parse_command_at(line, pos, field, default_type, patterns_only, cvs_words)
+        parse_command_at(line, pos, field, default_type, patterns_only, cvs_words,
+          word_split)
+      refuse_word_modifiers(line, pos, type, modifiers, word_split, patterns_only)
 
       # 'C' sets both spellings of the CVS modifier; the kind of rule decides
       # which one stays, ported from the untangling in `parse_rule_impl`.
@@ -598,15 +600,35 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # A word of a word-split list is a rule of its own, and stock refuses a
+    # merge-only letter on such a rule ("invalid modifier", measured with `-n -k`
+    # in a `.w` file). The path rules of a list that is not split keep
+    # openrsync's leniency, so only a word is refused here.
+    private def refuse_word_modifiers(line : String, pos : Int32, type : RuleType,
+                                      modifiers : RuleModifier, word_split : Bool,
+                                      patterns_only : Bool) : Nil
+      return if !word_split || patterns_only
+      return if type.merge? || type.dir_merge?
+      return if (modifiers & FilterRule::MERGE_ONLY) == RuleModifier::None
+
+      raise FilterError.new("invalid modifier in filter rule: #{word_at(line, pos).inspect}")
+    end
+
+    # The rule's word in a word-split line: from `pos` to the next blank.
+    private def word_at(line : String, pos : Int32) : String
+      line.byte_slice(pos, blank_start(line, pos) - pos)
+    end
+
     # The command of the rule at `pos`: in a CVS list a bare `!` word is the
     # clear, and every other word goes through `parse_prefix`.
     private def parse_command_at(line : String, pos : Int32, field : Int32,
                                  default_type : RuleType, patterns_only : Bool,
-                                 cvs_words : Bool) : Tuple(RuleType, RuleModifier, Int32)
+                                 cvs_words : Bool,
+                                 word_split : Bool = false) : Tuple(RuleType, RuleModifier, Int32)
       if cvs_words && bare_bang?(line, pos)
         {RuleType::Clear, RuleModifier::None, pos + 1}
       else
-        parse_prefix(line, pos, field, default_type, patterns_only)
+        parse_prefix(line, pos, field, default_type, patterns_only, word_split)
       end
     end
 
@@ -614,7 +636,8 @@ module OpenRsyncCrystalCore
     # type when the line carries none.
     private def parse_prefix(line : String, pos : Int32, field : Int32,
                              default_type : RuleType,
-                             patterns_only : Bool = false) : Tuple(RuleType, RuleModifier, Int32)
+                             patterns_only : Bool = false,
+                             word_split : Bool = false) : Tuple(RuleType, RuleModifier, Int32)
       type = RuleType::None
       modifiers = RuleModifier::None
       tail = line.byte_slice(pos)
@@ -624,13 +647,29 @@ module OpenRsyncCrystalCore
       end
 
       unless type.none?
-        # The pattern starts after one separator, if there is one.
-        return {type, modifiers, field < line.bytesize ? field + 1 : field}
+        return {type, modifiers,
+                command_pattern_start(line, pos, field, type, word_split)}
       end
 
       # A line with no command is only a rule when a default was given.
       raise FilterError.new("no rule command in #{line.inspect}") if default_type.none?
       {default_type, modifiers, pos}
+    end
+
+    # Where the pattern of a rule with a command starts: after its one
+    # separator, if there is one. In a word-split list a blank ends the word, so
+    # a command followed by one has no pattern: stock reads `- n` as the word
+    # `-` and refuses it. `_` joins a pattern to its command in the same word
+    # (`-_a`). A clear takes no pattern, so `!_` is refused as stock refuses it.
+    private def command_pattern_start(line : String, pos : Int32, field : Int32,
+                                      type : RuleType, word_split : Bool) : Int32
+      return field if field >= line.bytesize
+      return field + 1 unless word_split
+      return field if blank?(line.byte_at(field))
+      if type.clear?
+        raise FilterError.new("'!' rule has trailing characters: #{word_at(line, pos).inspect}")
+      end
+      field + 1
     end
 
     # Evaluates the rules against one path, ported from `rules_match`. `side`

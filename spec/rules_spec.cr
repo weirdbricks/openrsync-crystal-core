@@ -239,6 +239,27 @@ class RulesTest < Minitest::Test
     assert_equal(-1, rules.match("plain", false, Side::Sender))
   end
 
+  # A word of a word-split file is a rule of its own, and stock refuses a word
+  # it cannot read as one (#213, measured with `.w`): a merge-only letter is an
+  # invalid modifier, a command whose word has no pattern is refused, and a `!`
+  # takes no pattern. Only `_` joins a pattern to its command within the word.
+  def test_a_word_split_word_refused_by_stock_is_refused
+    ["-n -k\n", "- n\n", "+n\n", "n\n", "-!\n", "--\n", "-/n\n", "!_\n", "-a\n"].each do |text|
+      assert_raises(FilterError, text.inspect) do
+        Rules.new.add_file("words", inherited: RuleModifier::MergeWordSplit, text: text)
+      end
+    end
+  end
+
+  def test_a_word_split_word_takes_its_pattern_after_an_underscore
+    rules = Rules.new
+    rules.add_file("words", inherited: RuleModifier::MergeWordSplit,
+      text: "-_k\n!\n-_z +_a\n")
+    assert_equal 0, rules.match("k", false, Side::Sender)
+    assert_equal(-1, rules.match("z", false, Side::Sender))
+    assert_equal 1, rules.match("a", false, Side::Sender)
+  end
+
   def test_a_missing_merge_file_is_an_error
     rules = Rules.new
     assert_raises(FilterError) { rules.add("merge,- /nonexistent/rules") }

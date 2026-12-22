@@ -66,6 +66,34 @@ class InteropFilterMatchTest < Minitest::Test
     end
   end
 
+  # A word-split merge file (`.w`) is a rule per word. Stock refuses a file
+  # with a word that is not a rule (#213), and the port's parser must refuse
+  # the same files and accept the rest.
+  WORD_FILES = ["-n -k\n", "- n\n", "n\n", "-!\n", "--\n", "!_\n", "-_k\n!\n", "!\n"]
+
+  def test_a_word_split_merge_file_is_refused_where_stock_refuses
+    source = File.join(@root, "words_src")
+    Dir.mkdir_p(source)
+    File.write(File.join(source, "a"), "x")
+    WORD_FILES.each_with_index do |text, index|
+      words = File.join(@root, "words#{index}")
+      File.write(words, text)
+      dest = File.join(@root, "words_dst#{index}")
+      Dir.mkdir_p(dest)
+
+      err = IO::Memory.new
+      status = Process.run("rsync", ["-a", "--filter=.w #{words}", "#{source}/", "#{dest}/"],
+        output: Process::Redirect::Close, error: err)
+      port_refuses = begin
+        Rules.new.add_file(words, inherited: RuleModifier::MergeWordSplit)
+        false
+      rescue FilterError
+        true
+      end
+      assert_equal !status.success?, port_refuses, "#{text.inspect}: stock #{status.exit_code} #{err}"
+    end
+  end
+
   # With `--delete` the sink loses what the source lacks unless a rule protects
   # it, and `--delete-excluded` also takes what an exclude hides.
   def test_random_rule_sets_delete_what_stock_deletes

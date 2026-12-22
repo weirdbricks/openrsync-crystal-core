@@ -2806,6 +2806,10 @@ used for everything else.
   or `;` is a pattern (`--exclude='#*#'`), and `--filter='#x'` with no command
   is refused ("no rule command"), as stock refuses it. A word-split line
   (`w`, a `.cvsignore`, `CVSIGNORE`) has no comments: its words are rules.
+  A `w` word is a rule of its own (#213, measured with `.w`): a merge-only
+  letter is an invalid modifier (`-n`), a command followed by a blank has no
+  pattern (`- n` is refused), a `!` takes no pattern (`!_` is refused), and
+  only `_` joins a pattern to its command (`-_k` is an exclude of `k`).
   The words of a CVS list (`:C`, `-C`, `CVSIGNORE`) are patterns, so `- plain`
   is the patterns `-` and `plain`, and a word that is exactly `!` is the clear
   (#201, measured). A `-`/`+` merge's words are patterns too, but its `!` is a
