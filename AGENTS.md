@@ -3468,6 +3468,30 @@ entry points, so change the list in both places together.
   transfer, so neither the digest nor the block offer describes a file outside
   the sink.
 
+- **A relative `--temp-dir` is below the sink, and a link there is refused
+  (issue 251).** Stock reads a relative `--temp-dir` from the destination, and
+  so does this port. Measured against stock 3.5.0 at protocols 27, 29, 30 and
+  31, push and pull, for a destination that exists, a single file to a new name
+  and into a directory: a missing directory is refused with "The temp-dir does
+  not exist: t" after the list is in and after the destination is made, exit 1
+  (a push below protocol 31 exits 12, stock and port alike), and the same with
+  `-n`, `--inplace` and `--delay-updates`. `--delete` (during, or
+  before) removes a directory the source does not have, and the transfer then
+  fails with 23 as stock's does; `--delete-after` and `--delete-delay` remove
+  it after, and the run completes. Where stock follows a link at that name, this
+  port does not. A peer can send a link where the directory is, in the same run
+  (`a -> /outside` sorted ahead of the files, over an empty directory `a`) or in
+  an earlier one. Stock then builds its temporary files outside the sink and
+  leaves three of them there when the rename fails (exit 23). Here a link below
+  the sink is refused at the start (exit 1, the message names the directory,
+  `Receiver#check_temp_dir!`), or, in the same run, before the next temporary
+  file is created (`Receiver#guard_temp_dir!`: a `ProtocolError`, exit 2, nothing
+  written outside). The walk is the one the holding directories use (issue 83).
+  An absolute `--temp-dir` is not changed, a link in it included, since the
+  caller named it. A `..` in `--temp-dir` is refused when the option is read
+  (exit 1, nothing written); stock refuses each file with `mkstemp` EINVAL and
+  exit 23, and makes the destination first.
+
 - **`--fake-super` is rsync's, and it changes no wire bytes.** The file list is
   identical with and without it, so `FileList::Options` knows nothing about it;
   what changes is what each side does with the stat. A *sending* walk reads each
@@ -4094,10 +4118,14 @@ it did when every answer took the second pass.
   `mkstempat()`), and renames it into place from there. A rename that crosses
   filesystems is refused with the reason rather than copied, which is where this
   port refuses something stock rsync does silently (`rename_into_place`). Only
-  the last component of a `validate_path!`-validated name is spent, and both
-  directories are checked once before the list is read (`Receiver.work_dir`: an
-  empty name, a `/`, a control byte or a `..` component is refused, and the
-  caller's `--temp-dir` must exist).
+  the last component of a `validate_path!`-validated name is spent. The
+  directories are checked when they are named (`Receiver.work_dir`: an empty
+  name, a `/`, a control byte or a `..` component is refused), and an absolute
+  `--temp-dir` must exist before the list is read. A relative one is below the
+  sink, so it is checked once the sink is settled, after the list and as stock
+  does it (issue 251); every temporary file then re-walks its components below
+  the sink, since a link can arrive in the same run (see the deliberate
+  divergence on links below the sink).
 
 - **A file written in place is the destination itself.** `--inplace` skips the
   temp file and the rename: the receiver opens the destination
@@ -4112,8 +4140,10 @@ it did when every answer took the second pass.
   `--sparse` writes zero runs rather than punching holes (that needs
   `fallocate`, which this port does not bind), and a redo re-opens the
   destination rather than a pristine copy. `--partial-dir` is refused with it
-  as rsync refuses it, `--partial` and `--temp-dir` are accepted and inert, and
-  `--backup` copies the old bytes aside first, which makes that copy the basis.
+  as rsync refuses it, `--partial` is accepted and inert, `--temp-dir` is accepted
+  and inert but its directory is still checked as stock checks it (a missing one
+  is exit 1 with `-n` and `--inplace` too, issue 251), and `--backup` copies the
+  old bytes aside first, which makes that copy the basis.
 
   **A basis that changed under its own answer fails that file, not the run.**
   Two names of one inode in the destination do it: updating the first rewrites

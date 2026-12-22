@@ -572,7 +572,10 @@ module OpenRsyncCrystalCore
       @partial_dir = Receiver.work_dir("--partial-dir",
         @options.delay_updates ? @options.delay_holding_dir : @options.partial_dir)
       @log = build_log
-      check_temp_dir!
+      # An absolute `--temp-dir` is checked here, as it always was. A relative
+      # one is checked once the sink is settled (`#resolve_destination`'s
+      # callers), since it is below that.
+      check_temp_dir! if @temp_dir.try(&.starts_with?('/'))
     end
 
     # Opens the peer's log file, or nil when none was named. A dry run opens
@@ -598,17 +601,53 @@ module OpenRsyncCrystalCore
       LogFile.open(name, @options.log_format)
     end
 
+    # The directory temporary files are built in, as this side uses it: an
+    # absolute `--temp-dir` as it stands, and a relative one below the sink,
+    # as stock's is (`--temp-dir=t` is the destination's `t`). Nil when none
+    # was named. The sink is settled by the time a file is written.
+    private def temp_dir_path : String?
+      dir = @temp_dir
+      return unless dir
+
+      dir.starts_with?('/') ? dir : File.join(@sink, dir)
+    end
+
+    # The first component of a relative `--temp-dir` below the sink that is not
+    # a real directory (a link the peer sent or left there), or nil.
+    private def broken_temp_parent : String?
+      dir = @temp_dir
+      return if dir.nil? || dir.starts_with?('/')
+
+      Receiver.broken_below(@sink, dir)
+    end
+
     # Refuses a `--temp-dir` this side cannot build a file in. It is not made
     # here, unlike a partial directory: the caller named a scratch space, and
     # one that is not there is a wrong arrangement rather than something to
-    # invent. rsync 3.5.0 refuses the same value with its own "the temp-dir
-    # does not exist" and exit 1, so a caller already knows this refusal.
+    # invent. Checked once the sink is settled, as stock does it (after the
+    # list, after the destination is made, before any transfer, and with
+    # `-n` or `--inplace` too). rsync 3.5.0 refuses the same value with its own
+    # "the temp-dir does not exist" and exit 1, so a caller already knows this
+    # refusal.
     private def check_temp_dir! : Nil
-      dir = @temp_dir
+      dir = temp_dir_path
       return unless dir
-      return if File.directory?(dir)
+      return if broken_temp_parent.nil? && File.directory?(dir)
 
       raise Error.new("--temp-dir: #{dir} is not a directory this side can build a file in")
+    end
+
+    # Refuses a relative `--temp-dir` whose components below the sink have
+    # become links since the check: a name the peer sent can replace the
+    # directory in the same run, and a file built through it would be written
+    # outside the destination (issue 251; the same rule as the holding
+    # directories of issue 83). Run before every temporary file is created.
+    private def guard_temp_dir!(entry : FileEntry) : Nil
+      component = broken_temp_parent
+      return unless component
+
+      raise ProtocolError.new(
+        "#{entry.name}: #{component} is not a directory inside the sink")
     end
 
     # Holds every name of a list that arrived in one piece against what was
@@ -1008,6 +1047,7 @@ module OpenRsyncCrystalCore
       # This runs before anything is created, so every path below is resolved
       # against the sink it settles on.
       resolve_destination(list)
+      check_temp_dir!
       settle_rules_base
       # The backup scheme is settled first, for the same reason and so that
       # one this side cannot run is refused before the first name is written
@@ -1298,6 +1338,7 @@ module OpenRsyncCrystalCore
       # nothing left to sort here: the wire index is the position in the sorted
       # chunk that `FileChunks` assigned.
       resolve_destination(chunks.list)
+      check_temp_dir!
       settle_rules_base
       @backup = build_backup
       @basis = BasisDirs.for(@options, @sink)
@@ -6127,7 +6168,14 @@ module OpenRsyncCrystalCore
       dir = @partial_dir
       return if dir.nil? || dir.starts_with?('/')
 
-      current = File.dirname(path)
+      Receiver.broken_below(File.dirname(path), dir)
+    end
+
+    # The first component of the relative `dir`, walked below `base`, that is
+    # not a real directory, or nil when every component is sound or not there
+    # yet. Shared by the holding directories and `--temp-dir` (issues 83, 251).
+    def self.broken_below(base : String, dir : String) : String?
+      current = base
       relative = [] of String
       dir.split('/').each do |part|
         next if part.empty? || part == "."
@@ -6281,8 +6329,9 @@ module OpenRsyncCrystalCore
     # there for the case where the process is writing into somebody else's
     # directory with an id it does not own.
     private def open_temp(entry : FileEntry, path : String) : {String, IO::FileDescriptor}
+      guard_temp_dir!(entry)
       loop do
-        name = Receiver.temp_name(@temp_dir, path, entry.name,
+        name = Receiver.temp_name(temp_dir_path, path, entry.name,
           "openrsync.#{Random::Secure.hex(8)}")
         fd = Chunks.open_descriptor(name,
           LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL, 0o600,
