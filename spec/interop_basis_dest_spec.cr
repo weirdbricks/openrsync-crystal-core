@@ -1,5 +1,6 @@
 require "./spec_helper"
 require "file_utils"
+require "socket"
 
 # The alternate basis directories against stock rsync 3.5.0, in both roles.
 #
@@ -345,6 +346,137 @@ class InteropBasisDestTest < Minitest::Test
     end
   end
 
+  # A fifo or a socket in a basis directory is a copy of the node the sender
+  # describes when it is the same kind of node with the attributes this run
+  # preserves (issue 188). It has no contents to compare: `--compare-dest` leaves
+  # the name absent and `--link-dest` hard-links the node, as stock rsync 3.5.0
+  # does at 27, 29, 30 and 31 (measured). A node of another kind, or one whose
+  # mode differs under `-p`, is made anew.
+  NODE_PROTOCOLS = [27, 29, 30, 31]
+
+  def test_compare_and_link_dest_settle_a_node_the_basis_holds
+    {"pipe" => "fifo", "sock" => "socket"}.each do |name, kind|
+      NODE_PROTOCOLS.each do |protocol|
+        {OpenRsyncCrystalCore::BaseMode::Compare, OpenRsyncCrystalCore::BaseMode::Link}.each do |mode|
+          with_trees do |source, dest, basis|
+            make_node(File.join(source, name), kind, 0o644)
+            make_node(File.join(basis, name), kind, 0o644)
+
+            pull(source, dest, basis_options(mode, basis, specials: true), protocol)
+
+            target = File.join(dest, name)
+            case mode
+            when OpenRsyncCrystalCore::BaseMode::Compare
+              assert_nil node_type(target),
+                "#{kind} at #{name} the basis held was made in the sink under #{mode} at #{protocol}"
+            else
+              assert_equal kind_type(kind), node_type(target),
+                "#{kind} at #{name} was not linked under #{mode} at #{protocol}"
+              assert_same_file File.join(basis, name), target
+              assert_equal 2, OpenRsyncCrystalCore::FileIdentity.links(target)
+            end
+            assert_equal kind_type(kind), node_type(File.join(basis, name)),
+              "the basis node was changed under #{mode} at #{protocol}"
+          end
+        end
+      end
+    end
+  end
+
+  # A node that the basis holds with another kind, or with a mode `-p` does not
+  # accept, is not a copy: the sink gets the node the sender describes, made
+  # anew and not linked to the basis one.
+  def test_a_node_the_basis_holds_as_another_kind_or_mode_is_made_anew
+    [
+      {"pipe", "socket", 0o644},
+      {"sock", "fifo", 0o644},
+      {"pipe", "fifo", 0o600},
+    ].each do |name, basis_kind, basis_mode|
+      NODE_PROTOCOLS.each do |protocol|
+        with_trees do |source, dest, basis|
+          source_kind = name == "pipe" ? "fifo" : "socket"
+          make_node(File.join(source, name), source_kind, 0o644)
+          make_node(File.join(basis, name), basis_kind, basis_mode)
+
+          pull(source, dest, basis_options(OpenRsyncCrystalCore::BaseMode::Link, basis,
+            specials: true), protocol)
+
+          target = File.join(dest, name)
+          assert_equal kind_type(source_kind), node_type(target),
+            "#{source_kind} at #{name} was not made at #{protocol}"
+          refute_same_file File.join(basis, name), target
+        end
+      end
+    end
+  end
+
+  # A basis entry that is a link is never followed: a node it points at outside
+  # the basis directory is not a copy, so nothing is linked to it and nothing is
+  # written through it.
+  def test_a_node_reached_through_a_basis_link_is_not_a_copy
+    [OpenRsyncCrystalCore::BaseMode::Compare, OpenRsyncCrystalCore::BaseMode::Link].each do |mode|
+      PROTOCOLS.each do |protocol|
+        with_trees do |source, dest, basis|
+          outside = File.join(File.dirname(basis), "outside")
+          Dir.mkdir_p(outside)
+          make_node(File.join(source, "pipe"), "fifo", 0o644)
+          make_node(File.join(outside, "pipe"), "fifo", 0o644)
+          File.symlink(File.join(outside, "pipe"), File.join(basis, "pipe"))
+          stamp(File.join(outside, "pipe"))
+
+          pull(source, dest, basis_options(mode, basis, specials: true), protocol)
+
+          target = File.join(dest, "pipe")
+          assert_equal File::Type::Pipe, node_type(target),
+            "the node was not made in the sink under #{mode} at #{protocol}"
+          refute_same_file File.join(outside, "pipe"), target
+          assert_equal File::Type::Pipe, node_type(File.join(outside, "pipe")),
+            "the node outside the basis directory was changed"
+          assert File.symlink?(File.join(basis, "pipe")), "the basis link was changed"
+        end
+      end
+    end
+  end
+
+  # What `-i` prints for a node the basis settles: nothing, under either family
+  # that settles it, as stock rsync 3.5.0 prints nothing (measured). A node that
+  # is made anew is itemized as any new node is.
+  def test_itemize_prints_nothing_for_a_node_the_basis_answered_for
+    {OpenRsyncCrystalCore::BaseMode::Compare, OpenRsyncCrystalCore::BaseMode::Link}.each do |mode|
+      with_trees do |source, dest, basis|
+        make_node(File.join(source, "pipe"), "fifo", 0o644)
+        make_node(File.join(basis, "pipe"), "fifo", 0o644)
+
+        lines = pull_itemized(source, dest, basis_options(mode, basis, specials: true), 31)
+
+        refute lines.any?(&.ends_with?(" pipe")),
+          "the itemized report claimed a node the basis answered for: #{lines}"
+      end
+    end
+  end
+
+  # A node the basis holds that does not settle its name is made anew, and `-i`
+  # reports the difference from that basis node the way stock rsync 3.5.0 does
+  # (measured): a local change with the checksum slot, and the mode or the stamp
+  # when they disagree. A basis of another kind is compared the same way.
+  def test_itemize_names_a_node_made_over_a_basis_node_by_what_differs
+    {
+      {0o600, 1_600_000_000_i64, "cSc..p..... pipe"},
+      {0o644, 1_500_000_000_i64, "cSc.t...... pipe"},
+    }.each do |basis_mode, basis_time, line|
+      with_trees do |source, dest, basis|
+        make_node(File.join(source, "pipe"), "fifo", 0o644)
+        make_node(File.join(basis, "pipe"), "fifo", basis_mode)
+        File.utime(Time.unix(basis_time), Time.unix(basis_time), File.join(basis, "pipe"))
+
+        lines = pull_itemized(source, dest, basis_options(OpenRsyncCrystalCore::BaseMode::Compare,
+          basis, specials: true), 31)
+
+        assert_includes lines, line, "mode #{basis_mode} time #{basis_time}: stock's line for the node was not made: #{lines}"
+      end
+    end
+  end
+
   # A dry run decides what it would do and changes nothing: no copy, no link,
   # and nothing written into the directory the caller named.
   def test_a_dry_run_links_and_copies_nothing
@@ -576,9 +708,9 @@ class InteropBasisDestTest < Minitest::Test
   # family under test.
   private def basis_options(mode : OpenRsyncCrystalCore::BaseMode, *dirs : String,
                             delete : Bool = false, checksum : Bool = false,
-                            dry_run : Bool = false)
+                            dry_run : Bool = false, specials : Bool = false)
     OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
-      preserve_perms: true, preserve_links: true, alt_base_mode: mode,
+      preserve_perms: true, preserve_links: true, specials: specials, alt_base_mode: mode,
       basedir: dirs.to_a, checksum: checksum,
       dry_run: dry_run ? OpenRsyncCrystalCore::DryRun::Full : OpenRsyncCrystalCore::DryRun::Disabled,
       del: delete ? OpenRsyncCrystalCore::DeleteMode::Before : OpenRsyncCrystalCore::DeleteMode::None)
@@ -832,6 +964,28 @@ class InteropBasisDestTest < Minitest::Test
   private def linked(entry : String) : String
     device, inode, count, rest = entry.split(':', 4)
     "#{device}:#{inode}:#{count.to_i + 1}:#{rest}"
+  end
+
+  # A fifo or a socket at `path`, with the mode given. A socket is made by
+  # binding one and closing it, which leaves the node in place.
+  private def make_node(path : String, kind : String, mode : Int32) : Nil
+    if kind == "fifo"
+      assert_equal 0, LibC.mkfifo(path, mode.to_u16)
+    else
+      UNIXServer.new(path).close(delete: false)
+    end
+    File.chmod(path, mode)
+    stamp(path)
+  end
+
+  # The type of the node at `path`, without following a link, or nil when
+  # nothing is there.
+  private def node_type(path : String) : File::Type?
+    File.info?(path, follow_symlinks: false).try(&.type)
+  end
+
+  private def kind_type(kind : String) : File::Type
+    kind == "fifo" ? File::Type::Pipe : File::Type::Socket
   end
 
   private def assert_same_file(expected : String, actual : String) : Nil

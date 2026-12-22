@@ -3426,6 +3426,18 @@ used for everything else.
   copy is preferred over the caller's directories, where rsync keeps both in
   one list.
 
+- **A fifo, socket or device node in a basis directory settles its name like a
+  symlink (issue 188).** Measured against stock 3.5.0 at 27, 29, 30 and 31: a
+  basis node of the same kind with the attributes this run preserves
+  (without `-p` the copy's mode is its own) makes `--compare-dest` leave an
+  absent name absent and `--link-dest` hard-link the node into it; a name the
+  sink already holds goes the ordinary way (stock keeps a node of the same kind
+  and makes a new one over anything else); `--copy-dest` makes the node anew.
+  A node the basis settles earns no `-i` line; one made over a basis node that
+  does not settle it is itemized as a local change against that node (`cSc`,
+  with `p` or `t` where the mode or stamp differ), not as a new name.
+  A basis link is never followed to reach a node outside the basis directories.
+
 - **A basis directory that is not there is a notice, not a refusal (issue
   174).** A missing one, a dangling symlink and a file are left out of the
   search with the line stock prints (`--link-dest arg does not exist: DIR`,

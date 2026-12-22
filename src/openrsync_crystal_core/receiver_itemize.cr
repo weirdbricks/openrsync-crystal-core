@@ -109,7 +109,10 @@ module OpenRsyncCrystalCore
     # the three do leave a copy or a link behind. A hard-link follower is the
     # exception: its link is a line of its own.
     private def basis_answers?(entry : FileEntry, links : HardLinks?) : Bool
-      entry.regular? && link_leader(entry, links).nil? && basis_settles?(entry)
+      return false unless link_leader(entry, links).nil?
+      return !settling_special(entry).nil? if special?(entry)
+
+      entry.regular? && basis_settles?(entry)
     end
 
     # Whether an alternate basis directory already holds a directory at the
@@ -146,7 +149,7 @@ module OpenRsyncCrystalCore
       return if follower && linked_already?(entry, links)
       moved = entry.regular? && !follower &&
               verdict(entry, stat, path, digest_readable?(entry)).transfer?
-      flags = item_flags(entry, stat, moved, path, follower)
+      flags = flags_for(entry, stat, moved, path, follower)
       return unless unchanged || flags.changed?(entry.mode)
 
       {flags, follower && links ? links.followers[entry.name]? : nil}
@@ -286,6 +289,42 @@ module OpenRsyncCrystalCore
         acl: acl_moved?(entry, path, stat),
         xattr: xattr_moved?(entry, path),
         preserving_times: times,
+      )
+    end
+
+    # The flags of one name: a special the sink does not hold is compared with
+    # the basis node it would have settled, when one does not settle it.
+    private def flags_for(entry : FileEntry, stat : File::Info?, moved : Bool,
+                          path : String, follower : Bool) : Itemized
+      if stat.nil? && !follower && special?(entry) && (copy = basis_node(entry))
+        return basis_node_flags(entry, copy)
+      end
+
+      item_flags(entry, stat, moved, path, follower)
+    end
+
+    # The first node of the basis directories a special the sink does not hold
+    # is made beside, when it does not settle the name (see `settling_special`).
+    private def basis_node(entry : FileEntry) : String?
+      @basis.try(&.first_copy(entry.name, BasisDirs::Kind::Special))
+    end
+
+    # The flags of a special made anew over a basis node that does not settle
+    # it. Stock compares the node it makes with the basis node, and reports the
+    # difference as a local change: the checksum slot always, the mode when `-p`
+    # disagrees and the stamp when `-t` does (issue 188, measured against stock
+    # 3.5.0: `cSc.t......` for a stamp, `cSc..p.....` for a mode). A basis of
+    # another kind of node is compared the same way.
+    private def basis_node_flags(entry : FileEntry, copy : String) : Itemized
+      held = File.info?(copy, follow_symlinks: false)
+      return Itemized.new(new_file: true, local_change: true, preserving_times: @options.preserve_times) unless held
+
+      Itemized.new(
+        local_change: true,
+        checksum: true,
+        perms: perms_moved?(entry, held, copy),
+        time: @options.preserve_times && !same_stamp?(entry, copy),
+        preserving_times: @options.preserve_times,
       )
     end
 

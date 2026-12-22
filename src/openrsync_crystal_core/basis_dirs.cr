@@ -27,6 +27,9 @@ module OpenRsyncCrystalCore
   #   `--link-dest` links the copy, while `--copy-dest` needs nothing there at
   #   all, since the ordinary path makes the same link (see
   #   `Receiver#prepare_links`);
+  # * a fifo, a socket or a device node is looked up the same way, and is a copy
+  #   only when it is that kind of node; `--compare-dest` leaves the name absent
+  #   and `--link-dest` links it, as for a symlink (`Receiver#settle_basis_special`);
   # * a directory named here is the caller's, not the peer's. It may be
   #   anywhere on the system, and the name that reaches it is the peer's, so
   #   the name is only ever spent *inside* one of these directories and a copy
@@ -126,6 +129,10 @@ module OpenRsyncCrystalCore
       # A directory, looked up only to know whether `-i` should stay quiet about
       # one the basis already holds (issue 162).
       Directory
+
+      # A fifo, a socket or a device node. It has no contents, so it is a copy
+      # when it is the node the entry describes, and it is never followed.
+      Special
     end
 
     # The first copy of `name` a search may use, or nil when no directory
@@ -174,8 +181,7 @@ module OpenRsyncCrystalCore
       path = File.join(dir.path, name)
       info = File.info?(path, follow_symlinks: false)
       return unless info
-      return path if kind.symlink? && info.symlink?
-      return path if kind.directory? && info.directory?
+      return path if own_kind?(info, kind)
       return unless kind.regular? && info.file?
 
       # The last component is not a link, so what is left is a link in one of
@@ -188,6 +194,24 @@ module OpenRsyncCrystalCore
       # A component this side may not search holds no copy, which is what
       # stock rsync finds too: the entry is transferred, not refused.
       nil
+    end
+
+    # Whether the node itself is the kind a lookup asked for. A regular file is
+    # checked by the caller, since it also has to resolve inside its directory.
+    private def own_kind?(info : File::Info, kind : Kind) : Bool
+      case kind
+      in .symlink?   then info.symlink?
+      in .directory? then info.directory?
+      in .special?   then special_node?(info)
+      in .regular?   then false
+      end
+    end
+
+    # Whether a name is a fifo, a socket or a device node, the kinds
+    # `Receiver#special?` makes without data.
+    private def special_node?(info : File::Info) : Bool
+      type = info.type
+      type.pipe? || type.socket? || type.character_device? || type.block_device?
     end
 
     # Whether a received name may be spent inside a basis directory: a name the

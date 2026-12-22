@@ -3909,6 +3909,8 @@ module OpenRsyncCrystalCore
     private def make_special(entry : FileEntry) : Nil
       guard_parents!(entry.name)
       path = path_for(entry)
+      return if settle_basis_special(entry, path)
+
       info = File.info?(path, follow_symlinks: false)
 
       if info && !same_special?(entry, info, path)
@@ -3929,6 +3931,56 @@ module OpenRsyncCrystalCore
       apply_metadata(entry, path)
     rescue error : File::Error
       entry_failed("special file failed:", entry.name, error)
+    end
+
+    # What the alternate basis directories make of one fifo, socket or device
+    # node, and whether they settled it. A node has no contents, so the copy
+    # that agrees is a node of the same kind with the attributes this run
+    # preserves (issue 188, measured against stock 3.5.0 at 27, 29, 30 and 31:
+    # without `-p` a copy's mode is its own). `--compare-dest` leaves an absent
+    # name absent, and `--link-dest` hard-links the node into an absent name, as
+    # for a symlink. A name the sink already holds goes the ordinary way: stock
+    # keeps a node of the same kind there and makes a new one over anything else
+    # (measured). A `--copy-dest` copy is no basis for a node: stock makes the
+    # node anew.
+    private def settle_basis_special(entry : FileEntry, path : String) : Bool
+      dirs = @basis
+      return false unless dirs
+
+      matched = settling_special(entry)
+      return false unless matched
+
+      case dirs.mode
+      when BaseMode::Compare
+        !File.exists?(path) && !File.symlink?(path)
+      when BaseMode::Link
+        return false if File.info?(path, follow_symlinks: false)
+
+        link_from_basis(entry, path, matched)
+      else
+        false
+      end
+    end
+
+    # The first copy of a fifo, socket or device node a basis directory holds
+    # that agrees with the entry, or nil when none does.
+    private def settling_special(entry : FileEntry) : String?
+      dirs = @basis
+      return unless dirs
+
+      dirs.match(entry.name, BasisDirs::Kind::Special) do |candidate|
+        special_agrees?(entry, candidate)
+      end
+    end
+
+    # Whether a basis node is the kind of node the entry describes and carries
+    # the attributes this run preserves. Its kind is compared through
+    # `same_special?`, so a fifo never agrees with a socket or a device.
+    private def special_agrees?(entry : FileEntry, candidate : String) : Bool
+      stat = File.info?(candidate, follow_symlinks: false)
+      return false unless stat && same_special?(entry, stat, candidate)
+
+      same_attributes?(entry, stat, candidate)
     end
 
     # Whether what is already at the path is the thing the list describes. The
