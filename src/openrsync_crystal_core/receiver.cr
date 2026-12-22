@@ -1128,6 +1128,10 @@ module OpenRsyncCrystalCore
       # delay still delete there).
       blocked_at_scan = deletions_blocked?
       apply_timed(deletions, timing, blocked_at_scan, first: true)
+      # The missing arguments' removals come after the before-run, as stock's
+      # generator reaches them after its before-run (issue 253). The make-ways
+      # below come after them, as stock's generator makes them in list order.
+      delete_missing(list)
 
       open_directories(list) if timing.deletes_first?
       create_implied_dirs(list)
@@ -1359,10 +1363,10 @@ module OpenRsyncCrystalCore
       @fuzzy = FuzzyBasis.for(@options, @basis, @session.protocol)
       transfer_chunks(chunks)
 
-      # Every chunk is in, so the two things a list can say that are not a name
-      # to write — a missing argument, and a directory `--prune-empty-dirs` takes
-      # back out — are settled here. Settling them earlier would judge a
-      # directory empty on the chunk that happened to arrive first.
+      # Every chunk is in, so a directory `--prune-empty-dirs` takes back out is
+      # settled here; settling it earlier would judge a directory empty on the
+      # chunk that happened to arrive first. A missing argument was settled and
+      # removed with its own chunk (#process_chunk).
       settle_list(chunks.list)
 
       @chunks_received = chunks.chunks.size
@@ -1478,6 +1482,7 @@ module OpenRsyncCrystalCore
     private def process_chunk(chunks : FileChunks, chunk : FileChunks::Chunk,
                               position : Int32, failed : Array(Int32)) : Nil
       entries = chunk_entries(chunks, chunk)
+      entries.each { |entry| settle_missing(entry) }
       capture_rule_files(chunks, chunk, entries)
       open_directories(entries)
       view = FileList.new(entries)
@@ -1492,6 +1497,10 @@ module OpenRsyncCrystalCore
       # `.d..t ./` where the root's time really differs).
       slots = survey_items(view, links)
       delete_chunk_directory(chunks, chunk, entries, position)
+      # A missing argument of this chunk goes once the directory's own removals
+      # are made, before the chunk's ways, as stock's generator reaches it
+      # (issue 253).
+      delete_missing(view)
       return if entries.empty?
 
       create_implied_dirs(view)
@@ -1942,7 +1951,7 @@ module OpenRsyncCrystalCore
 
     # Removes (or, in a dry run, names) the candidates, within what `--max-delete`
     # has left of the run's cap, and keeps the run's tallies.
-    private def perform_deletions(deletions : Array(Delete::Candidate)) : Delete::Counts
+    private def perform_deletions(deletions : Array(Delete::Candidate), in_stats : Bool = true) : Delete::Counts
       unless @options.dry_run.disabled?
         # A dry run removes nothing, so a name that two scans of the run both
         # find (the delete pass and the directory a link replaces) is named,
@@ -1983,7 +1992,7 @@ module OpenRsyncCrystalCore
         kept: kept, announce: deletion_announcer, interrupt: -> { @session.wire.check_stopped! },
         log: @log, counted: @counted_skips)
       @deleted_total += counts.total
-      @stats.count_deletions(counts)
+      @stats.count_deletions(counts) if in_stats
       @deletions_skipped += counts.skipped
       counts
     end
@@ -2156,7 +2165,7 @@ module OpenRsyncCrystalCore
     # The round protocol 31 gives the generator's deletions. The report of what
     # was removed travels in front of the marker that ends it.
     private def deletion_phase : Nil
-      @stats.write_delete_stats(@session.wire, @session.protocol) if deleting?
+      @stats.write_delete_stats(@session.wire, @session.protocol) if deleting? || @options.force_delete
       @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
       expect_marker("the deletion phase")
     end
@@ -2195,27 +2204,32 @@ module OpenRsyncCrystalCore
     #
     # An entry with no file type at all is a named source the sender does not
     # have, which only `--delete-missing-args` may ask anything of: it becomes a
-    # deletion of the sink's own copy, and a peer that sent one without the
-    # option is refused rather than obeyed — an entry that describes no file is
-    # not a name this side is going to act on for anybody.
+    # deletion of the sink's own copy (#delete_missing, which runs where the
+    # entry's removal falls in the order of work), and a peer that sent one
+    # without the option is refused rather than obeyed — an entry that describes
+    # no file is not a name this side is going to act on for anybody.
     #
     # `--prune-empty-dirs` then marks every directory that has nothing below it.
     # The entries stay in the list, because a wire index is a position in it and
     # the peer numbered that list; what changes is that nothing is created,
     # dressed or deleted because of a marked one.
     private def settle_list(list : FileList) : Nil
-      list.entries.each do |entry|
-        entry.missing = entry.mode_less?
-        next unless entry.missing?
-
-        unless @options.delete_missing_args
-          raise ProtocolError.new("#{entry.name}: the peer asked for a deletion " \
-                                  "of a missing argument without --delete-missing-args")
-        end
-      end
-
-      delete_missing(list)
+      list.entries.each { |entry| settle_missing(entry) }
       prune_empty_dirs(list) if @options.prune_empty
+    end
+
+    # Marks one entry as a missing argument or not, and refuses a peer's missing
+    # argument it may not ask for (see #settle_list). A chunked list settles
+    # each chunk's entries as the chunk arrives, because the chunk's own
+    # removals and ways need the marks.
+    private def settle_missing(entry : FileEntry) : Nil
+      entry.missing = entry.mode_less?
+      return unless entry.missing?
+
+      unless @options.delete_missing_args
+        raise ProtocolError.new("#{entry.name}: the peer asked for a deletion " \
+                                "of a missing argument without --delete-missing-args")
+      end
     end
 
     # Marks the directories `--prune-empty-dirs` leaves out: one survives when
@@ -2257,6 +2271,13 @@ module OpenRsyncCrystalCore
     # is and reported in stock's own words, with exit 0 rather than a counted
     # failure (issue 161).
     #
+    # Every removal goes through #perform_deletions, so it spends the run's
+    # `--max-delete` like any other and is reported the same way (issue 253).
+    # Stock leaves these removals out of the `--stats` deletions unless `--force`
+    # or a delete timing is given (measured at 27 to 31, push and pull: a name
+    # `--delete-missing-args` alone removes is printed and counted against the
+    # cap, but the count reads 0), so the same condition is passed on.
+    #
     # A name a rule protects stays, and so does a directory a rule protects
     # with everything in it. Which rules count is the receiver's own list, as
     # for any deletion: a pulling client's own rules, and for a server the list
@@ -2264,6 +2285,7 @@ module OpenRsyncCrystalCore
     # for this option alone, so a push without `--delete` removes a name its
     # client's protect rule names, as stock's server does (issue 232).
     private def delete_missing(list : FileList) : Nil
+      in_stats = @options.force_delete || deleting?
       list.entries.each do |entry|
         next unless entry.missing?
 
@@ -2275,15 +2297,12 @@ module OpenRsyncCrystalCore
         next if Delete.protected?(entry.name, info, @rules, @options, false, backup_protect)
 
         if info.directory? && !info.symlink?
-          delete_missing_directory(entry, path)
+          delete_missing_directory(entry, path, in_stats)
           next
         end
 
-        remove_missing(entry.name, path) if @options.dry_run.disabled?
-        report_deletion(entry, false)
-      rescue error : File::Error
-        raise error if error.same?(@backup_failure)
-
+        perform_deletions([Delete::Candidate.new(entry.name, path, false)], in_stats)
+      rescue File::Error
         # A name that would not go is a counted error, which is how every other
         # removal here reports one.
         @errors += 1
@@ -2293,140 +2312,28 @@ module OpenRsyncCrystalCore
     # The directory a missing argument names: removed when empty, removed with
     # its contents under `--force` or a delete timing, and otherwise left with
     # rsync's own answer for a non-empty directory (which a dry run gives too).
-    private def delete_missing_directory(entry : FileEntry, path : String) : Nil
-      if Dir.empty?(path)
-        Dir.delete(path) if @options.dry_run.disabled?
-        report_deletion(entry, true)
-      elsif @options.force_delete || deleting?
-        remove_tree(entry.name, path)
-      else
-        tell_peer("cannot delete non-empty directory: #{entry.name}")
-      end
-    end
-
-    # Removes a file or a link a missing argument names, after the copy `--backup`
-    # keeps of it, which is what `Delete.apply` does for each name it removes: a
-    # copy of a copy goes without another copy, and a name the scheme cannot keep
-    # is not removed.
-    private def remove_missing(name : String, path : String) : Nil
-      backup = @backup
-      return if backup && !backup.copy_of_backup?(name) && keep_backup(name, path)
-
-      File.delete(path)
-    end
-
-    # Removes a directory and everything below it, which `--force` or a delete
-    # timing asks for when a missing argument names a non-empty directory. Each
-    # name below is reported the way a deletion is, before its parent, and the
-    # directory itself is reported with its trailing slash — stock rsync 3.5.0
-    # prints the whole tree it removed, in that order (`*deleting gone/inner/`,
-    # then `*deleting gone/`). A dry run walks the same tree and reports what
-    # would go without removing anything. A file below is backed up as it is
-    # removed; a directory is not copied, as in `Delete.apply`.
     #
-    # Returns whether the directory is gone, or would be. A protected name
-    # below keeps it, and so does what keeps something below it: a dry run
-    # cannot ask the filesystem, so it answers from what it walked, and reports
-    # the directory as deleted only when nothing in it stays.
-    private def remove_tree(name : String, path : String) : Bool
-      children = begin
-        Dir.children(path)
-      rescue File::Error
-        [] of String
-      end
-
-      emptied = true
-      children.each do |child|
-        child_path = File.join(path, child)
-        child_name = "#{name}/#{child}"
-        info = File.info?(child_path, follow_symlinks: false)
-        next unless info
-
-        # A protected child stays, and so does the directory above it, which
-        # then reports as non-empty (stock's answer, as for a protected name
-        # in a directory it deletes).
-        if Delete.protected?(child_name, info, @rules, @options, false, backup_protect)
-          emptied = false
-          next
-        end
-
-        if info.directory? && !info.symlink?
-          emptied = false unless remove_tree(child_name, child_path)
-        else
-          remove_tree_name(child_name, child_path)
-        end
-      end
-
-      unless @options.dry_run.disabled?
-        if emptied
-          report_deletion_name(name, true)
-        else
-          tell_peer("cannot delete non-empty directory: #{name}")
-        end
-        return emptied
-      end
-      begin
-        Dir.delete(path)
-        report_deletion_name(name, true)
-        true
-      rescue error : File::Error
-        # A protected name, or a copy `--backup` left in it, keeps the directory
-        # alive: stock says so in the same words as for a directory it never
-        # tried, and does not count it as a failure (issue 161).
-        if error.os_error == Errno::ENOTEMPTY
-          tell_peer("cannot delete non-empty directory: #{name}")
-        else
-          @errors += 1
-        end
-        false
-      end
-    end
-
-    # A name below a directory `remove_tree` takes apart that is not a
-    # directory: a dry run reports it, and a real run removes it, after the copy
-    # `--backup` keeps, and reports it.
-    private def remove_tree_name(name : String, path : String) : Nil
-      unless @options.dry_run.disabled?
-        report_deletion_name(name)
+    # The contents are the candidates `Delete.scan_replaced` finds, children
+    # before parents and in the order `--max-delete` counts them, and the
+    # directory itself goes last. It is a `top` candidate: stock names a
+    # directory it cannot empty because of the cap and does not count it, which
+    # is what #perform_deletions does with a top directory. When something below
+    # is kept (a rule protects it), the directory stays and is named.
+    private def delete_missing_directory(entry : FileEntry, path : String, in_stats : Bool) : Nil
+      unless @options.force_delete || deleting? || Dir.empty?(path)
+        tell_peer("cannot delete non-empty directory: #{entry.name}")
         return
       end
 
-      begin
-        remove_missing(name, path)
-        report_deletion_name(name)
-      rescue error : File::Error
-        raise error if error.same?(@backup_failure)
-
-        @errors += 1
+      candidates, kept = Delete.scan_replaced(path, entry.name, @rules, @options,
+        backup: backup_protect, trouble: delete_trouble, protocol: @session.protocol)
+      if kept
+        perform_deletions(candidates, in_stats)
+        tell_peer("cannot delete non-empty directory: #{entry.name}")
+      else
+        candidates << Delete::Candidate.new(entry.name, path, true, top: true)
+        perform_deletions(candidates, in_stats)
       end
-    end
-
-    # One `*deleting` line, naming a transfer-relative path, to the caller's
-    # report and to the peer's log file when one was named, and as a deletion
-    # message when this side is the receiving server. rsync writes the same
-    # record into every sink, in each one's own format.
-    private def report_deletion_name(name : String, directory : Bool = false) : Nil
-      if io = @itemize_io
-        io.puts "*deleting   #{name}#{directory ? "/" : ""}"
-      end
-      if log = @log
-        log.item(LogFile::Line.new(name, directory ? FileEntry::FORMAT_DIR : 0_u32,
-          0_i64, 0_i64, nil, false, Itemized.new, "del.", deletion: true))
-      end
-      report_removal_below_29(name, directory)
-      announce_deletion(name, directory)
-    end
-
-    # A receiving server below protocol 29 tells its client about a removal in a
-    # line of text, as `Delete.apply` does for the names it removes, and only
-    # when the client asked for such lines (`deletion_lines_asked?`). A removal
-    # for a missing argument is one of them: measured at 27 and 28, `deleting
-    # NAME` (a directory's with a slash) under `-v` and `*deleting  ` under `-i`.
-    private def report_removal_below_29(name : String, directory : Bool) : Nil
-      return unless @server && @session.protocol < 29 && deletion_lines_asked?
-
-      format = LogFile::Format.parse(@options.out_format || "%n", "--out-format")
-      InfoLines.new(@session.wire).puts(LogFile.escaped(Delete.deletion_text(name, directory, format)))
     end
 
     # `-vv` names the scan of a before- or after-run as `deleting in .`, once and
@@ -2449,11 +2356,6 @@ module OpenRsyncCrystalCore
       text = directory ? "#{name}\0" : name
       @session.wire.write_bytes(text.to_slice, IOTag::Deleted)
       @session.wire.flush
-    end
-
-    # The same line for an entry of the list.
-    private def report_deletion(entry : FileEntry, directory : Bool) : Nil
-      report_deletion_name(entry.name, directory)
     end
 
     # The copies this transfer keeps, or nil when the caller asked for none.

@@ -248,9 +248,10 @@ module OpenRsyncCrystalCore
       listed = Set(String).new
       list.entries.each do |entry|
         # An entry the list carries but does not describe (a pruned directory,
-        # a missing argument that asks for a deletion, or a name a fold
-        # emptied) is not a name the sink should still hold, so the sink's copy
-        # is a candidate.
+        # or a name a fold emptied) is not a name the sink should still hold, so
+        # the sink's copy is a candidate. A missing argument is a name the
+        # sender did name: stock finds it in its list, so the scan keeps the
+        # sink's copy for `Receiver#delete_missing` to remove (issue 253).
         next unless described?(entry)
 
         wanted << normalise(entry.name)
@@ -601,11 +602,13 @@ module OpenRsyncCrystalCore
     end
 
     # Whether the list's entry describes a name this scan should know about.
-    # A pruned directory, a missing argument that only asks for a deletion, and
-    # a duplicate a fold emptied all keep their place in the index space but
-    # name nothing the transfer carries.
+    # A pruned directory and a duplicate a fold emptied keep their place in the
+    # index space but name nothing the transfer carries. A missing argument
+    # names a path the sink may hold, which the scan must not take for an
+    # extraneous name: its removal is `Receiver#delete_missing`'s, and the
+    # budget counts it there.
     private def described?(entry : FileEntry) : Bool
-      !(entry.pruned? || entry.missing? || entry.folded?)
+      !(entry.pruned? || entry.folded?)
     end
 
     # Refuses a descent past the ceiling, so a pathological sink fails with

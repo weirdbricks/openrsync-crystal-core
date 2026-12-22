@@ -257,6 +257,35 @@ class InteropDeleteSafetyTest < Minitest::Test
     end
   end
 
+  # A before-run and a missing argument in one single list: the before-run
+  # removes first, as stock's does, so a cap that bites between the two keeps
+  # the same names. The inc-recursive push runs its whole-list before-scan
+  # after the chunks, which is a known difference (see AGENTS.md, order
+  # differences), so this test is the single list's.
+  def test_a_missing_argument_removal_after_a_before_run_single_list_like_stock
+    [31, 30, 29, 27].each do |protocol|
+      [["--delete-missing-args", "--delete-before"],
+       ["--delete-missing-args", "--force", "--delete-before"]].each do |extra|
+        [0, 1, 2, 100].each do |limit|
+          words = ["--no-inc-recursive", "-R", "-i", "--stats", *extra, "--max-delete=#{limit}"]
+          what = "push #{words.join(' ')} at #{protocol}"
+          reference = stock_run(:push, words, protocol, :missing_names, ours: false)
+          ours = stock_run(:push, words, protocol, :missing_names, ours: true)
+
+          assert_equal reference.exit_code, ours.exit_code, what
+          assert_equal reference.dest, ours.dest, what
+          assert_equal limit_lines(reference.diagnostics), limit_lines(ours.diagnostics), what
+          assert_equal directory_lines(reference.output).sort, directory_lines(ours.output).sort, what
+          # Compared as sets: the order of these lines differs where a before-run
+          # and a missing argument's removal meet (AGENTS.md, order differences),
+          # and what is kept is compared by the destination tree above.
+          assert_equal deleting_lines(reference.output).sort, deleting_lines(ours.output).sort, what
+          assert_equal deleted_count_lines(reference.output), deleted_count_lines(ours.output), what
+        end
+      end
+    end
+  end
+
   # The same count on a dry run, which removes nothing and names what it would.
   def test_a_dry_run_stopped_by_max_delete_says_what_stock_says
     [31, 30, 29, 27].each do |protocol|
@@ -270,6 +299,58 @@ class InteropDeleteSafetyTest < Minitest::Test
         assert_equal limit_lines(reference.diagnostics), limit_lines(ours.diagnostics), what
         assert_equal limit_lines(reference.output), limit_lines(ours.output), "stdout, #{what}"
         assert_equal directory_lines(reference.output), directory_lines(ours.output), what
+      end
+    end
+  end
+
+  # A `--delete-missing-args` removal is a removal like any other: it spends
+  # `--max-delete` from the same budget as the rest of the run, is counted in
+  # the skips, and a run it stops says what stock says (issue 253). The names
+  # are a file, an empty and a full directory, a symlink, a nested name and one
+  # the sink does not hold (`:missing_names`, `-R`). Stock's `--stats` leave a
+  # name `--delete-missing-args` alone removes out of the deletions, which is
+  # held to the same as the rest.
+  def test_a_missing_argument_removal_spends_max_delete_like_stock
+    [31, 30, 29, 27].each do |protocol|
+      [["--delete-missing-args"], ["--delete-missing-args", "--force"],
+       ["--delete-missing-args", "--delete-after", "--force"]].each do |extra|
+        [0, 1, 2, 100].each do |limit|
+          words = ["-R", "-i", "--stats", *extra, "--max-delete=#{limit}"]
+          what = "push #{words.join(' ')} at #{protocol}"
+          reference = stock_run(:push, words, protocol, :missing_names, ours: false)
+          ours = stock_run(:push, words, protocol, :missing_names, ours: true)
+
+          assert_equal reference.exit_code, ours.exit_code, what
+          assert_equal reference.dest, ours.dest, what
+          assert_equal limit_lines(reference.diagnostics), limit_lines(ours.diagnostics), what
+          # The notices are compared as a set: a make-way of a regular file is
+          # made after the missing arguments here, and stock makes it in list
+          # order (see AGENTS.md, order differences).
+          assert_equal directory_lines(reference.output).sort, directory_lines(ours.output).sort, what
+          # Compared as sets: the order of these lines differs where a before-run
+          # and a missing argument's removal meet (AGENTS.md, order differences),
+          # and what is kept is compared by the destination tree above.
+          assert_equal deleting_lines(reference.output).sort, deleting_lines(ours.output).sort, what
+          assert_equal deleted_count_lines(reference.output), deleted_count_lines(ours.output), what
+        end
+      end
+    end
+  end
+
+  # With no `--max-delete` the same removals happen, with the same lines and
+  # the same tree (issue 253's "without the option nothing changes").
+  def test_a_missing_argument_removal_without_max_delete_matches_stock
+    [31, 27].each do |protocol|
+      [["--delete-missing-args"], ["--delete-missing-args", "--force"]].each do |extra|
+        words = ["-R", "-i", "--stats", *extra]
+        what = "push #{words.join(' ')} at #{protocol}"
+        reference = stock_run(:push, words, protocol, :missing_names, ours: false)
+        ours = stock_run(:push, words, protocol, :missing_names, ours: true)
+
+        assert_equal reference.exit_code, ours.exit_code, what
+        assert_equal reference.dest, ours.dest, what
+        assert_equal deleting_lines(reference.output), deleting_lines(ours.output), what
+        assert_equal deleted_count_lines(reference.output), deleted_count_lines(ours.output), what
       end
     end
   end
@@ -383,6 +464,31 @@ class InteropDeleteSafetyTest < Minitest::Test
     end
   end
 
+  # The same for this shard's client pulling from a stock sender: its
+  # `--delete-missing-args` removals spend the cap the way stock's do, and the
+  # limit flag is set when stock's run ends with the "Deletions stopped" line
+  # (issue 253).
+  def test_our_client_pull_spends_max_delete_on_missing_arguments_like_stock
+    [31, 27].each do |protocol|
+      [["--delete-missing-args"], ["--delete-missing-args", "--force"]].each do |extra|
+        [0, 1, 100].each do |limit|
+          words = ["-R", *extra, "--max-delete=#{limit}"]
+          what = "pull #{words.join(' ')} at #{protocol}"
+          reference = stock_run(:pull, words, protocol, :missing_names, ours: false)
+          with_tree(:missing_names) do |source, dest|
+            outcome = run_client(:pull, source, dest, protocol, OpenRsyncCrystalCore::DeleteMode::None,
+              peer: :stock, max_delete: limit.to_i64, names: missing_sources(source),
+              relative: true, missing_args: true, force: extra.includes?("--force"))
+            open_up(dest)
+
+            assert_equal reference.dest, tree(dest), what
+            assert_equal !limit_lines(reference.diagnostics).empty?, outcome.limit_reached, what
+          end
+        end
+      end
+    end
+  end
+
   # The cap in argv: "not given" is nothing, 0 is stock's -1.
   def test_the_peers_command_line_spells_zero_as_stock_does
     [{nil, nil}, {0_i64, "--max-delete=-1"}, {-3_i64, "--max-delete=-1"},
@@ -414,6 +520,25 @@ class InteropDeleteSafetyTest < Minitest::Test
 
   private def directory_lines(output : String) : Array(String)
     output.lines.select(&.starts_with?("cannot delete non-empty directory"))
+  end
+
+  # The `*deleting` lines `-i` prints, in order, and the `--stats` line that
+  # counts the deletions.
+  private def deleting_lines(output : String) : Array(String)
+    output.lines.select(&.starts_with?("*deleting"))
+  end
+
+  private def deleted_count_lines(output : String) : Array(String)
+    output.lines.select(&.starts_with?("Number of deleted files"))
+  end
+
+  # The names `--delete-missing-args` removes in the `:missing_names` tree, as
+  # `-R` names: a file, an empty directory, a full one, a symlink, a nested name
+  # whose parent is there, and a name the sink does not hold.
+  MISSING_NAMES = %w[gd gf gone ln n/ex nothere]
+
+  private def missing_sources(source : String) : Array(String)
+    ["#{source}/./"] + MISSING_NAMES.map { |name| "#{source}/./#{name}" }
   end
 
   private def assert_matches_stock(direction : Symbol, words : Array(String),
@@ -450,7 +575,7 @@ class InteropDeleteSafetyTest < Minitest::Test
     with_tree(shape) do |source, dest|
       peer = ours ? ["--rsync-path=#{server_binary}"] : [] of String
       argv = ["-a", "--protocol=#{protocol}"] + words + ["-e", stand_in] + peer
-      sources = ["#{source}/"]
+      sources = shape == :missing_names ? missing_sources(source) : ["#{source}/"]
       sources << "#{source}-gone" if shape == :missing_arg
       sources << "#{source}-barred/in/" if shape == :barred_arg
       if direction == :pull
@@ -483,6 +608,10 @@ class InteropDeleteSafetyTest < Minitest::Test
   # * `:nested`: nothing is unreadable; the sink holds `z/deep/inner/b`, an
   #   empty `z/deep/empty` and an empty `e1`, so a cap stops inside a directory,
   #   between two of them and before one.
+  # * `:missing_names`: the source holds a file `mf` where the sink holds a
+  #   directory `mf/q` (a make-way), and `n/keep`; the sink holds the names of
+  #   `MISSING_NAMES` (`gd/a`, `gd/sub/b`, `gf`, an empty `gone`, a symlink `ln`,
+  #   `n/ex/x`), which the source does not have, so they are asked for by name.
   private def with_tree(shape : Symbol, &)
     root = File.join(Dir.tempdir, "openrsync-delete-safety-#{Random::Secure.hex(6)}")
     source = File.join(root, "source")
@@ -543,6 +672,21 @@ class InteropDeleteSafetyTest < Minitest::Test
       Dir.mkdir_p(File.join(dest, "a", "locked"))
       File.write(File.join(dest, "a", "locked", "precious"), "precious\n")
     end
+    if shape == :missing_names
+      Dir.mkdir_p(File.join(source, "n"))
+      File.write(File.join(source, "n", "keep"), "keep\n")
+      File.write(File.join(source, "mf"), "mf\n")
+      Dir.mkdir_p(File.join(dest, "mf"))
+      File.write(File.join(dest, "mf", "q"), "q\n")
+      Dir.mkdir_p(File.join(dest, "gd", "sub"))
+      File.write(File.join(dest, "gd", "a"), "a\n")
+      File.write(File.join(dest, "gd", "sub", "b"), "b\n")
+      File.write(File.join(dest, "gf"), "gf\n")
+      Dir.mkdir_p(File.join(dest, "gone"))
+      File.symlink("a", File.join(dest, "ln"))
+      Dir.mkdir_p(File.join(dest, "n", "ex"))
+      File.write(File.join(dest, "n", "ex", "x"), "x\n")
+    end
     return unless shape == :nested
 
     Dir.mkdir_p(File.join(dest, "z", "deep", "inner"))
@@ -585,7 +729,14 @@ class InteropDeleteSafetyTest < Minitest::Test
     Dir.glob("#{prefix}**/*", match: File::MatchOptions::DotFiles).sort!.each do |path|
       relative = path[prefix.size..]
       info = File.info(path, follow_symlinks: false)
-      entries[relative] = info.directory? ? "dir" : "file:#{File.read(path)}"
+      entries[relative] =
+        if info.directory?
+          "dir"
+        elsif info.symlink?
+          "link:#{File.readlink(path)}"
+        else
+          "file:#{File.read(path)}"
+        end
     end
     entries
   end
@@ -636,9 +787,13 @@ class InteropDeleteSafetyTest < Minitest::Test
                          protocol : Int32, mode : OpenRsyncCrystalCore::DeleteMode,
                          peer : Symbol, max_delete : Int64? = nil,
                          inc_recurse : Bool = false,
-                         diagnostics : IO? = nil, output : IO? = nil) : ClientRun
+                         diagnostics : IO? = nil, output : IO? = nil,
+                         names : Array(String)? = nil, relative : Bool = false,
+                         missing_args : Bool = false, force : Bool = false) : ClientRun
     transfer = OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
-      preserve_perms: true, del: mode, max_delete: max_delete)
+      preserve_perms: true, del: mode, max_delete: max_delete,
+      delete_missing_args: missing_args, relative: relative, force_delete: force)
+    sources = names || ["#{source}/"]
     role = if direction == :pull
              OpenRsyncCrystalCore::TransferRole::Receiver
            else
@@ -647,10 +802,10 @@ class InteropDeleteSafetyTest < Minitest::Test
     asks = inc_recurse && OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(transfer, protocol, role)
     argv = if direction == :pull
              OpenRsyncCrystalCore::ServerArgs.build(transfer, :receiver,
-               sources: ["#{source}/"], protocol: protocol, inc_recurse: asks)
+               sources: sources, protocol: protocol, inc_recurse: asks)
            else
              OpenRsyncCrystalCore::ServerArgs.build(transfer, :sender,
-               sources: ["#{source}/"], sink: dest, protocol: protocol, inc_recurse: asks)
+               sources: sources, sink: dest, protocol: protocol, inc_recurse: asks)
            end
     argv = [server_binary] + argv[1..] if peer == :ours
 
@@ -661,13 +816,13 @@ class InteropDeleteSafetyTest < Minitest::Test
     spawn do
       OpenRsyncCrystalCore::Handshake.client(session)
       if direction == :pull
-        receiver = OpenRsyncCrystalCore::Receiver.new(session, transfer, dest, sources: ["#{source}/"])
+        receiver = OpenRsyncCrystalCore::Receiver.new(session, transfer, dest, sources: sources)
         receiver.diagnostics = diagnostics
         receiver.itemize_io = output
         receiver.run
         done.send({receiver.errors, receiver.delete_limit_reached?})
       else
-        sender = OpenRsyncCrystalCore::Sender.new(session, transfer, ["#{source}/"])
+        sender = OpenRsyncCrystalCore::Sender.new(session, transfer, sources)
         sender.run
         done.send({sender.errors, false})
       end

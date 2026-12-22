@@ -1323,13 +1323,67 @@ a local run, a pull and a push.
   after it. A pulling client writes it to
   `diagnostics`, as its other notices. The CLI does not set `diagnostics`, so the
   CLI does not print it (not changed).
-  Known differences, not fixed: a run with `--delete-during` (single list at
-  29 and 27, or `--no-inc-recursive` at 31) on a tree where a make-way (a
-  directory replaced by a symlink) holds names, removes different names under a
-  cap than stock (the make-way is done first here); `--delete-missing-args` and
-  `--force` removals (`remove_tree`) ignore `--max-delete` (stock keeps them and
-  exits 25); a protected-kept directory is not named (see the notices bullet
-  below).
+  Every removal stock counts against the cap counts here too, with one budget
+  for the run (`@deleted_total`, through `Receiver#perform_deletions`): the
+  scans of every timing and chunk, a make-way's contents
+  (`clear_replaced_directory`), and the `--delete-missing-args` removals
+  (`Receiver#delete_missing`, issue 253), which include a missing directory's
+  contents (`Delete.scan_replaced`) and the directory itself, last and as a top
+  directory. Measured at 27, 29, 30 and 31, push and pull, with `-R` and
+  without, one list and incremental, with `--force`, every timing, `-n`, and
+  caps 0, 1, 2, 3 and none, over a file, an empty and a full directory, a
+  symlink, a nested name and a name the sink does not hold: the exit, the names
+  left, the skip count, the `*deleting` lines and the `--stats` deletions match
+  stock, except for the order differences below. A missing argument's removal
+  is in `--stats` only under `--force` or a delete timing (stock's count reads 0
+  otherwise, in a push and a pull; its removal still counts against the cap and
+  is printed). A make-way of a regular file, and a type change, add nothing to
+  the count (measured: stock keeps them out of the cap); the directory a make-way
+  empties is not counted either.
+  A scan does not take a missing argument's name for an extraneous one
+  (`Delete.described?` keeps it, as stock's list does): the name is removed
+  once, by `delete_missing`, and counted there, so a before-run cap spends
+  on the names it should (issue 253; measured with `-R -i --stats
+  --delete-missing-args --delete-before --max-delete=1`, an empty missing
+  `gone` and an extraneous `topold`: stock removes `topold` and keeps `gone`).
+  Order differences, not fixed. The budget goes to other names here than in
+  stock, but never to more names than the cap:
+  - A make-way of a regular file (a directory the list replaces with a file)
+    is done with the file's data here, after every missing argument of the
+    list. Stock makes it in list order. When the replaced name sorts before a
+    missing argument and the cap bites, this side spends the cap on the missing
+    argument and keeps the directory's contents, which stock removes first (and
+    the skip count differs by the same amount). Measured: `-R --force
+    --delete-missing-args --max-delete=1` with a directory `a` replaced by a file
+    and a missing `zz`.
+  - Under an inc-recursive push with `--delete-before` and a missing argument,
+    the whole-list before-scan runs after the chunks (#run_chunked), so a missing
+    argument of an earlier chunk goes before the before-run's removals below the
+    root. A cap that bites between them keeps a different name (measured: `-R -i
+    --stats --delete-missing-args --delete-before --max-delete=3` on a tree with
+    an empty missing `gone`, extraneous `topold` and `z/old`, and a make-way:
+    stock removes `topold`, `a/old` and `z/old`; here `gd/sub/b` goes in place
+    of `z/old`). Caps 0, 1 and 2 match, and with no cap only the order of the
+    `*deleting` lines differs. The single list matches stock at
+    every cap measured (`--no-inc-recursive`, the spec's
+    `test_a_missing_argument_removal_after_a_before_run_single_list_like_stock`).
+  - Under `--delete-during` (single list at 29 and 27, or `--no-inc-recursive`
+    at 31) with a make-way (a directory replaced by a symlink) that holds names,
+    the cap removes different names than stock (the make-way is done first here).
+  A protected-kept directory is not named (see the notices bullet below).
+  The `--delete-missing-args` notices (`cannot delete non-empty directory`)
+  come before the make-way's in this order, and stock prints them in list
+  order; the spec compares them as a set for that reason. The `*deleting` lines
+  of a missing argument meet the before- and after-run's in a different order
+  too (measured at 31 with `-R -i --delete-before` and `--delete-after --force`,
+  no cap): the same names, another order. The spec compares these lines as sets;
+  the destination tree, the exit and the counts are compared as they are. A cap
+  that bites can keep a different name where the order differs (the inc-recursive
+  difference above); caps 0, 1 and 2 matched in the spec.
+  Not changed, pre-existing: the CLI's pull does not exit 25 when the cap stops
+  it (stock's does; `pull -a --delete --max-delete=1` with an extra name in the
+  destination, measured before and after this change). The CLI is in the sibling
+  repo and was not touched; the library's pull is covered by the specs.
 
 - **A receiving side's own scan error stops the later removals (issue 221).**
   A directory the delete scan cannot read, or an entry in one it cannot look
@@ -2120,8 +2174,13 @@ tree its runs leave behind — and each has a spec of its own in
   the directory above it (`cannot delete non-empty directory`). A pulling client
   has its own rules; a server has the list it holds (issue 232). A file it
   removes is kept as a backup first under `-b` (issue 224), through
-  `Backup#keep` as `Delete.apply` does; the removal reuses `remove_missing` in
-  `receiver.cr`.
+  `Backup#keep` as `Delete.apply` does. Its removals go through
+  `Receiver#perform_deletions` like any other (issue 253): they spend
+  `--max-delete` from the run's one budget, are counted as skips, and are
+  printed as `Delete.apply` prints them. Measured against stock at 27 to 31,
+  push and pull: a missing directory the cap leaves holding a name is named
+  "cannot delete non-empty directory" and not counted, and the name of a
+  missing directory's own removal is counted only when it goes.
   **The writing half is carried in both roles and both list shapes.** A push's
   typeless entry is the one stock rsync's receiving server reads as a deletion
   request, and the two things it needs are the option on the peer's *command
