@@ -8212,7 +8212,8 @@ module OpenRsyncCrystalCore
     # without `-O` (measured at 30 and 31): stock makes the directory with the
     # owner's bits only and sets the rest last, with an `fchmod` that the refused
     # owner skips, so what is left is `mode & 0700`. Below 30, without
-    # incremental recursion, with `-O`, or without `-t`, the sent mode
+    # incremental recursion, with `-O` (or `--backup` without `--backup-dir`,
+    # measured at 30 and 31, issue 249), or without `-t`, the sent mode
     # (`--chmod` included) stands. A directory that already held its name is not
     # here: it keeps its mode (issue 110).
     #
@@ -8241,9 +8242,10 @@ module OpenRsyncCrystalCore
     end
 
     # Whether stock keeps only the owner's bits of a directory it made with a
-    # refused owner: `-t` under incremental recursion, without `-O` (issue 237).
+    # refused owner: `-t` under incremental recursion, without `-O` and without
+    # a `--backup` whose copies stay beside their names (issues 237 and 249).
     private def masks_made_mode? : Bool
-      @options.preserve_times && !@options.omit_dir_times && @session.inc_recurse?
+      @options.preserve_times && !omit_dir_times? && @session.inc_recurse?
     end
 
     # A directory's modification time, unless the run keeps the sink's own.

@@ -398,6 +398,94 @@ class InteropIdMapTest < Minitest::Test
     end
   end
 
+  # `--backup` without `--backup-dir` leaves directory times alone, as `-O`
+  # does, so under `-t` with incremental recursion stock does not keep only the
+  # owner's bits of a new directory whose owner was refused: the sent mode
+  # stands. `--backup-dir` puts the copies elsewhere, so the masking stays
+  # (issue 249). Measured against stock at umask 002, protocols 29, 30 and 31.
+  def test_super_keeps_the_sent_mode_of_a_new_directory_under_backup_beside_the_names
+    [["-t", "--backup"], ["-t", "--backup", "--suffix=.x"],
+     ["-t", "--backup", "--no-inc-recursive"],
+     ["-t", "--backup", "--backup-dir=bk"]].each do |extra|
+      [29, 30, 31].each do |protocol|
+        with_pair do |source, dest, reference|
+          twin = File.join(File.dirname(dest), "twin")
+          [source, twin].each { |tree| shape_wide_directory(tree) }
+          args = ["--super", "--usermap=*:root"] + extra
+          label = "#{extra.join(" ")} at protocol #{protocol}"
+
+          previous = LibC.umask(0o002)
+          begin
+            status = run_rsync_status(["-rltpg"] + args + ["--protocol=#{protocol}",
+                                                           "-e", stand_in,
+                                                           "--rsync-path=#{server_binary}",
+                                                           "#{source}/", "host:#{dest}/"])
+            stock_status, _ = stock_push_output(reference, args, protocol)
+          ensure
+            LibC.umask(previous)
+          end
+
+          expected = extra.includes?("--backup-dir=bk") && protocol > 29 ? 0o700 : 0o775
+          assert_equal stock_status, status, "the exit status differs from stock (#{label})"
+          assert_equal 23, status, "a refused chown is not a clean run (#{label})"
+          assert_equal expected, mode_of(File.join(reference, "wide")),
+            "stock's mode for the new directory is not the premise of this test (#{label})"
+          assert_equal mode_of(File.join(reference, "wide")), mode_of(File.join(dest, "wide")),
+            "a new directory's mode after a refused owner differs from stock (#{label})"
+        end
+      end
+    end
+  end
+
+  # The pull side of the test above: this side receives, so its own options
+  # decide the rule, and stock's pull is the reference (issue 249).
+  def test_a_pull_keeps_the_sent_mode_of_a_new_directory_under_backup_beside_the_names
+    [["--backup"], ["--backup", "--suffix=.x"], ["--backup", "--backup-dir=bk"]].each do |words|
+      backup_dir = words.find(&.starts_with?("--backup-dir=")).try(&.lchop("--backup-dir="))
+      [29, 30, 31].each do |protocol|
+        with_pair do |source, dest, reference|
+          twin = File.join(File.dirname(dest), "twin")
+          [source, twin].each { |tree| shape_wide_directory(tree) }
+          options = Options.new(recursive: true, preserve_times: true,
+            preserve_perms: true, preserve_links: true, usermap: "*:root",
+            super_user: true, backup: true, backup_dir: backup_dir)
+          label = "#{words.join(" ")} at protocol #{protocol}"
+
+          previous = LibC.umask(0o002)
+          begin
+            problems = pull_problems(options, source, dest, protocol,
+              inc_recurse: protocol >= 30)
+            stock_status, _ = run_rsync_output(["-rltpg", "-t", "--super", "--usermap=*:root"] +
+                                               words + ["--protocol=#{protocol}", "-e", stand_in,
+                                                        "host:#{twin}/", "#{reference}/"])
+          ensure
+            LibC.umask(previous)
+          end
+
+          expected = backup_dir && protocol > 29 ? 0o700 : 0o775
+          assert_equal 23, stock_status, "stock's pull is not a refused-chown run (#{label})"
+          refute_empty problems, "a refused owner was not said on the pull (#{label})"
+          assert_equal expected, mode_of(File.join(reference, "wide")),
+            "stock's mode for the new directory is not the premise of this test (#{label})"
+          assert_equal mode_of(File.join(reference, "wide")), mode_of(File.join(dest, "wide")),
+            "a pulled new directory's mode after a refused owner differs from stock (#{label})"
+        end
+      end
+    end
+  end
+
+  # A new directory the sender describes as `0775`, with a file in it and a
+  # fixed time, built the same way in the source and in the stock twin.
+  private def shape_wide_directory(root : String) : Nil
+    wide = File.join(root, "wide")
+    Dir.mkdir(wide)
+    File.write(File.join(wide, "child.txt"), "child\n")
+    File.chmod(wide, 0o775)
+    old = Time.unix(1_600_000_000)
+    File.utime(old, old, File.join(wide, "child.txt"))
+    File.utime(old, old, wide)
+  end
+
   # The read-only directory the fixture makes cannot be emptied by a non-root
   # process, so it is opened again before the fixture is removed.
   private def reopen_read_only(root : String) : Nil
@@ -592,12 +680,13 @@ class InteropIdMapTest < Minitest::Test
   # is not expected to finish clean, so its status is not asserted. The lines it
   # kept are returned in the order it said them (issue 244).
   private def pull_problems(options : Options, source : String, dest : String,
-                            protocol : Int32) : Array(String)
+                            protocol : Int32, inc_recurse : Bool = false) : Array(String)
     argv = ServerArgs.build(options, :receiver, sources: ["#{source}/"],
-      protocol: protocol)
+      protocol: protocol, inc_recurse: inc_recurse)
     child = Transport::Child.new(argv)
     begin
-      session = Session.new(Wire.new(child), local_version: protocol)
+      session = Session.new(Wire.new(child), local_version: protocol,
+        inc_recurse_requested: inc_recurse)
       Handshake.client(session)
       receiver = Receiver.new(session, options, dest, sources: ["#{source}/"])
       perform { receiver.run }

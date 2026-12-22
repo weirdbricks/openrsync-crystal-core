@@ -1224,7 +1224,10 @@ rules below are all `am_root` tests upstream.
   accepted owner. The exception is `-t` under incremental recursion without
   `-O`, at protocols 30 and 31: the directory is made `mode & 0700` and the
   rest is set by a later `fchmod` that the refused owner skips, so `--chmod`
-  does not reach it. With `--no-inc-recursive`, with `-O`, below protocol 30 or
+  does not reach it. `--backup` without `--backup-dir` counts as `-O` here
+  (issue 249, measured at 30 and 31, push and pull: `--backup` and
+  `--backup --suffix=.x` give 775 as stock does, `--backup-dir` gives 700);
+  `omit_dir_times?` is the one test for it. With `--no-inc-recursive`, with `-O`, below protocol 30 or
   without `-t` the sent mode (`--chmod` included) stands (measured, 120 cases).
   A directory that already held its name keeps its own mode (issue 110). A
   refused owner does not stop a directory's time: under `-t` stock stamps the
