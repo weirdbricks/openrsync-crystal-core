@@ -7906,18 +7906,19 @@ module OpenRsyncCrystalCore
       return if !root && File.symlink?(path)
 
       apply_xattrs(entry, path)
+      # An owner that cannot be set ends a directory's mode and ACLs, but not
+      # its time: stock stamps a directory whatever its owner (issue 241), where
+      # it leaves a file's and a symlink's time alone (`apply_metadata`). The
+      # directory still has to be closed.
       if root
-        # An owner that cannot be set ends that entry's attributes, as it does
-        # for a file (`apply_metadata`), but the directory still has to be
-        # closed.
         owned = apply_owner(entry, path)
         if owned
           keep = @options.preserve_perms? ? nil : @opened_dirs[entry.name]? || sink_mode(path)
           apply_acls(entry, path, keep)
           apply_mode(entry, path)
           apply_fake_stat(entry, path)
-          stamp_directory(entry, path)
         end
+        stamp_directory(entry, path)
         close_directory(entry, path, restore: !owned)
         return
       end
@@ -7930,9 +7931,7 @@ module OpenRsyncCrystalCore
         apply_made_mode(entry, path)
       end
       close_directory(entry, path, restore: !owned)
-      return unless owned
-
-      apply_fake_stat(entry, path)
+      apply_fake_stat(entry, path) if owned
       stamp_directory(entry, path)
     end
 

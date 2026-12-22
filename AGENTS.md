@@ -1186,7 +1186,10 @@ rules below are all `am_root` tests upstream.
   owner skips, so `--chmod` does not reach it. With `--no-inc-recursive`, with
   `-O`, below protocol 30 or without `-t` the sent mode (`--chmod` included)
   stands (measured, 120 cases). A directory that already held its name keeps
-  its own mode (issue 110).
+  its own mode (issue 110). A refused owner does not stop a directory's time:
+  under `-t` stock stamps the transfer root, the directories the run makes and
+  an existing one with the sender's time (issue 241), but not a file's or a
+  symlink's, which keep the time the run gave them.
 - **`--super` and `--fake-super` together are refused by name.** They are one
   value upstream, so a command line carrying both means whichever came last
   (measured: `--super --fake-super` lands a stored mode, `--fake-super --super`

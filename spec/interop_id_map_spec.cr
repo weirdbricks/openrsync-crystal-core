@@ -19,6 +19,9 @@ class InteropIdMapTest < Minitest::Test
 
   PROTOCOLS = [27, 30, 31]
 
+  # The sender's stamp for the trees the time tests build (issue 241).
+  OLD_TIME = 1_600_000_000_i64
+
   @@server : String?
   @@stand_in : String?
 
@@ -264,6 +267,61 @@ class InteropIdMapTest < Minitest::Test
         end
       end
     end
+  end
+
+  # A refused owner ends a directory's mode but not its time: with `-t` stock
+  # stamps the transfer root, the directories it makes and an existing one with
+  # the sender's time, where a file keeps the time the run gave it. `-O` and
+  # `--no-times` stamp none (issue 241).
+  def test_super_stamps_directories_after_a_failed_chown
+    [["-t"], ["-t", "--omit-link-times"], ["-t", "-O"], ["--no-times"]].each do |times|
+      [27, 29, 30, 31].each do |protocol|
+        with_pair do |source, dest, reference|
+          shape_new_directories(source)
+          shape_new_directories(File.join(File.dirname(dest), "twin"))
+          [source, File.join(File.dirname(dest), "twin")].each do |tree|
+            Dir.mkdir(File.join(tree, "ex"))
+            date_directories(tree)
+          end
+          Dir.mkdir(File.join(dest, "ex"))
+          Dir.mkdir(File.join(reference, "ex"))
+          args = ["--super", "--usermap=*:root"] + times
+          label = "#{times.join(" ")} at protocol #{protocol}"
+
+          status = run_rsync_status(["-rltpg"] + args + ["--protocol=#{protocol}",
+                                                         "-e", stand_in,
+                                                         "--rsync-path=#{server_binary}",
+                                                         "#{source}/", "host:#{dest}/"])
+          stock_status, _ = stock_push_output(reference, args, protocol)
+
+          assert_equal stock_status, status, "the exit status differs from stock (#{label})"
+          assert_equal 23, status, "a refused chown is not a clean run (#{label})"
+          stamped = !times.includes?("--no-times") && !times.includes?("-O")
+          %w[. sub sub/inner ro ex].each do |name|
+            assert_equal stamped, mtime_of(File.join(reference, name)) == OLD_TIME,
+              "stock's time for #{name} is not the stamp this case expects (#{label})"
+            assert_equal stamped, mtime_of(File.join(dest, name)) == OLD_TIME,
+              "#{name} is not stamped as stock stamps it (#{label})"
+          end
+          assert_equal mtime_of(File.join(reference, "hello.txt")) == OLD_TIME,
+            mtime_of(File.join(dest, "hello.txt")) == OLD_TIME,
+            "a file's time after a refused owner differs from stock (#{label})"
+          refute mtime_of(File.join(dest, "hello.txt")) == OLD_TIME,
+            "a file kept the sender's time after its owner was refused (#{label})"
+        end
+      end
+    end
+  end
+
+  private def date_directories(root : String) : Nil
+    old = Time.unix(OLD_TIME)
+    %w[. sub sub/inner ro ex].each do |name|
+      File.utime(old, old, File.join(root, name))
+    end
+  end
+
+  private def mtime_of(path : String) : Int64
+    File.info(path, follow_symlinks: false).modification_time.to_unix
   end
 
   # Without `--super` the same map is applied to the *description* but never
