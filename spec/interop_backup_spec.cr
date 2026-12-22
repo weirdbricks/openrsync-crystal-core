@@ -200,6 +200,53 @@ class InteropBackupTest < Minitest::Test
     end
   end
 
+  # A fifo that a regular file replaces, with the backup directory on another
+  # filesystem: stock makes the fifo again under the backup name and finishes,
+  # and this side must do the same instead of ending the run on the rename's
+  # EXDEV (issue 217). Both roles, at two protocols.
+  def test_a_fifo_replaced_with_a_backup_directory_on_another_filesystem_matches_stock
+    other = other_filesystem
+    return unless other
+
+    [27, 31].each do |protocol|
+      with_pair do |source, dest, reference|
+        outside = File.join(other, "openrsync-bak-#{Random::Secure.hex(6)}")
+        outside_ref = File.join(other, "openrsync-bak-#{Random::Secure.hex(6)}")
+        begin
+          [dest, reference].each { |sink| replace_with_fifo(File.join(sink, "hello.txt")) }
+
+          pull(options(backup: true, backup_dir: outside), source, dest, protocol)
+          stock(source, reference, ["-b", "--backup-dir=#{outside_ref}", "--protocol=#{protocol}"])
+
+          assert_equal tree(reference), tree(dest), "pull at protocol #{protocol}"
+          assert_equal tree(outside_ref), tree(outside), "pull backups at protocol #{protocol}"
+          assert_equal File::Type::Pipe, File.info(File.join(outside, "hello.txt"), follow_symlinks: false).type
+        ensure
+          FileUtils.rm_rf(outside)
+          FileUtils.rm_rf(outside_ref)
+        end
+      end
+
+      with_pair do |source, dest, reference|
+        outside = File.join(other, "openrsync-bak-#{Random::Secure.hex(6)}")
+        outside_ref = File.join(other, "openrsync-bak-#{Random::Secure.hex(6)}")
+        begin
+          [dest, reference].each { |sink| replace_with_fifo(File.join(sink, "hello.txt")) }
+
+          run_rsync(["-a", "-b", "--backup-dir=#{outside}", "--protocol=#{protocol}", "-e", stand_in,
+                     "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+          stock(source, reference, ["-b", "--backup-dir=#{outside_ref}", "--protocol=#{protocol}"])
+
+          assert_equal tree(reference), tree(dest), "push at protocol #{protocol}"
+          assert_equal tree(outside_ref), tree(outside), "push backups at protocol #{protocol}"
+        ensure
+          FileUtils.rm_rf(outside)
+          FileUtils.rm_rf(outside_ref)
+        end
+      end
+    end
+  end
+
   # An in-place copy makes a directory's stamp unknowable — the copy is written
   # inside it — so rsync forces `--omit-dir-times` on for this form. A backup
   # directory writes elsewhere and leaves the stamp alone.
@@ -806,10 +853,23 @@ class InteropBackupTest < Minitest::Test
           "dir:#{perms(path)}"
         else
           info = File.info(path)
-          "file:#{perms(path)}:#{info.modification_time.to_unix}:#{File.read(path)}"
+          # A fifo or socket is named and stamped, never read: a read waits for
+          # the other end of the fifo.
+          if info.type == File::Type::Pipe || info.type == File::Type::Socket
+            "node:#{info.type}:#{perms(path)}:#{info.modification_time.to_unix}"
+          else
+            "file:#{perms(path)}:#{info.modification_time.to_unix}:#{File.read(path)}"
+          end
         end
     end
     entries
+  end
+
+  # The sink's fifo for a name: a fixed stamp, so both runs' copies agree.
+  private def replace_with_fifo(path : String) : Nil
+    File.delete(path)
+    assert_equal 0, LibC.mkfifo(path, 0o644)
+    File.utime(OLD, OLD, path)
   end
 
   private def stamp_of(path : String) : Int64

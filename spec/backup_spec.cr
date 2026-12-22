@@ -508,6 +508,76 @@ class BackupTest < Minitest::Test
     end
   end
 
+  # A fifo cannot be read, since opening it waits for its other end, and a
+  # socket cannot be copied at all: across filesystems each is made again under
+  # the backup name as a node of its kind, with its mode and, under `-t`, its
+  # stamp (issue 217; stock's `robust_rename()` does the same).
+  def test_a_fifo_across_filesystems_is_made_again_as_a_fifo
+    other = other_filesystem
+    return unless other
+
+    source = path("p")
+    assert_equal 0, LibC.mkfifo(source, 0o640)
+    stamp = Time.unix(1_500_000_000)
+    File.utime(stamp, stamp, source)
+
+    dir = File.join(other, "openrsync-backup-#{Random::Secure.hex(6)}")
+    begin
+      backup = Backup.new(@sink, dir, "")
+      assert backup.keep("p", source)
+
+      copy = File.join(dir, "p")
+      assert_equal File::Type::Pipe, File.info(copy, follow_symlinks: false).type
+      assert_equal 0o640, File.info(copy).permissions.value & 0o777
+      assert_equal 1_500_000_000, File.info(copy).modification_time.to_unix
+      refute File.exists?(source)
+    ensure
+      FileUtils.rm_rf(dir)
+    end
+  end
+
+  def test_a_socket_across_filesystems_is_made_again_as_a_socket
+    other = other_filesystem
+    return unless other
+
+    source = path("s")
+    assert_equal 0, LibC.mknod(source, LibC::ModeT.new(0o140640), LibC::DevT.new(0))
+
+    dir = File.join(other, "openrsync-backup-#{Random::Secure.hex(6)}")
+    begin
+      backup = Backup.new(@sink, dir, "")
+      assert backup.keep("s", source)
+
+      copy = File.join(dir, "s")
+      assert_equal File::Type::Socket, File.info(copy, follow_symlinks: false).type
+      assert_equal 0o640, File.info(copy).permissions.value & 0o777
+      refute File.exists?(source)
+    ensure
+      FileUtils.rm_rf(dir)
+    end
+  end
+
+  # An in-place write keeps the destination's inode, so the old fifo stays where
+  # it is and a node is made beside it for the copy.
+  def test_an_in_place_fifo_across_filesystems_is_copied_and_stays_in_place
+    other = other_filesystem
+    return unless other
+
+    source = path("p")
+    assert_equal 0, LibC.mkfifo(source, 0o640)
+
+    dir = File.join(other, "openrsync-backup-#{Random::Secure.hex(6)}")
+    begin
+      backup = Backup.new(@sink, dir, "")
+      assert backup.keep("p", source, in_place: true)
+
+      assert_equal File::Type::Pipe, File.info(File.join(dir, "p"), follow_symlinks: false).type
+      assert_equal File::Type::Pipe, File.info(source, follow_symlinks: false).type
+    ensure
+      FileUtils.rm_rf(dir)
+    end
+  end
+
   private def path(name : String) : String
     File.join(@sink, name)
   end

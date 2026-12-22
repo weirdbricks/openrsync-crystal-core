@@ -36,7 +36,8 @@ module OpenRsyncCrystalCore
   #   directory's stamp back. `--backup-dir` writes elsewhere and leaves the
   #   option as it was;
   # * the backup directory may sit on another filesystem, where the rename
-  #   cannot reach and rsync's `robust_rename()` copies the bytes instead.
+  #   cannot reach and rsync's `robust_rename()` copies the bytes instead, or
+  #   makes a fifo, socket or device node again (#copy_special).
   #
   # A backup name is derived from a name the peer sent, so it is built the way
   # every other received name is: component by component, refusing anything
@@ -316,12 +317,12 @@ module OpenRsyncCrystalCore
     # describing any of them.
     #
     # A backup directory may be on another filesystem — nothing about the
-    # option says it is not — and there `rename` answers EXDEV, so the bytes
-    # are copied instead. That is the fallback in rsync's `robust_rename()`: a
-    # link is recreated rather than copied, a regular file is read in bounded
-    # pieces (the file I/O decision: the reader fiber keeps draining the peer
-    # while this runs), and anything else is left where it is by letting the
-    # error out.
+    # option says it is not — and there `rename` answers EXDEV, so the copy is
+    # made instead. That is the fallback in rsync's `robust_rename()`: a link is
+    # recreated rather than copied, a regular file is read in bounded pieces
+    # (the file I/O decision: the reader fiber keeps draining the peer while
+    # this runs), and a fifo, socket or device is made again as a node of its
+    # kind (#copy_special).
     private def move(from : String, to : String, info : File::Info) : Nil
       File.rename(from, to)
     rescue error : File::Error
@@ -335,7 +336,7 @@ module OpenRsyncCrystalCore
         # (issue 204; the rename above keeps the old stamp for free).
         copy_across(from, to, info, stamp: @preserve_times)
       else
-        raise error
+        copy_special(from, to, info)
       end
       File.delete(from)
     end
@@ -349,15 +350,92 @@ module OpenRsyncCrystalCore
     #
     # A name that is neither (a fifo, a socket, a device) is hard-linked
     # instead: nothing on an in-place path writes those, so the two names
-    # sharing one inode is a copy as good as rsync's own. A filesystem that
-    # refuses the link lets the error out, as every other refusal here does.
+    # sharing one inode is a copy as good as rsync's own. Where the link cannot
+    # reach (another filesystem) the node is made again, as in #move.
     private def duplicate(from : String, to : String, info : File::Info) : Nil
       if info.symlink?
         replace_with_symlink(File.readlink(from), to)
       elsif info.file?
         copy_across(from, to, info, stamp: @preserve_times)
       else
-        File.link(from, to)
+        begin
+          File.link(from, to)
+        rescue error : File::Error
+          raise error unless error.os_error == Errno::EXDEV
+          copy_special(from, to, info)
+        end
+      end
+    end
+
+    # A fifo, socket or device node cannot be copied by reading it: opening a
+    # fifo waits for its other end. So the node is made again under the backup
+    # name, with its kind, device number and mode, and under `-t` its stamp, as
+    # stock's `robust_rename()` does (measured against stock rsync 3.5.0 with a
+    # backup directory on another filesystem: a fifo comes back as a fifo, a
+    # socket as a socket, both with the old mode).
+    #
+    # The node is created exclusively beside `to`, given its owner, mode and
+    # stamp by path with no link followed, and renamed over `to`, as
+    # #copy_across does for a regular file. A device node needs the privilege
+    # `mknod` asks for, and a refusal of it raises like any other.
+    private def copy_special(from : String, to : String, info : File::Info) : Nil
+      held = FileStat.of(from)
+      format = special_format(from, info)
+      device = LibC::DevT.new(held.rdev.unsafe_as(UInt32))
+      dir = File.dirname(to)
+      tries = 0
+      loop do
+        temp = File.join(dir, ".rsync-bak-#{Random::Secure.hex(6)}")
+        unless LibC.mknod(temp, LibC::ModeT.new(format | 0o600_u32), device).zero?
+          raise File::Error.from_errno("Cannot create the backup file", file: temp) unless Errno.value == Errno::EEXIST
+          raise File::Error.from_errno("Cannot create the backup file", file: temp) if (tries += 1) >= 8
+          next
+        end
+
+        begin
+          dress_node(temp, held)
+          File.rename(temp, to)
+          return
+        rescue error
+          File.delete?(temp) rescue nil
+          raise error
+        end
+      end
+    end
+
+    # The file-type bits of a fifo, socket or device node, which #copy_special
+    # makes again. Anything else is not a node this side copies.
+    private def special_format(from : String, info : File::Info) : UInt32
+      case info.type
+      when File::Type::Pipe            then FileEntry::FORMAT_FIFO
+      when File::Type::Socket          then FileEntry::FORMAT_SOCKET
+      when File::Type::CharacterDevice then FileEntry::FORMAT_CHAR
+      when File::Type::BlockDevice     then FileEntry::FORMAT_BLOCK
+      else
+        raise File::Error.new("Cannot back up a file of this kind", file: from)
+      end
+    end
+
+    # Gives a node made for a copy the owner and group the receiver gives, its
+    # mode and, under `-t`, its stamp, all by path with no link followed: the
+    # node is this side's own, made exclusively a moment ago, and the same
+    # order as #copy_across keeps (the owner first, since a chown clears the
+    # set-id bits).
+    private def dress_node(path : String, held : FileStat::Info) : Nil
+      if owner = @owner
+        uid, gid = owner.call(held)
+        LibC.lchown(path, uid, gid) unless uid == NO_ID && gid == NO_ID
+      end
+      unless LibC.fchmodat(LibC::AT_FDCWD, path, (held.permissions & 0o7777_u32).to_u32, LibC::AT_SYMLINK_NOFOLLOW).zero?
+        raise File::Error.from_errno("Unable to set permissions on", file: path)
+      end
+      return unless @preserve_times
+
+      times = uninitialized LibC::Timespec[2]
+      times[0] = LibC::Timespec.new(tv_sec: held.mtime_sec, tv_nsec: held.mtime_nsec.to_i64)
+      times[1] = times[0]
+      unless LibC.utimensat(LibC::AT_FDCWD, path, times, LibC::AT_SYMLINK_NOFOLLOW).zero?
+        raise File::Error.from_errno("Unable to set times on", file: path)
       end
     end
 

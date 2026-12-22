@@ -3434,7 +3434,8 @@ used for everything else.
   and push to a server; not fixed); the copy of a replaced name is taken just
   before the rename into place, so the destination is still the delta basis
   and a failed transfer moves nothing; and a backup that straddles filesystems
-  is copied for a file and recreated for a link rather than refused. The copy
+  is copied for a file, recreated for a link, and made again as a node for a fifo or
+  socket (issue 217; a fifo is never opened, since that waits for its other end). The copy
   takes the stamp of the run without `-t` and the old one with it, as stock does
   (issues 184 and 204), and the group of the old file under `-g` (`Backup#owner`,
   set by `Receiver#build_backup`; see `Backup#copy_across`).
