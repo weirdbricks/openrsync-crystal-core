@@ -148,6 +148,11 @@ module OpenRsyncCrystalCore
     # nothing.
     property requested : RequestedNames?
 
+    # Told each repeat a chunk's sort removes, with its position in the sorted
+    # chunk (stock's "removing duplicate name NAME from file list (N)"). Nil
+    # tells nothing.
+    property on_duplicate : Proc(String, Int32, Nil)?
+
     # The list the chunks accumulate into: the one a caller walks, and the one
     # `FileEntry#wire_index` names positions in.
     getter list : FileList
@@ -291,6 +296,13 @@ module OpenRsyncCrystalCore
       end
       chunk.drops.each do |emptied, survivor|
         chunk.folded[emptied.wire_index] = survivor
+      end
+      # Stock counts a position from the start of its whole list, which holds
+      # the transfer root first (implied when the wire does not name it): a
+      # chunk's first position is its wire index.
+      base = chunk.ndx_start
+      if told = @on_duplicate
+        FileList.each_repeat(ordered, base) { |name, position| told.call(name, position) }
       end
       sort_directories(dirs_from)
     end
