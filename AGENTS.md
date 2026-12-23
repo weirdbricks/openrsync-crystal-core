@@ -4258,6 +4258,14 @@ entry points, so change the list in both places together.
   peer closed the stream` after a stock receiver refuses, which it does for every
   refusal of that kind (`--temp-dir` too); and a pull of a dangling link through
   `port-cli` exits 10 or 12 where stock exits 11.
+  Two more, for a relative name that is a symlink in the destination (measured
+  at 31 and 29, a push). A dangling one with `--delete`: stock removes the link
+  itself without a copy, makes the directory and exits 23, where the port keeps
+  the link (issue 261) and ends the run (exit 11, or 12 below 31) with every
+  file as it was. One to a directory outside the destination, with
+  `--inplace`: stock makes the copy there and then says `stat "<bk>/a" failed:
+  Too many levels of symbolic links` (exit 23); the port makes the same copy
+  and exits 0. Without `--inplace` both write through the link and exit 0.
 
 - **An alternate basis directory is read, never written.** `BasisDirs` searches
   the caller's `--compare-dest`/`--copy-dest`/`--link-dest` directories in the
