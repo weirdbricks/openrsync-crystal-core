@@ -1145,6 +1145,75 @@ class WalkShapeInteropTest < Minitest::Test
     end
   end
 
+  # --- the contents of a listed directory without -R (issue 271) ----------
+
+  # `p/n/` without --relative sends the contents of `p/n` at the top, and the top
+  # is the transfer root: stock sends it as `.`, so `--delete` clears the
+  # destination root and the root takes `p/n`'s stamp. Here this port's server
+  # is the sender, which a stock client pulls from.
+  def test_a_listed_contents_name_clears_and_stamps_the_root_when_this_ports_server_sends
+    [27, 29, 30, 31].each do |protocol|
+      with_contents_trees do |source, dest, reference, list|
+        flags = ["-t", "--no-relative", "--delete", "--files-from=#{list}"]
+        ours = stock_run(source, dest, protocol, flags, served: true, push: false)
+        theirs = stock_run(source, reference, protocol, flags, served: false, push: false)
+
+        assert ours.status.success?, "protocol #{protocol}: #{ours.diagnostics}"
+        assert theirs.status.success?, "protocol #{protocol}: #{theirs.diagnostics}"
+        refute File.exists?(File.join(dest, "old")),
+          "protocol #{protocol}: a name at the root was kept"
+        assert_equal names(reference), names(dest), "protocol #{protocol}"
+        assert_equal File.info(reference).modification_time.to_unix,
+          File.info(dest).modification_time.to_unix, "protocol #{protocol}: the root's stamp"
+      end
+    end
+  end
+
+  # The same list pushed by this side's sender to a stock receiver.
+  def test_a_listed_contents_name_clears_the_root_when_this_port_pushes
+    [27, 29, 30, 31].each do |protocol|
+      with_contents_trees do |source, dest, reference, list|
+        push_names(options(dirs: true, del: DeleteMode::Before, files_from: true),
+          source, FilesFrom.parse_all("p/n/\n"), dest, protocol)
+        theirs = stock_run(source, reference, protocol,
+          ["-t", "--no-relative", "--delete", "--files-from=#{list}"], served: false, push: true)
+
+        assert theirs.status.success?, "protocol #{protocol}: #{theirs.diagnostics}"
+        refute File.exists?(File.join(dest, "old")),
+          "protocol #{protocol}: a name at the root was kept"
+        assert_equal names(reference), names(dest), "protocol #{protocol}"
+        assert_equal File.info(reference).modification_time.to_unix,
+          File.info(dest).modification_time.to_unix, "protocol #{protocol}: the root's stamp"
+      end
+    end
+  end
+
+  # A source whose `p/n` has a file and a stamp of its own, and destinations (this
+  # side's and the stock reference) holding extra names at the root and in `p/n`.
+  # *list* names `p/n/`.
+  private def with_contents_trees(&)
+    root = File.join(Dir.tempdir, "openrsync-contents-interop-#{Random::Secure.hex(6)}")
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    reference = File.join(root, "reference")
+    list = File.join(root, "list")
+    begin
+      Dir.mkdir_p(File.join(source, "p", "n"))
+      File.write(File.join(source, "p", "n", "f"), "f\n")
+      File.utime(Time.utc(2020, 1, 1), Time.utc(2020, 1, 1), File.join(source, "p", "n"))
+      File.utime(Time.utc(2023, 1, 1), Time.utc(2023, 1, 1), source)
+      [dest, reference].each do |tree|
+        Dir.mkdir_p(File.join(tree, "p", "n"))
+        File.write(File.join(tree, "old"), "old\n")
+        File.write(File.join(tree, "p", "n", "extra"), "extra\n")
+      end
+      File.write(list, "p/n/\n")
+      yield source, dest, reference, list
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
   # --- a directory named bare and a file in it (issue 208) ----------------
 
   # The two orders a list can name a directory and a file in it. The directory
@@ -1374,13 +1443,15 @@ class WalkShapeInteropTest < Minitest::Test
                       delete_missing_args : Bool = false, relative : Bool = false,
                       no_implied_dirs : Bool = false,
                       del : DeleteMode = DeleteMode::None,
-                      dry_run : DryRun = DryRun::Disabled) : Options
+                      dry_run : DryRun = DryRun::Disabled,
+                      files_from : Bool = false) : Options
     Options.new(recursive: !dirs, preserve_times: true, preserve_perms: true,
       preserve_links: true, dirs: dirs, prune_empty: prune_empty,
       cvs_exclude: cvs_exclude, force_delete: force_delete,
       list_only: list_only, ignore_missing_args: ignore_missing_args,
       delete_missing_args: delete_missing_args, relative: relative,
-      noimpdirs: no_implied_dirs, del: del, dry_run: dry_run)
+      noimpdirs: no_implied_dirs, del: del, dry_run: dry_run,
+      files_from: files_from)
   end
 
   # A push this side sends with stock rsync receiving.

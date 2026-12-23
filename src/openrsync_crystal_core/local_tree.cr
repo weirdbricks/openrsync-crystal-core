@@ -969,14 +969,39 @@ module OpenRsyncCrystalCore
       end
 
       contents << wire if name.contents? && (relative || wire == ".")
-      return if hidden?(rules, wire, stat)
+      # A directory's contents named without `relative` go to the top of the
+      # list, so that top is the transfer root. It gets the directory's own entry
+      # as `.`, with its attributes and stamp, as stock sends it (issue 271): the
+      # receiving side then clears the destination root under `--delete` and
+      # stamps it. The rules judge the root as they judge an argument's (`.`),
+      # and its children in the walk: `--exclude=b/` with `a/b/` still sends
+      # the contents of `b`, as stock does.
+      top = listed_top?(name, relative, wire, stat)
+      return if hidden?(rules, top ? "." : wire, stat)
       return if relative && !add_listed_parents(nodes, seen, root, name, rules, follow)
 
-      top = listed_top?(name, relative, wire, stat)
-      add_listed_entry(nodes, seen, wire, path, stat) unless top
+      if top
+        add_listed_top(nodes, seen, contents, path, stat)
+      else
+        add_listed_entry(nodes, seen, wire, path, stat)
+      end
 
       walk_listed(nodes, walked, path, name, top ? "" : wire,
         recursive, rules, follow, stat, device, max_depth, problems)
+    end
+
+    # The top of a `dir/` name without `relative` (issue 271): the transfer root,
+    # named `.`, with the directory's own attributes. Stock changes into the
+    # directory before it reads it, so a directory it cannot search is named by
+    # no entry at all (measured: change_dir fails, exit 23, and the root keeps
+    # its own stamp). The walk still reports what it cannot read.
+    private def add_listed_top(nodes : Array(Node), seen : Set({String, Bool}),
+                               contents : Set(String), path : String,
+                               stat : FileStat::Info) : Nil
+      return unless File::Info.executable?(path)
+
+      contents << "."
+      add_listed_entry(nodes, seen, ".", path, stat)
     end
 
     # A `--files-from` name the sender does not have, decided the way stock's

@@ -865,6 +865,25 @@ class RequestedNamesTest < Minitest::Test
     assert_match(/excluded file-list name: sub\/gone$/, error.message.to_s)
   end
 
+  # A listed contents name without --relative (`a/b/`) brings the transfer root
+  # along as `.`, as stock sends it (issue 271), and only that one: a list of
+  # files, or of bare directories, does not account for `.`.
+  def test_a_listed_contents_name_without_relative_accepts_the_root
+    names = matcher(["/src/"], files_from: true, listed: [FilesFrom::Name.new("a/b", true)])
+
+    assert names.accepts?(".", directory: true)
+    assert names.accepts?("f")
+    refute names.accepts?(".")
+  end
+
+  def test_a_listed_file_or_bare_directory_does_not_account_for_the_root
+    files = matcher(["/src/"], files_from: true, listed: [FilesFrom::Name.new("a/b/f", false)])
+    refute files.accepts?(".", directory: true)
+
+    bare = matcher(["/src/"], files_from: true, listed: [FilesFrom::Name.new("a/b", false)])
+    refute bare.accepts?(".", directory: true)
+  end
+
   # --- helpers -----------------------------------------------------------------
 
   private def rules_of(*lines : String) : Rules

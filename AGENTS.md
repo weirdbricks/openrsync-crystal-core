@@ -1912,8 +1912,12 @@ a directory is only walked into when `recursive` was asked for.
 `LocalTree.from_list(relative: false)` sends each name's last component and no
 implied parent: stock's sender lists `a/b/f` as `f`, and a stock client refuses
 a parent it did not ask for. `a/b/` puts the contents at the top with no entry
-for `b`. A trailing `/.` (and a last component of `..`) asks for the contents
-like a trailing slash (issue 268, measured: `a/b/.` without `-R` sends `f`, and
+for `b`, but a `.` for the top, which takes `b`'s mode and stamp and is the
+root `--delete` clears (issue 271: without it the port sent no root and kept
+the destination's extra names at the top; stock's `.` is what clears them). A
+top stock cannot search (`change_dir` fails) gets no `.`. A trailing `/.` (and
+a last component of `..`) asks for the contents like a trailing slash (issue
+268, measured: `a/b/.` without `-R` sends `f`, and
 with `-R` `a/b` and its contents; `a/b/c/..` sends the contents of `a/b`).
 Without `-R` a `..` folds over the marker, as stock's local path does
 (`a/./../x/./z` is `x/z`, and `a/x/z` under `-R`); a forwarded name is written

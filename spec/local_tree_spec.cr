@@ -1205,6 +1205,54 @@ class LocalTreeTest < Minitest::Test
       names(from_list("sub/.", relative: false))
   end
 
+  # ---- the contents of a listed directory without --relative (issue 271) ----
+
+  # `sub/` without --relative sends the contents at the top, and the top is
+  # the transfer root: it carries `sub`'s own attributes and stamp, as the root
+  # of an argument `sub/` does, so the receiving side clears the destination
+  # root under --delete and stamps it (stock sends `.` for it).
+  def test_a_contents_name_without_relative_gives_the_top_its_own_entry
+    nodes = from_list("sub/", relative: false)
+
+    root = nodes.find! { |node| node.entry.name == "." }
+    assert_equal File.info(File.join(@root, "sub")).modification_time.to_unix, root.entry.mtime
+    assert root.entry.top_level?
+    refute root.entry.implied_dir?
+    assert_equal [".", "b.txt", "deep"], names(nodes)
+  end
+
+  # A directory stock cannot search (change_dir fails) is named by no entry at
+  # all: the root keeps its own stamp, and the walk reports what it cannot read.
+  def test_a_contents_name_for_a_directory_that_cannot_be_searched_has_no_top_entry
+    sub = File.join(@root, "sub")
+    File.chmod(sub, 0o644)
+    begin
+      refute_includes names(from_list("sub/", relative: false)), "."
+    ensure
+      File.chmod(sub, 0o755)
+    end
+  end
+
+  # A name that is not a directory's contents has no top entry: a file name,
+  # or a bare directory, sends what it sends and no `.`.
+  def test_a_name_without_contents_gives_no_top_entry
+    refute_includes names(from_list("sub/b.txt", relative: false)), "."
+    refute_includes names(from_list("sub", relative: false)), "."
+  end
+
+  # The rules judge the top as they judge an argument's root: `--exclude=*`
+  # leaves `.` in (stock stamps the root from the directory), and they judge the
+  # children in the walk, so an excluded child goes while the rest is sent.
+  def test_the_rules_judge_the_top_by_its_children
+    everything = Rules.new
+    everything.add("- *")
+    assert_equal ["."], names(from_list("sub/", relative: false, rules: everything))
+
+    one_directory = Rules.new
+    one_directory.add("- deep/")
+    assert_equal [".", "b.txt"], names(from_list("sub/", relative: false, rules: one_directory))
+  end
+
   private def from_list(*paths : String, recursive : Bool = false, rules : Rules? = nil,
                         relative : Bool = true)
     names = paths.flat_map { |path| FilesFrom.parse_all(path) }
@@ -1352,11 +1400,13 @@ class LocalTreeTest < Minitest::Test
   end
 
   # `dir/` without --relative puts the directory's contents at the top of the
-  # list and adds no entry for the directory: one level without -r, and the
-  # whole subtree with it (measured against stock: `a/b/` is `f`, not `b`).
+  # list, with no entry named for the directory itself (measured against stock:
+  # `a/b/` is `f`, not `b`) but a `.` for the transfer root, which stock sends
+  # with the directory's attributes (issue 271): one level without -r, and the
+  # whole subtree with it.
   def test_without_relative_a_trailing_slash_puts_the_contents_at_the_top
-    assert_equal ["b.txt", "deep"], names(from_list("sub/", relative: false))
-    assert_equal ["b.txt", "deep", "deep/c.txt"],
+    assert_equal [".", "b.txt", "deep"], names(from_list("sub/", relative: false))
+    assert_equal [".", "b.txt", "deep", "deep/c.txt"],
       names(from_list("sub/", recursive: true, relative: false))
   end
 
