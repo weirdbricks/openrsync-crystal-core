@@ -559,7 +559,10 @@ module OpenRsyncCrystalCore
       # Whether the sender's rules leave this entry out of the transfer.
       private def hidden?(rules : Rules?, name : String, stat : FileStat::Info) : Bool
         return false unless rules
-        rules.match(name, stat.directory?, Side::Sender) == -1
+
+        hidden = rules.match(name, stat.directory?, Side::Sender) == -1
+        rules.notice_hiding(name, stat.directory?) if hidden
+        hidden
       end
 
       # Builds one entry, or nil when the name vanished between being listed

@@ -60,6 +60,15 @@ module OpenRsyncCrystalCore
     # retires from here.
     @cvs_list_start : Int32 = 0
 
+    # The indices of the rules a built-in CVS list gave (`-C`'s names, which
+    # the sender's hiding message calls "[global CVS]").
+    @cvs_global : Set(Int32) = Set(Int32).new
+
+    # Where the sender's hiding message goes, when the run says its names (-vv):
+    # called with the name, whether it is a directory and the pattern that hides
+    # it. Nil otherwise, so a run without -vv does no extra work.
+    property hiding_notice : Proc(String, Bool, String, Nil)? = nil
+
     # The lists each dir-merge rule has pulled in so far, by rule index, in
     # the order the directories were walked.
     @chains : Hash(Int32, Array(MergeRule))
@@ -182,7 +191,7 @@ module OpenRsyncCrystalCore
           @clears << {cvs_words ? @cvs_list_start : 0, @rules.size}
         end
         @state.saw_xattr_filter = true if rule.original_modifiers.xattr?
-        @rules << rule
+        keep_rule(rule, cvs_words)
 
         # A directive changes what the rest of the list holds, and does so
         # after itself so that its own rules come in place.
@@ -507,6 +516,12 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # Appends a parsed rule; one a built-in CVS list gave is marked as such.
+    private def keep_rule(rule : FilterRule, cvs_words : Bool) : Nil
+      @cvs_global << @rules.size if cvs_words
+      @rules << rule
+    end
+
     # Parses the rule that starts at `pos`, returning it and where the next
     # one begins.
     private def parse_one(line : String, pos : Int32, default_type : RuleType,
@@ -730,6 +745,30 @@ module OpenRsyncCrystalCore
     # named the way stock names it. nil when no rule protects the path.
     def protecting_pattern(path : String, is_dir : Bool, side : Side,
                            perishing : Bool = false, protections_only : Bool = false) : String?
+      deciding_pattern(path, is_dir, side, perishing, protections_only, hiding: false)
+    end
+
+    # The pattern of the rule that hides a path from the sender (`hiding file NAME
+    # because of pattern P`, stock's sender message). Like #protecting_pattern it
+    # is a message-only walk; a name a built-in CVS list hides carries stock's
+    # "[global CVS]". nil when the sender's rules do not hide the path.
+    def hiding_pattern(path : String, is_dir : Bool, perishing : Bool = false) : String?
+      deciding_pattern(path, is_dir, Side::Sender, perishing, false, hiding: true)
+    end
+
+    # Tells the hiding notice, when one is set, that the sender's rules hide
+    # *name* and why. The verdict is #match's, so nothing here changes it.
+    def notice_hiding(name : String, is_dir : Bool) : Nil
+      notice = @hiding_notice
+      return unless notice
+
+      pattern = hiding_pattern(name, is_dir)
+      notice.call(name, is_dir, pattern) if pattern
+    end
+
+    private def deciding_pattern(path : String, is_dir : Bool, side : Side,
+                                 perishing : Bool, protections_only : Bool,
+                                 hiding : Bool) : String?
       return if is_dir && (path == "." || path == "./")
 
       context = MatchContext.new(path, is_dir, side, perishing)
@@ -741,7 +780,7 @@ module OpenRsyncCrystalCore
 
         result = match_action(rule, context)
         next Iteration::Continue if result == 0
-        decided = protection_text(ruleset, rule) if result == -1
+        decided = protection_text(ruleset, rule, index, hiding) if result == -1
         Iteration::Halt
       end
       decided
@@ -758,9 +797,18 @@ module OpenRsyncCrystalCore
 
     # What the protecting message names for a rule that protects: stock's text for
     # a rule read from a per-directory file, else the rule as it was written.
-    private def protection_text(ruleset : Rules, rule : FilterRule) : String
+    private def protection_text(ruleset : Rules, rule : FilterRule, index : Int32,
+                                hiding : Bool) : String
       merge = ruleset.merge_file
-      merge ? "<rule from a file read earlier> [per-dir #{merge}]" : rule.written_pattern
+      return "<rule from a file read earlier> [per-dir #{merge}]" if merge
+      return "#{rule.written_pattern} [global CVS]" if hiding && ruleset.global_cvs?(index)
+
+      rule.written_pattern
+    end
+
+    # Whether the rule at `index` came from a built-in CVS list (see #cvs_global).
+    protected def global_cvs?(index : Int32) : Bool
+      @cvs_global.includes?(index)
     end
 
     # Evaluates the rules against one path, ported from `rules_match`. `side`

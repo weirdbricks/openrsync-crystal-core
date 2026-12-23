@@ -238,6 +238,15 @@ module OpenRsyncCrystalCore
       @chunks = nil
       @nodes = nil
       @skipped = [] of String
+      # A sending server at -vv says what its rules hide, once per name (stock
+      # says each name it hides once, and a name the walk meets again is not told
+      # again). The list is the same with or without it.
+      if @server && @options.verbose > 1
+        @rules.hiding_notice = ->(name : String, is_dir : Bool, pattern : String) do
+          report_hiding(name, is_dir, pattern)
+          nil
+        end
+      end
       @missing = nil
       @removal_diagnostics = [] of String
       @plan = [] of Planned
@@ -1811,6 +1820,17 @@ module OpenRsyncCrystalCore
       nil
     rescue File::Error
       nil
+    end
+
+    # `[sender] hiding file|directory NAME because of pattern P`, an info message
+    # to the client, as stock's sender says it.
+    private def report_hiding(name : String, is_dir : Bool, pattern : String) : Nil
+      return unless @session.wire.multiplex_writes?
+
+      kind = is_dir ? "directory" : "file"
+      text = LogFile.escaped("[sender] hiding #{kind} #{name} because of pattern #{pattern}")
+      @session.wire.write_bytes("#{text}\n".to_slice, IOTag::Info)
+      @session.wire.flush
     end
 
     # Says why a listed name was not sent, the way stock says it: a name that is

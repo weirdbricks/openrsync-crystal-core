@@ -103,6 +103,23 @@ class Issue272WholeFileTest < Minitest::Test
     end
   end
 
+  # At -vv a sending server tells what its rules hide from a pull, as stock's
+  # sender does, and the name is not sent.
+  def test_a_hidden_name_is_told_at_verbose_two_on_a_pull
+    sink, source = fixtures
+    [27, 31].each do |protocol|
+      with_dirs(sink, source) do |_root, src, dst|
+        File.write(File.join(src, "keep"), "kept\n")
+        output = run_stock(["-avv", "--exclude=keep", "--protocol=#{protocol}",
+                            "-e", stand_in, "--rsync-path=#{server_binary}",
+                            "host:#{src}/", "#{dst}/"])
+        assert_includes output, "[sender] hiding file keep because of pattern keep",
+          "hiding line at protocol #{protocol}"
+        refute File.exists?(File.join(dst, "keep")), "keep is hidden at protocol #{protocol}"
+      end
+    end
+  end
+
   # This side's receiver under `-W` takes the whole file from a stock sender
   # and leaves the sink's copy with the source's bytes.
   def test_a_whole_file_pull_lands_the_source

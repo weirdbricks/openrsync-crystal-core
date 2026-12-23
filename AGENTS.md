@@ -4243,13 +4243,19 @@ entry points, so change the list in both places together.
     the cap has room at its turn (`dry_room_for_kept?`), and counts it against the cap, as
     stock does (measured at 27, 30 and 31, `-n` and `-b` too, every timing,
     caps 0 to 6: the counts and the names match).
-  - Still not done: the sender's `[sender] hiding file NAME because of pattern P`
-    on a pull from this port (a port sender prints none). Left out because
-    `hidden?` (local_tree.cr) is asked from nine places, and one name can be
-    asked more than once, so a line per name needs one point that also knows the
-    deciding rule. The client side of a push is not done either: the stock
-    client prints the hiding lines of its own sender, and this port does not
-    print them when it is the client.
+  - `[sender] hiding file|directory NAME because of pattern P` at -vv on a pull
+    from this port as the sending server (`Rules#hiding_pattern`,
+    `Rules#notice_hiding`, `Sender#report_hiding`): the notice is set on the
+    sender's rules only when the run says its names, and `hidden?` is the one
+    place the walk asks, so a name is told where the list leaves it out, once per
+    occurrence (stock tells a name given twice twice). A built-in CVS list's name
+    is `[global CVS]`, a per-directory `.cvsignore` name is `<rule from a file read
+    earlier> [per-dir .cvsignore]`, and `--delete-excluded`, `-m`, `--files-from`,
+    `-R`, symlinks and protocols 27 to 31 match stock (measured line for line, 90
+    combinations of options and protocols on pulls).
+  - Still not done: the client side of a push (the stock client prints the
+    hiding lines of its own sender; this port does not print them when it is the
+    client), and the protecting lines of a pull by the port client.
   - `[generator] protecting file|directory NAME because of pattern P` under `-vv`
     (`note_protected`, `Rules#protecting_pattern`, `Delete.apply`'s `protecting`):
     a protected name is a candidate that is only told and not counted, so the
