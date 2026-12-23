@@ -4344,6 +4344,17 @@ entry points, so change the list in both places together.
     Not matched: the order. Stock prints a list's hidden names in reverse-sorted
     walk order (`top.o a/f.o a/b/h.o`); the port prints them in the order its list
     names them (`a/f.o a/b/h.o top.o`), as the base build does.
+  - `backed up NAME to COPY` at -vv on a receiving server under -b (`Delete.apply`'s
+    `backed_up`, `Delete#remove`, `Delete#say_backup`, `Receiver#backed_up_notice`):
+    said once a copy is made, before the removal's `deleting` line; a dry run says
+    it too (stock does, though it makes no copy); a copy of a backup is removed
+    without one, and a directory has none; a cap that stops a removal, and a copy
+    that fails, say nothing. `COPY` is `Backup#copy_name`: `d/g~`, `d/g.old`, or the
+    `--backup-dir` as given with the name (`bk/d/g`, or the absolute form). Measured
+    as a push to this server at 27 to 31, with -b, --backup-dir (relative and
+    absolute), --suffix, --max-delete and -n: the same lines in the same order.
+    Not done: stock's `backup_dir is DIR` line (and `(new)` at 27) at -vv, which the
+    port does not print.
   - Left out, needs the CLI (not done here, no change to the CLI repo): the
     client side of a push, where stock's own sender says the `hiding` lines and
     the port client says none (its sender has no output IO for them; the CLI would

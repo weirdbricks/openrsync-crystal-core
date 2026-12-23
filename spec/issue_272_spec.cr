@@ -190,6 +190,23 @@ class Issue272WholeFileTest < Minitest::Test
     end
   end
 
+  # Under -b a receiving server says each copy it makes at -vv, before the
+  # removal's own line, as stock does (measured with rsync 3.5.0 at 27 to 31).
+  def test_a_backup_copy_is_said_before_its_removal
+    sink, source = fixtures
+    with_dirs(sink, source) do |_root, src, dst|
+      Dir.mkdir_p(File.join(dst, "d"))
+      File.write(File.join(dst, "d", "g"), "old\n")
+      output = run_stock(["-avv", "--delete", "-b", "--protocol=31",
+                          "-e", stand_in, "--rsync-path=#{server_binary}",
+                          "#{src}/", "host:#{dst}/"])
+      copied = output.index("backed up d/g to d/g~\n") || -1
+      removed = output.index("deleting d/g\n") || -1
+      assert(0 <= copied && copied < removed, "the copy is said before the removal")
+      assert File.exists?(File.join(dst, "d", "g~")), "the copy is made"
+    end
+  end
+
   # At -vv a sending server tells what its rules hide from a pull, as stock's
   # sender does, and the name is not sent.
   def test_a_hidden_name_is_told_at_verbose_two_on_a_pull

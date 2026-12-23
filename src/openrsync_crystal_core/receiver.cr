@@ -2092,7 +2092,7 @@ module OpenRsyncCrystalCore
       end
       counts = Delete.apply(deletions, options, report, backup: @backup, warn: refused,
         copy_refused: copy_refused, kept: kept, announce: deletion_announcer, interrupt: -> { @session.wire.check_stopped! },
-        log: @log, counted: @counted_skips, protecting: protecting)
+        log: @log, counted: @counted_skips, protecting: protecting, backed_up: backed_up_notice)
       @deleted_total += counts.total
       @stats.count_deletions(counts) if in_stats
       @deletions_skipped += counts.skipped
@@ -5492,6 +5492,17 @@ module OpenRsyncCrystalCore
 
     # A line of ordinary output, which stock prints on the client's side: a
     # receiving server sends it as an info message, a client prints it.
+    # A copy a removal makes is told at -vv by a receiving server, as stock says it
+    # (`backed up NAME to COPY`); a client's own copies are not said here.
+    private def backed_up_notice : Proc(Delete::Candidate, String, Nil)?
+      return unless @server && @options.verbose > 1
+
+      ->(candidate : Delete::Candidate, copy : String) do
+        tell_peer("backed up #{problem_text(candidate.name)} to #{problem_text(copy)}")
+        nil
+      end
+    end
+
     private def tell_peer(line : String) : Nil
       if @server
         return unless @session.wire.multiplex_writes?

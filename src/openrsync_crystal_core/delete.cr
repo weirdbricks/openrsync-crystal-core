@@ -871,7 +871,8 @@ module OpenRsyncCrystalCore
               interrupt : Proc(Nil)? = nil,
               log : LogFile? = nil,
               counted : Set(String)? = nil,
-              protecting : Proc(Candidate, Nil)? = nil) : Counts
+              protecting : Proc(Candidate, Nil)? = nil,
+              backed_up : Proc(Candidate, String, Nil)? = nil) : Counts
       limit = options.max_delete
       format = LogFile::Format.parse(options.out_format || LogFile::DEFAULT_FORMAT, "--out-format") if report
       counts = Counts.new
@@ -924,12 +925,13 @@ module OpenRsyncCrystalCore
         unless options.dry_run.disabled?
           count += 1
           counts = tally(counts, kind)
+          say_backup(candidate, backup, backed_up)
           report_deletion(report, candidate, format, log)
           announce.try(&.call(candidate))
           next
         end
 
-        unless remove(candidate, backup, kept, copy_refused: ->(refused : Backup::CopyFailed) do
+        unless remove(candidate, backup, kept, backed_up: backed_up, copy_refused: ->(refused : Backup::CopyFailed) do
                  failed += 1
                  copy_refused.try(&.call(candidate, refused))
                end) { |error| failed += 1; warn.try(&.call(candidate, error)) }
@@ -957,6 +959,18 @@ module OpenRsyncCrystalCore
       told_twice = held_directory?(candidate) && holding.includes?(candidate.path)
       holding << File.dirname(candidate.path) if candidate.directory?
       kept.try(&.call(candidate)) if told_twice
+    end
+
+    # The copy a removal makes of a regular file or a link under a backup scheme,
+    # said as `backed up NAME to COPY` before the removal's own line. A dry run
+    # says it too, though it makes no copy (stock does). A copy of a backup is
+    # removed without one, so it is not said.
+    private def say_backup(candidate : Candidate, backup : Backup?,
+                           backed_up : Proc(Candidate, String, Nil)?) : Nil
+      return if backup.nil? || backed_up.nil? || candidate.directory?
+      return if backup.copy_of_backup?(candidate.name)
+
+      backed_up.call(candidate, backup.copy_name(candidate.name))
     end
 
     # Whether a name left behind is a directory with something in it, which is
@@ -1075,6 +1089,7 @@ module OpenRsyncCrystalCore
     # A name whose copy cannot be made is refused through *copy_refused*, which
     # says the step that failed; the name stays (issues 261 and 265).
     private def remove(candidate : Candidate, backup : Backup?, kept : Proc(Candidate, Nil)?,
+                       backed_up : Proc(Candidate, String, Nil)? = nil,
                        copy_refused : Proc(Backup::CopyFailed, Nil)? = nil,
                        & : File::Error ->) : Bool
       if candidate.directory?
@@ -1090,8 +1105,12 @@ module OpenRsyncCrystalCore
         scheme = backup
         # Every copy is named, so a refused one says the step its copy failed at
         # (issue 265); the caller words a regular file's in its own way.
-        return true if scheme && !scheme.copy_of_backup?(candidate.name) &&
-                       scheme.keep(candidate.name, candidate.path, named: true)
+        if scheme && !scheme.copy_of_backup?(candidate.name) &&
+           scheme.keep(candidate.name, candidate.path, named: true)
+          # Said once the copy is made, before the removal's own line (stock).
+          backed_up.try(&.call(candidate, scheme.copy_name(candidate.name)))
+          return true
+        end
 
         File.delete(candidate.path)
       end
