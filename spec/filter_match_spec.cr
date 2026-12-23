@@ -14,6 +14,7 @@ class FilterMatchTest < Minitest::Test
   @root : String = ""
   @everything : Array(String)?
   @scheduled = [] of String
+  @held = [] of String
 
   def setup
     @root = File.join(Dir.tempdir, "openrsync-filter-match-#{Random::Secure.hex(6)}")
@@ -89,6 +90,7 @@ class FilterMatchTest < Minitest::Test
     # A directory that cannot go is not scheduled, nor is the one above it.
     refute_includes @scheduled, "a"
     refute_includes @scheduled, "a/b"
+    assert_equal %w[a a/b], @held.sort
     assert_includes @scheduled, "a/b/other"
     assert_includes @scheduled, "a/c"
   end
@@ -233,7 +235,9 @@ class FilterMatchTest < Minitest::Test
     options = Options.new(recursive: true, del: DeleteMode::Before, del_excl: delete_excluded)
     nodes = LocalTree.scan([source + "/"], recursive: true, rules: rules)
     list = FileList.new(nodes.map(&.entry))
-    @scheduled = Delete.scan(sink, list, rules, options).map(&.name)
+    held, going = Delete.scan(sink, list, rules, options).partition(&.keeps?)
+    @scheduled = going.map(&.name)
+    @held = held.map(&.name)
     Delete.apply(Delete.scan(sink, list, rules, options), options)
 
     left = [] of String

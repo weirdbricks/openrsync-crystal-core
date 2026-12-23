@@ -347,7 +347,9 @@ class DeleteTest < Minitest::Test
       File.write(File.join(@sink, "a", "b"), "b\n")
       File.write(File.join(@sink, "a", "stale"), "stale\n")
 
-      candidates = scan(list(wire))
+      # A `keeps` candidate names a directory that stays (issue 270); the
+      # removals are what this checks, and issue_270_spec checks the kept ones.
+      candidates = scan(list(wire)).reject(&.keeps?)
 
       assert_equal ["a/stale"], candidates.map(&.name), "wire name #{wire.inspect}"
     end
@@ -570,7 +572,8 @@ class DeleteTest < Minitest::Test
 
     # Only the root's file exists, and it reaches every level, `gone/` included
     # (which stays because something inside it is protected).
-    assert_equal ["a/b/d.txt", "gone/w.txt", ".f"].sort!, candidates.map(&.name).sort!
+    # `candidates.reject(&.keeps?)`: `gone` stays and is named, not removed (issue 270).
+    assert_equal ["a/b/d.txt", "gone/w.txt", ".f"].sort!, candidates.reject(&.keeps?).map(&.name).sort!
   end
 
   def test_a_no_inherit_rule_file_reaches_its_own_directory_only
@@ -590,7 +593,8 @@ class DeleteTest < Minitest::Test
 
     candidates = Delete.scan(@sink, list("keep.txt"), dir_rules(": .f"), scan_options)
 
-    assert_equal ["gone/.f", "gone/other"], candidates.map(&.name).sort!
+    # `gone` stays and is named as kept (issue 270), so only the removals are compared.
+    assert_equal ["gone/.f", "gone/other"], candidates.reject(&.keeps?).map(&.name).sort!
   end
 
   def test_the_rules_are_popped_again_when_the_scan_raises

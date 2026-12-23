@@ -797,6 +797,13 @@ module OpenRsyncCrystalCore
     # Bytes covered by matches, the C's `sess->total_matched`.
     getter matched : Int64
 
+    # Blocks matched (one per token sent), the windows whose weak checksum and
+    # length named a block, and those among them whose strong checksum matched
+    # none (`total:` in `-vv`, counted over the walk).
+    getter blocks_matched : Int64 = 0_i64
+    getter hash_hits : Int64 = 0_i64
+    getter false_alarms : Int64 = 0_i64
+
     @source : BlkSource
     @blocks : BlkSet
     @seed : Int32?
@@ -967,6 +974,7 @@ module OpenRsyncCrystalCore
             @total += literal
             @total += blk.len
             @matched += blk.len
+            @blocks_matched += 1
             @offs += blk.len
             @hint = blk.idx + 1
             return Step.new(last, literal, Step.token_for(blk.idx), Slice.new(ptr, span))
@@ -1022,10 +1030,13 @@ module OpenRsyncCrystalCore
       end
       return unless hint_possible || @lengths.includes?(pack_len_key(sum, size))
 
+      @hash_hits += 1
       digest = window_digest(window)
       return hint if hint && hint_possible && usable?(hint) && strong_match?(digest, hint)
 
-      table_block({sum, size, digest_key(digest, @blocks.csum)})
+      found = table_block({sum, size, digest_key(digest, @blocks.csum)})
+      @false_alarms += 1 unless found
+      found
     end
 
     # The block the table holds for a key. An in-place walk skips a copy the

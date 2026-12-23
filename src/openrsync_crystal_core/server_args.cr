@@ -843,6 +843,32 @@ module OpenRsyncCrystalCore
     def deletes_directories? : Bool
       recursive || dirs
     end
+
+    # The level of one `--info` name (`NAME`, `ALL`), as the peer's `--info=`
+    # sets it: a bare word is 1, a word with a digit is that digit, and the
+    # highest of the words that name it wins. Zero when none asks for it.
+    def info_level(name : String) : Int32
+      return 0 unless text = info
+
+      text.split(',').reduce(0) do |level, word|
+        upper = word.upcase
+        next level unless upper.starts_with?(name) || upper.starts_with?("ALL")
+
+        digits = upper.lchop(name).lchop("ALL")
+        asked = digits.empty? ? 1 : (digits.to_i? || 0)
+        Math.max(level, asked)
+      end
+    end
+
+    # Whether the peer's log format itemizes (`%i` in `--out-format` or
+    # `--log-format`, which `-i` sends as `--log-format=%i`). Stock then says
+    # each changed name in its itemized line and not as "is uptodate".
+    def itemizing? : Bool
+      format = out_format
+      return false unless format
+
+      LogFile::Format.parse(format, "--out-format").has?('i')
+    end
   end
 
   # The remote command line: the argv this port spawns on the far side of a

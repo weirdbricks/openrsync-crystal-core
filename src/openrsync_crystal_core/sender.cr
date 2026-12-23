@@ -1213,6 +1213,19 @@ module OpenRsyncCrystalCore
         @session.varint_flist_flags?, @session.checksum_length)
     end
 
+    # `-vv` on a sending server: the delta totals stock's sender prints once its
+    # last file phase is done (`total:` after `send files finished`, measured at
+    # 27 to 31, push and pull), counted over the whole run.
+    private def report_delta_totals : Nil
+      return unless @server && @options.verbose > 1
+      return unless @session.wire.multiplex_writes?
+
+      line = "total: matches=#{@stats.matches}  hash_hits=#{@stats.hash_hits}  " \
+             "false_alarms=#{@stats.false_alarms} data=#{@stats.unmatched}"
+      @session.wire.write_bytes("#{line}\n".to_slice, IOTag::Info)
+      @session.wire.flush
+    end
+
     # Answers one end-of-phase marker, and reports the totals when this is the
     # round the receiving peer reads them after.
     private def close_round(marker : Int32, stats_at : Int32) : Nil
@@ -1369,6 +1382,7 @@ module OpenRsyncCrystalCore
           end
 
           markers += 1
+          report_delta_totals if markers == MARKERS
           close_round(markers, stats_at)
           remove_confirmed_sources
           break if markers >= needed
@@ -2008,6 +2022,9 @@ module OpenRsyncCrystalCore
         end
 
         @stats.matched += matcher.matched
+        @stats.matches += matcher.blocks_matched
+        @stats.hash_hits += matcher.hash_hits
+        @stats.false_alarms += matcher.false_alarms
         @stats.unmatched += matcher.dirty
         end_stream(writer)
         true

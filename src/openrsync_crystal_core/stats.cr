@@ -40,6 +40,13 @@ module OpenRsyncCrystalCore
     # Bytes taken from blocks the peer already had, `total_matched`.
     property matched : Int64
 
+    # The delta counts `-vv` reports as `total:` (`match_report()`): blocks the
+    # peer already had, windows whose weak checksum named a block (hash hits),
+    # and the hits whose strong checksum did not match (false alarms).
+    property matches : Int64
+    property hash_hits : Int64
+    property false_alarms : Int64
+
     # Bytes the file list took on the wire.
     property file_list_size : Int64
 
@@ -109,6 +116,9 @@ module OpenRsyncCrystalCore
       @transferred_size = 0_i64
       @unmatched = 0_i64
       @matched = 0_i64
+      @matches = 0_i64
+      @hash_hits = 0_i64
+      @false_alarms = 0_i64
       @file_list_size = 0_i64
       @sent = 0_i64
       @received = 0_i64

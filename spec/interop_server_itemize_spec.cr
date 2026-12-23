@@ -120,6 +120,35 @@ class InteropServerItemizeTest < Minitest::Test
     run_shapes(list)
   end
 
+  # Under `-vv` a name nothing changes for is `NAME is uptodate`, and one whose
+  # mode or time alone is set is its bare name, for a file, a link and a fifo
+  # alike, with `-c` too; below 29 with `-i` as well (issue 270).
+  def test_names_under_vv_follow_what_a_stock_server_prints
+    list = [] of Shape
+    list << names_shape("-avv over settled names", ["-avv"], ["-vvlogDtpr"], [27, 29, 30, 31], settled_setup)
+    list << names_shape("-avvc over settled names", ["-avvc"], ["-vvlogDtprc"], [27, 29, 30, 31], settled_setup)
+    list << names_shape("-avvn over settled names", ["-avvn"], ["-vvnlogDtpr"], [27, 29, 30, 31], settled_setup)
+    list << names_shape("-avvi over settled names", ["-avvi"], ["-vvlogDtpr", "--log-format=%i"], [27], settled_setup)
+    list << names_shape("-av over settled names", ["-av"], ["-vlogDtpr"], [27, 29, 30, 31], settled_setup)
+    run_shapes(list)
+  end
+
+  # Names the destination holds already: some alike in everything, some with
+  # another mode or time, and one file to send.
+  private def settled_setup : Proc(String, String, String, Nil)
+    ->(s : String, d : String, _x : String) {
+      {s, d}.each do |side|
+        {"same", "mode", "time"}.each { |name| put(File.join(side, name), "#{name}\n", old: true) }
+        {"link", "link-time"}.each { |name| File.symlink("same", File.join(side, name)) }
+        {"fifo", "fifo-time"}.each { |name| LibC.mkfifo(File.join(side, name), 0o644) }
+        Process.run("touch", ["-h", "-d", "2020-01-01"] + {"link", "link-time", "fifo", "fifo-time"}.map { |name| File.join(side, name) }.to_a)
+      end
+      put(File.join(s, "sent"), old: true)
+      File.chmod(File.join(d, "mode"), 0o600)
+      Process.run("touch", ["-h", "-d", "2011-01-01"] + {"time", "link-time", "fifo-time"}.map { |name| File.join(d, name) }.to_a)
+    }
+  end
+
   # `--omit-dir-times` is on every shape here: without it stock names a
   # directory whose time a removal or a transfer moved (its `./` and `keep/`
   # lines), at a moment that depends on the second the run falls in (measured

@@ -58,8 +58,10 @@ module OpenRsyncCrystalCore
       getter path : String
       getter? directory : Bool
       getter? top : Bool
+      getter? keeps : Bool
 
-      def initialize(@name : String, @path : String, @directory : Bool, @top : Bool = false)
+      def initialize(@name : String, @path : String, @directory : Bool, @top : Bool = false,
+                     @keeps : Bool = false)
       end
     end
 
@@ -172,7 +174,7 @@ module OpenRsyncCrystalCore
         scan_directory(candidates, path, top == "." ? "" : top,
           wanted, kept, listed, rules, options, perishing: false, device: device,
           depth: 0, max_depth: max_depth, one_level: !options.recursive,
-          backup: backup, trouble: trouble, protocol: protocol)
+          backup: backup, trouble: trouble, protocol: protocol, report_kept: true, kept_top: nil)
       end
 
       candidates
@@ -251,7 +253,8 @@ module OpenRsyncCrystalCore
       candidates = [] of Candidate
       kept = scan_directory(candidates, path, normalise(name), Set(String).new,
         Set(String).new, Set(String).new, rules, options, perishing: true, device: nil, depth: 0, max_depth: max_depth,
-        one_level: false, backup: backup, trouble: trouble, protocol: protocol)
+        one_level: false, backup: backup, trouble: trouble, protocol: protocol,
+        report_kept: false, kept_top: nil)
       {candidates, kept}
     end
 
@@ -327,7 +330,7 @@ module OpenRsyncCrystalCore
         scan_directory(candidates, path, name == "." ? "" : name,
           wanted, Set(String).new, listed, rules, options, perishing: false, device: device,
           depth: 0, max_depth: max_depth, one_level: true, backup: backup,
-          trouble: trouble, protocol: protocol)
+          trouble: trouble, protocol: protocol, report_kept: true, kept_top: nil)
       ensure
         pushed.reverse_each { |frame| rules.dir_pop(frame[0], frame[1]) }
       end
@@ -456,7 +459,7 @@ module OpenRsyncCrystalCore
                                device : Int64?, depth : Int32,
                                max_depth : Int32, one_level : Bool,
                                backup : Backup?, trouble : Trouble?,
-                               protocol : Int32) : Bool
+                               protocol : Int32, report_kept : Bool, kept_top : Bool?) : Bool
       check_depth!(path, depth, max_depth)
 
       survivors = false
@@ -488,16 +491,26 @@ module OpenRsyncCrystalCore
         sorted_children(path, children, protocol, prefix, trouble).reverse_each do |child, info|
           survivors = true if scan_child(candidates, child, info, path, prefix, wanted, kept, listed,
                                 rules, options, perishing, device, depth, max_depth,
-                                one_level, backup, trouble, protocol, later) || survivors
+                                one_level, backup, trouble, protocol, later, report_kept) || survivors
         end
         later.reverse_each do |child_path, name|
           scan_directory(candidates, child_path, name, wanted, kept, listed, rules, options,
-            perishing, device, depth + 1, max_depth, one_level, backup, trouble, protocol)
+            perishing, device, depth + 1, max_depth, one_level, backup, trouble, protocol,
+            report_kept: report_kept, kept_top: nil)
         end
-      ensure
+        # Popped by hand on both ways out, not in an `ensure`: a build of Crystal
+        # 1.22.3 with incremental-compilation patches (LLVM 23) gets the `ensure`
+        # wrong here, and the scan then loses the root's rule file and removes a
+        # name it protects (issue 270). The official 1.22.3 builds both alike.
+      rescue ex
         rules.dir_pop(path, strip)
+        raise ex
       end
+      rules.dir_pop(path, strip)
 
+      unless kept_top.nil?
+        candidates << Candidate.new(prefix, path, true, top: kept_top, keeps: true) if survivors
+      end
       survivors
     end
 
@@ -512,7 +525,8 @@ module OpenRsyncCrystalCore
                            depth : Int32, max_depth : Int32,
                            one_level : Bool, backup : Backup?,
                            trouble : Trouble?, protocol : Int32,
-                           later : Array(Tuple(String, String))) : Bool
+                           later : Array(Tuple(String, String)),
+                           report_kept : Bool) : Bool
       name = prefix.empty? ? child : "#{prefix}/#{child}"
       child_path = File.join(path, child)
       # What cannot be stat'ed is kept rather than guessed at, and its parent
@@ -557,10 +571,28 @@ module OpenRsyncCrystalCore
       return true if scan_directory(candidates, child_path, name, wanted, kept, listed, rules,
                        options, perishing: true, device: device, depth: depth + 1,
                        max_depth: max_depth, one_level: false, backup: backup,
-                       trouble: trouble, protocol: protocol)
+                       trouble: trouble, protocol: protocol, report_kept: report_kept,
+                       kept_top: kept_top_for(report_kept, prefix, listed))
 
       candidates << Candidate.new(name, child_path, true, top: top_directory?(prefix, listed))
       false
+    end
+
+    # Names a directory the scan found kept, by a rule or by what it holds. Stock
+    # says it once for a directory of a listed one, under the cap and in a dry
+    # run, and twice for one deeper down (measured). It is not a removal: it does
+    # not count against `--max-delete`.
+    private def say_kept(candidate : Candidate, options : Options, kept : Proc(Candidate, Nil)?,
+                         count : Int, limit : Int64?) : Nil
+      capped = limit && count.to_i64 >= limit
+      times = (candidate.top? || capped || !options.dry_run.disabled?) ? 1 : 2
+      times.times { kept.try(&.call(candidate)) }
+    end
+
+    # Candidate#top? for a directory whose keeping is to be named, or nil when the
+    # scan names none.
+    private def kept_top_for(report_kept : Bool, prefix : String, listed : Set(String)) : Bool?
+      report_kept ? top_directory?(prefix, listed) : nil
     end
 
     # Whether the directory *prefix* is one the list describes, so that the
@@ -768,6 +800,10 @@ module OpenRsyncCrystalCore
         # Called before each name, so a run that was asked to stop does not
         # take the rest of a long list of removals with it.
         interrupt.try(&.call)
+        if candidate.keeps?
+          say_kept(candidate, options, kept, count, limit)
+          next
+        end
         if limit && count.to_i64 >= limit
           # A name that is already gone (a make-way of this run removed it, say)
           # is not one the cap kept, and no report holds it.

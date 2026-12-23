@@ -1314,7 +1314,10 @@ a local run, a pull and a push.
   nothing left when its turn comes is one skip; a directory still holding a
   name at its turn is named "cannot delete non-empty directory" and is one skip,
   except a top directory (one directly inside a listed directory, or a child of
-  the chunk's directory), which is named but not counted. Each name counts once
+  the chunk's directory), which is named but not counted. A directory a protect
+  rule keeps (a `keeps` candidate, issue 270) is named the same way and never
+  counted: twice for a non-top one inside another directory the run empties when
+  the cap has room at its turn, else once (measured against stock 3.5.0). Each name counts once
   across the make-way and before-run passes (`Receiver`'s `@counted_skips`), a
   dry run counts what a real run does, and 0 and negative caps count as 0. The
   caller's exit-25 state is `Receiver#deletions_skipped` and
@@ -1430,7 +1433,8 @@ a local run, a pull and a push.
   29, 30 and 31, with and without `-b` and `-n`, caps 0 to 6 and none, both
   list shapes (`-R` with `s/./.` and a plain `s/`), with and without missing
   arguments (`:linked_dir` and `:root_first` in the safety spec).
-  A protected-kept directory is not named (see the notices bullet below).
+  A directory a protect rule keeps is named "cannot delete non-empty directory"
+  and not counted (issue 270; the counts above).
   The `--delete-missing-args` notices (`cannot delete non-empty directory`)
   come before the make-way's in this order, and stock prints them in list
   order; the spec compares them as a set for that reason. The `*deleting` lines
@@ -4124,12 +4128,34 @@ entry points, so change the list in both places together.
   differ from the sender's (a removal inside it moves its time, so `./` appears
   with `--delete`). It also sends `NAME -> TARGET` for a symlink a run creates or
   replaces, `created directory PATH` for a destination it makes, `deleting in .`
-  under `-vv` for a before- or after-run (any protocol for after, below 30 for
-  before), and the removal lines of a missing argument. `-i` and `--out-format`
-  name none of these. Still left out: stock's
-  `top is uptodate` (`-vv`), its `delta-transmission enabled` banner, the `./`
-  and `created directory` lines of a destination a real run makes at 29 and up,
-  and the order of the directory lines at 30 and up.
+  under `-vv` for a before- or after-run (every protocol, measured at 27 to 31),
+  and the removal lines of a missing argument. `-i` and `--out-format`
+  name none of these. Still left out: the `./` line of a destination a real run
+  makes at 29 and up (not measured again for issue 270), and the order of the
+  directory lines at 30 and up.
+- **Issue 270: four lines the server left out are said**, measured with rsync
+  3.5.0 as a push at 27, 29, 30 and 31, and as a pull. `cannot delete non-empty
+  directory: NAME` for a directory a protect rule keeps (`Delete.apply`'s `kept`;
+  at every verbosity, not counted, silent under `-q`). `created directory PATH`
+  when `-v`, `-i` or `--info=name` asks, and `--mkpath` says `created N
+  directories for PATH` for the run's own directories. Under `-vv` (or
+  `--info=name2`, and from 29 not with `-i`): `delta-transmission enabled` before the names
+  (`... disabled for local transfer or --whole-file` under `-W`), and
+  `NAME is uptodate` for an unchanged regular file, symlink, special or linked
+  follower, not for a directory. A name whose mode, time or owner alone is set is
+  said bare (`NAME`), a link and a special too (`attributes_only?`); for the same
+  reason a link that only takes a new time is not named `NAME -> TARGET` below 29.
+  From the sender, after its last file phase,
+  `total: matches=N  hash_hits=N  false_alarms=N data=N` (`BlkMatcher`'s
+  `blocks_matched`, `hash_hits`, `false_alarms`, and the literal bytes). Not
+  done: `-vvv`, and what issue 272 lists (`NAME exists`, `not creating new file`,
+  `protecting file`, the lines `-vvi` gives unchanged names, a skip count, and the
+  block sums still sent under `-W`).
+- **`Delete.scan_directory` pops its rules by hand, not in an `ensure`.** A build
+  of Crystal 1.22.3 with incremental-compilation patches (LLVM 23) runs that
+  `ensure` twice, so the scan lost the root's rule file and removed a name it
+  protects (issue 270). The official 1.22.3, which CI uses, builds it right. An
+  `ensure` that must run once deserves a test when such a compiler is in use.
 
 - **`--secluded-args` (`-s`, once called `--protect-args`) moves the tail of
   the command line onto the connection, and the words arrive first.** Measured
@@ -4194,8 +4220,8 @@ entry points, so change the list in both places together.
   directory" (`Delete.apply`'s `kept`; issue 227). Measured at 30 and 31 under
   `--delete-after`. At 27 stock also removes a copy a removal makes in the same
   run, which this port does not (not fixed). A directory kept only because a
-  protected name is in it (`old/keep~` under `-b --delete`) is not offered to the
-  removal at all, so stock's message for it is still missing (not fixed).
+  protected name is in it (`old/keep~` under `-b --delete`) is offered to the
+  removal as a `keeps` candidate, so stock's message for it is said too (issue 270).
   Divergences: the copy of a replaced name is taken just
   before the rename into place, so the destination is still the delta basis
   and a failed transfer moves nothing; and a backup that straddles filesystems

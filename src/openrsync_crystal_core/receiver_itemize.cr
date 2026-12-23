@@ -22,7 +22,7 @@ module OpenRsyncCrystalCore
   class Receiver
     # One name of the report: its `-i` line, and below protocol 29 under `-v` its
     # name (see #survey_items).
-    private record ItemSaid, line : LogFile::Line?, name : String?
+    private record ItemSaid, line : LogFile::Line?, name : String?, uptodate : String? = nil
 
     # What one reading of a name earns: what it says, and the wire item a receiving
     # server keeps for it.
@@ -107,8 +107,13 @@ module OpenRsyncCrystalCore
     end
 
     # Writes the lines of the given names to the caller's output and to the log
-    # file, and sends their names below protocol 29.
+    # file, and sends their names below protocol 29. A name the sink already
+    # agrees with is said as "is uptodate" first: stock's generator says it as it
+    # goes, while a changed name is said when its data has arrived (measured at
+    # 27 to 31: a run of `c`, `d` uptodate and `a`, `b` changed prints `c`, `d`
+    # before `a` and `b`).
     private def emit_said(saids : Array(ItemSaid)) : Nil
+      saids.each { |said| said.uptodate.try { |text| tell_peer(text) } }
       print_items(saids.compact_map(&.line))
       names = saids.compact_map(&.name)
       return if names.empty?
@@ -154,12 +159,52 @@ module OpenRsyncCrystalCore
       ItemReading.new(said_for(entry, links), wire_item_for(entry, links))
     end
 
-    # What a name says: its `-i` line when a line is printed, and its name below
-    # protocol 29 under `-v`.
+    # What a name says: its `-i` line when a line is printed, its name below
+    # protocol 29 under `-v`, and "is uptodate" under `-vv`.
     private def said_for(entry : FileEntry, links : HardLinks?) : ItemSaid?
       line = examined_line(entry, links) if @itemize_io || @log
       name = below_29_name(entry, links)
-      ItemSaid.new(line, name) if line || name
+      uptodate = uptodate_text(entry, links)
+      ItemSaid.new(line, name, uptodate) if line || name || uptodate
+    end
+
+    # The line a receiving server says for a name the sink already agrees with,
+    # under `-vv` (or `--info=name2`) and not when `-i` itemizes instead. Stock
+    # says it for a regular file, a symlink, a special and a hard link, and not
+    # for a directory (measured with rsync 3.5.0 at 27 to 31, push and pull, with
+    # `--whole-file`, `--no-whole-file`, `--inplace`, `--append`, `-c` and `-I`).
+    private def uptodate_text(entry : FileEntry, links : HardLinks?) : String?
+      return unless @server && uptodate_lines_asked?
+      return if entry.directory?
+      # A hard-link follower is uptodate when its leader is: a leader that is
+      # sent again is linked again, and stock says that as `=>` (measured with
+      # `-H`), which this side does not say.
+      if (leader = link_leader(entry, links)) && (leader_entry = links.try(&.member(leader)))
+        return if earned_item(leader_entry, links)
+      end
+      item = earned_item(entry, links)
+      return "#{entry.name} is uptodate" unless item
+
+      entry.name if attributes_only?(item)
+    rescue error : File::Error
+      unreachable!(entry.name, error)
+      nil
+    end
+
+    # Whether a name keeps what it holds and only its mode, time, owner or the
+    # like is set. Stock says such a name bare under `-vv`, a file, a link and a
+    # special alike (measured at 27, 29, 30 and 31, `-c` too).
+    private def attributes_only?(item : {Itemized, String?}) : Bool
+      flags, leader = item
+      leader.nil? && !(flags.transfer? || flags.new_file? || flags.local_change? || flags.hard_link?)
+    end
+
+    # Whether a receiving server says "is uptodate": the name level is two (`-vv`
+    # or `--info=name2`), and the log format does not itemize. Below protocol 29
+    # no item flags travel, so stock says it there under `-i` as well.
+    private def uptodate_lines_asked? : Bool
+      (@options.verbose > 1 || @options.info_level("NAME") > 1) &&
+        (@session.protocol < 29 || !@options.itemizing?)
     end
 
     # The readings of a pending name: as the list gives it, and, for a follower,
@@ -260,7 +305,11 @@ module OpenRsyncCrystalCore
 
         return entry.name == "." ? "./" : "#{entry.name}/"
       end
-      return unless entry.symlink? && earned_item(entry, links)
+      return unless entry.symlink?
+
+      item = earned_item(entry, links)
+      # A link that only takes a new time is not made again, so it is not named.
+      return if item.nil? || attributes_only?(item)
 
       "#{entry.name} -> #{entry.link}"
     end

@@ -1145,6 +1145,9 @@ module OpenRsyncCrystalCore
       # delay still delete there).
       blocked_at_scan = deletions_blocked?
       apply_timed(deletions, timing, blocked_at_scan, first: true)
+      # The generator starts after a before-run's removals (stock prints its
+      # `deleting in .` and the names it removed first, measured at 27).
+      announce_delta_transfer
       # A single list's during-run takes the root's own names before the missing
       # arguments and the make-ways, as stock's generator reaches the root first
       # (issue 258). The rest waits for the transfer, as before.
@@ -1254,7 +1257,7 @@ module OpenRsyncCrystalCore
     # removals just moved are the sender's again.
     private def delete_then_close(deletions : Array(Delete::Candidate)?, list : FileList) : Nil
       deletions = settled_at_end(deletions, list) if deletions
-      announce_deletion_scan(after: true) if deletions
+      announce_deletion_scan if deletions
       apply_deletions(deletions, late: true) if deletions
       close_directories(list)
     end
@@ -1361,7 +1364,7 @@ module OpenRsyncCrystalCore
       return unless deletions
       return unless first ? timing.deletes_first? : !(timing.deletes_first? || timing.after?)
 
-      announce_deletion_scan(after: false) if timing.deletes_first?
+      announce_deletion_scan if timing.deletes_first?
       apply_deletions(deletions, blocked)
     end
 
@@ -1416,6 +1419,7 @@ module OpenRsyncCrystalCore
       # nothing left to sort here: the wire index is the position in the sorted
       # chunk that `FileChunks` assigned.
       resolve_destination(chunks.list)
+      announce_delta_transfer
       # The backup scheme before the temporary directory, as for a whole list.
       @backup = build_backup
       check_temp_dir!
@@ -2063,7 +2067,7 @@ module OpenRsyncCrystalCore
       # Stock's words for a directory that still holds a name when its removal
       # is tried (a copy this run made under it, say); the run goes on.
       kept = ->(candidate : Delete::Candidate) do
-        tell_peer("cannot delete non-empty directory: #{candidate.name}")
+        tell_peer("cannot delete non-empty directory: #{problem_text(candidate.name)}")
         nil
       end
       # A link or a special whose copy cannot be made stays, and the step is said
@@ -2425,12 +2429,11 @@ module OpenRsyncCrystalCore
     end
 
     # `-vv` names the scan of a before- or after-run as `deleting in .`, once and
-    # whether or not anything is found. Measured with rsync 3.5.0: a before-run
-    # names it below protocol 30 only, an after-run at every protocol, and
-    # `--delete-during` and `--delete-delay` never do.
-    private def announce_deletion_scan(after : Bool) : Nil
+    # whether or not anything is found, at every protocol (measured with rsync
+    # 3.5.0 as a push at 27, 29, 30 and 31). `--delete-during` and
+    # `--delete-delay` never do.
+    private def announce_deletion_scan : Nil
       return unless @server && @options.verbose > 1
-      return unless after || @session.protocol < 30
 
       InfoLines.new(@session.wire).puts("deleting in .")
     end
@@ -2670,16 +2673,34 @@ module OpenRsyncCrystalCore
         @root_created = true
       end
       @sink = fold_sink(path)
-      report_created_below_29(path)
+      report_created(path)
     end
 
-    # A receiving server below protocol 29 says `created directory PATH` for the
-    # destination it makes, under `-v` (measured at 27 and 28, dry run or not),
-    # with the path as the client gave it and no trailing slash.
-    private def report_created_below_29(path : String) : Nil
-      return unless @server && @session.protocol < 29 && @options.verbose > 0
+    # A receiving server says `created directory PATH` for the destination it
+    # makes, at every protocol, dry run or not, with the path as the client gave
+    # it and no trailing slash. It is named under `-v` or `-i` (`--info=name`
+    # too), and not under `-q`, `--out-format` without `%i` or `--log-file`
+    # alone (measured with rsync 3.5.0 at 27, 29, 30 and 31).
+    private def report_created(path : String) : Nil
+      return unless @server && created_lines_asked?
 
-      InfoLines.new(@session.wire).puts("created directory #{path.rstrip('/')}")
+      tell_peer("created directory #{problem_text(path.rstrip('/'))}")
+    end
+
+    # Whether a receiving server names what it creates: `-v`, `--info=name`, or
+    # a log format with `%i`.
+    private def created_lines_asked? : Bool
+      @options.verbose > 0 || @options.info_level("NAME") > 0 || @options.itemizing?
+    end
+
+    # `-vv` says at the start of the generator whether the delta transfer is on,
+    # before any name (measured: `delta-transmission enabled`, and `disabled for
+    # local transfer or --whole-file` under `-W`). Only `-v` counts, not
+    # `--info=name2`.
+    private def announce_delta_transfer : Nil
+      return unless @server && @options.verbose > 1
+
+      tell_peer(@options.whole_file ? "delta-transmission disabled for local transfer or --whole-file" : "delta-transmission enabled")
     end
 
     # `--mkpath`: makes the destination a caller named, and nothing else.
@@ -2703,13 +2724,19 @@ module OpenRsyncCrystalCore
     # reaches the caller as the local file error it is (rsync's exit 11).
     private def make_destination_path(path : String, whole : Bool, mode : UInt32) : Nil
       return unless @options.mkpath
-      return unless @options.dry_run.disabled?
 
+      shown = (whole ? path : parent_of(path)).rstrip('/')
       target = fold_sink(whole ? path : parent_of(path))
       return if target.empty? || target == ServerArgv::DOT || File.directory?(target)
 
-      # Only the last component can be the transfer root; the ones above it are
-      # made as `mkdir -p` makes them.
+      count = missing_directories(target)
+      make_destination(target, whole, mode) if @options.dry_run.disabled?
+      report_made_directories(count, shown)
+    end
+
+    # Makes what `--mkpath` asks for. Only the last component can be the transfer
+    # root; the ones above it are made as `mkdir -p` makes them.
+    private def make_destination(target : String, whole : Bool, mode : UInt32) : Nil
       if whole
         create_path(target, mode)
         @root_created = true
@@ -2748,6 +2775,29 @@ module OpenRsyncCrystalCore
       else
         change_mode(entry, path, @default_perms)
       end
+    end
+
+    # How many directories a `--mkpath` of *target* makes: the components below
+    # the nearest one that is there already.
+    private def missing_directories(target : String) : Int32
+      count = 0
+      current = target
+      until current.empty? || current == "/" || File.info?(current)
+        count += 1
+        current = File.dirname(current)
+      end
+      count
+    end
+
+    # Stock's line for the directories `--mkpath` made, `created N directories
+    # for PATH` (or `created 1 directory for PATH`), named under the same
+    # condition as `created directory` (measured with rsync 3.5.0: `-v` or `-i`,
+    # a dry run too, nothing for `-a` alone or `--out-format=%n`).
+    private def report_made_directories(count : Int32, shown : String) : Nil
+      return unless @server && count > 0 && created_lines_asked?
+
+      noun = count == 1 ? "directory" : "directories"
+      tell_peer("created #{count} #{noun} for #{problem_text(shown)}")
     end
 
     # The destination for the client role, where the sink is the one the caller
