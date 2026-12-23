@@ -594,6 +594,47 @@ class BackupTest < Minitest::Test
     Delete.scan(@sink, scan_list("keep.txt"), Rules.new, options, backup: backup)
   end
 
+  # A backup directory that is not a directory is refused before a run writes
+  # anything (issue 262), with stock's line. A name that is missing, or a
+  # dangling link, is not refused: its copies are made or fail later, as stock's
+  # do. The refusal is checked here; the server's status and stock's own line
+  # are in `spec/interop_backup_spec.cr`.
+  def test_a_backup_directory_that_is_a_file_is_refused_with_stocks_line
+    file = File.join(@root, "bk")
+    File.write(file, "a file\n")
+    error = assert_raises(Error) { Backup.new(@sink, file, "").check_directory! }
+    assert_equal "The backup-dir is not a directory: #{file}", error.message
+
+    # A link to a regular file is followed, and refused for what it points at.
+    File.delete(file)
+    target = File.join(@root, "target")
+    File.write(target, "a file\n")
+    File.symlink(target, file)
+    link = assert_raises(Error) { Backup.new(@sink, file, "").check_directory! }
+    assert_equal "The backup-dir is not a directory: #{file}", link.message
+  end
+
+  def test_a_backup_directory_named_relative_is_refused_as_it_was_given
+    File.write(File.join(@sink, "bk"), "a file\n")
+    error = assert_raises(Error) { Backup.new(@sink, "bk", "").check_directory! }
+    assert_equal "The backup-dir is not a directory: bk", error.message
+  end
+
+  def test_a_backup_directory_that_is_missing_or_dangling_is_not_refused_here
+    Backup.new(@sink, File.join(@root, "absent"), "").check_directory!
+    File.symlink(File.join(@root, "nowhere"), File.join(@root, "dangling"))
+    Backup.new(@sink, File.join(@root, "dangling"), "").check_directory!
+    Dir.mkdir(File.join(@root, "dir"))
+    Backup.new(@sink, File.join(@root, "dir"), "").check_directory!
+  end
+
+  def test_a_backup_directory_under_a_file_is_refused_with_the_stat_error
+    File.write(File.join(@root, "pf"), "a file\n")
+    under = File.join(@root, "pf", "bk")
+    error = assert_raises(Error) { Backup.new(@sink, under, "").check_directory! }
+    assert_equal "Failed to stat #{under}: Not a directory", error.message
+  end
+
   # One delete round over the sink, with the copies the scheme takes.
   private def apply(backup : Backup?, options : Options = scan_options) : Delete::Counts
     Delete.apply(candidates(options), options, nil, backup)

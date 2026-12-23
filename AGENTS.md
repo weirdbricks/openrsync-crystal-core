@@ -4211,15 +4211,53 @@ entry points, so change the list in both places together.
   of the words of a refused name (the CLI gives the receiver no diagnostics
   stream, and the base prints none for a failed rename either), so there only the
   exit status and the trees show the refusal. Still different from stock, not
-  fixed: a non-directory `--backup-dir` (stock exits 1, `The backup-dir is not a
-  directory`; the port does not check it); the port's closing line on the exit
-  11 and 12 paths; and under `--inplace` at protocol 27, stock exits 23 with a
-  `backup mkdir` line for three unrelated sub-directory names where the port
-  exits 0 (the base does the same).
+  fixed: the port's closing line on the exit 11 and 12 paths; and under
+  `--inplace` at protocol 27, stock exits 23 with a `backup mkdir` line for three
+  unrelated sub-directory names where the port exits 0 (the base does the same).
+  A non-directory `--backup-dir` is refused now (issue 262, below).
 
   Another difference seen in the review: at protocol 27 with `--inplace` stock
   leaves an empty copy directory (`bk/sub`) for a file whose data turned out to
   be the same; the port makes the directory only for a copy.
+
+  **A `--backup-dir` that is not a directory is refused first (issue 262).**
+  Stock checks the backup directory once the destination is settled and the list
+  is in, before it writes a name. `Backup#check_directory!` does the same, from
+  `Receiver#build_backup`, which now runs before `--temp-dir` is checked (stock
+  reports the backup directory first, measured). A name that is not a directory
+  is `The backup-dir is not a directory: <name>` with exit 1; a name whose lookup
+  fails with anything but ENOENT is `Failed to stat <name>: <reason>` with exit
+  11. The name is said as it was given. A missing name and a dangling link are
+  not refused: their copies are made, or fail later as stock's do. A link to a
+  directory is followed and used. The server role maps `Backup::Refused` to its
+  status; a pulling client raises it from `Receiver#run`. A destination that does
+  not exist is made before the refusal unless `-n` or `--list-only` is given, as
+  stock does. `--list-only` checks in the listing (`Receiver#check_listing_backup!`),
+  which never settles the destination: stock looks the name up as it was given,
+  from the process's working directory, so a relative name inside the
+  destination is not seen and one in the working directory is. A run without a
+  backup scheme, or with `-b` alone, makes no system call here.
+  Measured with stock 3.5.0, push and pull, through the server and through this
+  library: a regular file, a fifo, a symlink to a file (exit 1); a symlink to a
+  directory, a dangling link, a missing name (no refusal); a parent that is a
+  file and a parent of mode 000 (exit 11); absolute and relative names; `-b
+  --backup-dir`, and `--backup-dir` alone; `-n`, `--list-only`, `--inplace`,
+  `--delete` (at protocol 31); a destination that does not exist; the regular
+  file, fifo, link and parent-file shapes at protocols 27, 29, 30 and 31 with and
+  without `--no-inc-recursive`. The port matches stock's line, status, tree and
+  untouched destination in all of these, except as listed here.
+  Still different, not fixed: a pull through `port-cli` exits 2 for this refusal,
+  where stock exits 1 (and 11 for the stat line), because the CLI maps the
+  library's error to its usage status, as it does for `--temp-dir`; the CLI
+  also passes through the peer's status, so a push through `port-cli` exits 1
+  where a stock client exits 12 below protocol 31 (stock's own client exit, which
+  the port's server gives too); a dangling link's copy fails with `backup mkdir
+  <bk> failed: File exists` where stock says `open "<bk>/a": No such file or
+  directory` (both exit 11 with the same tree: `Dir.mkdir_p` on a dangling link);
+  the sending port server adds `openrsync-crystal-core: the connection failed:
+  peer closed the stream` after a stock receiver refuses, which it does for every
+  refusal of that kind (`--temp-dir` too); and a pull of a dangling link through
+  `port-cli` exits 10 or 12 where stock exits 11.
 
 - **An alternate basis directory is read, never written.** `BasisDirs` searches
   the caller's `--compare-dest`/`--copy-dest`/`--link-dest` directories in the

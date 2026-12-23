@@ -77,6 +77,17 @@ module OpenRsyncCrystalCore
     # Not an id to set.
     NO_ID = UInt32::MAX
 
+    # A `--backup-dir` refused before the run writes anything (issue 262). The
+    # message is stock's line, and `exit_status` is the status stock exits with:
+    # 1 when the name is not a directory, 11 when it cannot be looked at.
+    class Refused < Error
+      getter exit_status : Int32
+
+      def initialize(message : String, @exit_status : Int32)
+        super(message)
+      end
+    end
+
     # A copy that could not be made. `what` is the line stock says for the step
     # that failed ("open ...", "link ... -> ...", "mknod ... failed" or "backup
     # mkdir ... failed"), and `reason` is the error it raised (issue 259).
@@ -146,6 +157,30 @@ module OpenRsyncCrystalCore
       if @dir.nil? && @suffix.empty?
         raise Error.new("a backup suffix cannot be empty without a backup directory")
       end
+    end
+
+    # Refuses a backup directory that is there but is not a directory, or that
+    # cannot be looked at, before the run writes anything (issue 262). Stock does
+    # this once the destination is settled, after the list: a name that is not a
+    # directory is `The backup-dir is not a directory: <name>` (exit 1), and a
+    # name whose stat fails is `Failed to stat <name>: <reason>` (exit 11). The
+    # name is said as it was given, as stock says it. A name that does not exist,
+    # or a dangling link, is not refused here: its copies fail later, as stock's
+    # do (measured, `open "<copy>"`).
+    def check_directory! : Nil
+      dir = @dir
+      return unless dir
+
+      return if File.info(dir).directory?
+
+      raise Refused.new("The backup-dir is not a directory: #{@dir_given}", 1)
+    rescue error : File::Error
+      # `File.info?` would hide a name under a file (its ENOTDIR counts as not
+      # found), so only ENOENT is "not there yet".
+      return if error.os_error == Errno::ENOENT
+
+      reason = error.os_error.try(&.message) || error.message
+      raise Refused.new("Failed to stat #{@dir_given}: #{reason}", 11)
     end
 
     # The name a copy of *name* takes, with *name* as the file list spells it.

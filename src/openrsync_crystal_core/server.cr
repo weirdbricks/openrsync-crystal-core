@@ -151,6 +151,10 @@ module OpenRsyncCrystalCore
       @status
     rescue error : RefusedName
       fail(error.message, error.exit_status)
+    rescue error : Backup::Refused
+      # A `--backup-dir` that cannot take the copies: stock's line and status
+      # (issue 262).
+      fail(error.message, error.exit_status)
     rescue error : ProtocolError
       fail(error.message, EXIT_PROTOCOL)
     rescue error : Stopped

@@ -931,6 +931,166 @@ class InteropBackupTest < Minitest::Test
     end
   end
 
+  # A `--backup-dir` that cannot take the copies (issue 262). Stock refuses it
+  # once the destination is settled and the list is in, before any name is
+  # written: a name that is not a directory with `The backup-dir is not a
+  # directory` and status 1, and a name that cannot be looked at with `Failed to
+  # stat` and status 11. Each refusal is compared with stock run live, and the
+  # destination must be left as it was.
+  REFUSAL_PROTOCOLS = [27, 29, 30, 31]
+
+  def test_a_pull_refuses_a_backup_directory_that_is_not_a_directory_as_stock_does
+    REFUSAL_PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, reference, root|
+        name = File.join(root, "bk")
+        File.write(name, "not a directory\n")
+        assert_refused_pull(name, source, dest, reference, protocol, 1,
+          "The backup-dir is not a directory: #{name}")
+        File.delete(name)
+
+        fifo = File.join(root, "bk")
+        assert_equal 0, Process.run("mkfifo", [fifo]).exit_code
+        assert_refused_pull(fifo, source, dest, reference, protocol, 1,
+          "The backup-dir is not a directory: #{fifo}")
+        File.delete(fifo)
+
+        target = File.join(root, "target")
+        File.write(target, "a file\n")
+        File.symlink(target, name)
+        assert_refused_pull(name, source, dest, reference, protocol, 1,
+          "The backup-dir is not a directory: #{name}")
+      end
+    end
+  end
+
+  def test_a_pull_refuses_a_backup_directory_that_cannot_be_looked_at_as_stock_does
+    skip "root looks at any directory" if LibC.geteuid.zero?
+
+    REFUSAL_PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, reference, root|
+        File.write(File.join(root, "pf"), "a file\n")
+        under_file = File.join(root, "pf", "bk")
+        assert_refused_pull(under_file, source, dest, reference, protocol, 11,
+          "Failed to stat #{under_file}: Not a directory")
+
+        locked = File.join(root, "locked")
+        Dir.mkdir(locked)
+        File.chmod(locked, 0o000)
+        begin
+          behind = File.join(locked, "bk")
+          assert_refused_pull(behind, source, dest, reference, protocol, 11,
+            "Failed to stat #{behind}: Permission denied")
+        ensure
+          File.chmod(locked, 0o755)
+        end
+      end
+    end
+  end
+
+  # A dry run and a `--list-only` listing are refused the same way: stock checks
+  # the name before it prints anything or creates anything.
+  def test_a_dry_run_or_listing_pull_refuses_a_backup_directory_as_stock_does
+    REFUSAL_PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, reference, root|
+        name = File.join(root, "bk")
+        File.write(name, "not a directory\n")
+        message = "The backup-dir is not a directory: #{name}"
+
+        before = tree(dest)
+        code, output = stock_refusal(source, reference, ["-b", "--backup-dir=#{name}", "-n"])
+        assert_equal 1, code
+        assert_includes output, message
+        assert_equal message, refused_pull(options(backup_dir: name, dry_run: DryRun::Full),
+          source, dest, protocol), "a dry run at protocol #{protocol}"
+        assert_equal before, tree(dest), "a dry run at protocol #{protocol} changed the sink"
+
+        code, output = stock_refusal(source, reference, ["-b", "--backup-dir=#{name}", "--list-only"])
+        assert_equal 1, code
+        assert_includes output, message
+        assert_equal message, refused_pull(options(backup_dir: name, list_only: true),
+          source, dest, protocol), "a listing at protocol #{protocol}"
+        assert_equal before, tree(dest), "a listing at protocol #{protocol} changed the sink"
+      end
+    end
+  end
+
+  # A stock client pushing to this side's server is refused with the same line
+  # and the same status as stock's own server gives the same client.
+  def test_a_push_refuses_a_backup_directory_as_stock_does
+    REFUSAL_PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, reference, root|
+        name = File.join(root, "bk")
+        File.write(name, "not a directory\n")
+        words = ["-b", "--backup-dir=#{name}", "--protocol=#{protocol}"]
+        before = tree(dest)
+
+        ours = IO::Memory.new
+        ours_error = IO::Memory.new
+        ours_status = Process.run("rsync", push_argv(source, dest, words),
+          output: ours, error: ours_error).exit_code
+        theirs = IO::Memory.new
+        theirs_status = Process.run("rsync",
+          ["-a"] + words + ["-e", stand_in, "#{source}/", "host:#{reference}/"],
+          output: theirs, error: theirs).exit_code
+
+        assert_equal theirs_status, ours_status, "a push at protocol #{protocol}"
+        assert_includes ours_error.to_s, "The backup-dir is not a directory: #{name}",
+          "a push at protocol #{protocol}"
+        assert_equal before, tree(dest), "a push at protocol #{protocol} changed the sink"
+        assert_equal tree(dest), tree(reference)
+      end
+    end
+  end
+
+  # What stock says and how it exits for a run that refuses its backup
+  # directory, with the output both streams gave.
+  private def stock_refusal(source : String, dest : String, args : Array(String)) : {Int32, String}
+    output = IO::Memory.new
+    status = Process.run("rsync", ["-a"] + args + ["#{source}/", "#{dest}/"],
+      output: output, error: output)
+    {status.exit_code, output.to_s}
+  end
+
+  # Runs a refused pull against stock's own refusal for the same name: stock's
+  # line and status, this side's message, and an untouched sink on both sides.
+  private def assert_refused_pull(name : String, source : String, dest : String,
+                                  reference : String, protocol : Int32, status : Int32,
+                                  message : String) : Nil
+    flag = ["-b", "--backup-dir=#{name}"]
+    before_reference = tree(reference)
+    code, output = stock_refusal(source, reference, flag)
+    assert_equal status, code, "stock's status for #{message}"
+    assert_includes output, message
+    assert_equal before_reference, tree(reference), "stock changed its sink"
+
+    before = tree(dest)
+    assert_equal message, refused_pull(options(backup_dir: name), source, dest, protocol),
+      "a pull at protocol #{protocol}"
+    assert_equal before, tree(dest), "a pull at protocol #{protocol} changed the sink"
+  end
+
+  # A pull this side's receiver refuses: the message it raised. The sender
+  # ends when its stream closes, as it does after any refusal, and nothing is
+  # asserted about its status here.
+  private def refused_pull(options : Options, source : String, dest : String,
+                           protocol : Int32) : String
+    sources = ["#{source}/"]
+    argv = ServerArgs.build(options, :receiver, sources: sources, protocol: protocol)
+    child = Transport::Child.new(argv)
+    session = Session.new(Wire.new(child), local_version: protocol)
+    Handshake.client(session)
+    begin
+      Receiver.new(session, options, dest, Rules.new, sources: sources).run
+      raise "the pull was not refused"
+    rescue error : Error
+      error.message.to_s
+    ensure
+      child.close_write
+      child.stderr.gets_to_end
+      child.wait(30.seconds)
+    end
+  end
+
   # A client sender's run against a stock `rsync --server` receiver, over the
   # seam a transport shard uses: this side's sender writes the list.
   private def push_from_here(options : Options, source : String, dest : String,
@@ -955,7 +1115,8 @@ class InteropBackupTest < Minitest::Test
                       preserve_times : Bool = true,
                       inplace : Bool = false,
                       delete_missing_args : Bool = false,
-                      force_delete : Bool = false) : Options
+                      force_delete : Bool = false,
+                      list_only : Bool = false) : Options
     Options.new(
       recursive: true,
       preserve_times: preserve_times,
@@ -971,6 +1132,7 @@ class InteropBackupTest < Minitest::Test
       backup_suffix_given: !backup_suffix.nil?,
       delete_missing_args: delete_missing_args,
       force_delete: force_delete,
+      list_only: list_only,
     )
   end
 

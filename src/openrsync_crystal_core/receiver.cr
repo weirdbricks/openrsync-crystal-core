@@ -803,6 +803,7 @@ module OpenRsyncCrystalCore
       record_io_error(errors)
 
       return finish_empty_list if leaves_empty_list?(list.entries.size)
+      check_listing_backup!
       prune_empty_dirs(list) if @options.prune_empty
 
       if io = @listing_io
@@ -868,6 +869,7 @@ module OpenRsyncCrystalCore
         @stats.count_list(chunks.entries)
         return finish_empty_list
       end
+      check_listing_backup!
 
       # One round retires one chunk, and the peer counts its phases on exactly
       # those retirements: while it still holds a chunk it answers the marker
@@ -1070,14 +1072,16 @@ module OpenRsyncCrystalCore
       # This runs before anything is created, so every path below is resolved
       # against the sink it settles on.
       resolve_destination(list)
-      check_temp_dir!
-      settle_rules_base
       # The backup scheme is settled first, for the same reason and so that
       # one this side cannot run is refused before the first name is written
       # rather than at the first file that would need a copy. The removals
       # below keep copies through it, so it has to be set before they run (as
       # it is for a chunked list, which builds it before #settle_list too).
+      # Stock refuses a `--backup-dir` before it checks `--temp-dir` (measured,
+      # issue 262), so the scheme comes first.
       @backup = build_backup
+      check_temp_dir!
+      settle_rules_base
       # The entries the list does not describe as names to write: a missing
       # argument the peer asks this side to delete, and the directories
       # `--prune-empty-dirs` takes back out. Both are settled before anything is
@@ -1410,9 +1414,10 @@ module OpenRsyncCrystalCore
       # nothing left to sort here: the wire index is the position in the sorted
       # chunk that `FileChunks` assigned.
       resolve_destination(chunks.list)
+      # The backup scheme before the temporary directory, as for a whole list.
+      @backup = build_backup
       check_temp_dir!
       settle_rules_base
-      @backup = build_backup
       @basis = BasisDirs.for(@options, @sink)
       report_basis_notices
       @fuzzy = FuzzyBasis.for(@options, @basis, @session.protocol)
@@ -2442,6 +2447,9 @@ module OpenRsyncCrystalCore
     private def build_backup : Backup?
       backup = Backup.for(@options, @sink)
       backup.try do |scheme|
+        # A backup directory that is not one is refused here, before anything
+        # is written (issue 262).
+        scheme.check_directory!
         scheme.dress = ->(name : String) { backup_dress(name) }
         # A copy of a file keeps the owner and group of the file it copies, as
         # stock's does (issue 204): the old file's ids, by the rules that
@@ -2449,6 +2457,18 @@ module OpenRsyncCrystalCore
         scheme.owner = ->(held : FileStat::Info) { backup_ids(nil, held) }
       end
       backup
+    end
+
+    # The `--backup-dir` check of a listing (issue 262). A listing never settles
+    # the destination, and stock looks the name up as it was given, from the
+    # directory the process runs in (measured: with `--list-only` a relative
+    # name inside the destination is not seen, one in the working directory is).
+    # So the check resolves against the working directory. A run that names no
+    # backup directory, with or without `-b`, makes no system call here.
+    private def check_listing_backup! : Nil
+      return unless @options.backup_dir
+
+      Backup.for(@options, Dir.current).try(&.check_directory!)
     end
 
     # How a directory the backup directory has to make is dressed (issue 70),
