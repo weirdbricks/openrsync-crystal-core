@@ -4239,12 +4239,15 @@ entry points, so change the list in both places together.
     is not a top directory, as stock counts a nested kept directory (measured
     with `--filter='P keep'` at 27, 30 and 31, every timing, caps 0 to 6: the
     counts and the names match).
+  - A dry run says a nested kept directory `deleting NAME/` while the cap has
+    room at its turn (`dry_room_for_kept?`), and counts it against the cap, as
+    stock does (measured at 27, 30 and 31, `-n` and `-b` too, every timing,
+    caps 0 to 6: the counts and the names match).
   - Still not done: `protecting file|directory NAME because of pattern P` (the
     receiver's scan knows only that a rule protects the name, `Rules#evaluate`
     returns the verdict and not the rule), the sender's
     `[sender] hiding file NAME because of pattern P` (a port sender of a pull
-    prints none), `deleting NAME/` for a kept directory under `-n`, and `hm => hl` at
-    27 under `-aHvv`.
+    prints none), and `hm => hl` at 27 under `-aHvv`.
 - **`Delete.scan_directory` pops its rules by hand, not in an `ensure`.** A build
   of Crystal 1.22.3 with incremental-compilation patches (LLVM 23) runs that
   `ensure` twice, so the scan lost the root's rule file and removed a name it

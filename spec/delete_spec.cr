@@ -729,6 +729,27 @@ class DeleteTest < Minitest::Test
     assert_equal %w[junk keep], Dir.children(File.join(@sink, "outer", "a", "inner")).sort!
   end
 
+  # A dry run takes a nested kept directory for a removal while the cap has room
+  # at its turn, and says it as deleted, counted against the cap (measured with
+  # rsync 3.5.0 at 31, `-n`, a cap of 1: `deleting outer/a/inner/`, then one skip).
+  def test_a_dry_run_says_a_nested_kept_directory_deleted_while_the_cap_has_room
+    Dir.mkdir_p(File.join(@sink, "outer", "a", "inner"))
+    File.write(File.join(@sink, "outer", "a", "inner", "keep"), "kept\n")
+    rules = Rules.new
+    rules.add("P keep")
+    options = Options.new(recursive: true, del: DeleteMode::Before, max_delete: 1_i64,
+      dry_run: DryRun::TransferOnly)
+    named = [] of String
+    announce = ->(candidate : Delete::Candidate) { named << candidate.name; nil }
+
+    counts = Delete.apply(Delete.scan(@sink, list("keep.txt"), rules, options), options,
+      announce: announce)
+
+    assert_equal %w[outer/a/inner], named
+    assert_equal 1, counts.total
+    assert_equal 1, counts.skipped
+  end
+
   private def list(*names : String) : FileList
     entries = [FileEntry.new(".", mode: FileEntry::FORMAT_DIR, top_level: true)]
     names.each { |name| entries << FileEntry.new(name) }

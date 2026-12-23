@@ -580,6 +580,13 @@ module OpenRsyncCrystalCore
       false
     end
 
+    # Whether a dry run says a nested kept directory as deleted: it is not the
+    # top of the list, the cap is set and still has room at its turn.
+    private def dry_room_for_kept?(candidate : Candidate, options : Options,
+                                   limit : Int64?, count : Int) : Bool
+      !options.dry_run.disabled? && !candidate.top? && !limit.nil? && count.to_i64 < limit
+    end
+
     # A directory the scan found kept that the cap comes too late for is one skip
     # when it is not a top directory: stock counts a nested kept directory the
     # cap kept, as it counts a nested directory that still holds a name (issue
@@ -816,7 +823,17 @@ module OpenRsyncCrystalCore
         interrupt.try(&.call)
         if candidate.keeps?
           say_kept(candidate, options, kept, count, limit)
-          skipped += kept_under_cap(candidate, count, limit, counted)
+          if dry_room_for_kept?(candidate, options, limit, count)
+            # A dry run takes a nested kept directory for a removal while the cap
+            # has room (measured with stock 3.5.0): it is said as deleted and
+            # counts against the cap, as a name a real run removes would.
+            count += 1
+            counts = tally(counts, Kind::Directory)
+            report_deletion(report, candidate, format, log)
+            announce.try(&.call(candidate))
+          else
+            skipped += kept_under_cap(candidate, count, limit, counted)
+          end
           next
         end
         if limit && count.to_i64 >= limit
