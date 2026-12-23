@@ -520,6 +520,8 @@ module OpenRsyncCrystalCore
       @failed_files = Set(String).new
       @backup_failure = nil
       @opened_dirs = {} of String => UInt32
+      # Whether this run made the transfer root itself (#resolve_destination).
+      @root_created = false
       @landed_files = Set(String).new
       @backup_dirs = {} of String => FileEntry
       @vanished = false
@@ -1799,7 +1801,10 @@ module OpenRsyncCrystalCore
       # A directory made usable stays so until the closing pass: what is below
       # it is reached through it in later chunks, and a deletion pass, the
       # renames of a delayed update and the hard links come after the last one.
-      return if @opened_dirs.has_key?(entry.name)
+      # Under `-p` the directory's mode is its sent mode, and the owner's `rwx`
+      # that was added for the run is not what it keeps: it is set here like any
+      # other directory, which the test below holds back when work is left.
+      return if @opened_dirs.has_key?(entry.name) && !@options.preserve_perms?
       # A directory that was never made has nothing to dress.
       return if @failed_dirs.includes?(entry.name) || under_failed_dir?(entry.name)
       # A final mode that would take away owner write or search waits for the
@@ -2603,7 +2608,7 @@ module OpenRsyncCrystalCore
         # side named it, and a pull into a directory nobody made would
         # otherwise fail at the first write. rsync's own client makes the same
         # directory from the same option.
-        make_caller_sink
+        make_caller_sink(list)
         return
       end
 
@@ -2623,8 +2628,8 @@ module OpenRsyncCrystalCore
       # the reference's own rule — a list of one entry whose argument does not
       # end in a slash names a *file*, so only the directories above it are
       # made, and every other shape is a directory of the transfer.
-      make_destination_path(path,
-        whole: list.entries.size > 1 || trailing) if File.info?(path).nil?
+      make_destination_path(path, whole: list.entries.size > 1 || trailing,
+        mode: root_creation_mode(list)) if File.info?(path).nil?
 
       info = File.info?(path)
       if info.try(&.directory?)
@@ -2632,7 +2637,7 @@ module OpenRsyncCrystalCore
       elsif single && !trailing
         name_the_single_entry(list, path, info)
       else
-        make_sink_directory(path, info)
+        make_sink_directory(path, info, root_creation_mode(list))
       end
     end
 
@@ -2657,10 +2662,13 @@ module OpenRsyncCrystalCore
     # and without it rsync refuses the run rather than inventing the directories
     # above the one it was given (`mkdir … failed: No such file or directory`,
     # its exit 11). A dry run makes nothing, which is rsync's own `do_mkdir`.
-    private def make_sink_directory(path : String, info : File::Info?) : Nil
+    private def make_sink_directory(path : String, info : File::Info?, mode : UInt32) : Nil
       raise ProtocolError.new("#{path}: the destination is not a directory") if info
 
-      Dir.mkdir(fold_sink(path)) if @options.dry_run.disabled?
+      if @options.dry_run.disabled?
+        Dir.mkdir(fold_sink(path), mode.to_i)
+        @root_created = true
+      end
       @sink = fold_sink(path)
       report_created_below_29(path)
     end
@@ -2693,14 +2701,53 @@ module OpenRsyncCrystalCore
     # component that exists as something other than a directory is an error
     # rather than something to replace, so `Dir.mkdir_p`'s refusal stands and
     # reaches the caller as the local file error it is (rsync's exit 11).
-    private def make_destination_path(path : String, whole : Bool) : Nil
+    private def make_destination_path(path : String, whole : Bool, mode : UInt32) : Nil
       return unless @options.mkpath
       return unless @options.dry_run.disabled?
 
       target = fold_sink(whole ? path : parent_of(path))
       return if target.empty? || target == ServerArgv::DOT || File.directory?(target)
 
-      Dir.mkdir_p(target)
+      # Only the last component can be the transfer root; the ones above it are
+      # made as `mkdir -p` makes them.
+      if whole
+        create_path(target, mode)
+        @root_created = true
+      else
+        Dir.mkdir_p(target)
+      end
+    end
+
+    # Makes the directory a caller's destination names and the directories
+    # above it, the last one with *mode* (the root's creation mode).
+    private def create_path(path : String, mode : UInt32) : Nil
+      Dir.mkdir_p(File.dirname(path))
+      Dir.mkdir(path, mode.to_i)
+    end
+
+    # The mode the transfer root is made with: its work mode (#directory_work_mode)
+    # less what its owner may not keep, and the default permissions when the root
+    # is not in the list (`mkdir`'s own). The owner is settled afterwards
+    # (#settle_created_root), which sets the work mode when it is accepted.
+    private def root_creation_mode(list : FileList) : UInt32
+      root = list.entries.find { |entry| entry.name == "." && entry.directory? }
+      work = root.try { |entry| directory_work_mode(entry) }
+      return @default_perms unless work
+
+      work & (@default_perms | 0o700_u32)
+    end
+
+    # The transfer root this run has just made: its work mode once its owner is
+    # accepted, and the default permissions, as `mkdir` gives a directory, when
+    # the owner is refused (what a refused root keeps, as stock's).
+    private def settle_created_root(entry : FileEntry, path : String) : Nil
+      return unless @root_created
+
+      if @owner_settled[entry.name]? == true
+        apply_work_mode(entry, path)
+      else
+        change_mode(entry, path, @default_perms)
+      end
     end
 
     # The destination for the client role, where the sink is the one the caller
@@ -2712,7 +2759,7 @@ module OpenRsyncCrystalCore
     # byte crosses ("change_dir#3 … failed", `RERR_FILESELECT`, for a transfer of
     # one name; `mkdir … failed` for a directory), rather than letting the first
     # write fail halfway through the tree.
-    private def make_caller_sink : Nil
+    private def make_caller_sink(list : FileList) : Nil
       return if @sink.empty? || @sink == ServerArgv::DOT || File.directory?(@sink)
 
       unless @options.mkpath
@@ -2721,7 +2768,8 @@ module OpenRsyncCrystalCore
       end
       return unless @options.dry_run.disabled?
 
-      Dir.mkdir_p(@sink)
+      create_path(@sink, root_creation_mode(list))
+      @root_created = true
     end
 
     # The one entry a destination can name, renamed to the name it was given.
@@ -3725,7 +3773,10 @@ module OpenRsyncCrystalCore
 
         # The transfer root's owner is asked for first, as stock's generator asks
         # for it before anything else (issue 244), so its refusal is the first line.
-        settle_root_owner(entry) if entry.name == "."
+        if entry.name == "."
+          settle_root_owner(entry)
+          settle_created_root(entry, root_path(path))
+        end
         # Before any child is created, because a child inherits it.
         apply_dir_default_acl(entry, path)
       end
@@ -3746,6 +3797,11 @@ module OpenRsyncCrystalCore
     # A directory that cannot be made is one failure, and nothing below it is
     # tried (#under_failed_dir?): rsync says so once, "Skipping any contents
     # from this failed directory", and the run ends in 23 with the rest done.
+    #
+    # A new directory is made with the mode it is worked in (#directory_work_mode,
+    # narrowed to what it may keep if its owner is refused), so nothing is put
+    # in it while it is wider than that. Its owner comes next and then its mode,
+    # so a chown never sees a directory whose mode is still to be set.
     private def make_directory(entry : FileEntry, path : String) : Bool
       guard_parents!(entry.name)
       info = File.info?(path, follow_symlinks: false)
@@ -3763,16 +3819,14 @@ module OpenRsyncCrystalCore
         end
         kept = answer
       end
-      if info && !info.directory? && !kept
-        make_directory_over(path)
+      unless info && info.directory?
+        if info && !kept
+          make_directory_over(path, entry)
+        else
+          create_directory(path, entry)
+        end
         @made_dirs << entry.name
         settle_made_owner(entry, path)
-      else
-        Dir.mkdir_p(path)
-        unless info
-          @made_dirs << entry.name
-          settle_made_owner(entry, path)
-        end
       end
       true
     rescue error : File::Error
@@ -3782,15 +3836,25 @@ module OpenRsyncCrystalCore
       false
     end
 
+    # Makes the directory a new name is given: its parents as `mkdir -p` makes
+    # them (with the default mode), and the directory itself with its creation
+    # mode (#directory_creation_mode). `mkdir` refuses a name that is there, so
+    # a caller that has moved the old one aside gets a fresh directory.
+    private def create_directory(path : String, entry : FileEntry) : Nil
+      Dir.mkdir_p(File.dirname(path))
+      Dir.mkdir(path, directory_creation_mode(entry).to_i)
+    end
+
     # A directory this run has just made asks for its owner now, as stock does
-    # (`mkdirat`, then `fchownat`, issue 242). When the owner is refused, the
-    # directory takes the mode stock gives it at once: its contents are then
-    # made under that mode, so a read-only directory holds no new child, where
-    # a directory left with the default mode until the end of the run filled
-    # up. An owner that is set leaves the mode to the closing pass as before,
-    # except under `--super`, where the sent mode is set now (#super_directory?).
+    # (`mkdirat`, then `fchownat`, issue 242), and is then given its mode before
+    # anything is made in it. When the owner is refused, the directory takes the
+    # mode stock gives it at once: its contents are then made under that mode,
+    # so a read-only directory holds no new child, where a directory left with
+    # the default mode until the end of the run filled up. Under `--super` the
+    # sent mode is set now as well (#super_directory?).
     private def settle_made_owner(entry : FileEntry, path : String) : Nil
       if apply_owner(entry, path)
+        apply_work_mode(entry, path)
         # Under `--super` the sent mode is set before anything is made in it: a
         # new `555` directory stays empty, as stock's (measured).
         apply_mode(entry, path) if super_directory?
@@ -3803,11 +3867,11 @@ module OpenRsyncCrystalCore
     # Makes a directory where the sink holds something that is not one. The
     # old name is moved aside first and only removed once the directory is
     # there, so a directory that cannot be made does not cost the file as well.
-    private def make_directory_over(path : String) : Nil
+    private def make_directory_over(path : String, entry : FileEntry) : Nil
       aside = File.join(File.dirname(path), ".rsync-aside-#{Random::Secure.hex(6)}")
       File.rename(path, aside)
       begin
-        Dir.mkdir_p(path)
+        create_directory(path, entry)
       rescue error : File::Error
         File.rename(aside, path)
         raise error
@@ -3841,9 +3905,11 @@ module OpenRsyncCrystalCore
     # Makes a directory the sink already holds usable for the transfer, and
     # remembers the mode it had so #close_directory can put it back.
     #
-    # Only a directory this process owns and that is not the superuser's to
-    # begin with: the owner gets `rwx` on top of the mode it has, special bits
-    # kept (rsync does the same, and leaves a directory that was merely
+    # Only a directory this process owns, or any one as root (#open_for_transfer?).
+    # Under `-p` the directory takes its sent mode now (#open_mode), and a
+    # directory whose sent mode lacks the owner's `rwx` is worked in with it
+    # added. Without `-p` the owner gets `rwx` on top of the mode it has, special
+    # bits kept (rsync does the same, and leaves a directory that was merely
     # missing `r` or `x` in that state; see #close_directory). A name that is a
     # symlink is not touched, and the change itself refuses to follow one, so a
     # link the peer planted at a directory's name cannot send a `chmod` outside
@@ -3875,11 +3941,12 @@ module OpenRsyncCrystalCore
       # stock's generator takes the mode from there.
       remember_sink_mode(entry, path, info)
       return settle_super_directory(entry, path) if super_directory?
-      return if (held & 0o700_u32) == 0o700_u32
+      target = open_mode(entry, held)
+      return unless target
       return unless open_for_transfer?(entry, path)
 
       begin
-        Permissions.chmod_directory(path, held | 0o700_u32)
+        Permissions.chmod_directory(path, target)
       rescue error : File::Error
         entry_failed("generator", %(failed to set permissions on "#{problem_text(path)}"), error)
         return
@@ -3887,16 +3954,82 @@ module OpenRsyncCrystalCore
       @opened_dirs[entry.name] = held
     end
 
-    # Whether an existing directory that lacks its owner's `rwx` may be opened:
-    # one this process owns, and never as root. Its owner is asked for here, as
-    # it is when the directory is usable (issue 250). Stock makes such a
+    # The mode an existing directory is set to when the generator reaches it,
+    # or nil when it keeps the one it has. Under `-p` that is its work mode
+    # (#directory_work_mode), the sent mode with the owner's `rwx` added, so
+    # the sent mode is in place before anything is put in the directory and
+    # the closing pass sets the sent mode alone. Without `-p` the held mode
+    # only gets the owner's `rwx`, and the closing pass puts the sink's mode
+    # back.
+    private def open_mode(entry : FileEntry, held : UInt32) : UInt32?
+      if @options.preserve_perms?
+        work = directory_work_mode(entry)
+        return unless work
+        mask = @options.fake_super ? 0o777_u32 : Permissions::CHMOD_BITS
+        return if (held & mask) == work
+
+        return work
+      end
+      return if (held & 0o700_u32) == 0o700_u32
+
+      held | 0o700_u32
+    end
+
+    # The mode a directory is worked in, from the moment the generator reaches it
+    # until the closing pass: the sent mode under `-p` (its special bits too,
+    # `--fake-super` keeps the access bits), or what a `-p`-less run gives a
+    # directory it makes (`dest_mode`, the umask applied). The owner's `rwx` is
+    # added to it, as #directory_final_mode does, and kept until the closing pass
+    # when the sent mode lacks it, so a `500` directory is written to as `700`
+    # during the run. Under `--super` nothing is added (stock does not). Nil for
+    # an implied parent `--no-implied-dirs` leaves alone: its mode is the sink's.
+    private def directory_work_mode(entry : FileEntry) : UInt32?
+      return if entry.implied_dir? && @options.noimpdirs
+
+      mode = if @options.preserve_perms?
+               entry.mode & (@options.fake_super ? 0o777_u32 : Permissions::CHMOD_BITS)
+             else
+               Permissions.dest_mode(entry.mode, nil, false, @default_perms) & Permissions::CHMOD_BITS
+             end
+      return mode if super_directory?
+
+      mode | 0o700_u32
+    end
+
+    # The mode `mkdir` is given for a new directory: its work mode, but no
+    # wider than the mode it keeps if its owner is refused (#made_dir_mode, or
+    # the default permissions), so the group and other bits never sit wider
+    # than the directory's final mode, not even between `mkdir` and the `chmod`.
+    # A directory `--no-implied-dirs` leaves alone is made with the default.
+    private def directory_creation_mode(entry : FileEntry) : UInt32
+      work = directory_work_mode(entry)
+      return 0o777_u32 unless work
+
+      work & (made_dir_mode(entry) | 0o700_u32)
+    end
+
+    # Sets a directory to its work mode (#directory_work_mode) when the mode it
+    # has is not that already. It is called once the owner of the directory has
+    # been set, so a `chown` never sees a mode still to be set (and a setgid bit
+    # a chown would clear is put back after it).
+    private def apply_work_mode(entry : FileEntry, path : String) : Nil
+      work = directory_work_mode(entry)
+      return unless work
+      return if current_mode(path).try { |held| (held & Permissions::CHMOD_BITS) == work }
+
+      change_mode(entry, path, work)
+    end
+
+    # Whether an existing directory may be opened for the run: one this process
+    # owns, or any one as root, which may change what it does not own. Its owner
+    # is asked for here, before its mode is changed (a chown must not follow a
+    # chmod), as it is when the directory is usable (issue 250). Stock makes such a
     # directory usable only once its owner is accepted: a refused owner leaves it
     # read-only and empty, so nothing new is made in it. The answer is kept for
     # the closing pass (#owner_settled_or_asked), which does not ask again; a
     # directory that is not opened is asked for there, as before.
     private def open_for_transfer?(entry : FileEntry, path : String) : Bool
-      return false if LibC.geteuid.zero?
-      return false unless FileStat.of(path).uid == LibC.geteuid
+      return false unless LibC.geteuid.zero? || FileStat.of(path).uid == LibC.geteuid
 
       @owner_settled[entry.name] = apply_owner(entry, path)
     end

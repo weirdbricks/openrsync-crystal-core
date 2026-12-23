@@ -2781,12 +2781,47 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   backup (`keep_backup` marks it so no per-entry rescue takes it), a
   `--temp-dir` on another filesystem, and the destination root itself
   (missing parent: 11; not a directory: 3, both unchanged).
-- **Read-only directories.** A directory this process owns whose mode lacks
-  `rwx` for the owner is given `rwx` before anything inside it is read
-  (`open_directories`, via `fchmodat(AT_SYMLINK_NOFOLLOW)`; never for a
-  dry run, a symlink, a `--no-implied-dirs` parent, as root, or under `--super`
-  as a non-root process) and put back in
-  the closing pass, children before parents. But not when an owner change is
+- **Modes while a directory is written (issue 266).** A directory takes its
+  mode when the generator reaches it; only its time waits for the closing pass.
+  A new one is made with its work mode (the sent mode, or what a `-p`-less run
+  gives, plus the owner's `rwx`: `directory_work_mode`), no wider than the mode
+  it keeps if its owner is refused (`directory_creation_mode`). Its owner is set
+  first, then its mode (`settle_made_owner`, `apply_work_mode`). The transfer
+  root is made the same way (`root_creation_mode`, `settle_created_root`). An
+  existing directory under `-p` takes its sent mode, with the owner's `rwx`, when
+  the generator reaches it (`open_mode`), after its owner is asked for. A final
+  mode without owner write still waits while work is left in the directory
+  (`work_left_in?`), and `stamp_chunk_directory` no longer holds back a `-p`
+  directory the run opened. Not changed: the `p` in `-i` (the survey reads the
+  held mode, `@opened_dirs`), the sink's mode without `-p`, `--no-implied-dirs`
+  parents, and directories `--existing` leaves out.
+  Measured against stock 3.5.0 (base is 25feb06): a 2 MB file under `--bwlimit`
+  (pushes by the client's limit, pulls by a limit on the stock sender), the
+  client ended with SIGTERM after 1.3 s, source modes 700, 755, 500, 2750 and
+  1777, destination absent, 777 or 700, with `-a` (both directions) and `-rt`
+  (pushes), protocols 31 and 27: 90 cases. Every push matches stock in the modes
+  of the directory being written, after the signal, and in the whole tree (60
+  cases); base differs in 57 of the 90. The same holds for `-a -O`, `--delay-updates`,
+  `--super`, and `--super --chown=root:root` as a process that is not root (a
+  refused owner, 24 cases), and for protocols 30 and 29 with `-a`. Still
+  different from stock: a `500` directory is worked in as `700` during the run,
+  and an interrupted run leaves it at `700` where stock's keeps `500` (the owner
+  needs `rwx` while the run writes into it); a chunked pull at protocol 31 (and
+  30) keeps such a parent at `700` until its phase ends, where stock sets `500`
+  when its chunk retires (base leaves it `775` or `777`); and a pull through
+  `port-cli` exits `143` on the signal where stock's client exits `20` (base
+  the same). The `-O` tree differs only in directory times, as stock's own runs
+  do. Measured by hand: `-A` gives the same end state as stock. Not measured:
+  `-n`, `--existing`, `--no-implied-dirs`, `--fake-super`, `-E`, `--delete`, the
+  transfer root created by the run, backup and partial directories, a lost
+  connection, and `-A` during the run.
+
+- **Read-only directories.** A directory this process owns (or any one, as
+  root) whose mode lacks `rwx` for the owner is given `rwx` before anything
+  inside it is read (`open_directories`, via `fchmodat(AT_SYMLINK_NOFOLLOW)`;
+  never for a dry run, a symlink, a `--no-implied-dirs` parent, or under
+  `--super` as a non-root process) and put back in the closing pass, children
+  before parents. But not when an owner change is
   asked for and refused: then it is left as it is, read-only and empty, and
   nothing new is made in it (issue 250, `open_for_transfer?`; measured
   with `--super --chown=root:root` and `--super --usermap=*:root` as a non-root
@@ -2794,7 +2829,9 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   every timing, `--delay-updates`, `--inplace`, `-n`, one list and chunked, a
   nested directory and the transfer root). The owner is asked for in
   `open_directory`, and its answer kept in `@owner_settled` for the closing
-  pass. An accepted owner, or none asked for, opens the directory as before.
+  pass. An accepted owner, or none asked for, opens the directory as before;
+  under `-p` the directory takes its sent mode with the owner's `rwx` at that
+  point (`open_mode`, issue 266, see the next bullet).
   Under `--super`, as a process that is not root, nothing is opened (issue 252,
   `super_directory?`, `settle_super_directory`; see "`--super`" below). A
   refused owner's lines are said at the end of the run (#244's order), so they
@@ -4221,12 +4258,16 @@ entry points, so change the list in both places together.
   peer prints for it, and the owner's `chown` lines that stock says at the end of
   the run and an aborted run does not reach (the base aborts the same way). A
   removal whose copy cannot be made was `delete_file: unlink(...)` here until
-  issue 265 said the copy's lines as stock does (issue 265, below). Still
-  different, not fixed: after an exit-11 run a directory the closing pass would set
-  (`sub/in`) keeps its old mode where stock's is set (16 of 1,008 runs, the
-  `--delete-during` and `--delete-delay` ones under a read-only backup
-  directory; the base does the same in the rename case checked by hand). Without
-  `--super` this changes the runs that refused an in-place copy: they exited 11
+  issue 265 said the copy's lines as stock does (issue 265, below). After an
+  exit-11 run a directory the closing pass would set (`sub/in`) kept its old
+  mode where stock's is set (16 of 1,008 runs, the `--delete-during` and
+  `--delete-delay` ones under a read-only backup directory). That was issue
+  266's cause, and the mode is now set when the generator reaches the
+  directory. Measured with a rename copy that fails (a read-only `bk/sub`,
+  `-a -b` with `--delete-during`, `--delete-delay` or none, source `755` and
+  `700`, destination `777`): exit 11 in all three ways, `sub` at the source's
+  mode in stock and the port (base kept `777`). The 1,008-run sweep was not
+  rerun. Without `--super` this changes the runs that refused an in-place copy: they exited 11
   or 12 and now exit 23, as stock does (320 of 640 runs, all with a read-only
   backup directory; the others are as before).
 
