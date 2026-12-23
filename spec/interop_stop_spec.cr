@@ -356,8 +356,9 @@ class InteropStopTest < Minitest::Test
         finished.send(status)
       end
       wait_until("no file reached #{THRESHOLD} bytes", -> { ended }) { growing?(root, THRESHOLD) }
-      interrupt_with_children(client)
+      children = interrupt_with_children(client)
       status = receive_within(finished)
+      wait_for_exit(children)
       outcome(root, status.exit_code, 0)
     end
   end
@@ -365,12 +366,23 @@ class InteropStopTest < Minitest::Test
   # What a Ctrl-C does to a stock client: the signal reaches the process and
   # the receiver it forked, which settles the file in flight. Signalling the
   # parent alone leaves the receiver to notice the closed pipe, and what it
-  # leaves behind then depends on which of the two wins.
-  private def interrupt_with_children(client : Process) : Nil
+  # leaves behind then depends on which of the two wins. Returns the children.
+  private def interrupt_with_children(client : Process) : Array(Int64)
     listing = IO::Memory.new
     Process.run("pgrep", ["-P", client.pid.to_s], output: listing)
-    listing.to_s.split.each { |pid| Process.signal(Signal::INT, pid.to_i64) }
+    children = listing.to_s.split.map(&.to_i64)
+    children.each { |pid| Process.signal(Signal::INT, pid) }
     client.signal(Signal::INT)
+    children
+  end
+
+  # Waits until stock's receiver is gone too: it may outlive the client, and it
+  # still renames or removes its temporary file while it ends.
+  private def wait_for_exit(pids : Array(Int64)) : Nil
+    deadline = Time.instant + 10.seconds
+    while pids.any? { |pid| Process.exists?(pid) } && Time.instant < deadline
+      sleep 2.milliseconds
+    end
   end
 
   # A pull: this library's receiver against stock's server, stopped through

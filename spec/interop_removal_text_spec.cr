@@ -30,8 +30,8 @@ class InteropRemovalTextTest < Minitest::Test
     [false, true].each do |pushing|
       list << Shape.new("a file in a read-only directory the source does not have, deleted, itemized",
         ->(s : String, d : String, _x : String) {
-          put(File.join(s, "keep"), "keep\n")
-          put(File.join(d, "keep"), "keep\n")
+          put(File.join(s, "keep"), "keep\n", old: true)
+          put(File.join(d, "keep"), "keep\n", old: true)
           put(File.join(d, "gone", "y"))
           File.chmod(File.join(d, "gone"), 0o555)
         },
@@ -41,8 +41,8 @@ class InteropRemovalTextTest < Minitest::Test
 
       list << Shape.new("names of every kind in a read-only directory, deleted, itemized",
         ->(s : String, d : String, _x : String) {
-          put(File.join(s, "keep"), "keep\n")
-          put(File.join(d, "keep"), "keep\n")
+          put(File.join(s, "keep"), "keep\n", old: true)
+          put(File.join(d, "keep"), "keep\n", old: true)
           put(File.join(d, "gone", "sp ace"))
           put(File.join(d, "gone", "q\"x"))
           put(File.join(d, "gone", "back\\slash"))
@@ -64,8 +64,8 @@ class InteropRemovalTextTest < Minitest::Test
       # refused like any other.
       list << Shape.new("a missing argument that is a file in a read-only directory, deleted, itemized",
         ->(s : String, d : String, _x : String) {
-          put(File.join(s, "keep"), "keep\n")
-          put(File.join(d, "keep"), "keep\n")
+          put(File.join(s, "keep"), "keep\n", old: true)
+          put(File.join(d, "keep"), "keep\n", old: true)
           put(File.join(d, "miss"))
           File.chmod(d, 0o555)
         },
@@ -75,8 +75,8 @@ class InteropRemovalTextTest < Minitest::Test
 
       list << Shape.new("a regular file in a read-only directory, deleted with a backup, itemized",
         ->(s : String, d : String, _x : String) {
-          put(File.join(s, "keep"), "keep\n")
-          put(File.join(d, "keep"), "keep\n")
+          put(File.join(s, "keep"), "keep\n", old: true)
+          put(File.join(d, "keep"), "keep\n", old: true)
           put(File.join(d, "gone", "y"))
           File.chmod(File.join(d, "gone"), 0o555)
         },
