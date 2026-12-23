@@ -4247,7 +4247,14 @@ entry points, so change the list in both places together.
     receiver's scan knows only that a rule protects the name, `Rules#evaluate`
     returns the verdict and not the rule), the sender's
     `[sender] hiding file NAME because of pattern P` (a port sender of a pull
-    prints none), and `hm => hl` at 27 under `-aHvv`.
+    prints none).
+  - A hard link a receiving server makes below 29 under `-v` is named
+    `NAME => LEADER` after the transfer, as stock does (`report_made_link`,
+    measured at 27 with `-aHv` and `-aHvv`), and in a dry run where it stands in
+    the list (`dry_run_follower_name`, with `-aHvvn`). Still differing: under
+    `-i` at 27 stock prints the bare `NAME => LEADER` and this port prints none,
+    and at 31 a real run's arrow line comes after the file lines in stock and
+    before them here.
 - **`Delete.scan_directory` pops its rules by hand, not in an `ensure`.** A build
   of Crystal 1.22.3 with incremental-compilation patches (LLVM 23) runs that
   `ensure` twice, so the scan lost the root's rule file and removed a name it

@@ -315,6 +315,18 @@ module OpenRsyncCrystalCore
       reading.said
     end
 
+    # A dry run makes no link, so a follower is named where it stands in the list,
+    # as `NAME => LEADER` (measured at 27 with `-aHvvn`). A real run names the link
+    # once it is made (#report_made_link).
+    private def dry_run_follower_name(entry : FileEntry, links : HardLinks?) : String?
+      return if @options.dry_run.disabled?
+
+      leader = links.try(&.followers[entry.name]?)
+      return unless leader && earned_item(entry, links)
+
+      "#{entry.name} => #{leader}"
+    end
+
     # The name a receiving server below protocol 29 tells its client under `-v`
     # for one entry, or nil when it names none. Measured with rsync 3.5.0 at 27
     # and 28: each directory a dry run would create (`./` for the transfer root)
@@ -329,6 +341,9 @@ module OpenRsyncCrystalCore
     private def below_29_name(entry : FileEntry, links : HardLinks?) : String?
       return unless @server && @session.protocol < 29 && @options.verbose > 0
 
+      dry = dry_run_follower_name(entry, links)
+      return dry if dry
+
       if entry.directory?
         return unless named_directory?(entry, links)
 
@@ -341,10 +356,15 @@ module OpenRsyncCrystalCore
         item = earned_item(entry, links)
         return item.try { |(flags, _leader)| entry.name if flags.new_file? }
       end
-      return unless entry.symlink?
+      return symlink_name(entry, links) if entry.symlink?
 
+      nil
+    end
+
+    # A symlink this run makes or retargets is named with its target. A link that
+    # only takes a new time is not made again, so it is not named.
+    private def symlink_name(entry : FileEntry, links : HardLinks?) : String?
       item = earned_item(entry, links)
-      # A link that only takes a new time is not made again, so it is not named.
       return if item.nil? || attributes_only?(item)
 
       "#{entry.name} -> #{entry.link}"

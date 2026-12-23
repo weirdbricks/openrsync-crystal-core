@@ -9059,6 +9059,7 @@ module OpenRsyncCrystalCore
           clear_for_link(follower_path)
           File.link(leader_path, follower_path)
           report_linked(follower, leader, indexes)
+          report_made_link(follower, leader)
         rescue error : File::Error
           # A follower that cannot be linked (a non-empty directory in its way,
           # a directory this side may not write to) is one failed entry, not a
@@ -9066,6 +9067,17 @@ module OpenRsyncCrystalCore
           entry_failed("generator", %(link "#{problem_text(follower_path)}" => "#{problem_text(leader_path)}" failed), error)
         end
       end
+    end
+
+    # Below protocol 29 a receiving server names a hard link it has just made as
+    # `NAME => LEADER` under `-v`, after the transfer, as stock does (measured at
+    # 27 with `-aHv` and `-aHvv`; from 29 the client prints it from the item
+    # flags). Under `-i` the line is the item's own, so nothing is said here.
+    private def report_made_link(follower : String, leader : String) : Nil
+      return unless @server && @session.protocol < 29 && @options.verbose > 0
+      return if @options.itemizing?
+
+      InfoLines.new(@session.wire).puts("#{LogFile.escaped(follower)} => #{LogFile.escaped(leader)}")
     end
 
     # The leader's `lstat()` when the leader is there as the kind the list says

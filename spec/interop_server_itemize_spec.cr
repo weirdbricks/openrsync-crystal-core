@@ -149,6 +149,26 @@ class InteropServerItemizeTest < Minitest::Test
     run_shapes(list)
   end
 
+  # `-aHvv` at 27: a hard-link follower is named `NAME => LEADER` after the
+  # transfer, as stock names it (measured with `-H`; from 31 the order differs).
+  def test_a_hard_link_is_named_with_its_leader_at_27
+    list = [] of Shape
+    list << names_shape("-aHvv with a hard link at 27", ["-avvH"], ["-vvlogDtpHr"], [27],
+      hard_link_setup)
+    run_shapes(list)
+  end
+
+  # Two names hard-linked in the source (the second follows the first), and a
+  # destination holding an older third one.
+  private def hard_link_setup : Proc(String, String, String, Nil)
+    ->(s : String, d : String, _x : String) {
+      put(File.join(s, "ha"), "hello\n", old: true)
+      File.link(File.join(s, "ha"), File.join(s, "hb"))
+      put(File.join(s, "hc"), "other\n", old: true)
+      put(File.join(d, "hc"), "old\n", old: true)
+    }
+  end
+
   # A fifo the source holds and the destination does not.
   private def new_fifo_setup : Proc(String, String, String, Nil)
     ->(s : String, d : String, _x : String) {
