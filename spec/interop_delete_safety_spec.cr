@@ -427,6 +427,61 @@ class InteropDeleteSafetyTest < Minitest::Test
     end
   end
 
+  # A hard-link follower over a directory is emptied where the list reaches its
+  # name, as stock's generator does, so a cap spends its budget on the names
+  # stock spends it on (issue 269). The group is `a` and its links `n` and `z`,
+  # each a directory with a file in it. A stock server hangs under a cap with a
+  # during, delay or forced removal at 30 and 31, so those are not asked for.
+  def test_a_follower_over_a_directory_is_emptied_in_list_order_like_stock
+    [31, 30, 29, 27].each do |protocol|
+      ["--delete-before", "--delete-after", "--delete-during", "--delete-delay", "--force"].each do |timing|
+        [nil, 0, 1, 2, 3].each do |limit|
+          next if limit && protocol >= 30 && %w[--delete-during --delete-delay --force].includes?(timing)
+
+          words = ["-H", "-i", "--stats", timing]
+          words << "--max-delete=#{limit}" if limit
+          what = "push #{words.join(' ')} at #{protocol}"
+          reference = stock_run(:push, words, protocol, :follower_order, ours: false)
+          ours = stock_run(:push, words, protocol, :follower_order, ours: true)
+
+          assert_equal reference.exit_code, ours.exit_code, what
+          assert_equal reference.dest, ours.dest, what
+          assert_equal limit_lines(reference.diagnostics), limit_lines(ours.diagnostics), what
+          assert_equal deleting_lines(reference.output), deleting_lines(ours.output), what
+          assert_equal deleted_count_lines(reference.output), deleted_count_lines(ours.output), what
+        end
+      end
+    end
+  end
+
+  # The library's pull of the same group: the sink ends as stock's does, and a
+  # cap that stops the run says so. A stock client hangs under a cap with a
+  # forced removal at 30 and 31, so that one is not asked for there.
+  def test_our_client_pull_empties_a_follower_over_a_directory_in_list_order_like_stock
+    [31, 27].each do |protocol|
+      ["--delete-before", "--delete-after", "--force"].each do |timing|
+        [nil, 1, 2].each do |limit|
+          next if limit && protocol >= 30 && timing == "--force"
+
+          words = ["-H", timing]
+          words << "--max-delete=#{limit}" if limit
+          what = "pull #{words.join(' ')} at #{protocol}"
+          reference = stock_run(:pull, words, protocol, :follower_order, ours: false)
+          with_tree(:follower_order) do |source, dest|
+            mode = timing == "--force" ? OpenRsyncCrystalCore::DeleteMode::None : delete_mode(timing)
+            outcome = run_client(:pull, source, dest, protocol, mode,
+              peer: :stock, max_delete: limit.try(&.to_i64), names: ["#{source}/"],
+              force: timing == "--force", links: true, hard_links: true)
+            open_up(dest)
+
+            assert_equal reference.dest, tree(dest), what
+            assert_equal !limit_lines(reference.diagnostics).empty?, outcome.limit_reached, what
+          end
+        end
+      end
+    end
+  end
+
   # A single list's during-run takes the root's own names first, as stock's
   # generator reaches the root before any other entry: with a cap that bites,
   # `topold` goes before the missing arguments' removals (issue 258). The tree
@@ -803,6 +858,20 @@ class InteropDeleteSafetyTest < Minitest::Test
 
   # What a shape adds to the trees before they are stamped.
   private def seed_shape(shape : Symbol, source : String, dest : String) : Nil
+    if shape == :follower_order
+      # `a` is a file and `n` and `z` are its links, each a directory in the sink
+      # with a file in it (issue 269).
+      FileUtils.rm_rf(File.join(source, "a"))
+      FileUtils.rm_rf(File.join(source, "z"))
+      File.write(File.join(source, "a"), "a\n")
+      File.link(File.join(source, "a"), File.join(source, "n"))
+      File.link(File.join(source, "a"), File.join(source, "z"))
+      %w[a n z].each do |name|
+        Dir.mkdir_p(File.join(dest, name))
+        File.write(File.join(dest, name, "i"), "i\n")
+      end
+      return
+    end
     File.write(File.join(source, "a", "f"), "f\n") if shape == :unreadable_file
     if shape == :unreadable_sink
       FileUtils.rm_rf(File.join(source, "locked"))
@@ -961,10 +1030,11 @@ class InteropDeleteSafetyTest < Minitest::Test
                          diagnostics : IO? = nil, output : IO? = nil,
                          names : Array(String)? = nil, relative : Bool = false,
                          missing_args : Bool = false, force : Bool = false,
-                         links : Bool = false) : ClientRun
+                         links : Bool = false, hard_links : Bool = false) : ClientRun
     transfer = OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
-      preserve_perms: true, preserve_links: links, del: mode, max_delete: max_delete,
-      delete_missing_args: missing_args, relative: relative, force_delete: force)
+      preserve_perms: true, preserve_links: links, hard_links: hard_links, del: mode,
+      max_delete: max_delete, delete_missing_args: missing_args, relative: relative,
+      force_delete: force)
     sources = names || ["#{source}/"]
     role = if direction == :pull
              OpenRsyncCrystalCore::TransferRole::Receiver

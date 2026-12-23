@@ -1371,9 +1371,9 @@ a local run, a pull and a push.
     asks for nothing. Stock empties the directory before it asks for the data,
     so the directory is empty even when the file then fails: measured with an
     unreadable source at 27 to 31 under `--delete-after`, where the directory is
-    gone and no file lands. A list without a missing argument keeps the passes
-    it had (`prepare_links`, `prepare_specials`, `check_ways`), so its lines
-    do not change. Measured against stock 3.5.0 at 27, 29, 30 and 31, push and
+    gone and no file lands. A list without a missing argument and without a
+    hard-link follower over a directory keeps the passes it had (`prepare_links`,
+    `prepare_specials`, `check_ways`), so its lines do not change (issue 269). Measured against stock 3.5.0 at 27, 29, 30 and 31, push and
     pull, with a file, a link and a fifo over a directory, both list shapes,
     missing names before, between and after the replaced ones, at top level and
     under a listed `k`, with `--delete-before`, `--delete`, `--delete-delay`,
@@ -1382,14 +1382,43 @@ a local run, a pull and a push.
     sources, a directory made 555 or 000, and a protect rule on a replaced name.
     Push at `--no-inc-recursive` 30 and 31 too. The rest of this list is what
     still differs.
-  - Not fixed, hard-link followers (`-H`): a name of a hard-link group that is
-    not its leader, over a directory, is cleared when its link is made, after
-    the transfer (`#link_followers`), where stock clears it in list order. With
-    a cap, and with a name that sorts between two others, the names left differ
-    (measured at 27 and 31 with a group `a`, `n`, `z` over directories, push and
-    pull, `--delete-before`, `--delete-after`, `--force`). No name the old build
-    kept is deleted that stock keeps. Matching it needs the follower's make-way
-    at its own place before the transfer; not done here.
+  - Fixed (issue 269): a hard-link follower over a directory is cleared where
+    the list reaches its name, as stock's generator clears it, so a cap spends
+    its budget on the names stock spends it on. A list with a follower over a
+    directory is walked in list order by `Receiver#prepare_ways`, as a list with
+    a missing argument is: `#make_way_follower_early` clears the follower's
+    directory at its place, through `#early_clear?`, which allows the removal
+    unless something other than the cap keeps it (a protected name, a copy `-b`
+    leaves, a candidate in a directory that cannot be written). A cap with no
+    room for all of it removes what it leaves, as stock does, and the directory
+    stays. A refusal is kept in `@early_followers`, which makes `#unlinkable?`
+    true, so `#link_followers` makes no link and says nothing more. Measured
+    against stock 3.5.0 at 27, 29, 30 and 31, push, and pull through the port's
+    CLI and as the sender; `--delete-before`, `-during`, `-delay`, `-after`,
+    `--force` and none; caps none and 0 to 3. The groups: regular files,
+    symlinks and fifos over directories, a regular file between the names,
+    names in different directories, missing arguments, a leader that is absent,
+    up to date, older or unreadable, and the tree of `InteropDeleteSafetyTest`
+    (`:follower_order`). A single list (`--no-inc-recursive`) too. Over 4,800
+    configurations, each checked for the tree and exit status, the output and
+    its lines, the port matches stock in 1,121 checks where the old build does
+    not. No check the old build passed fails now, except one order of `-i`
+    lines in a pull where the port only sends, which stock's own runs vary in.
+    `-n`, `-b`, `--backup-dir`, `--existing`, `--ignore-existing`, `--update`
+    and `--max-size` were measured in their own passes with no check the old
+    build passed failing now.
+  - Still differs (issue 269): the walk can empty a follower whose leader then
+    does not land: a leader refused at its own place (a cap spent before it), or
+    a transfer that fails. The directory is then gone and not linked. This
+    matches stock for a refused leader (the issue's table: at `--max-delete=1`
+    stock removes `a`'s contents and `a`, and links nothing). A transfer that
+    fails was not compared with stock: an unreadable source ends stock's own run
+    in a protocol error. Against the rule that a directory is not emptied when
+    its link cannot be made (#257, #261, #264), this is deliberate.
+  - Not fixed, a pull where the port is the sender (`--rsync-path` of a pull):
+    under a cap with `--delete-during`, `--delete-delay` or `--force` at 30 and
+    31 it can hang, as the old build does (90 of 4,800 configurations for each;
+    stock hangs in 360 of them). The receiver never hangs in these runs.
   - Not fixed, `-b` or `--backup-dir` with `--force` and no delete timing, and a
     file or a link over a non-empty directory: stock refuses the way when it
     reaches the name, printing `could not make way`, and empties the directory
@@ -2165,10 +2194,12 @@ tree its runs leave behind — and each has a spec of its own in
   follower is linked (`#make_way_for_follower` in `#link_followers`, issue 171:
   the follower's entry comes from `HardLinks#member`, since `elect` keeps the
   members under the list's leader; a dry run asks it in `#check_follower_ways`).
-  A follower's `*deleting` lines therefore come at its link, after the
-  leader's line, where stock prints them first: the directory's contents go
-  only once the leader is known to have transferred (nothing is removed when it
-  failed). All of them go through `#clear_replaced_directory`, which scans the
+  A follower's `*deleting` lines come at its place in the list when the walk
+  of `#prepare_ways` clears its directory (issue 269, `#make_way_follower_early`),
+  where stock prints them, and at its link otherwise (a directory the cap leaves
+  stays and is refused at the link, as before). A directory the walk clears is
+  emptied before its leader's transfer, as stock empties it: see issue 269 above.
+  All of them go through `#clear_replaced_directory`, which scans the
   directory with `Delete.scan_replaced` (children before parents, in the order `--max-delete`
   counts, no link followed) and applies the candidates with the run's cap, so
   the same things hold as for any deletion: under a delete timing a name a
@@ -2215,8 +2246,9 @@ tree its runs leave behind — and each has a spec of its own in
   clear earns no line and no count, and the refusal is said at the link as
   before (issue 257). That is decided before the transfer by
   `#follower_way_stays?`, a read-only answer from `Delete.scan_replaced`: the
-  removal itself still runs in `#link_followers`, after the transfer, and the
-  answer says "stays" only where that removal would stay too. It stays for an
+  removal runs in the walk (`#make_way_follower_early`, issue 269) or in
+  `#link_followers`, after the transfer, and the answer says "stays" only
+  where that removal would stay too. It stays for an
   unreadable directory, a name a rule protects, a copy `-b` leaves in place, a
   cap with no room left, and a candidate whose directory cannot be written (a
   link gets no owner write bit, a regular file gets one, as

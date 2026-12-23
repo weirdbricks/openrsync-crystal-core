@@ -516,6 +516,7 @@ module OpenRsyncCrystalCore
       @wire_items = {} of String => {UInt16, String?}
       @refused_ways = Set(String).new
       @early_ways = {} of String => Bool
+      @early_followers = {} of String => Bool
       @late_names = Set(String).new
       @failed_files = Set(String).new
       @backup_failure = nil
@@ -5121,15 +5122,16 @@ module OpenRsyncCrystalCore
     # above; here the links, specials and the ways they need are settled, leaving
     # out the followers that will be linked to their leader (issue 175).
     #
-    # A list with a missing argument is walked once, in list order, as stock's
-    # generator walks it: a missing argument's removal, a link's or a special's
-    # way and a regular file's way are each made when their name comes up
-    # (issue 263), so a directory that a name replaces is emptied before the next
-    # missing name and not after it. A list without a missing argument keeps the
-    # passes it always had, so its lines come out as before.
+    # A list with a missing argument, or with a hard-link follower over a
+    # directory, is walked once, in list order, as stock's generator walks it: a
+    # missing argument's removal, a link's or a special's way, a regular file's
+    # way and a follower's way are each made when their name comes up (issues 263
+    # and 269), so a directory that a name replaces is emptied before the next
+    # name and not after it. Any other list keeps the passes it always had, so
+    # its lines come out as before.
     private def prepare_ways(list : FileList, links : HardLinks?) : Nil
       linked = links ? linked_followers(list, links) : Set(String).new
-      unless list.entries.any?(&.missing?)
+      unless list.entries.any?(&.missing?) || (links && follower_over_directory?(list, links))
         prepare_links(list, linked)
         prepare_specials(list, linked)
         check_ways(list, linked)
@@ -5139,6 +5141,8 @@ module OpenRsyncCrystalCore
       list.entries.each_with_index do |entry, index|
         if entry.missing?
           delete_missing(entry)
+        elsif links && @options.dry_run.disabled? && early_follower?(entry, links)
+          make_way_follower_early(entry, links)
         elsif entry.regular?
           make_way_early(entry, index, links)
         elsif @options.dry_run.disabled?
@@ -5177,6 +5181,73 @@ module OpenRsyncCrystalCore
       @early_ways[entry.name] = false
       mark_not_landed(entry.name)
       unreachable!(entry.name, error)
+    end
+
+    # Whether a name of the list is a hard-link follower that #link_followers
+    # will link to its leader, and so may have its way made in the walk of
+    # #prepare_ways (#make_way_follower_early).
+    private def early_follower?(entry : FileEntry, links : HardLinks) : Bool
+      leader = links.followers[entry.name]?
+      return false unless leader && leader != entry.name
+      return false unless link_leader(entry, links)
+
+      !unlinkable?(entry.name, leader)
+    end
+
+    # Whether a follower of the list stands on a directory, which is when the
+    # walk of #prepare_ways has to make way for it at its place in the list.
+    # Nothing is asked of a dry run, which removes nothing.
+    private def follower_over_directory?(list : FileList, links : HardLinks) : Bool
+      return false unless @options.dry_run.disabled?
+
+      list.entries.any? do |entry|
+        next false unless links.followers.has_key?(entry.name)
+
+        info = File.info?(path_for(entry), follow_symlinks: false)
+        !info.nil? && info.directory?
+      end
+    rescue File::Error
+      false
+    end
+
+    # Makes way for a hard-link follower over a directory at its place in the
+    # walk of #prepare_ways, as stock's generator empties a directory when it
+    # reaches the name, so a cap spends its budget in list order (issue 269).
+    # The walk makes way only where #early_clear? allows it: what a cap leaves
+    # stays, as stock leaves it. The answer is kept in `@early_followers`, which
+    # makes #link_followers leave a refused name alone and make no link.
+    private def make_way_follower_early(entry : FileEntry, links : HardLinks) : Nil
+      path = path_for(entry)
+      info = File.info?(path, follow_symlinks: false)
+      return unless info && info.directory?
+      return unless parents_are_real?(entry.name)
+      return unless early_clear?(entry, path)
+
+      @early_followers[entry.name] = make_way_for_follower(links, entry.name, path, info)
+    rescue error : File::Error
+      @early_followers[entry.name] = false
+      unreachable!(entry.name, error)
+    end
+
+    # Whether the removal that #link_followers would make for a follower over a
+    # directory is made now, in the walk: an empty directory always is; another
+    # one only under a delete or `--force`, and only where nothing keeps it for a
+    # reason other than the cap (a name a rule protects, a backup copy left in
+    # place, a candidate in a directory that cannot be written). A cap that has
+    # no room for all of it does not stop the walk: stock removes what the cap
+    # leaves, in list order, and the directory stays. Read without removing
+    # anything; a directory that cannot be listed is left to #link_followers.
+    private def early_clear?(entry : FileEntry, path : String) : Bool
+      empty = begin
+        Dir.empty?(path)
+      rescue File::Error
+        return false
+      end
+      return true if empty
+      return false unless @options.force_delete || deleting?
+
+      candidates, kept = follower_scan(entry, path) || return false
+      !(kept || copy_keeps?(candidates) || unwritable_below?(entry, path, candidates))
     end
 
     # The names of the followers that will be linked to their leader, among the
@@ -8992,8 +9063,16 @@ module OpenRsyncCrystalCore
       return true if @left_alone[follower]?
 
       @failed_files.includes?(leader) || @unlinked_followers.includes?(follower) ||
-        @spoiled_groups.includes?(leader) ||
+        @spoiled_groups.includes?(leader) || @early_followers[follower]? == false ||
         under_failed_dir?(follower) || under_failed_dir?(leader)
+    end
+
+    # Whether the way a follower over a directory needs for its link is free: the
+    # walk of #prepare_ways made it (`@early_followers`), or it is made now
+    # (#make_way_for_follower). A refusal by the walk is #unlinkable?.
+    private def follower_way_free?(links : HardLinks, follower : String,
+                                   path : String, info : File::Info?) : Bool
+      @early_followers[follower]? == true || make_way_for_follower(links, follower, path, info)
     end
 
     # The parents of both names of a hard-link group, as `guard_parents!` checks
@@ -9054,7 +9133,7 @@ module OpenRsyncCrystalCore
 
         # A directory at the name goes only as an ordinary file's would (issue
         # 171): an empty one always, a non-empty one under a delete or `--force`.
-        next unless make_way_for_follower(links, follower, follower_path, follower_info)
+        next unless follower_way_free?(links, follower, follower_path, follower_info)
 
         # What the link replaces is kept when a backup scheme is on, as stock
         # does for a name it links over, whatever kind it is: a symlink kept
