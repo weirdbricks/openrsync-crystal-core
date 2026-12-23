@@ -1962,14 +1962,32 @@ against stock 3.5.0 with a source `s/a/b/f`, `s/x/h` and a sink holding `a/b/old
 `x/old`. The receiver case is fixed (see the `-d` note above): `-tdR --delete`
 with `.` and `a/b/` as a port receiver now deletes `a/b/old` at 27, 30 and 31.
 Still different, base the same:
-- A port *sender* at 27 only (30 and 31 agree). With `-trR --delete` and a list
-  of `.` and `a`, the stock receiver deletes `x/old`, and the port's list keeps
-  it. Stock sends the named `a`, `a/b` and `a/b/f` a second time after its walk,
-  with the top mark, and the port sends each name once and omits those repeats.
-  The name-prefix rule (`FileList.prefix_shared?`) is not the cause: it still
-  happens with that rule off. The port keeps more than stock here, so nothing is
-  deleted that stock keeps. Matching stock means the repeats in the protocol 27
-  list, which is not verified against deletion, so it is left out.
+- A port *sender* at 27, 28 and 29 (30 and 31 agree). With `-trR --delete` and
+  a list of `.` and `a` (or `a/b/`, or either order), the stock receiver deletes
+  `x/old`, and the port's list keeps it. It is so for the directories the list
+  does not name, not for `x` alone (`.`+`m` keeps `x/old`, `z/old`, `z/q/old`).
+  The port keeps more than stock here, so
+  nothing stock keeps is deleted (measured at 27, 28 and 29; the name-prefix
+  rule `FileList.prefix_shared?` is not the cause: it still happens with that
+  rule off).
+  What the stock receiver needs, measured by changing one thing at a time in an
+  experiment sender: (1) the entries in stock's wire order, which is the walk of
+  `.` breadth first (`x`, `a`, then `x/h`, `a/b`, then `a/b/f`), and (2) the
+  named argument's own walk after that, `a` with the top mark, `a/b` and `a/b/f`
+  again. Order alone deletes `x/old` (as stock does) but keeps `a/b/old`, which
+  stock deletes; the repeats alone keep `x/old`; the `a` repeat without `a/b`
+  and `a/b/f` is not enough. Both together give stock's tree for `.`+`a`,
+  `a`+`.` and `.`+`a/b/` at 27, 28 and 29. The order is not a rule the port can
+  follow yet: a breadth-first order by reverse name matched those trees, but
+  readdir order or sorted order does not (a second tree with `m`, `c`, `z` under
+  `.` differs under every order tried, and `.`+`z` alone matches stock with the
+  port's own order, which breadth first breaks). Why the port does not send
+  them: `from_list` folds the repeats into one node (issue 273, a second chunk
+  is refused at 30 and up), and `run_single` sorts the names by name, which
+  `wire_order` only changes to put `.` first. Sending the repeats and a
+  breadth-first order would change the bytes of every 27 to 29 list that reaches
+  a name twice, and the receiver's deletions depend on that order, so neither
+  is made here.
 - At 27 and 29 with `--no-implied-dirs` and a list of `a/b/`, stock's own run stops
   (`ABORTING due to invalid path from sender: a/b`, exit 2 or 12), so the sink keeps
   `a/b/old`. The port as sender ends with 0 and `a/b/old` is deleted, as the options
