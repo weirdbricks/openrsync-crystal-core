@@ -357,15 +357,16 @@ class FilesFromTest < Minitest::Test
   # changed is a name the caller never asked for.
   def test_a_forwarded_name_that_leaves_the_root_is_refused
     {
-      "/etc/passwd" => "absolute",
       "../up"       => "backtracks",
       "a/../../up"  => "backtracks",
       "a/./../up"   => "backtracks",
       "a/./b/../.." => "backtracks",
       ".."          => "backtracks",
-      "a//b"        => "doubled slash",
-      "a//"         => "doubled slash",
-      "sub//"       => "doubled slash",
+      "/.."         => "backtracks",
+      "//../x"      => "backtracks",
+      "a//../b"     => "backtracks",
+      "/./../x"     => "backtracks",
+      "/a/../a/f"   => "backtracks",
     }.each do |name, expected|
       error = assert_raises(ProtocolError, "for #{name.inspect}") do
         FilesFrom.parse_connection(name)
@@ -523,8 +524,60 @@ class FilesFromTest < Minitest::Test
   def test_a_forwarded_empty_name_is_refused
     error = assert_raises(ProtocolError) { FilesFrom.parse_connection("") }
     assert_includes error.message.to_s, "empty"
-    error = assert_raises(ProtocolError) { FilesFrom.parse_connection("/") }
-    assert_includes error.message.to_s, "empty"
+  end
+
+  # A forwarded name with extra slashes folds the way a list file's names fold,
+  # and stays below the transfer root: `/etc/passwd` is `etc/passwd` under it,
+  # and a name that folds to nothing (`/`, `//`) is the root's contents, as
+  # stock's server reads it (issue 276).
+  def test_a_forwarded_name_with_a_leading_or_doubled_slash_folds_below_the_root
+    {
+      "/etc/passwd" => {"etc/passwd", false},
+      "//a/f"       => {"a/f", false},
+      "a//f"        => {"a/f", false},
+      "/a"          => {"a", false},
+      "/a/"         => {"a", true},
+      "a//"         => {"a", true},
+      "/"           => {"", true},
+      "//"          => {"", true},
+    }.each do |name, (path, contents)|
+      parsed = FilesFrom.parse_connection(name)
+      assert_equal path, parsed.path, "for #{name.inspect}"
+      assert_equal contents, parsed.contents?, "for #{name.inspect}"
+      refute parsed.implies_root?, "for #{name.inspect}"
+    end
+  end
+
+  # A marker with nothing above it asks for the root as an implied parent, as a
+  # leading `./` does: stock lists `.` for `/./a/f` (issue 276). A marker with
+  # something above it, or with nothing after it, does not.
+  def test_a_forwarded_leading_marker_implies_the_root
+    name = FilesFrom.parse_connection("/./a/f")
+    assert_equal "a/f", name.path
+    assert name.implies_root?
+    assert FilesFrom.parse_connection("//./a/").implies_root?
+    refute FilesFrom.parse_connection("/./").implies_root?
+    refute FilesFrom.parse_connection("/a/./f").implies_root?
+  end
+
+  # A `..` is refused in whatever spelling it comes, before the fold, so a
+  # slash that folds it away does not let it through.
+  def test_a_forwarded_dotdot_is_refused_in_every_spelling
+    ["/..", "//../x", "a//../b", "/./../x", "a/..//x"].each do |name|
+      error = assert_raises(ProtocolError, "for #{name.inspect}") do
+        FilesFrom.parse_connection(name)
+      end
+      assert_includes error.message.to_s, "backtracks", "for #{name.inspect}"
+    end
+  end
+
+  # The length is checked on the bytes that arrived, before the fold: a leading
+  # slash that would fold away does not make a longer name acceptable.
+  def test_a_forwarded_name_longer_than_a_file_list_carries_is_refused_before_the_fold
+    error = assert_raises(ProtocolError) do
+      FilesFrom.parse_connection("/" + "a" * FilesFrom::MAX_NAME)
+    end
+    assert_includes error.message.to_s, "too long"
   end
 
   def test_a_user_at_an_address_prefix_survives

@@ -3657,6 +3657,29 @@ entry points, so change the list in both places together.
   a relative-root marker, as a list file's is (`a/./b` is `b` under `a`, and a
   leading `./` implies the root), and it cannot escape: only a `..` is refused.
 
+- **Issue 276: a forwarded leading slash or doubled slash folds, as a list file's
+  does.** The bullet above refuses an absolute name and a doubled slash; that is
+  superseded for both. `FilesFrom.parse_connection` now folds them with `shape`,
+  the fold a list file's names go through, so `/a/f`, `//a/f` and `a//f` are
+  `a/f` below the transfer root, `/` and `//` are the root's contents, and
+  `/etc/passwd` is `ROOT/etc/passwd`, never the system file. Measured against
+  stock 3.5.0 as the server at 27, 28, 29, 30 and 31, with `-a`, `-r`, `-d`, `-L`,
+  `--no-relative`, `--delete`, `--delete-after`, `--from0`, a `:FILE` list on the
+  server, and `/./` markers with a leading slash: the tree, exit status and
+  `--list-only` output (implied directories included) agree. A leading marker
+  with nothing above it (`/./a/f`, `//./a/`) implies the root, as `./a/f` does;
+  `shape` does that in the list file's path too, and not when a `..` follows
+  the marker (`/./../a/f` is refused as a forwarded name, and `a/f` in a list
+  file, as stock sends it). A `..` is still refused in every spelling, before
+  the fold (`/..`, `//../x`, `a//../b`, `/./../x`). The name's length is checked
+  on its bytes before the fold. Known differences, not fixed: `a/link/` (a
+  trailing slash on a symlinked directory) is followed by stock and kept as a
+  link by the port, before and after this change; `/./a/./f` is refused by
+  stock's client (exit 4) when forwarded and transferred by the port (`a/f`),
+  while its `:FILE` form agrees. A symlinked directory named in a forwarded name
+  (`/a/link/secret`, `a/link/secret`) reads the file through the link, as stock
+  does; this fold does not change that, and it is for the caller to decide.
+
 - **A name list is bounded.** `FilesFrom::MAX_LIST` (16 MiB) and
   `FilesFrom::MAX_NAME` (the file list's own limit) are checked before
   anything is held: rsync streams a list of any length, this port holds one

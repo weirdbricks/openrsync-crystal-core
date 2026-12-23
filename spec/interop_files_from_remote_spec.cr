@@ -233,14 +233,17 @@ class InteropFilesFromRemoteTest < Minitest::Test
     end
   end
 
-  def test_a_forwarded_name_that_is_absolute_is_refused
+  # A forwarded absolute name is read below the transfer root, as stock's server
+  # reads it (issue 276): `/hello.txt` is `hello.txt` of the source, and `//sub/`
+  # is the contents of `sub`.
+  def test_a_forwarded_absolute_name_is_read_below_the_root
     with_trees do |source, dest, _|
-      list = write_list("/hello.txt\n")
-      @refused = true
-      error = assert_raises(ProtocolError) do
-        push(source, dest, options(FilesFrom.parse_argument(":#{list}")), 31)
-      end
-      assert_includes error.message.to_s, "absolute"
+      list = write_list("/hello.txt\n//sub/\n")
+      push(source, dest, options(FilesFrom.parse_argument(":#{list}")), 31)
+
+      assert_equal "hello\n", File.read(File.join(dest, "hello.txt"))
+      assert_equal NESTED_TEXT, File.read(File.join(dest, "sub", "nested.txt"))
+      assert File.exists?(File.join(dest, "sub", "deep", "more.txt"))
     end
   end
 
@@ -774,6 +777,31 @@ class ServerInteropFilesFromRemoteTest < Minitest::Test
         assert_equal 23, status, "at protocol #{protocol}"
         refute File.exists?(File.join(dest, "extra.txt")), "at protocol #{protocol}"
         assert_equal "hello\n", File.read(File.join(dest, "hello.txt"))
+      end
+    end
+  end
+
+  # A name a stock client forwards with a leading slash, a doubled slash or both
+  # is read below the transfer root, as stock's server reads it (issue 276). The
+  # absolute path of a file outside the root names nothing under the root: it is
+  # not sent, and the run ends with stock's exit 23.
+  def test_a_stock_client_pull_reads_forwarded_names_with_extra_slashes_below_the_root
+    [27, 30, 31].each do |protocol|
+      with_trees do |source, dest, program|
+        outside = File.join(File.dirname(source), "outside-secret")
+        File.write(outside, "secret\n")
+        list = File.join(File.dirname(source), "slash-list")
+        File.write(list, "/hello.txt\n//sub/nested.txt\nsub//deep/\n#{outside}\n")
+
+        status = run_rsync_expecting_failure(["-a", "--protocol=#{protocol}", "-e", program,
+                                              "--rsync-path=#{server_binary}",
+                                              "--files-from=#{list}", "host:#{source}/", "#{dest}/"])
+
+        assert_equal 23, status, "at protocol #{protocol}"
+        assert_equal "hello\n", File.read(File.join(dest, "hello.txt")), "at protocol #{protocol}"
+        assert File.exists?(File.join(dest, "sub", "nested.txt")), "at protocol #{protocol}"
+        assert File.exists?(File.join(dest, "sub", "deep", "more.txt")), "at protocol #{protocol}"
+        refute File.exists?(File.join(dest, outside.lstrip('/'))), "at protocol #{protocol}"
       end
     end
   end

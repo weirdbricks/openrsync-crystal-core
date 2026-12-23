@@ -352,7 +352,12 @@ module OpenRsyncCrystalCore
       travel = stack[above..].join('/')
       last = parts.last
       contents = last.empty? || last == "." || last == ".." || travel.empty? || plain.empty?
-      Name.new(plain.join('/'), contents, implies_root?(parts, marker) && !travel.empty?,
+      # A marker with nothing above it, and a name after it (`/./a/f`, `//./a`),
+      # asks for the root as an implied parent just as a leading `./` does: stock
+      # lists `.` for those (measured at 27 to 31; issue 276). Not when a `..`
+      # follows it (`/./../a/f` is `a/f` without one, as stock sends it).
+      implied = (implies_root?(parts, marker) || (leading_marker?(parts, marker, above))) && !travel.empty?
+      Name.new(plain.join('/'), contents, implied,
         stack[0, above].join('/'), travel)
     end
 
@@ -378,6 +383,15 @@ module OpenRsyncCrystalCore
     # both sides, so it is not the leading `./` and not a final `/.`.
     private def marker_index(parts : Array(String)) : Int32?
       (1...(parts.size - 1)).find { |index| parts[index] == "." }
+    end
+
+    # Whether the marker stands with nothing above it and a name, not a `..`,
+    # after it: the `/./a` form that an implied root goes with.
+    private def leading_marker?(parts : Array(String), marker : Int32?, above : Int32) : Bool
+      return false if marker.nil? || above != 0
+
+      following = parts[marker + 1]
+      following != ".."
     end
 
     # Whether what follows the marker (or the entry, without one) begins with a
@@ -437,31 +451,25 @@ module OpenRsyncCrystalCore
       String.new(buffer.to_slice)
     end
 
-    # One name that arrived over the connection: refused rather than folded
-    # when it does not describe a path inside the transfer root.
+    # One name that arrived over the connection. A leading slash and a doubled
+    # one fold away as a list file's names fold (stock's server reads `/a/f`,
+    # `//a/f` and `a//f` as `a/f` below the transfer root, and `/` as its
+    # contents, measured at 27 to 31; issue 276). A `..` is refused in whatever
+    # spelling it comes, before anything folds, so `/..` and `a//../b` are
+    # refused like `../b`. Once folded, a name has no `..` and no empty part, so
+    # it cannot name a path outside the transfer root, and a name that folds to
+    # nothing is the transfer root itself. The length is checked on the bytes
+    # that arrived, before the fold.
     def parse_connection(entry : String) : Name
-      path = entry.ends_with?('/') ? entry.byte_slice(0, entry.bytesize - 1) : entry
-
-      if path.starts_with?('/')
-        raise ProtocolError.new("a forwarded name is absolute: #{entry.inspect}")
+      if entry.empty?
+        raise ProtocolError.new("a forwarded name is empty")
       end
-      if path.empty?
-        raise ProtocolError.new("a forwarded name is empty: #{entry.inspect}")
-      end
-      path.split('/').each do |part|
-        next unless part == ".."
-
+      if entry.split('/').any? { |part| part == ".." }
         raise ProtocolError.new(
           "a forwarded name backtracks out of the transfer root: #{entry.inspect}")
       end
-      if entry.includes?("//")
-        raise ProtocolError.new("a forwarded name holds a doubled slash: #{entry.inspect}")
-      end
-      raise ProtocolError.new("a forwarded name is too long") if path.bytesize > MAX_NAME
+      raise ProtocolError.new("a forwarded name is too long") if entry.bytesize > MAX_NAME
 
-      # Nothing here folds, since a `..` was refused above: the `.` parts are
-      # what the peer wrote as its relative-root marker, an implied root or a
-      # request for contents, and #shape reads them as a list file's are read.
       shape(entry)
     end
 
