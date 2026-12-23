@@ -8182,7 +8182,9 @@ module OpenRsyncCrystalCore
       backup = @backup
       return false unless backup
 
-      backup.keep(name, path, deleting: deleting, named: true)
+      kept = backup.keep(name, path, deleting: deleting, named: true)
+      tell_backup_copy(backup, name) if kept && !(deleting && backup.copy_of_backup?(name))
+      kept
     rescue error : Backup::CopyFailed
       if rename && regular_path?(path)
         entry_failed("receiver", error.what, error.reason)
@@ -8198,6 +8200,16 @@ module OpenRsyncCrystalCore
     rescue error : File::Error
       @backup_failure = error
       raise error
+    end
+
+    # The copy a receiving server makes where a name is replaced is told at -vv,
+    # as stock says it (`backed up NAME to COPY`), before the name's own line
+    # (measured under -b with a directory over a file, a link over a file and a
+    # file over a link, at 31; a copy of a backup is removed and not said).
+    private def tell_backup_copy(backup : Backup, name : String) : Nil
+      return unless @server && @options.verbose > 1
+
+      tell_peer("backed up #{problem_text(name)} to #{problem_text(backup.copy_name(name))}")
     end
 
     # Puts the bytes of a file in place of the name it replaces, by a rename, once

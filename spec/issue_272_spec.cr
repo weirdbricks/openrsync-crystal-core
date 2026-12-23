@@ -272,6 +272,25 @@ class Issue272WholeFileTest < Minitest::Test
     end
   end
 
+  # A directory that takes a file's place is told at `-vv` with the copy the
+  # receiving server makes of the file, `backed up x to x~` under `-b`, before
+  # the directory's own line (stock with rsync 3.5.0, push at 31).
+  def test_a_directory_over_a_file_says_its_copy_first
+    sink, source = fixtures
+    with_dirs(sink, source) do |_root, src, dst|
+      Dir.mkdir_p(File.join(src, "x"))
+      File.write(File.join(src, "x", "k"), "k\n")
+      File.write(File.join(dst, "x"), "old\n")
+      output = run_stock(["-avv", "-b", "--protocol=31",
+                          "-e", stand_in, "--rsync-path=#{server_binary}",
+                          "#{src}/", "host:#{dst}/"])
+      copied = output.index("backed up x to x~\n") || -1
+      named = output.index("x/\n") || -1
+      assert(0 <= copied && copied < named, "the copy is said before the directory's line")
+      assert File.exists?(File.join(dst, "x~")), "the copy is made"
+    end
+  end
+
   # At -vv a sending server tells what its rules hide from a pull, as stock's
   # sender does, and the name is not sent.
   def test_a_hidden_name_is_told_at_verbose_two_on_a_pull

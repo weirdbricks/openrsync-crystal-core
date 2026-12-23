@@ -4373,11 +4373,13 @@ entry points, so change the list in both places together.
     directory is not there yet, the name as given without trailing slashes. Measured
     as a push at 27 to 31, with and without `-n`; a pull's client says none of it.
     `-v` says none. Measured at 27, 29, 30 and 31 (the line is the same at each).
-  - `backed up NAME to COPY` for a regular file that a transfer overwrites, under -b
-    or `--backup-dir` at -vv (stock: `backed up top to top~`, `backed up top to
-    bk/top`, after the file's own line). The port says nothing there, at 27, 29 and
-    31, with and without `--backup-dir`. Not done: the copy is made by the transfer's
-    replace path, not by `Delete`, and that path is not measured for its line order.
+  - `backed up NAME to COPY` where a directory takes a file's place, and where a
+    transfer replaces a regular file, at -vv under -b or `--backup-dir`: said by
+    `Receiver#tell_backup_copy` from `keep_or_refuse` once the copy is made (not for
+    a copy of a backup). Measured as a push at 27, 29 and 31 (a directory over a
+    file: the copy before the directory's line, `x~` and `bk/x`; a single file over
+    a file: the same as stock). Not done, see below: a dry run, a link's order, and
+    several overwritten files.
   - Not done, with the reasons (the rest of the list in issue 272 is above):
     - `Deletions stopped due to --max-delete limit (N skipped)` with
       `--delete-after` and `--delete-delay` under a cap. At 27 and 28 stock prints
@@ -4392,11 +4394,20 @@ entry points, so change the list in both places together.
       order and their place among the file lines come from when and in what order
       `link_followers` makes the links, which is the link timing being merged
       (issue 269), so they are left as they are.
-    - `backed up NAME to COPY` for a copy made where a directory takes a file's
-      place (make-way), and for the other paths that call `keep_or_refuse`: stock
-      says it there (`backed up x to x~`, measured with a directory over a file at
-      31), the port does not. The line would go in `keep_or_refuse` (receiver.cr),
-      which all of those paths use; the paths other than make-way are not measured.
+    - `backed up NAME to COPY` in a dry run for a name a real run would replace (a
+      directory over a file, a link over a file, a file over a link): stock says it,
+      though it makes no copy, and with `--backup-dir` at 31 it says the copy twice.
+      The port's dry run does not reach `keep_or_refuse`, which makes the copy, and a
+      dry run skips the whole directory preparation (`prepare_directories`). Not
+      measured further.
+    - The `backed up NAME to COPY` of a link or a file over a link is said after the
+      link's `NAME -> TARGET` line, where stock says it before (under `-b`, at 27 to
+      31). The link is made under a temporary name and renamed into place (issue 269
+      timing), and the copy is made at the rename, so the order is the link timing's.
+    - The `backed up NAME to COPY` of a regular file that a transfer overwrites, with
+      several files in the transfer: stock says it when the file's data arrives
+      (after the `uptodate` lines of later files), the port right after the file's
+      own line. A single overwritten file matches stock at 27, 29 and 31.
     - `d/` under `-avvi --backup-dir --delete` at 27: the port named an existing
       directory whose time a removal moved in 1 of 10 runs, stock in 0 of 10, with
       the times left as the test made them. With every time pinned to one past
