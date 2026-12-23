@@ -320,6 +320,30 @@ class Issue272WholeFileTest < Minitest::Test
     end
   end
 
+  # A dry run of a directory over a file under `--backup-dir` says the copy
+  # twice when the session uses incremental recursion (stock 3.5.0, push at 31),
+  # and once with `--no-inc-recursive`. The `(new) backup_dir` line comes before
+  # the delta line in both.
+  def test_a_dry_run_copy_count_follows_incremental_recursion
+    sink, source = fixtures
+    {[] of String => 2, ["--no-inc-recursive"] => 1}.each do |extra, copies|
+      with_dirs(sink, source) do |_root, src, dst|
+        Dir.mkdir_p(File.join(src, "x"))
+        File.write(File.join(src, "x", "k"), "k\n")
+        File.write(File.join(dst, "x"), "old\n")
+        output = run_stock(["-avvn", "--backup-dir=bk", "--protocol=31"] + extra +
+                           ["-e", stand_in, "--rsync-path=#{server_binary}",
+                            "#{src}/", "host:#{dst}/"])
+        assert_equal copies, output.scan("backed up x to bk/x\n").size,
+          "copies said with #{extra.join(" ")}"
+        named = output.index("backup_dir is bk\n") || -1
+        delta = output.index("delta-transmission enabled\n") || -1
+        assert(0 <= named && named < delta, "backup_dir is named before the delta line")
+        assert File.exists?(File.join(dst, "x")), "a dry run keeps the name"
+      end
+    end
+  end
+
   # At -vv a sending server tells what its rules hide from a pull, as stock's
   # sender does, and the name is not sent.
   def test_a_hidden_name_is_told_at_verbose_two_on_a_pull

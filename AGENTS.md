@@ -4410,23 +4410,35 @@ entry points, so change the list in both places together.
       directory lines at 30 and up do not, above). A directory's
       copy comes before its own line at 27 (said with the line), and from 29 in the
       step before the transfer's lines. With `--backup-dir` and times kept (`-t`, not
-      `-O`) at 30 and 31, stock says a directory's copy twice, and so does the port.
+      `-O`) at 30 and 31, stock says a directory's copy twice, and so does the port,
+      only under incremental recursion: with `--delete-after`, `--delete-before` or
+      `--no-inc-recursive` (stock runs those without it) it says it once, as the port
+      does now (`Session#inc_recurse?`; measured with `--delete`, `--delete-during
+      --max-delete=1`, `--delete-delay` and the others, and with `-O`,
+      `--omit-dir-times`, `-b` and `--no-times`, which say it once, as stock does).
       Not matched: several replaced names in one dry run, where stock's order of the
       copies among each other and against the directory lines differs (measured at
       31 with `-avvn --backup-dir`, a file over a link and a directory over a file:
       stock `backed up y`, `backed up x`, `y`, `backed up x`, `x/`; the port's
       `backed up x` comes first), and the directory lines at 30 and up (above).
-      Also not matched, not in this item: a dry run with `--backup-dir` says
-      `(new) backup_dir is bk` after `delta-transmission enabled` at 31, as base does
-      (stock says it before).
+      The `(new) backup_dir is NAME` line comes before `delta-transmission enabled`
+      in a dry run and a real run at 27 to 31, with and without incremental
+      recursion (under incremental recursion the chunked list's setup told the delta
+      line first).
+      Found, not changed: a real push at 27 with `-avv --backup-dir=bk` on a directory
+      over a file says `x/` before `backed up x to bk/x`; stock says the copy first.
+      Base does the same, so it is not this item's change (`-rlvv -b` matches).
     - The `backed up NAME to COPY` of a link or a file over a link is said after the
       link's `NAME -> TARGET` line, where stock says it before (under `-b`, at 27 to
       31). The link is made under a temporary name and renamed into place (issue 269
       timing), and the copy is made at the rename, so the order is the link timing's.
     - The `backed up NAME to COPY` of a regular file that a transfer overwrites, with
-      several files in the transfer: stock says it when the file's data arrives
-      (after the `uptodate` lines of later files), the port right after the file's
-      own line. A single overwritten file matches stock at 27, 29 and 31.
+      several files in the transfer: not reproduced. Measured with `-avv -b` and
+      `-avvi -b` at 27 and 31, over 3 layouts (changed `a`, `c`, `e` with
+      uptodate `b`, `d` between them, 300 KB and 1 KB files), stock and the port print
+      the same lines in the same order (the copies after the changed files' lines).
+      The earlier note that stock says a copy after the uptodate lines of later files,
+      and the port right after the file's own line, did not show up in these runs.
     - `d/` under `-avvi --backup-dir --delete` at 27: the port named an existing
       directory whose time a removal moved in 1 of 10 runs, stock in 0 of 10, with
       the times left as the test made them. With every time pinned to one past

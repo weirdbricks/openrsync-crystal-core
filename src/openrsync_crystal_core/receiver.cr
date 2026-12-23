@@ -1424,9 +1424,10 @@ module OpenRsyncCrystalCore
       # nothing left to sort here: the wire index is the position in the sorted
       # chunk that `FileChunks` assigned.
       resolve_destination(chunks.list)
-      announce_delta_transfer
-      # The backup scheme before the temporary directory, as for a whole list.
+      # The backup scheme is settled before the delta line and the temporary
+      # directory, as for a whole list (stock says a `--backup-dir` line first).
       @backup = build_backup
+      announce_delta_transfer
       check_temp_dir!
       settle_rules_base
       @basis = BasisDirs.for(@options, @sink)
@@ -4946,10 +4947,12 @@ module OpenRsyncCrystalCore
       return if @late_names.includes?(entry.name)
 
       # Stock's dry run says a directory's copy a second time, just before the
-      # directory's line, when it keeps the times of directories under
-      # `--backup-dir` (measured at 30 and 31, not at 27 or 29, not with `-b`,
-      # `-O` or `--no-times`).
-      if @session.protocol >= 30 && @options.dry_run.full? && @options.backup_dir &&
+      # directory's line, when the session uses incremental recursion and the
+      # run keeps the times of directories under `--backup-dir` (measured at 30
+      # and 31 with `--delete`, `--delete-during`, `--delete-delay`, and not with
+      # `--delete-after`, `--delete-before` or `--no-inc-recursive`, which stock
+      # runs without incremental recursion; not with `-b`, `-O` or `--no-times`).
+      if @session.inc_recurse? && @options.dry_run.full? && @options.backup_dir &&
          @options.preserve_times && !omit_dir_times?
         dry_directory_copy(entry).try { |line| tell_peer(line) }
       end
