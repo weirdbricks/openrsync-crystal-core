@@ -315,6 +315,17 @@ module OpenRsyncCrystalCore
       reading.said
     end
 
+    # The name a receiving server below protocol 29 tells its client under `-v`
+    # for one entry, or nil when it names none. Measured with rsync 3.5.0 at 27
+    # and 28: each directory a dry run would create (`./` for the transfer root)
+    # and each existing directory a real run gives a new time or attributes
+    # (`NAME/`, so a directory a removal moved is named) is named, and each symlink
+    # a run creates or replaces (`NAME -> TARGET`). A new directory of a real run
+    # is not named, an existing directory whose time is already right is not, an
+    # unchanged symlink is not named, and `-i` and `--out-format` name none of
+    # these. With `--omit-dir-times` no directory's time is compared, so none is
+    # named. From 29 the client prints these names from its own list, so nothing
+    # is sent here.
     # A dry run makes no link, so a follower is named where it stands in the list,
     # as `NAME => LEADER` (measured at 27 with `-aHvvn`). A real run names the link
     # once it is made (#report_made_link).
@@ -327,17 +338,6 @@ module OpenRsyncCrystalCore
       "#{entry.name} => #{leader}"
     end
 
-    # The name a receiving server below protocol 29 tells its client under `-v`
-    # for one entry, or nil when it names none. Measured with rsync 3.5.0 at 27
-    # and 28: each directory a dry run would create (`./` for the transfer root)
-    # and each existing directory a real run gives a new time or attributes
-    # (`NAME/`, so a directory a removal moved is named) is named, and each symlink
-    # a run creates or replaces (`NAME -> TARGET`). A new directory of a real run
-    # is not named, an existing directory whose time is already right is not, an
-    # unchanged symlink is not named, and `-i` and `--out-format` name none of
-    # these. With `--omit-dir-times` no directory's time is compared, so none is
-    # named. From 29 the client prints these names from its own list, so nothing
-    # is sent here.
     private def below_29_name(entry : FileEntry, links : HardLinks?) : String?
       return unless @server && @session.protocol < 29 && @options.verbose > 0
 
@@ -529,7 +529,7 @@ module OpenRsyncCrystalCore
     # Whether `--max-delete` has no room left for the names a removal would take.
     private def cap_keeps?(candidates : Array(Delete::Candidate)) : Bool
       limit = @options.max_delete
-      !limit.nil? && candidates.size.to_i64 > Math.max(limit - @deleted_total, 0_i64)
+      !limit.nil? && candidates.count { |candidate| !candidate.protects? }.to_i64 > Math.max(limit - @deleted_total, 0_i64)
     end
 
     # Whether an in-place backup scheme leaves a copy in the directory for a
@@ -538,7 +538,7 @@ module OpenRsyncCrystalCore
       scheme = @backup
       return false unless scheme && scheme.dir.nil?
 
-      candidates.any? { |candidate| !candidate.directory? && !scheme.copy_of_backup?(candidate.name) }
+      candidates.any? { |candidate| !candidate.protects? && !candidate.directory? && !scheme.copy_of_backup?(candidate.name) }
     end
 
     # Whether a name the removal would take sits in a directory it cannot write
@@ -549,6 +549,7 @@ module OpenRsyncCrystalCore
                                   candidates : Array(Delete::Candidate)) : Bool
       top_writable = (entry.regular? && !@options.super_user) || owner_writable?(path)
       candidates.any? do |candidate|
+        next false if candidate.protects?
         parent = File.dirname(candidate.path)
         parent == path ? !top_writable : !owner_writable?(parent)
       end

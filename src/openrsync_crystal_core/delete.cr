@@ -59,9 +59,16 @@ module OpenRsyncCrystalCore
       getter? directory : Bool
       getter? top : Bool
       getter? keeps : Bool
+      # The pattern of the rule that protects the name, for a name a run that
+      # says its names (-vv) keeps as a candidate only to tell it (see #apply).
+      getter protects : String?
 
       def initialize(@name : String, @path : String, @directory : Bool, @top : Bool = false,
-                     @keeps : Bool = false)
+                     @keeps : Bool = false, @protects : String? = nil)
+      end
+
+      def protects? : Bool
+        !@protects.nil?
       end
     end
 
@@ -536,6 +543,10 @@ module OpenRsyncCrystalCore
       return true unless info
 
       if wanted.includes?(name)
+        # A name the sender sent that a protecting rule keeps is told as well,
+        # as stock's generator tells it (measured: `--filter='P keep'` with a
+        # `keep` in the source says "protecting file keep").
+        note_protected(candidates, name, child_path, info, rules, options, perishing)
         # A directory the sender offered still has to be searched: what it
         # holds may be gone from the sender. Under -x that search stops at a
         # mount boundary just as the delete branch does, since the sender's
@@ -553,7 +564,10 @@ module OpenRsyncCrystalCore
         return true
       end
 
-      return true if protected?(name, info, rules, options, perishing, backup)
+      if protected?(name, info, rules, options, perishing, backup)
+        note_protected(candidates, name, child_path, info, rules, options, perishing)
+        return true
+      end
 
       unless info.directory?
         candidates << Candidate.new(name, child_path, false)
@@ -578,6 +592,22 @@ module OpenRsyncCrystalCore
 
       candidates << Candidate.new(name, child_path, true, top: top_directory?(prefix, listed))
       false
+    end
+
+    # A name a protecting rule keeps is told to `protecting` when the run says its
+    # names (-vv): it becomes a candidate that #apply tells and does not count,
+    # in the scan's order, so the line comes where stock's does. Nothing else
+    # about the scan changes.
+    private def note_protected(candidates : Array(Candidate), name : String, path : String,
+                               info : File::Info, rules : Rules, options : Options,
+                               perishing : Bool) : Nil
+      return unless options.verbose > 1
+
+      pattern = rules.protecting_pattern(name, info.directory?, Side::Receiver, perishing,
+        protections_only: options.del_excl)
+      return unless pattern
+
+      candidates << Candidate.new(name, path, info.directory?, protects: pattern)
     end
 
     # Whether a dry run says a nested kept directory as deleted: it is not the
@@ -806,7 +836,8 @@ module OpenRsyncCrystalCore
               announce : Proc(Candidate, Nil)? = nil,
               interrupt : Proc(Nil)? = nil,
               log : LogFile? = nil,
-              counted : Set(String)? = nil) : Counts
+              counted : Set(String)? = nil,
+              protecting : Proc(Candidate, Nil)? = nil) : Counts
       limit = options.max_delete
       format = LogFile::Format.parse(options.out_format || LogFile::DEFAULT_FORMAT, "--out-format") if report
       counts = Counts.new
@@ -821,6 +852,11 @@ module OpenRsyncCrystalCore
         # Called before each name, so a run that was asked to stop does not
         # take the rest of a long list of removals with it.
         interrupt.try(&.call)
+        # A protected name is only told: it is neither removed nor counted.
+        if candidate.protects?
+          protecting.try(&.call(candidate))
+          next
+        end
         if candidate.keeps?
           say_kept(candidate, options, kept, count, limit)
           if dry_room_for_kept?(candidate, options, limit, count)

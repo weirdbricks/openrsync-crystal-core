@@ -98,6 +98,10 @@ module OpenRsyncCrystalCore
     # #read_rule_file).
     protected property? bounded : Bool = false
 
+    # The name of the per-directory merge rule a bounded list was read for (".rf"),
+    # which the protecting messages name for a rule that came from it.
+    protected property merge_file : String? = nil
+
     # Depth shared by every list this one merges in, openrsync's
     # `rule_dir_depth`.
     @state : RulesState
@@ -719,6 +723,46 @@ module OpenRsyncCrystalCore
       match(path, true, Side::Receiver) == -1
     end
 
+    # The pattern of the rule that decides a path's verdict as a protection (-1),
+    # as the messages name it (`protecting file NAME because of pattern P`). It is
+    # #evaluate's own walk, returning the rule's text instead of the verdict, so
+    # the verdict path is unchanged. A rule read from a per-directory file is
+    # named the way stock names it. nil when no rule protects the path.
+    def protecting_pattern(path : String, is_dir : Bool, side : Side,
+                           perishing : Bool = false, protections_only : Bool = false) : String?
+      return if is_dir && (path == "." || path == "./")
+
+      context = MatchContext.new(path, is_dir, side, perishing)
+      decided : String? = nil
+      walk(nil, post_order: false) do |ruleset, rule, index|
+        next Iteration::Skip if ruleset.cleared?(index)
+        next Iteration::HaltChain if rule.type.clear?
+        next Iteration::Continue unless weighed?(ruleset, rule, index, side, perishing, protections_only)
+
+        result = match_action(rule, context)
+        next Iteration::Continue if result == 0
+        decided = protection_text(ruleset, rule) if result == -1
+        Iteration::Halt
+      end
+      decided
+    end
+
+    # Whether #evaluate and #protecting_pattern weigh a rule at all for a path.
+    private def weighed?(ruleset : Rules, rule : FilterRule, index : Int32, side : Side,
+                         perishing : Bool, protections_only : Bool) : Bool
+      return false unless rule.original_modifiers.xattr? == false
+      return false unless actionable?(rule, side, perishing)
+
+      !(protections_only && unsided_rule?(rule) && !ruleset.protected_cvs_name?(index))
+    end
+
+    # What the protecting message names for a rule that protects: stock's text for
+    # a rule read from a per-directory file, else the rule as it was written.
+    private def protection_text(ruleset : Rules, rule : FilterRule) : String
+      merge = ruleset.merge_file
+      merge ? "<rule from a file read earlier> [per-dir #{merge}]" : rule.written_pattern
+    end
+
     # Evaluates the rules against one path, ported from `rules_match`. `side`
     # says whether we are the sender, which decides whose rules apply;
     # `perishing` marks a path inside a directory being deleted, which
@@ -1314,6 +1358,7 @@ module OpenRsyncCrystalCore
       file, text = found
       merged = Rules.new(@state)
       merged.bounded = true
+      merged.merge_file = rule.pattern
       chain = MergeRule.new(merged, path.byte_slice(strip_dir), @state.depth,
         !rule.modifiers.merge_no_inherit?, canonical)
       chains = @chains[index] ||= [] of MergeRule

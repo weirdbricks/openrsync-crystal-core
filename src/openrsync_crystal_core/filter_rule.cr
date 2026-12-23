@@ -360,6 +360,13 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # The pattern as the rule was written, which is what stock names in its
+    # messages (`because of pattern /keep`, `pattern keepdir/`): the anchor and
+    # the markers #analyse stripped are put back in stock's order.
+    def written_pattern : String
+      (anchored? ? "/" : "") + pattern + (leading_dir? ? "/***" : "") + (only_dir? ? "/" : "")
+    end
+
     # The suffix a pattern carries on the wire, from `postfix_command`: a
     # directory-only pattern lost its '/', a leading one its `/***`.
     def wire_postfix : String

@@ -4243,11 +4243,26 @@ entry points, so change the list in both places together.
     room at its turn (`dry_room_for_kept?`), and counts it against the cap, as
     stock does (measured at 27, 30 and 31, `-n` and `-b` too, every timing,
     caps 0 to 6: the counts and the names match).
-  - Still not done: `protecting file|directory NAME because of pattern P` (the
-    receiver's scan knows only that a rule protects the name, `Rules#evaluate`
-    returns the verdict and not the rule), the sender's
-    `[sender] hiding file NAME because of pattern P` (a port sender of a pull
-    prints none).
+  - Still not done: the sender's `[sender] hiding file NAME because of pattern P`
+    on a pull from this port (a port sender prints none). Left out because
+    `hidden?` (local_tree.cr) is asked from nine places, and one name can be
+    asked more than once, so a line per name needs one point that also knows the
+    deciding rule. The client side of a push is not done either: the stock
+    client prints the hiding lines of its own sender, and this port does not
+    print them when it is the client.
+  - `[generator] protecting file|directory NAME because of pattern P` under `-vv`
+    (`note_protected`, `Rules#protecting_pattern`, `Delete.apply`'s `protecting`):
+    a protected name is a candidate that is only told and not counted, so the
+    deletions, the counts and the exit status are as before. The pattern is the
+    rule as written (`/keep`, `keepdir/`, `*eep`, `/***` put back), a negated rule
+    (`P! keep`) names the pattern it does not match, a rule read from a
+    per-directory file is `<rule from a file read earlier> [per-dir .rf]` as stock
+    prints it, and a name the sender sent that a rule protects is told too.
+    Measured against stock as a push with `-avv`: `--exclude` and `--filter`
+    rules at 31 under every timing, and at 27 and with `-n` too. Still differing: the order within a listed directory (a protected
+    name there can come after the deletions of that directory; stock says it
+    first), and a pull by the port client does not print the lines (the client's
+    own receiver is not given them).
   - A hard link a receiving server makes below 29 under `-v` is named
     `NAME => LEADER` after the transfer, as stock does (`report_made_link`,
     measured at 27 with `-aHv` and `-aHvv`), and in a dry run where it stands in

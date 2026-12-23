@@ -750,6 +750,27 @@ class DeleteTest < Minitest::Test
     assert_equal 1, counts.skipped
   end
 
+  # At -vv a protected name is told as the receiver's generator says it, and is
+  # neither removed nor counted: the verdict and the deletions are the same as at
+  # -v (measured: stock prints `protecting file keep because of pattern keep`).
+  def test_a_protected_name_is_told_at_verbose_two_and_neither_removed_nor_counted
+    File.write(File.join(@sink, "keep"), "kept\n")
+    File.write(File.join(@sink, "stale"), "stale\n")
+    rules = Rules.new
+    rules.add("P keep")
+    options = Options.new(recursive: true, del: DeleteMode::Before, verbose: 2)
+    told = [] of String
+    protecting = ->(candidate : Delete::Candidate) { told << "#{candidate.name} #{candidate.protects}"; nil }
+
+    counts = Delete.apply(Delete.scan(@sink, list("x.txt"), rules, options), options,
+      protecting: protecting)
+
+    assert_equal ["keep keep"], told
+    assert_equal 1, counts.regular
+    assert_equal 0, counts.skipped
+    assert_equal %w[keep], Dir.children(@sink)
+  end
+
   private def list(*names : String) : FileList
     entries = [FileEntry.new(".", mode: FileEntry::FORMAT_DIR, top_level: true)]
     names.each { |name| entries << FileEntry.new(name) }

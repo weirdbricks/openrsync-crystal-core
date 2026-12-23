@@ -2079,9 +2079,17 @@ module OpenRsyncCrystalCore
           refuse_copy(candidate.name, candidate.path, error)
         end
       end
+      # A protecting rule's name is told as stock's generator says it (-vv).
+      protecting = ->(candidate : Delete::Candidate) do
+        if @server
+          kind = candidate.directory? ? "directory" : "file"
+          tell_peer("[generator] protecting #{kind} #{problem_text(candidate.name)} because of pattern #{problem_text(candidate.protects || "")}")
+        end
+        nil
+      end
       counts = Delete.apply(deletions, options, report, backup: @backup, warn: refused,
         copy_refused: copy_refused, kept: kept, announce: deletion_announcer, interrupt: -> { @session.wire.check_stopped! },
-        log: @log, counted: @counted_skips)
+        log: @log, counted: @counted_skips, protecting: protecting)
       @deleted_total += counts.total
       @stats.count_deletions(counts) if in_stats
       @deletions_skipped += counts.skipped

@@ -64,6 +64,25 @@ class Issue272WholeFileTest < Minitest::Test
     end
   end
 
+  # At -vv the receiving server names what its deletion protects, as stock's
+  # generator does, and keeps the name; a removal it does not protect goes.
+  def test_a_protected_name_is_told_at_verbose_two_on_a_push
+    sink, source = fixtures
+    [27, 31].each do |protocol|
+      with_dirs(sink, source) do |_root, src, dst|
+        File.write(File.join(dst, "keep"), "kept\n")
+        File.write(File.join(dst, "stale"), "stale\n")
+        output = run_stock(["-avv", "--delete", "--filter=P keep", "--protocol=#{protocol}",
+                            "-e", stand_in, "--rsync-path=#{server_binary}",
+                            "#{src}/", "host:#{dst}/"])
+        assert_includes output, "[generator] protecting file keep because of pattern keep",
+          "protecting line at protocol #{protocol}"
+        assert File.exists?(File.join(dst, "keep")), "keep is kept at protocol #{protocol}"
+        refute File.exists?(File.join(dst, "stale")), "stale goes at protocol #{protocol}"
+      end
+    end
+  end
+
   # This side's receiver under `-W` takes the whole file from a stock sender
   # and leaves the sink's copy with the source's bytes.
   def test_a_whole_file_pull_lands_the_source
