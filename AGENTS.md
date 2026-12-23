@@ -1931,7 +1931,7 @@ once, its `--stats` count of files is lower than stock's for such a list
 against stock 3.5.0 with a source `s/a/b/f`, `s/x/h` and a sink holding `a/b/old`,
 `x/old`. The receiver case is fixed (see the `-d` note above): `-tdR --delete`
 with `.` and `a/b/` as a port receiver now deletes `a/b/old` at 27, 30 and 31.
-Not fixed, base the same:
+Still different, base the same:
 - A port *sender* at 27 only (30 and 31 agree). With `-trR --delete` and a list
   of `.` and `a`, the stock receiver deletes `x/old`, and the port's list keeps
   it. Stock sends the named `a`, `a/b` and `a/b/f` a second time after its walk,
@@ -1940,13 +1940,10 @@ Not fixed, base the same:
   happens with that rule off. The port keeps more than stock here, so nothing is
   deleted that stock keeps. Matching stock means the repeats in the protocol 27
   list, which is not verified against deletion, so it is left out.
-- A port *sender* at 27 and 29 with `--no-implied-dirs` and a list of `a/b/`
-  alone, under `--delete-during`, `--delete-after` or `--delete-delay` (not
-  `--delete` or `--delete-before`), lets a stock receiver delete `a/b/old`, which
-  stock's own sender keeps. The base sender does the same, so this predates the
-  issue. It is the one case found where a port run (as sender) makes a stock
-  receiver delete what stock keeps; the port as receiver deletes nothing stock
-  keeps in the same matrix.
+- At 27 and 29 with `--no-implied-dirs` and a list of `a/b/`, stock's own run stops
+  (`ABORTING due to invalid path from sender: a/b`, exit 2 or 12), so the sink keeps
+  `a/b/old`. The port as sender ends with 0 and `a/b/old` is deleted, as the options
+  ask. Compare the exit status before calling that a wrong deletion.
 
 Known, not fixed (base the same): with `--exclude=b/` and `a/b/sub` named, stock
 sends `a/b` as the implied parent of `a/b/sub` and its client refuses it
