@@ -14,9 +14,103 @@ class FilesFromTest < Minitest::Test
     assert_equal ["etc/hosts"], FilesFrom.parse_all("/etc/hosts").map(&.path)
   end
 
-  def test_dot_components_are_resolved
+  def test_dot_dot_components_are_resolved
     assert_equal ["b"], FilesFrom.parse_all("a/../b").map(&.path)
-    assert_equal ["a/c"], FilesFrom.parse_all("./a/./x/../c").map(&.path)
+  end
+
+  # A `/./` is the relative-root marker an argument carries (`a/./b/f` sends
+  # `b/f` under --relative): the part above it is the directory the transfer is
+  # rooted at here, and only what follows it travels. The path on this side
+  # keeps the whole of it.
+  def test_a_relative_root_marker_splits_the_travelling_part
+    name = FilesFrom.parse_all("a/./b/f").first
+
+    assert_equal "a/b/f", name.path
+    assert_equal "a", name.above
+    assert_equal "b/f", name.travel
+    refute name.implies_root?
+    refute name.contents?
+  end
+
+  def test_a_leading_dot_slash_before_a_marker_is_folded_into_the_part_above
+    name = FilesFrom.parse_all("./a/./x/../c").first
+
+    assert_equal "a/c", name.path
+    assert_equal "a", name.above
+    assert_equal "c", name.travel
+  end
+
+  # Only the first marker counts: stock sends `b` and `b/f` for `a/./b/./f`.
+  def test_only_the_first_relative_root_marker_counts
+    name = FilesFrom.parse_all("a/./b/./f").first
+
+    assert_equal "a", name.above
+    assert_equal "b/f", name.travel
+  end
+
+  # A `.` after the marker that has more after it implies the transfer root, as
+  # `./a` does; `a/./.` and `a/./` end in their `.` and imply nothing.
+  def test_a_dot_after_the_marker_implies_the_root
+    implied = FilesFrom.parse_all("a/././b/c").first
+
+    assert implied.implies_root?
+    assert_equal "a", implied.above
+    assert_equal "b/c", implied.travel
+    assert FilesFrom.parse_all("./a").first.implies_root?
+
+    dot = FilesFrom.parse_all("a/./.").first
+    refute dot.implies_root?
+    assert_equal "a", dot.path
+    assert dot.contents?
+  end
+
+  # A marker with nothing after it names the directory above it and asks for
+  # its contents, as stock's `a/./` does: `b.txt` and `deep`, not `a`.
+  def test_a_marker_with_nothing_after_it_asks_for_the_contents
+    name = FilesFrom.parse_all("a/./").first
+
+    assert_equal "a", name.path
+    assert_equal "", name.travel
+    assert name.contents?
+  end
+
+  # `a/b/.` asks for the contents of `a/b` as `a/b/` does, and so does a name
+  # ending in `..`, which stock sends as the contents of the directory it folds
+  # to (measured: `a/b/c/..` sends the contents of `a/b`).
+  def test_a_name_ending_in_a_dot_or_dot_dot_asks_for_the_contents
+    dot = FilesFrom.parse_all("a/b/.").first
+    assert_equal "a/b", dot.path
+    assert dot.contents?
+
+    dot_dot = FilesFrom.parse_all("a/b/c/..").first
+    assert_equal "a/b", dot_dot.path
+    assert dot_dot.contents?
+
+    refute FilesFrom.parse_all("a/b/c").first.contents?
+  end
+
+  # A `..` after the marker folds only what comes after it: stock's `a/./../x`
+  # sends `x` under `a`, and `a/./b/../c` sends `c`.
+  def test_a_dot_dot_after_the_marker_folds_only_what_follows_it
+    name = FilesFrom.parse_all("a/./b/../c/.").first
+    assert_equal "a/c", name.path
+    assert_equal "c", name.travel
+    assert name.contents?
+
+    other = FilesFrom.parse_all("a/./../x").first
+    assert_equal "a/x", other.relative_path
+    assert_equal "x", other.travel
+  end
+
+  # Without --relative the path is the name as it folds on its own: stock's
+  # local path for `a/./../x/./z` without `-R` is `x/z`, while with `-R` it is
+  # `a/x/z` (measured: stock stats `a/x` under `-R`).
+  def test_without_relative_a_dot_dot_folds_over_the_marker
+    name = FilesFrom.parse_all("a/./../x/./z").first
+
+    assert_equal "x/z", name.path
+    assert_equal "a/x/z", name.relative_path
+    assert_equal "x/z", name.travel
   end
 
   # rsync cleans a name with a depth of zero, which drops the `..` components
@@ -214,10 +308,48 @@ class FilesFromTest < Minitest::Test
     assert_equal ["with\nnewline"], read.map(&.path)
   end
 
-  # A `./` component names the same entry the bare name does and cannot leave
-  # the root, so it is dropped rather than refused.
-  def test_a_dot_component_in_a_forwarded_name_is_dropped
-    assert_equal "a/b", FilesFrom.parse_connection("./a/./b").path
+  # The `.` parts of a name a peer forwards are read the way a list file's are:
+  # `a/./b` is `b` below the marker `a`, so a stock client's `-R a/./b/f` sends
+  # `b/f` and not `a/b/f`. A `..` is still refused (see below).
+  def test_a_dot_marker_in_a_forwarded_name_is_read_as_a_marker
+    name = FilesFrom.parse_connection("a/./b")
+
+    assert_equal "a/b", name.path
+    assert_equal "a", name.above
+    assert_equal "b", name.travel
+    refute name.contents?
+    refute name.implies_root?
+    assert FilesFrom.parse_connection("./a").implies_root?
+  end
+
+  # What this side forwards keeps every marker: a list forwarded to a stock
+  # server is read there as a stock client wrote it (`a/./b/f`, `a/././b/`,
+  # `a/./`), and a peer that is this port reads the same names back.
+  def test_a_forwarded_name_keeps_its_marker
+    names = [FilesFrom::Name.new("a/b/f", false, false, "a", "b/f"),
+             FilesFrom::Name.new("a/b", true, true, "a", "b"),
+             FilesFrom::Name.new("a", true, false, "a", "")]
+
+    read = forwarded(names, framed: true)
+
+    assert_equal ["a/b/f", "a/b", "a"], read.map(&.path)
+    assert_equal ["a", "a", "a"], read.map(&.above)
+    assert_equal ["b/f", "b", ""], read.map(&.travel)
+    assert_equal [false, true, false], read.map(&.implies_root?)
+    assert_equal [false, true, true], read.map(&.contents?)
+  end
+
+  # The wire spelling of a name a list file holds (its marker, its implied
+  # root, its trailing slash), as the peer that forwards it writes it.
+  def test_a_forwarded_name_is_written_as_the_marker_spells_it
+    names = [FilesFrom::Name.new("a/b/f", false, false, "a", "b/f"),
+             FilesFrom::Name.new("a/b", true, true, "a", "b"),
+             FilesFrom::Name.new("a", true, false, "a", ""),
+             FilesFrom::Name.new("sub/x", false)]
+    sink = IO::Memory.new
+    FilesFrom.write_connection(Wire.new(sink), names)
+
+    assert_equal ["a/./b/f", "a/././b/", "a/./", "sub/x"], sink.to_s.split('\0')[0, 4]
   end
 
   # Everything that would have to be rewritten to stay inside the transfer root
@@ -228,6 +360,8 @@ class FilesFromTest < Minitest::Test
       "/etc/passwd" => "absolute",
       "../up"       => "backtracks",
       "a/../../up"  => "backtracks",
+      "a/./../up"   => "backtracks",
+      "a/./b/../.." => "backtracks",
       ".."          => "backtracks",
       "a//b"        => "doubled slash",
       "a//"         => "doubled slash",

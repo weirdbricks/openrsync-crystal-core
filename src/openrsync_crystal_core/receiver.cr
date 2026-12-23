@@ -3664,7 +3664,7 @@ module OpenRsyncCrystalCore
       spawn do
         exception = nil
         begin
-          FilesFrom.write_connection(@session.wire, names)
+          FilesFrom.write_connection(@session.wire, names, @options.relative)
         rescue error
           exception = error
         ensure

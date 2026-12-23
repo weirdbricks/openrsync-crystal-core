@@ -7,7 +7,10 @@ module OpenRsyncCrystalCore
   # directory, a leading slash is dropped, `..` components are resolved away
   # (surplus ones are dropped, never folded past the source directory), and
   # empty entries and whole-entry comments are ignored. A trailing slash
-  # keeps its meaning, asking for the directory's contents as well.
+  # keeps its meaning, asking for the directory's contents as well, and so does
+  # a trailing `/.`. A `/./` is the relative-root marker an argument carries:
+  # under `--relative` only what follows it travels (`a/./b/f` sends `b/f`), and
+  # #Name keeps the part above it (`above`) apart from what travels (`travel`).
   #
   # Three shapes have to be told apart, because rsync treats them differently
   # and the difference is measurable against it:
@@ -82,23 +85,49 @@ module OpenRsyncCrystalCore
 
     # One name of the list.
     struct Name
-      # Path relative to the source directory, cleaned of `./` and `..`
-      # components. An empty path is the source directory itself.
+      # Path relative to the source directory, cleaned of `.` and `..`
+      # components, the way it reads without `--relative`: a `..` may fold
+      # back over a relative-root marker here, as stock's local path does. An
+      # empty path is the source directory itself. Under `--relative` the path
+      # on this side's disk is #relative_path.
       getter path : String
 
-      # Whether the entry ended in a slash, or named the source directory,
-      # which asks for the directory's contents too (rsync's implied
-      # `--dirs`).
+      # Whether the entry ended in a slash, or in `/.` or `/..`, or named the
+      # source directory, which asks for the directory's contents too (rsync's
+      # implied `--dirs`).
       getter? contents : Bool
 
-      # Whether the entry as written began with `./`, which asks for the
-      # transfer root itself as an implied parent (the same mark an argument
-      # spelled `./name` carries under `--relative`). The cleaned #path drops
-      # that prefix, so this remembers it for the walk and for forwarding the
-      # list to a peer.
+      # Whether the part that travels begins with `./`, which asks for the
+      # transfer root itself as an implied parent: the same mark an argument
+      # spelled `./name` carries under `--relative`, or one that follows a
+      # relative-root marker (`a/././b`).
       getter? implies_root : Bool
 
-      def initialize(@path : String, @contents : Bool, @implies_root : Bool = false)
+      # The leading part of the relative path that sits above the first `/./`
+      # (the relative-root marker), which the transfer does not send. Empty
+      # when the entry has no marker. The local directory an implied parent of
+      # #travel describes is this part, so `a/./b/f` stats `b` under `a`.
+      getter above : String
+
+      # The part of the relative path that travels: what follows the first
+      # `/./`, or the whole path when there is no marker. Under `--relative`
+      # this is the name a receiving side sees.
+      getter travel : String
+
+      def initialize(@path : String, @contents : Bool, @implies_root : Bool = false,
+                     @above : String = "", travel : String? = nil)
+        @travel = travel || @path
+      end
+
+      # The path under `--relative` on this side's disk: #above and #travel
+      # joined, which keeps the part above a marker. This is what stock stats
+      # for a name with a marker, and it differs from #path only when a `..`
+      # folds back over the marker (`a/./../x/./z` is `a/x/z` here, `x/z` #path).
+      def relative_path : String
+        return @travel if @above.empty?
+        return @above if @travel.empty?
+
+        "#{@above}/#{@travel}"
       end
     end
 
@@ -284,11 +313,78 @@ module OpenRsyncCrystalCore
       return if entry.empty?
       return if comments && (entry.starts_with?('#') || entry.starts_with?(';'))
 
-      path = resolve(entry)
-      raise Error.new("#{LogFile.escaped(entry)}: name is too long") if path.bytesize > MAX_NAME
+      name = shape(entry)
+      raise Error.new("#{LogFile.escaped(entry)}: name is too long") if {name.path, name.relative_path}.max_of(&.bytesize) > MAX_NAME
 
-      Name.new(path, entry.ends_with?('/') || path.empty?,
-        !path.empty? && entry.starts_with?("./"))
+      name
+    end
+
+    # Reads the shape of one entry, the way rsync reads an argument's `/./`
+    # (`Steps#relative_path`, measured on 3.5.0 at 27, 30 and 31):
+    #
+    # * the first `.` between two slashes is the relative-root marker. What
+    #   stands above it is the directory the transfer is rooted at on this
+    #   side, and only what follows it travels, so `above` is the part as it
+    #   stands after the folds below;
+    # * a `.` that begins the entry, or that follows the marker and has more
+    #   after it, asks for the transfer root as an implied parent (`./a`,
+    #   `a/././b`); `a/./.` and `a/./` do not;
+    # * a trailing slash, or a last component of `.` or `..`, asks for the
+    #   directory's contents (`a/b/`, `a/b/.`, `a/b/c/..`).
+    #
+    # A `..` after the marker folds away only what comes after the marker
+    # (`a/./b/../c` is `a/c`, and `a/./../x` is `a/x`, as stock sends them).
+    # When nothing travels, the entry names what the whole of it folds to
+    # (`a/./b/..` is `a`, `a/./..` is the transfer root). Stock does not agree
+    # on the last of these (it sends `a` with its contents for `a/./..`); see
+    # AGENTS.md. A `..` with nothing to fold is dropped, so no entry leaves
+    # the source directory; empty and `.` components carry nothing else.
+    private def shape(entry : String) : Name
+      parts = entry.split('/')
+      marker = marker_index(parts)
+      plain, _ = fold(parts, nil)
+      stack, above = fold(parts, marker)
+      if marker && above == stack.size
+        stack, _ = fold(parts, nil)
+        above = stack.size
+      end
+
+      travel = stack[above..].join('/')
+      last = parts.last
+      contents = last.empty? || last == "." || last == ".." || travel.empty? || plain.empty?
+      Name.new(plain.join('/'), contents, implies_root?(parts, marker) && !travel.empty?,
+        stack[0, above].join('/'), travel)
+    end
+
+    # Folds the components of an entry into the path they name, and returns it
+    # with the number of components above the marker (`marker`, or none). With a
+    # marker, a `..` never pops one of those components.
+    private def fold(parts : Array(String), marker : Int32?) : {Array(String), Int32}
+      stack = [] of String
+      above = 0
+      parts.each_with_index do |part, index|
+        if index == marker
+          above = stack.size
+        elsif part == ".."
+          stack.pop if stack.size > above
+        elsif !part.empty? && part != "."
+          stack << part
+        end
+      end
+      {stack, above}
+    end
+
+    # The index of the relative-root marker: the first `.` that has a slash on
+    # both sides, so it is not the leading `./` and not a final `/.`.
+    private def marker_index(parts : Array(String)) : Int32?
+      (1...(parts.size - 1)).find { |index| parts[index] == "." }
+    end
+
+    # Whether what follows the marker (or the entry, without one) begins with a
+    # `.` that has more after it: the `./` an implied root is asked by.
+    private def implies_root?(parts : Array(String), marker : Int32?) : Bool
+      start = marker ? marker + 1 : 0
+      parts.size > start + 1 && parts[start] == "."
     end
 
     # Reads a name list off the connection, the way the peer that forwards one
@@ -344,8 +440,7 @@ module OpenRsyncCrystalCore
     # One name that arrived over the connection: refused rather than folded
     # when it does not describe a path inside the transfer root.
     def parse_connection(entry : String) : Name
-      contents = entry.ends_with?('/')
-      path = contents ? entry.byte_slice(0, entry.bytesize - 1) : entry
+      path = entry.ends_with?('/') ? entry.byte_slice(0, entry.bytesize - 1) : entry
 
       if path.starts_with?('/')
         raise ProtocolError.new("a forwarded name is absolute: #{entry.inspect}")
@@ -364,18 +459,10 @@ module OpenRsyncCrystalCore
       end
       raise ProtocolError.new("a forwarded name is too long") if path.bytesize > MAX_NAME
 
-      cleaned = if path == "."
-                  ""
-                else
-                  # `./a` and `a/./b` name the same entries `a` and `a/b` do,
-                  # and neither can leave the root, so a "." component is
-                  # dropped rather than refused.
-                  parts = path.split('/').reject { |part| part.empty? || part == "." }
-                  parts.join('/')
-                end
-
-      Name.new(cleaned, contents || cleaned.empty?,
-        !cleaned.empty? && path.starts_with?("./"))
+      # Nothing here folds, since a `..` was refused above: the `.` parts are
+      # what the peer wrote as its relative-root marker, an implied root or a
+      # request for contents, and #shape reads them as a list file's are read.
+      shape(entry)
     end
 
     # Writes a name list the way the peer that forwards one reads it: one name
@@ -390,16 +477,10 @@ module OpenRsyncCrystalCore
     # frame carrying all of it would ask the peer for an allocation as large as
     # the list. `CHUNK` keeps both ends inside a few kilobytes whatever the
     # list holds.
-    def write_connection(wire : Wire, names : Array(Name)) : Nil
+    def write_connection(wire : Wire, names : Array(Name), relative : Bool = true) : Nil
       io = IO::Memory.new
       names.each do |name|
-        if name.path.empty?
-          io << "."
-        else
-          io << "./" if name.implies_root?
-          io << name.path
-          io << '/' if name.contents?
-        end
+        io << connection_entry(name, relative)
         io.write_byte(0_u8)
         send_piece(wire, io)
       end
@@ -423,29 +504,28 @@ module OpenRsyncCrystalCore
       io.clear
     end
 
-    # Drops the leading slash and folds `.` and `..` components away. A `..`
-    # with nothing left to fold is dropped rather than kept, so no entry can
-    # rise above the source directory; that is what rsync's `sanitize_path()`
-    # does with a depth of zero, which is how it cleans a `--files-from`
-    # entry ("../foo" becomes "foo", measured on 3.5.0).
-    #
-    # One of three near-twins: like `LocalTree.normalise` it drops a surplus
-    # `..`, but returns "" where that returns "."; like `Delete.normalise`
-    # the empty result is the whole directory, but this one folds a `..`
-    # away where that leaves one alone.
-    private def resolve(line : String) : String
-      parts = [] of String
-      line.split('/').each do |part|
-        next if part.empty? || part == "."
+    # The entry a name is written as on the connection, for the peer's own
+    # `--relative` setting. Under `--relative` it keeps the marker, the implied
+    # root and the path, spelled the way #shape reads them back, so the `.` of a
+    # list file travels as stock's client would forward it (`a/./b`, `./a`,
+    # `a/./` for the contents of `a`). Without it the peer reads only the path
+    # and the contents, so the path travels alone. A name with nothing in it is
+    # the transfer root, written as ".".
+    private def connection_entry(name : Name, relative : Bool) : String
+      unless relative
+        return "." if name.path.empty?
 
-        if part == ".."
-          parts.pop? unless parts.empty?
-        else
-          parts << part
-        end
+        return name.contents? ? "#{name.path}/" : name.path
       end
 
-      parts.join('/')
+      if name.travel.empty?
+        return name.above.empty? ? "." : "#{name.above}/./"
+      end
+
+      text = name.above.empty? ? "" : "#{name.above}/./"
+      text += "./" if name.implies_root?
+      text += name.travel
+      name.contents? ? "#{text}/" : text
     end
   end
 end

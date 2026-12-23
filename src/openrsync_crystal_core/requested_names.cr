@@ -192,13 +192,16 @@ module OpenRsyncCrystalCore
 
     # One name of a `--files-from` list: a path below the source directory, and
     # whether it asked for the directory's contents too. Nothing in it is a
-    # pattern, since no one expands what a list holds.
+    # pattern, since no one expands what a list holds. Under `--relative` the
+    # names a peer sends are the ones below the entry's relative-root marker
+    # (`travel`), as they are for an argument (`add_relative`).
     private def add_listed(name : FilesFrom::Name) : Nil
       path = name.path
       @dot_ok = true if name.implies_root?
       if @relative
-        parts = path.split('/', remove_empty: true).map { |text| Part.new(text, literal: true) }
-        add_parts(parts, name.contents? || path.empty?)
+        travel = name.travel
+        parts = travel.split('/', remove_empty: true).map { |text| Part.new(text, literal: true) }
+        add_parts(parts, name.contents? || travel.empty?)
       elsif path.empty? || name.contents?
         allow_everything
       else

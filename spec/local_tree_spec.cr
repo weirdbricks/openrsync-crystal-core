@@ -1153,6 +1153,58 @@ class LocalTreeTest < Minitest::Test
     assert_includes error.message, "deeper than"
   end
 
+  # ---- a `/./` inside a listed name (issue 267) ---------------------------
+
+  # `sub/./deep/c.txt` names what follows the marker: `deep` (implied) and
+  # `deep/c.txt`, and nothing for `sub`, as stock sends the same name.
+  def test_a_relative_root_marker_leaves_the_part_above_it_off_the_list
+    assert_equal ["deep", "deep/c.txt"], names(from_list("sub/./deep/c.txt"))
+  end
+
+  # A `.` after the marker with more after it brings the transfer root along,
+  # described by the part above the marker (`sub`), as `./sub` does for an
+  # argument: the root's entry is implied, and carries no content of its own.
+  def test_a_dot_after_the_marker_brings_the_part_above_it_as_the_root
+    nodes = from_list("sub/././deep/c.txt")
+
+    assert_equal [".", "deep", "deep/c.txt"], names(nodes)
+    root = nodes.find! { |node| node.entry.name == "." }
+    assert root.entry.implied_dir?
+  end
+
+  # `sub/./` is the contents of `sub` with no entry for `sub` itself.
+  def test_a_marker_with_nothing_after_it_sends_the_contents
+    listed = names(from_list("sub/./"))
+
+    assert_includes listed, "b.txt"
+    assert_includes listed, "deep"
+    refute_includes listed, "sub"
+  end
+
+  # Without --relative the marker is only a dot: the last component travels,
+  # as it does for `sub/deep/c.txt`.
+  # One directory listed under two names is walked for each of them (measured:
+  # stock sends `sub/deep` and `deep` with their contents).
+  def test_a_directory_listed_with_and_without_a_marker_is_sent_under_both_names
+    ["sub/deep/\nsub/./deep/\n", "sub/./deep/\nsub/deep/\n"].each do |list|
+      assert_equal ["deep", "deep/c.txt", "sub", "sub/deep", "sub/deep/c.txt"], names(from_list(list)).sort!
+    end
+  end
+
+  def test_without_relative_a_marker_names_the_last_component
+    assert_equal ["c.txt"], names(from_list("sub/./deep/c.txt", relative: false))
+  end
+
+  # A trailing `/.` asks for the directory's contents as a trailing slash does
+  # (issue 268): the same list, with and without recursion.
+  def test_a_name_ending_in_a_dot_is_the_same_list_as_a_trailing_slash
+    assert_equal names(from_list("sub/")), names(from_list("sub/."))
+    assert_equal names(from_list("sub/", recursive: true)),
+      names(from_list("sub/.", recursive: true))
+    assert_equal names(from_list("sub/", relative: false)),
+      names(from_list("sub/.", relative: false))
+  end
+
   private def from_list(*paths : String, recursive : Bool = false, rules : Rules? = nil,
                         relative : Bool = true)
     names = paths.flat_map { |path| FilesFrom.parse_all(path) }
@@ -1192,6 +1244,29 @@ class LocalTreeTest < Minitest::Test
     refute nodes.any? { |node| node.entry.name == "sub/gone" }
     assert_empty errors
     assert_empty vanished
+  end
+
+  # A missing name below a directory that exists sends nothing for that
+  # directory when the name is dropped: stock sends no `deep` for
+  # `sub/./deep/gone` under --ignore-missing-args (measured with the port as
+  # the sender).
+  def test_a_missing_name_under_ignore_sends_no_parent_it_hangs_off
+    nodes, errors, _ = missing_list("sub/./deep/gone\n",
+      missing: LocalTree::MissingNames.new(ignore_missing: true))
+
+    assert_empty names(nodes)
+    assert_empty errors
+  end
+
+  # Under --delete-missing-args the typeless name travels with the directory it
+  # hangs off (`deep`), as stock sends it too (measured: `a/./b/nothere` gives
+  # `./b` on both sides).
+  def test_a_missing_name_under_delete_missing_sends_its_parent
+    nodes, errors, _ = missing_list("sub/./deep/gone\n",
+      missing: LocalTree::MissingNames.new(delete_missing: true, ignore_missing: true))
+
+    assert_equal ["deep", "deep/gone"], names(nodes)
+    assert_empty errors
   end
 
   # A name whose directory is not there is "vanished" and sends no entry in an

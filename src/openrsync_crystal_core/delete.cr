@@ -962,7 +962,7 @@ module OpenRsyncCrystalCore
     #
     # One of three near-twins: like `LocalTree.normalise` it folds to "." when
     # everything folds away, but unlike it this leaves a `..` alone; unlike
-    # `FilesFrom.resolve` it keeps a surplus `..` and returns "." where that
+    # `FilesFrom.parse` it keeps a surplus `..` and returns "." where that
     # returns "".
     private def normalise(name : String) : String
       parts = name.split('/').reject { |part| part.empty? || part == "." }

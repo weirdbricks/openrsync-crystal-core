@@ -378,7 +378,7 @@ module OpenRsyncCrystalCore
       #
       # One of three near-twins: like `Delete.normalise` it folds to "." when
       # everything folds away, but unlike it this drops a surplus `..`; like
-      # `FilesFrom.resolve` it folds a surplus `..`, but this returns "." where
+      # `FilesFrom.parse` it folds a surplus `..`, but this returns "." where
       # that returns "".
       def normalise(path : String) : String
         parts = [] of String
@@ -925,7 +925,7 @@ module OpenRsyncCrystalCore
       problems = Problems.new(errors, failures, vanished, follow, diagnostics)
       nodes = [] of Node
       seen = Set({String, Bool}).new
-      walked = Set(String).new
+      walked = Set({String, String}).new
       contents = Set(String).new
       device = listed_device(root, follow, one_file_system, walk_device, errors)
       rules.try(&.base = root) unless root.empty?
@@ -951,14 +951,14 @@ module OpenRsyncCrystalCore
     # directories it hangs off, and the walk into it when it is a directory.
     # A name the rules hide is left out with its parents.
     private def add_listed_name(nodes : Array(Node), seen : Set({String, Bool}),
-                                walked : Set(String), contents : Set(String),
+                                walked : Set({String, String}), contents : Set(String),
                                 root : String, name : FilesFrom::Name,
                                 recursive : Bool, rules : Rules?,
                                 follow : Follow, device : Int64?,
                                 max_depth : Int32, problems : Problems,
                                 relative : Bool, missing : MissingNames) : Nil
       wire = listed_wire(name, relative)
-      path = name.path.empty? ? root : File.join(root, name.path)
+      path = listed_path(root, name, relative)
       stat = begin
         resolved(path, wire, follow, rules, argument: true)
       rescue error : File::Error
@@ -992,7 +992,7 @@ module OpenRsyncCrystalCore
                                    path : String, rules : Rules?, follow : Follow,
                                    recursive : Bool, relative : Bool,
                                    missing : MissingNames, problems : Problems) : Nil
-      dir = name.path.rpartition('/')[0]
+      dir = (relative ? name.relative_path : name.path).rpartition('/')[0]
       gone = missing_parents(root, dir)
       if gone.present? && !relative
         problems.missing_argument("change_dir", File.join(root, dir))
@@ -1000,9 +1000,18 @@ module OpenRsyncCrystalCore
       end
       return add_missing_below_gone(nodes, seen, root, wire, path, gone, recursive, missing, problems) if gone.present?
 
+      # Only the typeless entry brings the directories it hangs off along: with
+      # neither ignore option, or with `--ignore-missing-args` alone, stock sends
+      # nothing for the name, not even its parents (measured with the port as
+      # the sender, `a/./b/nothere` sends no `b`).
+      unless missing.delete_missing
+        return problems.missing_argument("link_stat", path) unless missing.ignore_missing
+
+        return
+      end
       return if relative && !add_listed_parents(nodes, seen, root, name, rules, follow)
-      return problems.missing_argument("link_stat", path) unless missing.ignore_missing
-      add_typeless(nodes, seen, wire, path) if missing.delete_missing
+
+      add_typeless(nodes, seen, wire, path)
     end
 
     # A missing name whose directory is not there, with `--relative`: stock says
@@ -1055,12 +1064,21 @@ module OpenRsyncCrystalCore
       error.os_error == Errno::ENOENT
     end
 
-    # The entry a list name becomes: its path under the root with `relative`,
-    # its last component without it, and "." for the root itself.
-    private def listed_wire(name : FilesFrom::Name, relative : Bool) : String
-      return "." if name.path.empty?
+    # The local path a list name names: the part under the transfer root that
+    # its marker leaves (`relative_path`) with `relative`, else its plain path.
+    private def listed_path(root : String, name : FilesFrom::Name, relative : Bool) : String
+      local = relative ? name.relative_path : name.path
+      local.empty? ? root : File.join(root, local)
+    end
 
-      relative ? name.path : name.path.rpartition('/')[2]
+    # The entry a list name becomes: what travels below its relative-root marker
+    # with `relative` (`a/./b/f` is `b/f`), its last component without it, and
+    # "." for the root itself.
+    private def listed_wire(name : FilesFrom::Name, relative : Bool) : String
+      source = relative ? name.travel : name.path
+      return "." if source.empty?
+
+      relative ? source : source.rpartition('/')[2]
     end
 
     # Whether a `dir/` name without `relative` is the directory's contents at
@@ -1070,16 +1088,19 @@ module OpenRsyncCrystalCore
       !relative && name.contents? && stat.directory? && wire != "."
     end
 
-    # The directories a list name's path hangs off, and the root when the name
-    # asked for it (`./a`), kept only for a list that is relative. Reports
-    # whether they all survived the rules.
+    # The directories a list name's travelling path hangs off, and the root when
+    # the name asked for it (`./a`, `a/././b`), kept only for a list that is
+    # relative. Both describe the directory the marker's part names on this
+    # side (`above`), which is the transfer root when there is no marker.
+    # Reports whether they all survived the rules.
     private def add_listed_parents(nodes : Array(Node), seen : Set({String, Bool}),
                                    root : String, name : FilesFrom::Name,
                                    rules : Rules?, follow : Follow) : Bool
-      if name.implies_root? && !name.path.empty?
-        return false unless add_listed_root(nodes, seen, root, rules, follow)
+      base = name.above.empty? ? root : File.join(root, name.above)
+      if name.implies_root? && !name.travel.empty?
+        return false unless add_listed_root(nodes, seen, base, rules, follow)
       end
-      add_parents(nodes, seen, root, name.path, rules, follow)
+      add_parents(nodes, seen, base, name.travel, rules, follow)
     end
 
     # A name the list spells out is the argument's own entry, whichever order
@@ -1098,19 +1119,21 @@ module OpenRsyncCrystalCore
     # subtree or a trailing slash asked for its contents; a bare name without
     # `-r` is its own entry and nothing else. Only a walk marks the name as
     # walked, so a later `dir/` entry still brings the contents. The walk is
-    # keyed by the cleaned path of the name, so two names that share a last
-    # component are walked apart without `relative`; `prefix` is where the
-    # walk's entries hang ("" for the top of the list).
-    private def walk_listed(nodes : Array(Node), walked : Set(String),
+    # keyed by the name's local path and by `prefix`, where its entries hang (""
+    # for the top of the list): two names that share a last component are walked
+    # apart without `relative`, and one directory listed under two names
+    # (`a/b/` and `a/./b/`) is sent under both, as stock sends it.
+    private def walk_listed(nodes : Array(Node), walked : Set({String, String}),
                             path : String, name : FilesFrom::Name, prefix : String,
                             recursive : Bool, rules : Rules?, follow : Follow,
                             stat : FileStat::Info, device : Int64?,
                             max_depth : Int32, problems : Problems) : Nil
       return unless stat.directory?
       return unless recursive || name.contents?
-      return unless walked.add?(name.path.empty? ? "." : name.path)
+      prefix = "" if prefix == "."
+      return unless walked.add?({path, prefix})
 
-      walk(nodes, path, prefix == "." ? "" : prefix, recursive, rules, follow,
+      walk(nodes, path, prefix, recursive, rules, follow,
         Ancestors.new, {stat.device, stat.inode}, device, 0, max_depth, problems)
     end
 
@@ -1132,7 +1155,9 @@ module OpenRsyncCrystalCore
     # Adds the transfer root as an implied parent for a `--files-from` entry
     # spelled `./name`, the same way a `./name` argument under `--relative`
     # names it: a `.` entry carrying the source root's attributes and marked
-    # as having no content of its own. A receiver then puts the source root's
+    # as having no content of its own. `root` is the directory it describes:
+    # the transfer root, or the part above a relative-root marker (`a/././b`
+    # describes `a`, as an argument does). A receiver then puts the source root's
     # stamp on the destination root (issue 167), and a delete scan leaves the
     # root's siblings alone (issue 149).
     private def add_listed_root(nodes : Array(Node), seen : Set({String, Bool}),
@@ -1167,11 +1192,12 @@ module OpenRsyncCrystalCore
     end
 
     # Adds the directories `path` hangs off, outermost first, and reports
-    # whether they all survived the rules: a name below a hidden directory is
-    # not transferable either. Each one added is an implied parent, marked as
-    # carrying no content of its own so a receiver's delete scan does not
-    # treat the siblings a `--files-from` run never mentioned as extraneous
-    # (issue 150).
+    # whether they all survived the rules. `root` is the local directory `path`
+    # is relative to (the transfer root, or the part above a relative-root
+    # marker): a name below a hidden directory is not transferable either. Each
+    # one added is an implied parent, marked as carrying no content of its own
+    # so a receiver's delete scan does not treat the siblings a `--files-from`
+    # run never mentioned as extraneous (issue 150).
     private def add_parents(nodes : Array(Node), seen : Set({String, Bool}), root : String,
                             path : String, rules : Rules?, follow : Follow) : Bool
       return true if path.empty?

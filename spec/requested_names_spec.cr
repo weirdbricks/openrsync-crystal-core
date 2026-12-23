@@ -437,6 +437,39 @@ class RequestedNamesTest < Minitest::Test
     assert names.accepts?("anything")
   end
 
+  # Under --relative a listed name is held to the part below its marker, as an
+  # argument is: `a/./b/x` accepts `b` (implied) and `b/x`, and not `a`.
+  def test_a_listed_relative_root_marker_accepts_only_what_follows_it
+    list = [FilesFrom::Name.new("a/b/x", false, false, "a", "b/x")]
+
+    names = matcher(["/src/"], relative: true, files_from: true, listed: list)
+    assert names.accepts?("b", directory: true)
+    assert names.accepts?("b/x")
+    refute names.accepts?("a", directory: true)
+    refute names.accepts?("a/b/x")
+  end
+
+  # `a/././b/x` brings the transfer root along as an implied parent, as `./a`
+  # does for a listed name.
+  def test_a_listed_dot_after_the_marker_accepts_the_root
+    list = [FilesFrom::Name.new("a/b/x", false, true, "a", "b/x")]
+
+    names = matcher(["/src/"], relative: true, files_from: true, listed: list)
+    assert names.accepts?(".", directory: true)
+    assert names.accepts?("b", directory: true)
+    assert names.accepts?("b/x")
+  end
+
+  # `a/./b/` asks for the contents of `b`, which sit at the top below the marker.
+  def test_a_listed_contents_below_the_marker_are_accepted
+    list = [FilesFrom::Name.new("a/b", true, false, "a", "b")]
+
+    names = matcher(["/src/"], relative: true, files_from: true, listed: list)
+    assert names.accepts?("b", directory: true)
+    assert names.accepts?("b/x")
+    refute names.accepts?("a", directory: true)
+  end
+
   def test_a_listed_name_is_not_a_pattern
     list = [FilesFrom::Name.new("a*", false)]
 

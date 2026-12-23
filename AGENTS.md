@@ -1908,11 +1908,15 @@ a directory is only walked into when `recursive` was asked for.
 `LocalTree.from_list(relative: false)` sends each name's last component and no
 implied parent: stock's sender lists `a/b/f` as `f`, and a stock client refuses
 a parent it did not ask for. `a/b/` puts the contents at the top with no entry
-for `b`. Known, not fixed: `a/b/.` is parsed without the contents mark
-(`Name#contents?` sees only a trailing slash), so without `-R` the port sends
-`b` and `b/f` where stock sends `f`; with `-R` stock's `-t` list of `a/b/.` is
-`a/b` and its contents where the port sends `a/b` alone. Both are left as they
-were, because the `-R` behaviour is the guard here.
+for `b`. A trailing `/.` (and a last component of `..`) asks for the contents
+like a trailing slash (issue 268, measured: `a/b/.` without `-R` sends `f`, and
+with `-R` `a/b` and its contents; `a/b/c/..` sends the contents of `a/b`).
+Without `-R` a `..` folds over the marker, as stock's local path does
+(`a/./../x/./z` is `x/z`, and `a/x/z` under `-R`); a forwarded name is written
+with its marker under `-R` and as its plain path without it. Known, not fixed:
+a `..` after a `/./` that folds back over the marker (`a/./..`, `a/./b/../..`)
+and a second `/./` after such a fold. Stock sends `a` with its contents for
+`a/./..`; the port sends the transfer root's contents, as it did before issue 267.
 
 **A name the list gives that is not there (issue 240).** Stock's sender decides
 by whether the name's directory is there and by the missing-argument option
@@ -1921,7 +1925,9 @@ by whether the name's directory is there and by the missing-argument option
 
 - Under `--delete-missing-args` the name travels as the typeless entry, beside
   its parent, and the receiver deletes its copy (exit 0). `--ignore-missing-args`
-  drops it in silence (exit 0). With neither, the sender says
+  drops it in silence (exit 0), parent included: nothing of the name travels
+  (measured with the port as the sender: `a/./b/nothere` sends no `b`, as
+  stock's does not). With neither, the sender says
   `link_stat "PATH" failed: No such file or directory (2)` and exits 23. A rule
   that excludes the name does not stop the entry; the receiver refuses it (exit 4).
 - With `--relative` and a missing directory above the name, stock says
@@ -2390,8 +2396,9 @@ a run that trusts the peer):
 | `-R a/./b/c` | `b` (implied) and `b/c`: the path counts from the first `/./` |
 | `-R a/././b/c`, `-R a/b/././c` | `.` plus `b` and `b/c`, or `c`: a repeated `/./` leaves a leading `./` after the first and brings the root along |
 | `-R a/b/./` | `.` and the contents, like `a/b/` without `-R` |
+| `--files-from` names with a `/./` (issue 267), `-R` | what follows the first `/./` travels, as for an argument: `a/./b/f` is `b` and `b/f`, `a/././b/f` brings `.` too, `a/./` is the contents of `a` with no entry for `a`, `a/./b/../c` is `c` under `a` |
 | `-R ./a/b` | `.`, `a` and `a/b`: a leading `./` brings the root along |
-| `-R a/b/c/.` | `a`, `a/b`, `a/b/c`, and `c`'s contents |
+| `-R a/b/c/.` | `a`, `a/b`, `a/b/c`, and `c`'s contents (a `--files-from` name ending in `/.` or `/..` asks for the contents too, as `dir/` does) |
 | `-R /x/a` | leading slashes are dropped |
 | `-R -d a/b/` and `-R -d a/b/.` | `a/b` and its children, one level; `-R -d a/b` is `a/b` alone |
 | wildcards in a source under `--secluded-args` | the server expands `* ? [..]` itself, as stock's server does (`ServerArgv#expand_secluded`): a `*` matches hidden names too, `\*` is a literal star, each match is an argument of its own, an expansion that matches nothing is the literal text; a match whose name starts with `-` is left out of the sources, since stock reads such a word as an option (see the next row), and when every match is one, those matches are the sources |
@@ -3534,8 +3541,9 @@ entry points, so change the list in both places together.
   `ProtocolError`, rather than silently sending a file the caller never named.
   So a stock client pushing `--files-from=:list` with such an entry against
   this port's server is refused where stock folds it — deliberate, and the one
-  place where a stock-legal list is not accepted. A `./` component is dropped,
-  because it names the same entry and cannot escape.
+  place where a stock-legal list is not accepted. A `.` component is read as
+  a relative-root marker, as a list file's is (`a/./b` is `b` under `a`, and a
+  leading `./` implies the root), and it cannot escape: only a `..` is refused.
 
 - **A name list is bounded.** `FilesFrom::MAX_LIST` (16 MiB) and
   `FilesFrom::MAX_NAME` (the file list's own limit) are checked before

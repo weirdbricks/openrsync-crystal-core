@@ -435,7 +435,7 @@ module OpenRsyncCrystalCore
     # the fold is what keeps two spellings of one name from making two copies.
     #
     # The third of three near-twins: unlike `Delete.normalise` it refuses a
-    # `..` instead of keeping it, and unlike `FilesFrom.resolve` it refuses a
+    # `..` instead of keeping it, and unlike `FilesFrom.parse` it refuses a
     # name that folds away to nothing, because a copy of the transfer root is
     # not a thing any of these can name.
     private def relative(name : String) : String
