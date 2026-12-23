@@ -156,8 +156,10 @@ module OpenRsyncCrystalCore
 
       # A "." top directory already covers everything below it, and walking
       # the others as well would scan those trees twice; openrsync skips them
-      # for the same reason.
-      tops = ["."] if tops.includes?(".")
+      # for the same reason. That holds only when the scan recurses: with `-d`
+      # a "." top looks at its own children alone, so a named directory below
+      # it still gets its one-level scan (issue 275).
+      tops = ["."] if options.recursive && tops.includes?(".")
 
       # openrsync walks with FTS_XDEV: another filesystem is not ours to
       # clean out, so a directory mounted below the sink is left whole.

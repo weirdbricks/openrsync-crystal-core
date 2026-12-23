@@ -1927,6 +1927,27 @@ agree wherever stock and the port agree on the list. Since the port lists a repe
 once, its `--stats` count of files is lower than stock's for such a list
 (`d0`, `d0/f0.txt`, `d1/f0.txt`, `d1` with `-rR`: stock says 10, the port 6).
 
+**Issue 275, a list naming `.` beside a directory below it.** Two cases, measured
+against stock 3.5.0 with a source `s/a/b/f`, `s/x/h` and a sink holding `a/b/old`,
+`x/old`. The receiver case is fixed (see the `-d` note above): `-tdR --delete`
+with `.` and `a/b/` as a port receiver now deletes `a/b/old` at 27, 30 and 31.
+Not fixed, base the same:
+- A port *sender* at 27 only (30 and 31 agree). With `-trR --delete` and a list
+  of `.` and `a`, the stock receiver deletes `x/old`, and the port's list keeps
+  it. Stock sends the named `a`, `a/b` and `a/b/f` a second time after its walk,
+  with the top mark, and the port sends each name once and omits those repeats.
+  The name-prefix rule (`FileList.prefix_shared?`) is not the cause: it still
+  happens with that rule off. The port keeps more than stock here, so nothing is
+  deleted that stock keeps. Matching stock means the repeats in the protocol 27
+  list, which is not verified against deletion, so it is left out.
+- A port *sender* at 27 and 29 with `--no-implied-dirs` and a list of `a/b/`
+  alone, under `--delete-during`, `--delete-after` or `--delete-delay` (not
+  `--delete` or `--delete-before`), lets a stock receiver delete `a/b/old`, which
+  stock's own sender keeps. The base sender does the same, so this predates the
+  issue. It is the one case found where a port run (as sender) makes a stock
+  receiver delete what stock keeps; the port as receiver deletes nothing stock
+  keeps in the same matrix.
+
 Known, not fixed (base the same): with `--exclude=b/` and `a/b/sub` named, stock
 sends `a/b` as the implied parent of `a/b/sub` and its client refuses it
 ("rejecting excluded file-list name", exit 4); the port drops the name and exits
@@ -2064,7 +2085,10 @@ tree its runs leave behind — and each has a spec of its own in
   `one_level: !recursive`: a directory the list *names* is never entered (its
   contents are none of this run's business, measured: `sub/extra.txt` survives
   `-d --delete`), while a directory the list does not name is emptied and
-  removed whole, contents included.
+  removed whole, contents included. A `.` top covers the tree only when the scan
+  recurses: under `-d` the sink's scan looks at its own children alone, so a
+  directory the list names below `.` (`.` with `a/b/`) still gets its one-level
+  scan, and its stray file goes as stock's goes (issue 275).
 - **`-m` is judged on the side that reads the list, after the rules.**
   `LocalTree` prunes in the walk as well, so a stock receiver sees the list it
   would have produced, but the authority is the receiving side: stock rsync

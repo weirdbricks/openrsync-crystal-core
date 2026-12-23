@@ -677,6 +677,28 @@ class DeleteTest < Minitest::Test
     assert_equal ["a/x.o"], rules.fresh { Delete.scan_one(@sink, "a", FileList.new([FileEntry.new("a/m")]), rules, scan_options, known: list) }.map(&.name)
   end
 
+  # A `-d` transfer that names the sink and a directory below it (issue 275):
+  # the sink's scan looks at its own children alone, so the named directory
+  # still gets its one-level search. Its stray file goes, and the sink's
+  # stray goes too; the directory the list names is kept.
+  def test_a_non_recursive_scan_searches_a_named_directory_below_the_sink
+    Dir.mkdir_p(File.join(@sink, "a", "b"))
+    File.write(File.join(@sink, "a", "b", "old.txt"), "old\n")
+    File.write(File.join(@sink, "stale.txt"), "stale\n")
+
+    entries = [
+      FileEntry.new(".", mode: FileEntry::FORMAT_DIR, top_level: true),
+      FileEntry.new("a", mode: FileEntry::FORMAT_DIR),
+      FileEntry.new("a/b", mode: FileEntry::FORMAT_DIR, top_level: true),
+    ]
+    options = Options.new(recursive: false, dirs: true, del: DeleteMode::Before)
+    candidates = Delete.scan(@sink, FileList.new(entries), Rules.new, options)
+
+    names = candidates.map(&.name)
+    names.sort!
+    assert_equal ["a/b/old.txt", "stale.txt"], names
+  end
+
   private def put(name : String, text : String) : Nil
     path = File.join(@sink, name)
     Dir.mkdir_p(File.dirname(path))
