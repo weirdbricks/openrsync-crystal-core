@@ -273,6 +273,192 @@ class InteropIssueFixesTest < Minitest::Test
     end
   end
 
+  # --- issue 260 ---------------------------------------------------------------
+
+  # The source holds `keep` as a symlink, or as a fifo, where the destination
+  # holds the directory `keep` read-only with `keep/w` in it. Stock keeps the
+  # directory, its mode and its contents, and exits 23, at every delete timing
+  # (measured as a normal user at 27, 29, 30 and 31). A link or a special gets
+  # no owner write bit, unlike a regular file (see the next test).
+  def test_a_link_or_special_replacing_a_read_only_directory_keeps_what_is_inside
+    return if root?
+
+    {"symlink", "fifo"}.each do |kind|
+      [DeleteMode::During, DeleteMode::Before, DeleteMode::Delay, DeleteMode::After].each do |del|
+        [27, 29, 30, 31].each do |protocol|
+          next if kind == "fifo" && protocol != 31
+
+          with_replaced_directory(kind, 0o555) do |source, dest|
+            outcome = stock_push(source, dest, ["-a", delete_flag(del), "--rsync-path=#{server_binary}"],
+              protocol)
+            assert_equal 23, outcome.status.exit_code, "push #{kind} #{del} at #{protocol}: #{outcome.stderr}"
+            assert_equal %w[keep/w other], files_under(dest), "push #{kind} #{del} at #{protocol}"
+            assert_equal 0o555, mode_of(dest, "keep"), "push #{kind} #{del} at #{protocol}"
+          end
+
+          next if kind == "fifo"
+
+          with_replaced_directory(kind, 0o555) do |source, dest|
+            receiver, _status, stderr = port_pull(base_options(del: del),
+              ["#{source}/"], dest, protocol, chunked: protocol >= 30)
+            assert receiver.errors > 0, "pull #{kind} #{del} at #{protocol}: #{stderr}"
+            assert_equal %w[keep/w other], files_under(dest), "pull #{kind} #{del} at #{protocol}"
+            assert_equal 0o555, mode_of(dest, "keep"), "pull #{kind} #{del} at #{protocol}"
+          end
+        end
+      end
+    end
+  end
+
+  # A regular file replacing a read-only directory gets the owner write bit
+  # whatever the options: stock gives `0555` `0755` and `0500` `0700`, empties
+  # nothing without a delete, and exits 23 (measured at 31; both directions).
+  def test_a_file_replacing_a_read_only_directory_gets_owner_write_without_delete
+    return if root?
+
+    {0o555 => 0o755, 0o500 => 0o700}.each do |held, left|
+      [30, 31].each do |protocol|
+        with_replaced_directory("file", held) do |source, dest|
+          outcome = stock_push(source, dest, ["-a", "--rsync-path=#{server_binary}"], protocol)
+          assert_equal 23, outcome.status.exit_code, "push at #{protocol}: #{outcome.stderr}"
+          assert_equal %w[keep/w other], files_under(dest), "push at #{protocol} from #{held.to_s(8)}"
+          assert_equal left, mode_of(dest, "keep"), "push at #{protocol} from #{held.to_s(8)}"
+        end
+
+        with_replaced_directory("file", held) do |source, dest|
+          receiver, _status, stderr = port_pull(base_options(del: DeleteMode::None),
+            ["#{source}/"], dest, protocol, chunked: true)
+          assert receiver.errors > 0, "pull at #{protocol}: #{stderr}"
+          assert_equal %w[keep/w other], files_under(dest), "pull at #{protocol} from #{held.to_s(8)}"
+          assert_equal left, mode_of(dest, "keep"), "pull at #{protocol} from #{held.to_s(8)}"
+        end
+      end
+    end
+  end
+
+  # A link replacing the read-only `keep` with `keep/sub` read-only under it:
+  # stock keeps `keep` at `0555` and removes what is inside `keep/sub`, which
+  # it gives the owner write bit (`0555` becomes `0755`), since a delete pass
+  # enters a nested directory it reads.
+  def test_a_link_replacing_a_read_only_directory_empties_a_nested_one
+    return if root?
+
+    [30, 31].each do |protocol|
+      with_replaced_directory("symlink", 0o555, nested: true) do |source, dest|
+        outcome = stock_push(source, dest, ["-a", "--delete", "--rsync-path=#{server_binary}"], protocol)
+        assert_equal 23, outcome.status.exit_code, "push at #{protocol}: #{outcome.stderr}"
+        assert_equal %w[keep/w other], files_under(dest), "push at #{protocol}"
+        assert_equal 0o555, mode_of(dest, "keep"), "push at #{protocol}"
+        assert_equal 0o755, mode_of(dest, "keep/sub"), "push at #{protocol}"
+      end
+
+      with_replaced_directory("symlink", 0o555, nested: true) do |source, dest|
+        receiver, _status, stderr = port_pull(base_options(del: DeleteMode::During),
+          ["#{source}/"], dest, protocol, chunked: true)
+        assert receiver.errors > 0, "pull at #{protocol}: #{stderr}"
+        assert_equal %w[keep/w other], files_under(dest), "pull at #{protocol}"
+        assert_equal 0o555, mode_of(dest, "keep"), "pull at #{protocol}"
+        assert_equal 0o755, mode_of(dest, "keep/sub"), "pull at #{protocol}"
+      end
+    end
+  end
+
+  # `--super` gives a read-only directory no owner write bit, whatever replaces
+  # it (measured: stock keeps `keep` at `0555` for a file and for a link).
+  def test_super_keeps_a_read_only_directory_a_link_or_file_replaces
+    return if root?
+
+    ["symlink", "file"].each do |kind|
+      with_replaced_directory(kind, 0o555) do |source, dest|
+        outcome = stock_push(source, dest, ["-a", "--delete", "--super", "--rsync-path=#{server_binary}"], 31)
+        assert_equal 23, outcome.status.exit_code, "push #{kind}: #{outcome.stderr}"
+        assert_equal %w[keep/w other], files_under(dest), "push #{kind}"
+        assert_equal 0o555, mode_of(dest, "keep"), "push #{kind}"
+      end
+
+      with_replaced_directory(kind, 0o555) do |source, dest|
+        receiver, _status, stderr = port_pull(base_options(del: DeleteMode::During, super_user: true),
+          ["#{source}/"], dest, 31, chunked: true)
+        assert receiver.errors > 0, "pull #{kind}: #{stderr}"
+        assert_equal %w[keep/w other], files_under(dest), "pull #{kind}"
+        assert_equal 0o555, mode_of(dest, "keep"), "pull #{kind}"
+      end
+    end
+  end
+
+  # A dry run changes nothing: a file over a read-only directory leaves its mode
+  # alone (stock does the same, with or without `--delete`).
+  def test_a_dry_run_leaves_a_read_only_directory_a_file_replaces_alone
+    return if root?
+
+    with_replaced_directory("file", 0o555) do |source, dest|
+      receiver, _status, stderr = port_pull(
+        base_options(del: DeleteMode::During, dry_run: DryRun::Full),
+        ["#{source}/"], dest, 31, chunked: true)
+      assert_equal 0, receiver.errors, stderr
+      assert_equal 0o555, mode_of(dest, "keep")
+      assert_equal ["keep/w"], files_under(dest)
+    end
+  end
+
+  # `--delete-after` reaches the directory a link replaced only once, when the
+  # removal of what is inside it was refused in the make-way: the line says so
+  # once, as stock does (measured at 31, one line, exit 23).
+  def test_delete_after_says_once_that_a_read_only_directory_keeps_its_contents
+    return if root?
+
+    with_replaced_directory("symlink", 0o555) do |source, dest|
+      outcome = stock_push(source, dest, ["-a", "--delete-after", "--rsync-path=#{server_binary}"], 31)
+      assert_equal 23, outcome.status.exit_code, outcome.stderr
+      assert_equal 1, outcome.stderr.lines.count(&.includes?("unlink(keep/w) failed")), outcome.stderr
+    end
+
+    with_replaced_directory("symlink", 0o555) do |source, dest|
+      receiver, _status, stderr = port_pull(base_options(del: DeleteMode::After),
+        ["#{source}/"], dest, 31, chunked: true)
+      assert receiver.errors > 0, stderr
+      assert_equal 1, receiver.problems.count(&.includes?("unlink(keep/w) failed")), receiver.problems.inspect
+    end
+  end
+
+  # The source holds `keep` as `kind` (a symlink, a fifo or a regular file) and
+  # `other`. The destination holds `keep/w`, and `keep` at *mode*, with `keep/sub`
+  # read-only under it when *nested* is set.
+  private def with_replaced_directory(kind : String, mode : Int32, nested : Bool = false, &)
+    with_root("replaced read-only #{kind}") do |root|
+      source = File.join(root, "source")
+      dest = File.join(root, "dest")
+      Dir.mkdir_p(source)
+      put(File.join(source, "other"), "o\n")
+      path = File.join(source, "keep")
+      case kind
+      when "symlink" then File.symlink("q", path)
+      when "fifo"    then assert_equal 0, LibC.mkfifo(path, 0o640)
+      else                put(path, "k\n")
+      end
+      put(File.join(dest, "keep", "w"))
+      if nested
+        put(File.join(dest, "keep", "sub", "x"))
+        File.chmod(File.join(dest, "keep", "sub"), mode)
+      end
+      File.chmod(File.join(dest, "keep"), mode)
+      yield source, dest
+    end
+  end
+
+  private def mode_of(dest : String, name : String) : Int32
+    (File.info(File.join(dest, name)).permissions.value & 0o777).to_i32
+  end
+
+  private def delete_flag(del : DeleteMode) : String
+    case del
+    when DeleteMode::Before then "--delete-before"
+    when DeleteMode::Delay  then "--delete-delay"
+    when DeleteMode::After  then "--delete-after"
+    else                         "--delete"
+    end
+  end
+
   # `--delete-before` removes before the directories the list names are opened,
   # so a read-only one keeps what it holds and the run exits 23 (stock does the
   # same at 30 and 31).

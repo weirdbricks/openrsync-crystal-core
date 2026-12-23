@@ -1300,11 +1300,13 @@ module OpenRsyncCrystalCore
 
       @rules.snapshot! if @rules.per_directory?
       kept = names_left_alone(list)
-      # A before-run and a single list's during-run read only the directories the
-      # list holds as directories, as stock does. A name the list holds as a link
-      # or a file is made way for later, and what is in its directory goes then,
-      # in the list's order (issue 258).
-      kept |= names_not_directories(list) if timing.deletes_first? || timing.during?
+      # Every timing reads only the directories the list holds as directories,
+      # as stock does. A name the list holds as a link or a file is made way for
+      # later, and what is in its directory goes then, in the list's order
+      # (issue 258). The after- and delay-runs did not hold to that: they went
+      # into a directory a link had replaced, and reported what it refused twice
+      # (issue 260).
+      kept |= names_not_directories(list)
       Delete.scan(@sink, list, @rules, @options, backup: backup_protect,
         trouble: delete_trouble, protocol: @session.protocol, kept: kept)
     end
@@ -1446,7 +1448,7 @@ module OpenRsyncCrystalCore
       # list's delay-run does in #run_single).
       apply_held_deletions
       deletions = deleting? && !deletes_per_chunk? ? Delete.scan(@sink, chunks.list, @rules, @options, backup: backup_protect, trouble: delete_trouble,
-        protocol: @session.protocol, kept: names_left_alone(chunks.list)) : nil
+        protocol: @session.protocol, kept: names_left_alone(chunks.list) | names_not_directories(chunks.list)) : nil
       # Only `--delete-after` looks again after the transfer (see #run_single).
       timing = delete_timing
       deletions = without_copies_made(deletions, timing)
@@ -4548,7 +4550,7 @@ module OpenRsyncCrystalCore
     private def clear_for_special(entry : FileEntry, path : String,
                                   info : File::Info) : Bool
       if info.directory?
-        cleared = clear_replaced_directory(entry.name, path)
+        cleared = clear_replaced_directory(entry.name, path, entry.regular?)
         tell_peer("cannot delete non-empty directory: #{entry.name}") unless cleared
         return cleared
       else
@@ -5037,7 +5039,7 @@ module OpenRsyncCrystalCore
       # A dirlink kept under `-K` is the sink's own, and the subtree is written
       # through it.
       return true if keep_dirlink?(path)
-      return true if clear_replaced_directory(entry.name, path)
+      return true if clear_replaced_directory(entry.name, path, entry.regular?)
 
       @refused_ways << entry.name
       tell_peer("cannot delete non-empty directory: #{entry.name}")
@@ -5112,10 +5114,12 @@ module OpenRsyncCrystalCore
     # A backup scheme keeps each file beside its place, which also keeps the
     # directory. No link is followed, so a link in the tree is removed, not
     # entered.
-    private def clear_replaced_directory(name : String, path : String) : Bool
-      # Stock gives the directory its owner write before it reads it, which
-      # only a run that may empty it does (see Delete.make_writable).
-      Delete.make_writable(path, @options) if @options.force_delete || deleting?
+    private def clear_replaced_directory(name : String, path : String, regular : Bool) : Bool
+      # Stock gives the directory its owner write before it reads it when a
+      # regular file replaces it, whatever the options (see Delete.make_writable).
+      # A link or a special that replaces it gets no such bit, so the directory
+      # stays read-only and what is inside it is refused (measured).
+      Delete.make_writable(path, @options) if regular
       empty = Dir.empty?(path)
       unless empty
         return false unless @options.force_delete || deleting?

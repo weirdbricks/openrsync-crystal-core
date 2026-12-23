@@ -1390,7 +1390,12 @@ a local run, a pull and a push.
   Under `--delete-before` and a single list's `--delete-during` the scan reads
   only the directories the list holds as directories (issue 258). A name the
   list holds as a link or a file is not searched: its directory is emptied when
-  it makes way, in the list's order, as stock does. Before this, the scan removed
+  it makes way, in the list's order, as stock does. Since issue 260 this holds at
+  every timing: the after-run, the delay-run and a chunked pull's whole-list scan
+  keep such a name out too (`Receiver#scan_for_removals`, `names_not_directories`).
+  Before, a directory a link had replaced was entered again after the transfer,
+  and its refused removal was said twice (measured with a push at 31; stock says
+  it once). Before issue 258, the scan removed
   what was in such a directory first, so a cap that bit spent itself on those
   names too early. A single list's during-run also takes the root's own removals
   (a name no listed directory above it holds, `Delete.split_rooted`) before the
@@ -1478,10 +1483,22 @@ a local run, a pull and a push.
   not for the superuser (stock's `am_root`, measured in `unshare -r`), nor under
   `--super` as a process that is not root (`am_root` is 2 there too: a directory
   not in the source keeps its 555 for the scan, and its removals fail with 23,
-  measured, issue 256). `Delete.make_writable` does it in `scan_child`, and in
-  `clear_replaced_directory`
-  for a directory a file replaces. A directory it cannot read, or an entry in one
-  it cannot search, is one failure (exit 23) and is kept. A directory another user
+  measured, issue 256). `Delete.make_writable` does it in `scan_child`, for a
+  directory the scan enters, and in `clear_replaced_directory`, for a directory a
+  regular file replaces, whatever the options (issue 260: measured with neither
+  option, a file over `0555` gives `0755`, `0455` gives `0655` and `0000` gives
+  `0200`; under `--super` nothing changes). A link or a special (a fifo, a
+  socket, or a hard link of one) that replaces a read-only directory gets no such
+  bit: the directory keeps its mode, its contents are refused and it is kept, as
+  stock does (issue 260: `--delete` at every timing, `--force`, neither, with and
+  without `--super`, `-b`, `--backup-dir`, `--max-delete` and `-n`; push and
+  pull, protocols 27 to 31, but for the mode of the `--backup-dir` copy's own
+  directory, see the "Deletions that fail" bullet). A directory nested in a replaced one gets the bit
+  when the scan enters it. A dry run gives nothing. Not matched (issue 260): under
+  `--super`, when something inside a nested read-only directory cannot go, stock
+  also names `rmdir(sub) failed: Permission denied`, and this port does not.
+  A directory it cannot read, or an entry in one it cannot search, is one failure
+  (exit 23) and is kept. A directory another user
   owns keeps its mode (not measured: it needs a second user). A listed directory
   is opened before the scan of every timing but `--delete-before`, which removes
   first and keeps a read-only listed directory's contents, as stock does.
