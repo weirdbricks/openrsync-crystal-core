@@ -1079,6 +1079,38 @@ class InteropBackupTest < Minitest::Test
     end
   end
 
+  # An in-place run keeps a fifo it replaces, also when an earlier run left a copy
+  # under that name: the copy is replaced (issue 265). The expected tree is what
+  # stock 3.5.0 leaves at 31; stock is not run here, since its own server never
+  # ends this run at 27 (measured).
+  def test_an_in_place_copy_of_a_fifo_replaces_an_earlier_copy
+    [27, 29, 30, 31].each do |protocol|
+      ["file", "fifo", "link"].each do |held|
+        with_pair do |source, dest, _reference|
+          File.write(File.join(source, "piped"), "new\n")
+          assert_equal 0, LibC.mkfifo(File.join(dest, "piped"), 0o640)
+          copy = File.join(dest, "piped~")
+          case held
+          when "file" then File.write(copy, "earlier\n")
+          when "fifo" then assert_equal 0, LibC.mkfifo(copy, 0o600)
+          else             File.symlink("earlier", copy)
+          end
+          output = IO::Memory.new
+          status = Process.run("rsync",
+            push_argv(source, dest, ["--inplace", "-b", "--protocol=#{protocol}"]),
+            output: output, error: output).exit_code
+          kept = File.info(copy, follow_symlinks: false)
+          message = "an earlier #{held} at protocol #{protocol}: #{output}"
+
+          assert_equal 0, status, message
+          assert File.file?(File.join(dest, "piped")), message
+          assert_equal "new\n", File.read(File.join(dest, "piped")), message
+          assert_equal({File::Type::Pipe, 0o640}, {kept.type, kept.permissions.value}, message)
+        end
+      end
+    end
+  end
+
   # A source with `n` and `o` as one file, and a sink whose `n` is a directory
   # holding `i`. The yielded paths are the source and the sink.
   private def with_link_over_directory(&)

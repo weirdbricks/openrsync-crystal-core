@@ -4322,8 +4322,8 @@ entry points, so change the list in both places together.
   Measured with stock 3.5.0 (push, the port as the server): kinds file, symlink,
   fifo and hard-link follower; rename, `--inplace`, `--delay-updates` and
   `--delete` at each timing; relative and absolute names; top-level and
-  `sub/`; `--no-inc-recursive` and not; protocols 27, 29, 30 and 31. The
-  A pull through `port-cli` prints none of these lines. Stock's push printed the
+  `sub/`; `--no-inc-recursive` and not; protocols 27, 29, 30 and 31. A
+  pull through `port-cli` prints none of these lines. Stock's push printed the
   `make_backup` line for a read-only backup directory (EACCES, at 27), and never
   for the dangling link (ENOENT, at 27 to 31). Not measured: a removal whose copy
   directory could not be made (stock recreates the read-only directories a
@@ -4340,25 +4340,24 @@ entry points, so change the list in both places together.
     exits 23 (issue 261). The port does not say stock's receiver line, and under a
     read-only sub-directory it does not say stock's `delete_file:
     make_backup(sub/f) failed` and `could not make way for new regular file` lines.
-  - `--inplace` with a fifo at the name: stock says `mknod "<copy>" failed`, the
-    port `open "<copy>"`. A usable directory with an in-place fifo copy already
-    fails here (`bk/a` exists, `open`/`mknod` says `File exists`, exit 23), where
-    stock succeeds; that run's words are kept as they were.
   - Stock hangs with a fifo at the name under a dangling backup directory (killed
     after 8 s, exit 124); the port finishes with exit 23 and the lines as stock's.
-  - `--delete-delay` and `--delete-after` with a read-only backup directory and
-    a name to remove: stock exits 11 at the rename copy; the port exits 0 and
-    moves the directory into itself (`bk/bk`), as the base does. Not fixed.
+  - `--delete-delay` and `--delete-after` with a read-only backup directory
+    inside the destination that no rule protects: stock exits 11 at the rename
+    copy. The port's scan has given the directory its owner write by then, so the
+    copies are made and the run exits 0 (with `--delete-after` the older one is
+    at `bk/bk/a`). Nothing is lost in either.
   - `port-cli` as the receiver of a pull at protocols 27 and 29 with a dangling
     link exits 12 (the stock sender closes the stream), before and after this
     change. Not fixed.
   - The closing line after an exit-11 run (`a local file could not be reached:
     Error renaming file`) is the port's own, as before.
-  - With no backup directory (a suffix only), a failed rename copy's
-    `keep_backup failed` line now names the copy as given (`a~`), not the full
-    path: the same function as the backup directory form. No stock measurement of
-    that line was taken, since stock does not fail that copy here (a non-empty
-    `a~` directory is removed by stock). Not measured against stock.
+  - With a suffix only, a failed copy's `keep_backup failed` line names the copy
+    by its full path, as before; not measured against stock.
+
+  An in-place copy (`--inplace -b`) of a fifo or a socket replaces a copy an
+  earlier run left under that name, as stock does. It failed with `File exists`
+  and refused the file until issue 265.
 
 - **An alternate basis directory is read, never written.** `BasisDirs` searches
   the caller's `--compare-dest`/`--copy-dest`/`--link-dest` directories in the

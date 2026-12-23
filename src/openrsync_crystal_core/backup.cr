@@ -303,8 +303,7 @@ module OpenRsyncCrystalCore
     # The step depends on the kind of name copied: a symlink is made again as a
     # link (`link "<copy>" -> "<target>"`), a fifo, socket or device as a node
     # (`mknod "<copy>" failed`), and a regular file is opened (`open "<copy>"`),
-    # which is what stock says (issue 261). An in-place copy names a link as a
-    # link (issue 265); an in-place special keeps `open` (see below).
+    # which is what stock says (issue 261), for an in-place copy too (issue 265).
     private def copy_to(path : String, target : String, info : File::Info,
                         in_place : Bool, named : Bool) : Bool
       begin
@@ -324,10 +323,7 @@ module OpenRsyncCrystalCore
       rescue error : File::Error
         raise error unless named
 
-        # An in-place special keeps `open`: stock says `mknod`, but a usable
-        # directory's in-place fifo copy already fails here (issue 265; not fixed,
-        # and its words must not change).
-        if (in_place && !info.symlink?) || info.file? || info.directory?
+        if info.file? || info.directory?
           raise CopyFailed.new(%(open "#{target}"), error, target)
         end
         if info.symlink?
@@ -530,7 +526,8 @@ module OpenRsyncCrystalCore
     # A name that is neither (a fifo, a socket, a device) is hard-linked
     # instead: nothing on an in-place path writes those, so the two names
     # sharing one inode is a copy as good as rsync's own. Where the link cannot
-    # reach (another filesystem) the node is made again, as in #move.
+    # reach (another filesystem), or a copy is there already, the node is made
+    # again and renamed over the copy, as in #move.
     private def duplicate(from : String, to : String, info : File::Info) : Nil
       if info.symlink?
         replace_with_symlink(File.readlink(from), to)
@@ -540,7 +537,8 @@ module OpenRsyncCrystalCore
         begin
           File.link(from, to)
         rescue error : File::Error
-          raise error unless error.os_error == Errno::EXDEV
+          # A copy an earlier run left is replaced, as stock replaces it (issue 265).
+          raise error unless {Errno::EXDEV, Errno::EEXIST}.includes?(error.os_error)
           copy_special(from, to, info)
         end
       end
