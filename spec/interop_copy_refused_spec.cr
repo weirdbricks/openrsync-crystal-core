@@ -86,16 +86,23 @@ class InteropCopyRefusedTest < Minitest::Test
                         protocol : Int32, backup : String, extra : Array(String) = [] of String) : {Run, Run}
     runs = ["port", "stock"].map do |side|
       dest = File.join(root, side, "dest")
-      bk = File.join(root, side, "bk")
+      # A relative shape keeps its backup directory inside the destination, which
+      # is where a relative `--backup-dir` names it (issue 265).
+      relative = backup.ends_with?("-relative")
+      bk = relative ? File.join(dest, "bk") : File.join(root, side, "bk")
       build_source(File.join(root, side, "source"), source, prefix)
       build_sink(dest, sink, prefix)
-      case backup
+      case backup.rchop("-relative")
       when "read-only" then Dir.mkdir(bk); File.chmod(bk, 0o555)
       when "file"      then File.write(bk, "blocker\n")
       when "writable"  then Dir.mkdir(bk)
+        # A dangling link is the backup directory (`bk` -> `nowhere`), or a directory
+        # whose `sub` is one (issue 265).
+      when "dangling"     then File.symlink("nowhere", bk)
+      when "dangling-sub" then Dir.mkdir(bk); File.symlink("nowhere", File.join(bk, "sub"))
       end
       argv = ["-aH", "-b", "--protocol=#{protocol}"] + extra
-      argv += backup == "none" ? ["--suffix=.bak"] : ["--backup-dir=#{bk}"]
+      argv += backup == "none" ? ["--suffix=.bak"] : ["--backup-dir=#{relative ? "bk" : bk}"]
       argv += ["-e", stand_in]
       argv += ["--rsync-path=#{server_binary}"] if side == "port"
       argv += ["#{File.join(root, side, "source")}/", "host:#{dest}/"]
@@ -259,6 +266,144 @@ class InteropCopyRefusedTest < Minitest::Test
         assert_equal 23, port.status, "the exit status is not 23 (#{label}): #{port.output}"
         assert_includes port.output, %(backup mkdir #{port.backup}/sub failed), "the step is not said (#{label})"
         assert_equal "old", File.readlink(File.join(port.dest, "sub", "f")), "the link was replaced (#{label})"
+      end
+    end
+  end
+
+  # A `--backup-dir` that names a dangling link (issue 265). The copy cannot be
+  # opened, so the port says the step as stock does, exits as stock does, keeps
+  # the link, and creates nothing at what the link points at. The link is
+  # `nowhere` beside it, outside the destination for an absolute name and inside
+  # it for a relative one.
+  def test_a_dangling_backup_dir_is_said_as_stock_says_it
+    PROTOCOLS.each do |protocol|
+      ["dangling", "dangling-relative"].each do |backup|
+        with_root do |root|
+          port, stock = push_pair(root, "file", "file", "", protocol, backup)
+          label = "protocol #{protocol}, #{backup}"
+          given = backup.ends_with?("-relative") ? "bk" : port.backup
+
+          assert_includes [11, 12], stock.status, "stock's run is not the premise of this test (#{label})"
+          assert_equal stock.status, port.status, "the exit status differs from stock (#{label}): #{port.output}"
+          assert_includes port.output, %(rsync: [receiver] open "#{port.backup}/f": No such file or directory (2)), "the open is not said (#{label})"
+          assert_includes port.output, %(rsync: [receiver] keep_backup failed: "#{port.dest}/f" -> "#{given}/f": No such file or directory (2)), "the keep is not said (#{label})"
+          assert_equal "oldold\n", File.read(File.join(port.dest, "f")), "the bytes changed (#{label})"
+          assert_equal "nowhere", File.readlink(port.backup), "the link was replaced (#{label})"
+          refute File.exists?(File.join(port.dest, "nowhere")), "a directory was made at the link's target (#{label})"
+          refute File.exists?(File.join(root, "port", "nowhere")), "a directory was made outside (#{label})"
+        end
+      end
+    end
+  end
+
+  # The same copy under `--inplace` (stock's generator says `open`) and under
+  # `--delay-updates` (stock's receiver says `open` and `keep_backup failed`).
+  def test_a_dangling_backup_dir_is_said_for_an_inplace_and_a_delayed_copy
+    PROTOCOLS.each do |protocol|
+      with_root do |root|
+        port, stock = push_pair(root, "file", "file", "", protocol, "dangling", ["--inplace"])
+        label = "protocol #{protocol}, --inplace"
+
+        assert_equal 23, stock.status, "stock's run is not the premise of this test (#{label})"
+        assert_equal stock.status, port.status, "the exit status differs from stock (#{label}): #{port.output}"
+        assert_includes port.output, %(rsync: [generator] open "#{port.backup}/f": No such file or directory (2)), "the open is not said (#{label})"
+        assert_equal "nowhere", File.readlink(port.backup), "the link was replaced (#{label})"
+      end
+
+      with_root do |root|
+        port, stock = push_pair(root, "file", "file", "", protocol, "dangling", ["--delay-updates"])
+        label = "protocol #{protocol}, --delay-updates"
+
+        assert_equal 23, stock.status, "stock's run is not the premise of this test (#{label})"
+        assert_equal stock.status, port.status, "the exit status differs from stock (#{label}): #{port.output}"
+        assert_includes port.output, %(rsync: [receiver] open "#{port.backup}/f": No such file or directory (2)), "the open is not said (#{label})"
+        assert_equal "nowhere", File.readlink(port.backup), "the link was replaced (#{label})"
+      end
+    end
+  end
+
+  # A symlink at the name is copied as a link, and the lines say `link` and the
+  # `stat` of the copy, as stock's do. The name stays a link to `old`.
+  def test_a_symlink_with_a_dangling_backup_dir_is_kept_and_said
+    PROTOCOLS.each do |protocol|
+      with_root do |root|
+        port, stock = push_pair(root, "link", "file", "", protocol, "dangling")
+        label = "protocol #{protocol}"
+
+        assert_equal 23, stock.status, "stock's run is not the premise of this test (#{label})"
+        assert_equal stock.status, port.status, "the exit status differs from stock (#{label}): #{port.output}"
+        assert_includes port.output, %(rsync: [generator] link "#{port.backup}/f" -> "old": No such file or directory (2)), "the link is not said (#{label})"
+        assert_includes port.output, %(rsync: [generator] stat "#{port.backup}/f" failed: No such file or directory (2)), "the stat is not said (#{label})"
+        assert_equal "old", File.readlink(File.join(port.dest, "f")), "the link changed (#{label})"
+      end
+    end
+  end
+
+  # A link inside the backup directory (`bk/sub`) that points nowhere. Stock
+  # replaces that link with a directory and succeeds, which this port does not do
+  # (the link is kept, as issue 265 decided): the copy fails at its open, the
+  # step is said as for the top-level link, and the other names are transferred.
+  def test_a_dangling_link_below_the_backup_dir_is_kept_and_its_copy_fails
+    PROTOCOLS.each do |protocol|
+      with_root do |root|
+        port, _ = push_pair(root, "file", "file", "sub/", protocol, "dangling-sub")
+        label = "protocol #{protocol}"
+
+        assert_includes [11, 12], port.status, "the exit status is not 11 or 12 (#{label}): #{port.output}"
+        assert_includes port.output, %(rsync: [receiver] open "#{port.backup}/sub/f": No such file or directory (2)), "the open is not said (#{label})"
+        assert_includes port.output, %(rsync: [receiver] keep_backup failed: "#{port.dest}/sub/f" -> "#{port.backup}/sub/f": No such file or directory (2)), "the keep is not said (#{label})"
+        assert_equal "nowhere", File.readlink(File.join(port.backup, "sub")), "the link was replaced (#{label})"
+        refute File.exists?(File.join(port.dest, "nowhere")), "a directory was made at the link's target (#{label})"
+        assert_equal "oldold\n", File.read(File.join(port.dest, "sub", "f")), "the bytes changed (#{label})"
+      end
+    end
+  end
+
+  # `--delete` removes a regular file whose copy cannot be opened: the open and the
+  # keep_backup lines are said, as stock says them for the same copy, and the name
+  # stays. With the backup link protected, stock and the port end the same way.
+  def test_a_delete_whose_copy_cannot_be_opened_is_said_and_kept
+    PROTOCOLS.each do |protocol|
+      with_root do |root|
+        port, stock = push_pair(root, "file", "none", "", protocol, "dangling", ["--delete", "--exclude=/bk"])
+        label = "protocol #{protocol}, backup link protected"
+
+        assert_equal stock.status, port.status, "the exit status differs from stock (#{label}): #{port.output}"
+        assert_includes port.output, %(rsync: [generator] open "#{port.backup}/f": No such file or directory (2)), "the open is not said (#{label})"
+        assert_includes port.output, %(rsync: [generator] keep_backup failed: "#{port.dest}/f" -> "#{port.backup}/f": No such file or directory (2)), "the keep is not said (#{label})"
+        assert_equal "oldold\n", File.read(File.join(port.dest, "f")), "the name was removed (#{label})"
+      end
+
+      with_root do |root|
+        port, _ = push_pair(root, "file", "none", "", protocol, "dangling", ["--delete"])
+        label = "protocol #{protocol}, backup link not protected"
+
+        assert_equal 23, port.status, "the exit status is not 23 (#{label}): #{port.output}"
+        assert_equal "nowhere", File.readlink(port.backup), "the backup link was removed (#{label})"
+        assert_equal "oldold\n", File.read(File.join(port.dest, "f")), "the name was removed (#{label})"
+      end
+    end
+  end
+
+  # A read-only backup directory named relative to the destination: the keep line
+  # gives the name as the user wrote it, and a copy directory that cannot be made
+  # is said as `backup mkdir bk/sub`, as stock says it (issue 265).
+  def test_a_relative_backup_dir_is_named_as_given
+    PROTOCOLS.each do |protocol|
+      with_root do |root|
+        port, stock = push_pair(root, "file", "file", "", protocol, "read-only-relative")
+        label = "protocol #{protocol}, file"
+
+        assert_equal stock.status, port.status, "the exit status differs from stock (#{label}): #{port.output}"
+        assert_includes port.output, %(keep_backup failed: "#{port.dest}/f" -> "bk/f": Permission denied (13)), "the keep is not named as given (#{label})"
+      end
+
+      with_root do |root|
+        port, stock = push_pair(root, "link", "file", "sub/", protocol, "read-only-relative")
+        label = "protocol #{protocol}, link under sub"
+
+        assert_equal stock.status, port.status, "the exit status differs from stock (#{label}): #{port.output}"
+        assert_includes port.output, "backup mkdir bk/sub failed: Permission denied (13)", "the directory is not named as given (#{label})"
       end
     end
   end

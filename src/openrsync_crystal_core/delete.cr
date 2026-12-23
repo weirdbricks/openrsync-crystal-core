@@ -912,8 +912,8 @@ module OpenRsyncCrystalCore
     # name that is not there, which loses no data, and one that is already a
     # copy fall through to the removal.
     #
-    # A link or a special whose copy cannot be made is refused through
-    # *copy_refused*, which says the step that failed; the name stays (issue 261).
+    # A name whose copy cannot be made is refused through *copy_refused*, which
+    # says the step that failed; the name stays (issues 261 and 265).
     private def remove(candidate : Candidate, backup : Backup?, kept : Proc(Candidate, Nil)?,
                        copy_refused : Proc(Backup::CopyFailed, Nil)? = nil,
                        & : File::Error ->) : Bool
@@ -928,12 +928,10 @@ module OpenRsyncCrystalCore
         Dir.delete(candidate.path)
       else
         scheme = backup
-        # A regular file's copy keeps the old reporting (issue 259); any other
-        # name is refused with the step its copy failed at.
-        info = File.info?(candidate.path, follow_symlinks: false)
-        named = info ? !info.file? : false
+        # Every copy is named, so a refused one says the step its copy failed at
+        # (issue 265); the caller words a regular file's in its own way.
         return true if scheme && !scheme.copy_of_backup?(candidate.name) &&
-                       scheme.keep(candidate.name, candidate.path, named: named)
+                       scheme.keep(candidate.name, candidate.path, named: true)
 
         File.delete(candidate.path)
       end

@@ -2803,7 +2803,8 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   file whose copy is kept first is said in three lines, as stock says them: the
   copy's `open "T"` (only when its directory can be made, else the last line
   alone), `keep_backup failed: "P" -> "C"`, and `delete_file: make_backup(NAME)
-  failed`. Measured at 27 to 31, every timing, with a suffix and with
+  failed`, the last one not when the copy failed with ENOENT (issue 265, below).
+  Measured at 27 to 31, every timing, with a suffix and with
   `--backup-dir` (the lines; the directory the copy makes under `--backup-dir`
   is mode 755 where stock's is 555, a separate difference); at 29 and 27 with
   `--delete-during` the removal's line may
@@ -4194,11 +4195,10 @@ entry points, so change the list in both places together.
   and in how often `backup mkdir` repeats with them. The runs that end with exit
   11 or 12 differ after the abort: the port's closing line, the lines stock's
   peer prints for it, and the owner's `chown` lines that stock says at the end of
-  the run and an aborted run does not reach (the base aborts the same way). Still
-  different, not fixed: a removal whose copy cannot be made
-  reports `delete_file: unlink(...) failed` where stock reports
-  `make_backup(<name>) failed` with the lines before it (the file is kept in
-  both); and after an exit-11 run a directory the closing pass would set
+  the run and an aborted run does not reach (the base aborts the same way). A
+  removal whose copy cannot be made was `delete_file: unlink(...)` here until
+  issue 265 said the copy's lines as stock does (issue 265, below). Still
+  different, not fixed: after an exit-11 run a directory the closing pass would set
   (`sub/in`) keeps its old mode where stock's is set (16 of 1,008 runs, the
   `--delete-during` and `--delete-delay` ones under a read-only backup
   directory; the base does the same in the rename case checked by hand). Without
@@ -4284,10 +4284,7 @@ entry points, so change the list in both places together.
   library's error to its usage status, as it does for `--temp-dir`; the CLI
   also passes through the peer's status, so a push through `port-cli` exits 1
   where a stock client exits 12 below protocol 31 (stock's own client exit, which
-  the port's server gives too); a dangling link's copy fails with `backup mkdir
-  <bk> failed: File exists` where stock says `open "<bk>/a": No such file or
-  directory` (both exit 11 with the same tree: `Dir.mkdir_p` on a dangling link);
-  the sending port server adds `openrsync-crystal-core: the connection failed:
+  the port's server gives too); the sending port server adds `openrsync-crystal-core: the connection failed:
   peer closed the stream` after a stock receiver refuses, which it does for every
   refusal of that kind (`--temp-dir` too); and a pull of a dangling link through
   `port-cli` exits 10 or 12 where stock exits 11.
@@ -4299,6 +4296,69 @@ entry points, so change the list in both places together.
   `--inplace`: stock makes the copy there and then says `stat "<bk>/a" failed:
   Too many levels of symbolic links` (exit 23); the port makes the same copy
   and exits 0. Without `--inplace` both write through the link and exit 0.
+
+  **A dangling `--backup-dir` (issue 265).** A backup directory that is a
+  dangling link (`bk -> nowhere`), or a directory whose `bk/sub` is one, is kept.
+  The copy is tried through it and fails at its own open, as stock's does. A name
+  that is there is not made again (`make_noted` skips a link, as `make_directories`
+  already did), and `guard_directories` ends its walk at a dangling link, so
+  nothing is created at the link's target, in the destination or outside it
+  (`nowhere` is checked both ways). The lines are stock's. A regular file renamed
+  gives `open "<copy>": No such file or directory (2)` and `keep_backup failed:
+  "<dest>" -> "<name as given>"` (`bk/a`, `bk/sub/f`), exit 11 at protocols 30 and
+  31 (12 below), as a rename copy does; `--inplace` gives the `open` line from the
+  generator and exit 23; `--delay-updates` gives both lines from the receiver and
+  exit 23. A symlink at the name gives `link "<copy>" -> "<target>"` and `stat
+  "<copy>" failed`, exit 23. A fifo gives `mknod` and `stat`. A hard-link follower
+  gives the link's lines. The copy's full path is in `open`, `link` and `mknod`,
+  and the backup directory as given is in `keep_backup failed` and `backup mkdir`
+  (`copy_as_given`; a relative `--backup-dir` names `bk/...`). A removal under
+  `--delete` of a regular file gives `open` and `keep_backup failed` and no
+  `delete_file: make_backup` line (ENOENT: `refuse_removal_copy`); a read-only
+  backup directory (EACCES) keeps that third line, as stock does at 27. The
+  dangling link itself, when `--delete` would take it, is kept and its copy's
+  `link` and `stat` lines are said. With the link protected (`--exclude=/bk`),
+  stock and the port end the same way: exit 11, the same lines, the same tree.
+  Measured with stock 3.5.0 (push, the port as the server): kinds file, symlink,
+  fifo and hard-link follower; rename, `--inplace`, `--delay-updates` and
+  `--delete` at each timing; relative and absolute names; top-level and
+  `sub/`; `--no-inc-recursive` and not; protocols 27, 29, 30 and 31. The
+  A pull through `port-cli` prints none of these lines. Stock's push printed the
+  `make_backup` line for a read-only backup directory (EACCES, at 27), and never
+  for the dangling link (ENOENT, at 27 to 31). Not measured: a removal whose copy
+  directory could not be made (stock recreates the read-only directories a
+  `--delete` run needs, so no failing removal copy was found there).
+  Still different, not fixed:
+  - Below a dangling link in the backup directory (`bk/sub`), stock replaces the
+    link with a directory and succeeds (exit 0, `bk/sub/f` written). The port keeps
+    the link and fails that copy (exit 11 for a rename, 23 otherwise), as the
+    issue decided.
+  - A regular file that replaces a symlink or a fifo at the name, with the
+    backup directory dangling or read-only: stock's receiver makes the copy again
+    and exits 11 (for a symlink at the top level), and stock replaces the name,
+    destroying the link. The port refuses the name in the generator, keeps it and
+    exits 23 (issue 261). The port does not say stock's receiver line, and under a
+    read-only sub-directory it does not say stock's `delete_file:
+    make_backup(sub/f) failed` and `could not make way for new regular file` lines.
+  - `--inplace` with a fifo at the name: stock says `mknod "<copy>" failed`, the
+    port `open "<copy>"`. A usable directory with an in-place fifo copy already
+    fails here (`bk/a` exists, `open`/`mknod` says `File exists`, exit 23), where
+    stock succeeds; that run's words are kept as they were.
+  - Stock hangs with a fifo at the name under a dangling backup directory (killed
+    after 8 s, exit 124); the port finishes with exit 23 and the lines as stock's.
+  - `--delete-delay` and `--delete-after` with a read-only backup directory and
+    a name to remove: stock exits 11 at the rename copy; the port exits 0 and
+    moves the directory into itself (`bk/bk`), as the base does. Not fixed.
+  - `port-cli` as the receiver of a pull at protocols 27 and 29 with a dangling
+    link exits 12 (the stock sender closes the stream), before and after this
+    change. Not fixed.
+  - The closing line after an exit-11 run (`a local file could not be reached:
+    Error renaming file`) is the port's own, as before.
+  - With no backup directory (a suffix only), a failed rename copy's
+    `keep_backup failed` line now names the copy as given (`a~`), not the full
+    path: the same function as the backup directory form. No stock measurement of
+    that line was taken, since stock does not fail that copy here (a non-empty
+    `a~` directory is removed by stock). Not measured against stock.
 
 - **An alternate basis directory is read, never written.** `BasisDirs` searches
   the caller's `--compare-dest`/`--copy-dest`/`--link-dest` directories in the

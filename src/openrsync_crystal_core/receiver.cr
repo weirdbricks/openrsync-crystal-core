@@ -2065,7 +2065,11 @@ module OpenRsyncCrystalCore
       # A link or a special whose copy cannot be made stays, and the step is said
       # as stock says it (issue 261).
       copy_refused = ->(candidate : Delete::Candidate, error : Backup::CopyFailed) do
-        refuse_copy(candidate.name, candidate.path, error)
+        if regular_path?(candidate.path)
+          refuse_removal_copy(candidate.name, candidate.path, error)
+        else
+          refuse_copy(candidate.name, candidate.path, error)
+        end
       end
       counts = Delete.apply(deletions, options, report, backup: @backup, warn: refused,
         copy_refused: copy_refused, kept: kept, announce: deletion_announcer, interrupt: -> { @session.wire.check_stopped! },
@@ -7040,7 +7044,11 @@ module OpenRsyncCrystalCore
       source, vetted = basis_path(entry, path)
       basis = Basis.new(source, blocks, @options.open_noatime, vetted, entry.offered_size)
       begin
-        refuse_answer(entry, blocks, basis, digest, "generator", error.what, error.reason)
+        landing = refuse_answer(entry, blocks, basis, digest, "generator", error.what, error.reason)
+        if stat = error.stat_error
+          report_problem(%(rsync: [generator] stat "#{problem_text(error.target)}" failed: #{system_message(stat)}))
+        end
+        landing
       ensure
         basis.close
       end
@@ -7546,9 +7554,18 @@ module OpenRsyncCrystalCore
           # as it was; the run goes on with exit 23, as stock's does, and says
           # the step and the rename it gave up on (issue 259).
           mark_not_landed(entry.name)
-          entry_failed("receiver", error.what, error.reason)
-          if error.keep_backup_named?
-            report_problem(%(rsync: [receiver] keep_backup failed: "#{problem_text(path)}" -> "#{problem_text(error.target)}": #{system_message(error.reason)}))
+          if regular_path?(path)
+            entry_failed("receiver", error.what, error.reason)
+            if error.keep_backup_named?
+              report_problem(%(rsync: [receiver] keep_backup failed: "#{problem_text(path)}" -> "#{problem_text(copy_as_given(entry.name, error))}": #{system_message(error.reason)}))
+            end
+          else
+            # A link or a special is kept when the generator reaches it in stock, so
+            # its words are the generator's, with the stat of the copy (issue 265).
+            entry_failed("generator", error.what, error.reason)
+            if stat = error.stat_error
+              report_problem(%(rsync: [generator] stat "#{problem_text(error.target)}" failed: #{system_message(stat)}))
+            end
           end
           next
         end
@@ -7651,31 +7668,50 @@ module OpenRsyncCrystalCore
     end
 
     # Says what stock says when the removal of the name *name* (at *path*) is
-    # refused: `delete_file:` with the name relative to the destination, and
-    # for a regular file under `--backup` the three lines of its failed copy
-    # (see below). The name is counted once.
+    # refused: `delete_file:` with the name relative to the destination. A regular
+    # file's failed copy is said by #refuse_removal_copy. The name is counted once.
     private def refuse_removal(name : String, path : String, directory : Bool, error : File::Error) : Nil
       if (scheme = @backup) && !directory && regular_path?(path) && !scheme.copy_of_backup?(name)
-        # A regular file the backup scheme keeps is copied first, and stock says so
-        # in three lines: where the copy was opened, that it could not be kept,
-        # and that the removal's make_backup failed (measured at 27, 29, 30 and
-        # 31, every timing, with and without --backup-dir, where the lines are
-        # the same; the run goes on and ends in 23). A symlink or a fifo is not
-        # measured the same way (stock
-        # says `link` and `stat`, or nothing), so it keeps its line.
-        # A copy whose directory could not be made is not opened, and stock says
-        # only the last line then (measured at the transfer root under a
-        # read-only backup directory).
-        target = scheme.path_for(name)
-        if File.directory?(File.dirname(target))
-          report_problem(%(rsync: [generator] open "#{target}": #{system_message(error)}))
-          report_problem(%(rsync: [generator] keep_backup failed: "#{path}" -> "#{scheme.copy_name(name)}": #{system_message(error)}))
-        end
         entry_failed("generator", %(delete_file: make_backup(#{problem_text(name)}) failed), error)
       else
         call = directory ? "rmdir" : "unlink"
         entry_failed("generator", %(delete_file: #{call}(#{problem_text(name)}) failed), error)
       end
+    end
+
+    # Says what stock says when the copy of the regular file *name* (at *path*),
+    # which a removal takes away, cannot be made. When the copy was opened, stock
+    # says the `open` line and the `keep_backup failed` line. It adds the
+    # `delete_file: make_backup` line too, unless the copy failed with ENOENT:
+    # measured from a stock sender (issue 265), a dangling backup link gives the
+    # two lines at 27 to 31 with no third, and a read-only backup directory (EACCES)
+    # gives all three at 27. The name stays and counts once. When a directory the
+    # copy needed could not be made, the last line is the one this side has always
+    # given.
+    private def refuse_removal_copy(name : String, path : String, error : Backup::CopyFailed) : Nil
+      if error.keep_backup_named?
+        report_problem(%(rsync: [generator] #{error.what}: #{system_message(error.reason)}))
+        copy = @backup.try(&.copy_name(name)) || error.target
+        report_problem(%(rsync: [generator] keep_backup failed: "#{path}" -> "#{copy}": #{system_message(error.reason)}))
+        if error.reason.os_error == Errno::ENOENT
+          @errors += 1
+        else
+          entry_failed("generator", %(delete_file: make_backup(#{problem_text(name)}) failed), error.reason)
+        end
+      else
+        entry_failed("generator", %(delete_file: make_backup(#{problem_text(name)}) failed), error.reason)
+      end
+    end
+
+    # The copy's name in a `keep_backup failed` line. With a `--backup-dir` it is
+    # the directory as it was given, then the name, as stock writes it (issue 265).
+    # Without one the line keeps the copy's full path, as it did before that issue
+    # (a suffix copy's form is not measured against stock here).
+    private def copy_as_given(name : String, error : Backup::CopyFailed) : String
+      scheme = @backup
+      return error.target unless scheme && scheme.dir
+
+      scheme.copy_name(name)
     end
 
     # Whether the path is a regular file (a link or a special is not).
@@ -7770,7 +7806,7 @@ module OpenRsyncCrystalCore
         entry_failed("receiver", error.what, error.reason)
         if error.keep_backup_named?
           report_problem(%(rsync: [receiver] keep_backup failed: "#{problem_text(path)}" -> ) +
-                         %("#{problem_text(error.target)}": #{system_message(error.reason)}))
+                         %("#{problem_text(copy_as_given(name, error))}": #{system_message(error.reason)}))
         end
         @backup_failure = error.reason
         raise error.reason
@@ -7805,7 +7841,7 @@ module OpenRsyncCrystalCore
       entry_failed("generator", error.what, error.reason)
       if error.keep_backup_named?
         report_problem(%(rsync: [generator] keep_backup failed: "#{problem_text(path)}" -> ) +
-                       %("#{problem_text(error.target)}": #{system_message(error.reason)}))
+                       %("#{problem_text(copy_as_given(name, error))}": #{system_message(error.reason)}))
       end
       if stat = error.stat_error
         report_problem(%(rsync: [generator] stat "#{problem_text(error.target)}" failed: #{system_message(stat)}))

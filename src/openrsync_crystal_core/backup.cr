@@ -303,7 +303,8 @@ module OpenRsyncCrystalCore
     # The step depends on the kind of name copied: a symlink is made again as a
     # link (`link "<copy>" -> "<target>"`), a fifo, socket or device as a node
     # (`mknod "<copy>" failed`), and a regular file is opened (`open "<copy>"`),
-    # which is what stock says (issue 261). An in-place copy is always `open`.
+    # which is what stock says (issue 261). An in-place copy names a link as a
+    # link (issue 265); an in-place special keeps `open` (see below).
     private def copy_to(path : String, target : String, info : File::Info,
                         in_place : Bool, named : Bool) : Bool
       begin
@@ -311,7 +312,7 @@ module OpenRsyncCrystalCore
       rescue error : File::Error
         raise error unless named
 
-        raise CopyFailed.new("backup mkdir #{error.target || File.dirname(target)} failed", error, target)
+        raise CopyFailed.new("backup mkdir #{given_name(error.target || File.dirname(target))} failed", error, target)
       end
       existed = !File.info?(target, follow_symlinks: false).nil?
       begin
@@ -323,7 +324,10 @@ module OpenRsyncCrystalCore
       rescue error : File::Error
         raise error unless named
 
-        if in_place || info.file? || info.directory?
+        # An in-place special keeps `open`: stock says `mknod`, but a usable
+        # directory's in-place fifo copy already fails here (issue 265; not fixed,
+        # and its words must not change).
+        if (in_place && !info.symlink?) || info.file? || info.directory?
           raise CopyFailed.new(%(open "#{target}"), error, target)
         end
         if info.symlink?
@@ -332,6 +336,22 @@ module OpenRsyncCrystalCore
         raise CopyFailed.new(%(mknod "#{target}" failed), error, target, lstat_error(target))
       end
       existed
+    end
+
+    # *path* as the backup directory was given, when it is that directory or below
+    # it: stock names a directory it could not make the way the user named it
+    # (`backup mkdir bk/sub failed`), while the copy's own `open` line gives the
+    # full path (issue 265). Any other path is returned as it is.
+    private def given_name(path : String) : String
+      root = @dir
+      given = @dir_given
+      return path unless root && given
+
+      base = root.rstrip('/')
+      return given if path == base
+      return path unless path.starts_with?("#{base}/")
+
+      File.join(given, path[(base.size + 1)..])
     end
 
     # The error of the lstat of *target*, or nil when it is there.
@@ -383,7 +403,9 @@ module OpenRsyncCrystalCore
         missing << current
         current = File.dirname(current)
       end
-      Dir.mkdir_p(path)
+      # A name that is there, a dangling link included, is not made: mkdir would
+      # answer EEXIST for it, and stock leaves it for the copy to fail at (issue 265).
+      Dir.mkdir_p(path) unless File.info?(path, follow_symlinks: false)
       missing.reverse_each { |dir| record(dir) }
     end
 
@@ -459,6 +481,11 @@ module OpenRsyncCrystalCore
         info = File.info?(current, follow_symlinks: false)
         return unless info
         next if info.directory?
+
+        # A link that points nowhere is not followed, so nothing below it can be
+        # reached through it: the copy fails at its own open, as stock's does
+        # (issue 265). A link that does lead somewhere is still refused.
+        return if info.symlink? && !File.exists?(current)
 
         raise Error.new("#{current}: a backup directory component is not a directory")
       end
