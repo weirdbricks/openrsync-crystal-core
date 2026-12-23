@@ -187,6 +187,12 @@ module OpenRsyncCrystalCore
         relative ? normalise(relative_path(source)) : File.basename(source.rstrip('/'))
       end
 
+      # Notes an absolute `--relative` argument for the hiding notice, which says
+      # its names with the leading slash the path was given with (Rules#notice_name).
+      private def note_absolute(rules : Rules?, source : String, name : String, relative : Bool) : Nil
+        rules.try(&.note_absolute_root(name)) if Rules.absolute_relative?(source, relative)
+      end
+
       # Where a `--relative` source path is split by the reference's
       # relative-root marker, the first `/./` in it: everything above the
       # marker names the directory the transfer is rooted at on this side, and
@@ -741,6 +747,7 @@ module OpenRsyncCrystalCore
                            source : String, settings : Settings) : Nil
       follow = settings.follow
       name = wire_name(source, settings.relative)
+      note_absolute(settings.rules, source, name, settings.relative)
       stat = resolved(source, name, follow, settings.rules, argument: true)
       root = transfer_root?(source, name, stat)
       name = "." if root && !settings.relative
@@ -1804,6 +1811,7 @@ module OpenRsyncCrystalCore
                              source : String) : Nil
         fold(entries)
         name = wire_name(source, @relative)
+        note_absolute(@rules, source, name, @relative)
         stat = resolved(source, name, @follow, @rules, argument: true)
         return if stat.directory? && !@recursive && !@dirs
 

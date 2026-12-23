@@ -4323,7 +4323,16 @@ entry points, so change the list in both places together.
     is `[global CVS]`, a per-directory `.cvsignore` name is `<rule from a file read
     earlier> [per-dir .cvsignore]`, and `--delete-excluded`, `-m`, `--files-from`,
     `-R`, symlinks and protocols 27 to 31 match stock (measured line for line, 90
-    combinations of options and protocols on pulls).
+    combinations of options and protocols on pulls). An absolute `--relative`
+    argument with no `/./` marker keeps its leading slash in the line, as stock
+    says it (`/tmp/x/a/f.o`); the match and the wire name have none
+    (`Rules#note_absolute_root`, `Rules#notice_name`, `Steps#note_absolute`).
+    Measured: a relative source, the marker form, `-R` with a directory and with
+    a `/.` argument, and two arguments, same lines as stock. Not done here: an
+    absolute `--files-from` entry is refused ("a forwarded name is absolute", exit
+    2, as the base build does) where stock sends it; and two arguments given in
+    reverse order, or `-m` with several arguments, come out in the order given,
+    which stock does not do (the base build has the same order).
   - Left out, needs the CLI (not done here, no change to the CLI repo): the
     client side of a push, where stock's own sender says the `hiding` lines and
     the port client says none (its sender has no output IO for them; the CLI would

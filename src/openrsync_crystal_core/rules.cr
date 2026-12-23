@@ -69,6 +69,28 @@ module OpenRsyncCrystalCore
     # it. Nil otherwise, so a run without -vv does no extra work.
     property hiding_notice : Proc(String, Bool, String, Nil)? = nil
 
+    # The wire names of the `--relative` arguments given as absolute paths (with
+    # no `/./` marker). Stock's hiding notice says such a name with its leading
+    # slash, as the path was given (`/a/b/f.o`), while the names it sends and
+    # matches have none; #notice_hiding puts the slash back for these only.
+    @absolute_roots = Set(String).new
+
+    # Whether an argument is an absolute `--relative` source with no `/./` marker.
+    def self.absolute_relative?(source : String, relative : Bool) : Bool
+      relative && source.starts_with?('/') && !source.includes?("/./")
+    end
+
+    # Notes the wire name of such an argument (see #absolute_roots).
+    def note_absolute_root(name : String) : Nil
+      @absolute_roots << name
+    end
+
+    # The name as the hiding notice says it.
+    private def notice_name(name : String) : String
+      root = @absolute_roots.find { |candidate| name == candidate || name.starts_with?("#{candidate}/") }
+      root ? "/#{name}" : name
+    end
+
     # The lists each dir-merge rule has pulled in so far, by rule index, in
     # the order the directories were walked.
     @chains : Hash(Int32, Array(MergeRule))
@@ -763,7 +785,7 @@ module OpenRsyncCrystalCore
       return unless notice
 
       pattern = hiding_pattern(name, is_dir)
-      notice.call(name, is_dir, pattern) if pattern
+      notice.call(notice_name(name), is_dir, pattern) if pattern
     end
 
     private def deciding_pattern(path : String, is_dir : Bool, side : Side,

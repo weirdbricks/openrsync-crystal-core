@@ -157,6 +157,22 @@ class Issue272WholeFileTest < Minitest::Test
     end
   end
 
+  # Stock says an absolute --relative source as given, its leading slash kept,
+  # where the name it matches has none (measured with rsync 3.5.0).
+  def test_a_hidden_name_under_an_absolute_relative_source_keeps_its_slash
+    sink, source = fixtures
+    with_dirs(sink, source) do |_root, src, dst|
+      Dir.mkdir_p(File.join(src, "a"))
+      File.write(File.join(src, "a", "f.o"), "object\n")
+      output = run_stock(["-avvR", "--exclude=*.o", "--protocol=31",
+                          "-e", stand_in, "--rsync-path=#{server_binary}",
+                          "host:#{File.join(src, "a")}", "#{dst}/."])
+      assert_includes output, "[sender] hiding file #{File.join(src, "a", "f.o")} because of pattern *.o",
+        "the path is said with its leading slash"
+      refute File.exists?(File.join(dst, "a", "f.o")), "f.o is hidden"
+    end
+  end
+
   # At -vv a sending server tells what its rules hide from a pull, as stock's
   # sender does, and the name is not sent.
   def test_a_hidden_name_is_told_at_verbose_two_on_a_pull
