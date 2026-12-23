@@ -4309,11 +4309,6 @@ entry points, so change the list in both places together.
     below it are named once. Measured with rsync 3.5.0 at 27, 30 and 31, every
     timing, `-n` and `-b --max-delete`: the same names and counts, and the same
     trees at `-a`, `-av` and `-avv`.
-  - Not done (found while measuring part 2): at `-vv` stock prints `backed up NAME to
-    NAME~` before each `-b` removal, and this port prints nothing there. Under
-    `--delete-after` and `--delete-delay` with a cap the `(N skipped)` summary line
-    comes before the kept-directory lines, where stock puts it last; the base
-    binary already does this, so the order is not from this change.
   - `[sender] hiding file|directory NAME because of pattern P` at -vv on a pull
     from this port as the sending server (`Rules#hiding_pattern`,
     `Rules#notice_hiding`, `Sender#report_hiding`): the notice is set on the
@@ -4328,7 +4323,7 @@ entry points, so change the list in both places together.
     says it (`/tmp/x/a/f.o`); the match and the wire name have none
     (`Rules#note_absolute_root`, `Rules#notice_name`, `Steps#note_absolute`).
     Measured: a relative source, the marker form, `-R` with a directory and with
-    a `/.` argument, and two arguments, same lines as stock. Not done here: an
+    a `/.` argument, and two arguments, same lines as stock. Not done here (issue 276): an
     absolute `--files-from` entry is refused ("a forwarded name is absolute", exit
     2, as the base build does) where stock sends it; and two arguments given in
     reverse order, or `-m` with several arguments, come out in the order given,
