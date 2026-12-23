@@ -399,6 +399,25 @@ class InteropDeleteSafetyTest < Minitest::Test
     end
   end
 
+  # The root's own removals change its time, and stock has compared it by then:
+  # a root that was right is not reported as changed.
+  def test_a_during_run_does_not_report_the_root_for_its_own_removals
+    [31, 30, 29].each do |protocol|
+      words = ["-t", "-i", "--no-inc-recursive", "--delete-during"]
+      root_lines = [false, true].map do |ours|
+        with_tree(:root_first) do |source, dest|
+          [source, dest].each { |path| File.utime(Time.unix(1_600_000_000), Time.unix(1_600_000_000), path) }
+          peer = ours ? ["--rsync-path=#{server_binary}"] : [] of String
+          argv = ["-a", "--protocol=#{protocol}"] + words + ["-e", stand_in] + peer
+          run_stock(argv + ["#{source}/", "host:#{dest}/"]).output.lines.select(&.ends_with?(" ./"))
+        end
+      end
+
+      assert_equal root_lines[0], root_lines[1], "at #{protocol}"
+      assert_empty root_lines[0], "stock is not the premise at #{protocol}"
+    end
+  end
+
   # === this shard's client ===
 
   # This shard's client pulls from a stock sender: the unreadable directory is

@@ -1383,12 +1383,10 @@ a local run, a pull and a push.
     file's data, as in the first case.
   - Since issue 258 the before-run does not read a directory the list holds as
     a file, so that directory's contents go with the file's make-way, when its
-    data is asked for. At protocol 27 a push then prints the blank `*deleting`
-    line of such a name (names are not sent below 29) after the first `<f`
-    lines, where stock prints it before them. Measured with no cap: 16
-    configurations (a push at 27, `--delete-before` and `--delete`, with and
-    without missing arguments and `-n`). The order of the `*deleting` lines
-    and the tree are the same; only that line's place in the stream differs.
+    data is asked for. Its `*deleting` lines then come just before the file's
+    own line, where stock at 29 and 27 prints them with the before-run's,
+    ahead of the first file (`--delete`, `--delete-before`, a push and a pull).
+    The same lines, the same tree.
   Under `--delete-before` and a single list's `--delete-during` the scan reads
   only the directories the list holds as directories (issue 258). A name the
   list holds as a link or a file is not searched: its directory is emptied when

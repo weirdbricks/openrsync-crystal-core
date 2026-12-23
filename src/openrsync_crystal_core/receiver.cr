@@ -1136,6 +1136,7 @@ module OpenRsyncCrystalCore
       # A single list's during-run takes the root's own names before the missing
       # arguments and the make-ways, as stock's generator reaches the root first
       # (issue 258). The rest waits for the transfer, as before.
+      slots = survey_before_removals(list, links, deletions, timing)
       waiting = apply_rooted_removals(deletions, timing, list, blocked_at_scan)
       # The missing arguments' removals come after the before-run, as stock's
       # generator reaches them after its before-run (issue 253). The make-ways
@@ -1145,7 +1146,7 @@ module OpenRsyncCrystalCore
       open_directories(list) if timing.deletes_first?
       create_implied_dirs(list)
       count_created(list.entries, links)
-      rest = report_ready(survey_items(list, links))
+      rest = report_ready(slots || survey_items(list, links))
       prepare_directories(list)
       prepare_ways(list, links)
       check_follower_ways(links) if links
@@ -1314,6 +1315,16 @@ module OpenRsyncCrystalCore
       names = Set(String).new
       list.entries.each { |entry| names << entry.name unless entry.directory? }
       names
+    end
+
+    # The report of a run whose root's own removals come first
+    # (#apply_rooted_removals), nil for any other. Stock compares the root before
+    # them, so the report is taken now, or a removal's new time on the root would
+    # be said as a change (#process_chunk does the same).
+    private def survey_before_removals(list : FileList, links : HardLinks?,
+                                       deletions : Array(Delete::Candidate)?,
+                                       timing : DeleteMode) : Array(ItemSlot)?
+      survey_items(list, links) if deletions && timing.during?
     end
 
     # The removals of a single list's during-run that the root makes itself, run
