@@ -83,6 +83,26 @@ class Issue272WholeFileTest < Minitest::Test
     end
   end
 
+  # A name the sink's own rule file protects and the delivered one does not stays
+  # under `--delete-after`, whatever the verbosity: telling a protected name must
+  # not make it one the scan at the start would have removed.
+  def test_verbosity_does_not_change_what_a_late_removal_takes
+    sink, source = fixtures
+    ["-a", "-av", "-avv"].each do |flags|
+      with_dirs(sink, source) do |_root, src, dst|
+        File.write(File.join(src, ".rf"), "- other\n")
+        File.write(File.join(dst, ".rf"), "P precious\n")
+        File.touch(File.join(dst, ".rf"), STALE)
+        File.write(File.join(dst, "precious"), "kept\n")
+        File.write(File.join(dst, "stale"), "stale\n")
+        run_stock([flags, "--delete-after", "--filter=dir-merge .rf", "--protocol=31",
+                   "-e", stand_in, "--rsync-path=#{server_binary}", "#{src}/", "host:#{dst}/"])
+        assert File.exists?(File.join(dst, "precious")), "precious is kept with #{flags}"
+        refute File.exists?(File.join(dst, "stale")), "stale goes with #{flags}"
+      end
+    end
+  end
+
   # This side's receiver under `-W` takes the whole file from a stock sender
   # and leaves the sink's copy with the source's bytes.
   def test_a_whole_file_pull_lands_the_source

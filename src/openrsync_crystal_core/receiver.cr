@@ -1296,9 +1296,11 @@ module OpenRsyncCrystalCore
         Delete.scan(@sink, list, @rules, @options, backup: backup_protect,
           protocol: @session.protocol, kept: names_left_alone(list))
       end
-      started = deletions.map(&.path).to_set
+      # A name the start scan only told as protected (-vv) was not one it would
+      # remove, so it does not count as named there.
+      started = deletions.reject(&.protects?).map(&.path).to_set
       scanned.select do |candidate|
-        started.includes?(candidate.path) || made.includes?(candidate.name)
+        candidate.protects? || started.includes?(candidate.path) || made.includes?(candidate.name)
       end
     end
 
@@ -2040,7 +2042,7 @@ module OpenRsyncCrystalCore
         # find (the delete pass and the directory a link replaces) is named,
         # counted and held against `--max-delete` once.
         deletions = deletions.reject { |candidate| @dry_named.includes?(candidate.path) }
-        deletions.each { |candidate| @dry_named << candidate.path }
+        @dry_named.concat(deletions.reject(&.protects?).map(&.path))
       end
       # The cap is for the whole run, and a during-run removes one directory
       # at a time, so each call is given what the earlier ones left.

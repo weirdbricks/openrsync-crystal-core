@@ -315,17 +315,6 @@ module OpenRsyncCrystalCore
       reading.said
     end
 
-    # The name a receiving server below protocol 29 tells its client under `-v`
-    # for one entry, or nil when it names none. Measured with rsync 3.5.0 at 27
-    # and 28: each directory a dry run would create (`./` for the transfer root)
-    # and each existing directory a real run gives a new time or attributes
-    # (`NAME/`, so a directory a removal moved is named) is named, and each symlink
-    # a run creates or replaces (`NAME -> TARGET`). A new directory of a real run
-    # is not named, an existing directory whose time is already right is not, an
-    # unchanged symlink is not named, and `-i` and `--out-format` name none of
-    # these. With `--omit-dir-times` no directory's time is compared, so none is
-    # named. From 29 the client prints these names from its own list, so nothing
-    # is sent here.
     # A dry run makes no link, so a follower is named where it stands in the list,
     # as `NAME => LEADER` (measured at 27 with `-aHvvn`). A real run names the link
     # once it is made (#report_made_link).
@@ -338,6 +327,17 @@ module OpenRsyncCrystalCore
       "#{entry.name} => #{leader}"
     end
 
+    # The name a receiving server below protocol 29 tells its client under `-v`
+    # for one entry, or nil when it names none. Measured with rsync 3.5.0 at 27
+    # and 28: each directory a dry run would create (`./` for the transfer root)
+    # and each existing directory a real run gives a new time or attributes
+    # (`NAME/`, so a directory a removal moved is named) is named, and each symlink
+    # a run creates or replaces (`NAME -> TARGET`). A new directory of a real run
+    # is not named, an existing directory whose time is already right is not, an
+    # unchanged symlink is not named, and `-i` and `--out-format` name none of
+    # these. With `--omit-dir-times` no directory's time is compared, so none is
+    # named. From 29 the client prints these names from its own list, so nothing
+    # is sent here.
     private def below_29_name(entry : FileEntry, links : HardLinks?) : String?
       return unless @server && @session.protocol < 29 && @options.verbose > 0
 

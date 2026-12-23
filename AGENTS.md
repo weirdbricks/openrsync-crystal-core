@@ -4239,8 +4239,8 @@ entry points, so change the list in both places together.
     is not a top directory, as stock counts a nested kept directory (measured
     with `--filter='P keep'` at 27, 30 and 31, every timing, caps 0 to 6: the
     counts and the names match).
-  - A dry run says a nested kept directory `deleting NAME/` while the cap has
-    room at its turn (`dry_room_for_kept?`), and counts it against the cap, as
+  - A dry run says a nested kept directory `deleting NAME/` without a cap, or while
+    the cap has room at its turn (`dry_room_for_kept?`), and counts it against the cap, as
     stock does (measured at 27, 30 and 31, `-n` and `-b` too, every timing,
     caps 0 to 6: the counts and the names match).
   - Still not done: the sender's `[sender] hiding file NAME because of pattern P`
@@ -4259,7 +4259,10 @@ entry points, so change the list in both places together.
     per-directory file is `<rule from a file read earlier> [per-dir .rf]` as stock
     prints it, and a name the sender sent that a rule protects is told too.
     Measured against stock as a push with `-avv`: `--exclude` and `--filter`
-    rules at 31 under every timing, and at 27 and with `-n` too. Still differing: the order within a listed directory (a protected
+    rules at 31 under every timing, and at 27 and with `-n` too. Every reader of
+    the candidates has to skip these (`protects?`): `settled_at_end` took one for a
+    name the start scan would remove, and `-avv --delete-after` then deleted what
+    `-av` keeps. Still differing: the order within a listed directory (a protected
     name there can come after the deletions of that directory; stock says it
     first), and a pull by the port client does not print the lines (the client's
     own receiver is not given them).

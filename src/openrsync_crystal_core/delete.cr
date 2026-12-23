@@ -611,10 +611,10 @@ module OpenRsyncCrystalCore
     end
 
     # Whether a dry run says a nested kept directory as deleted: it is not the
-    # top of the list, the cap is set and still has room at its turn.
+    # top of the list, and a cap, if there is one, still has room at its turn.
     private def dry_room_for_kept?(candidate : Candidate, options : Options,
                                    limit : Int64?, count : Int) : Bool
-      !options.dry_run.disabled? && !candidate.top? && !limit.nil? && count.to_i64 < limit
+      !options.dry_run.disabled? && !candidate.top? && (limit.nil? || count.to_i64 < limit)
     end
 
     # A directory the scan found kept that the cap comes too late for is one skip
