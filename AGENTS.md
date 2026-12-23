@@ -2135,8 +2135,7 @@ tree its runs leave behind — and each has a spec of its own in
   a cap that a removal made after the lines are said uses up (the during-run's
   deferred names, the delay run) is not known yet at that point, so the line
   and the count are still given (`--max-delete=1` with a removal the run makes
-  first). `--force -b` over a directory still differs from stock's tree (stock
-  removes the copy too, this port keeps the directory).
+  first).
   A dry run's follower over another kind of name is compared with what the name
   holds and is not counted (issue 257): `hf.s.p.....` over a symlink or a
   directory, `hf.s.......` over a fifo, as stock prints them (measured with `-n`
@@ -2151,6 +2150,39 @@ tree its runs leave behind — and each has a spec of its own in
   A dry run asks the same questions and removes nothing (see "A dry run
   changes nothing on disk"). `--force` travels only onto a receiving peer's
   command line (measured: a push asks for `--force`, a pull asks for nothing).
+- **A copy this run makes for `--backup` is kept, on purpose (issue 264).** When
+  a directory must give way to a hard link, stock 3.5.0 moves `n/i` to `n/i~`,
+  cannot remove `n` because the copy is in it, and then, when it makes the link,
+  deletes `n/i~` again. The old bytes are gone although `-b` asked to keep them.
+  This side does not do that and will not: no copy a run makes for `--backup` is
+  removed by that same run. The copy stays in its directory, the directory
+  stays, the link is refused and the run exits 23. A difference from stock here
+  is deliberate, so do not file it. Measured with stock 3.5.0 and this side
+  over `--force -b`, `--force -b --suffix=.old`, `--backup-dir` (absolute, and
+  relative inside the destination), `--delete -b` at every timing and
+  `--delete --force -b`; groups of two and three regular files, symlinks or
+  fifos, with the directory at the leader's name or at a follower's; a directory
+  holding one file, several files or a nested directory; single lists at 27, 29,
+  30 and 31, and chunked lists at 30 and 31 where stock did not hang (288 of the
+  720 chunked configurations were left out, since stock's push over `-H` hung
+  under `timeout 8`). Of the 1,872 configurations compared, the first run of
+  this side's server (a stock client pushing) and of `port-cli` pulling kept
+  every old copy; stock's own push lost them in 204 (its pull in 204 too), all under
+  `--force -b`, with or without a suffix. A push through `port-cli` to a stock
+  server loses the same copies as stock's push, because the stock receiver makes
+  that removal. The second run is another run, and stock's rule decides it:
+  copies are never removed under `--delete` (any timing, `-b` alone or with a
+  suffix), and a `--backup-dir` copy is not removed either, absolute or
+  relative. Under `--force -b` without `--delete`, a second run removes the
+  copies the first run left in a directory it replaces with a file or a link,
+  and stock's second run does the
+  same on this side's first-run state (72 of 72 configurations, protocol 31, a
+  single list). Exit statuses match stock's except in 72 configurations where
+  stock exits 13 (three-name symlink or fifo groups, chunked, at 30 and 31, the
+  directory at a follower's name) and this side exits 23 with the same copies.
+  Pinned by `test_a_pull_keeps_the_copy_a_run_makes_where_a_link_cannot_replace_its_directory`
+  and `test_a_push_keeps_the_copy_a_run_makes_where_a_link_cannot_replace_its_directory`
+  in `spec/interop_backup_spec.cr`, which assert this side's tree, not stock's.
 - **`--list-only` speaks the wire of a transfer that asks for no file.** A
   receiving side reads the list, prints it and creates nothing; the phases close
   the way an empty transfer's do (`Receiver#run_listing`), and the sink is never

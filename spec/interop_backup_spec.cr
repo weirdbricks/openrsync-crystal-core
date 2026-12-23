@@ -1042,6 +1042,69 @@ class InteropBackupTest < Minitest::Test
     end
   end
 
+  # A copy a run makes for `--backup` is kept by that run. The sink's `n` is a
+  # directory with `n/i` in it, and the source's `n` and `o` are one file. Stock
+  # 3.5.0 empties `n` into `n/i~`, refuses to remove the directory, and at the link
+  # deletes the copy it has just made, so the old bytes of `n/i` are gone (issue
+  # 264, measured at 27 to 31). This side keeps the copy in place, refuses the
+  # link and exits 23; the assertions are on this side's tree, because stock's
+  # differs on purpose (AGENTS.md, "A copy this run makes for --backup is kept").
+  def test_a_pull_keeps_the_copy_a_run_makes_where_a_link_cannot_replace_its_directory
+    [27, 29, 30, 31].each do |protocol|
+      {"--force -b"  => options(backup: true, force_delete: true),
+       "--delete -b" => options(backup: true, del: DeleteMode::Before)}.each do |flags, opts|
+        with_link_over_directory do |source, dest|
+          pull(opts.copy_with(hard_links: true), source, dest, protocol)
+
+          assert_link_refused_copy_kept(dest, "a pull with #{flags} at protocol #{protocol}")
+        end
+      end
+    end
+  end
+
+  # The same shape pushed by a stock client to this side's server, which is
+  # the other receiver this side has. Stock's client reports the refusal with
+  # exit 23 as its own server does.
+  def test_a_push_keeps_the_copy_a_run_makes_where_a_link_cannot_replace_its_directory
+    [27, 29, 30, 31].each do |protocol|
+      with_link_over_directory do |source, dest|
+        output = IO::Memory.new
+        status = Process.run("rsync",
+          push_argv(source, dest, ["-H", "--force", "-b", "--protocol=#{protocol}"]),
+          output: output, error: output).exit_code
+
+        assert_equal 23, status, "a push at protocol #{protocol}: #{output}"
+        assert_link_refused_copy_kept(dest, "a push at protocol #{protocol}")
+      end
+    end
+  end
+
+  # A source with `n` and `o` as one file, and a sink whose `n` is a directory
+  # holding `i`. The yielded paths are the source and the sink.
+  private def with_link_over_directory(&)
+    root = File.join(Dir.tempdir, "openrsync-bak-link-#{Random::Secure.hex(6)}")
+    source = File.join(root, "source")
+    dest = File.join(root, "dest")
+    begin
+      Dir.mkdir_p(source)
+      File.write(File.join(source, "n"), "n\n")
+      File.link(File.join(source, "n"), File.join(source, "o"))
+      Dir.mkdir_p(File.join(dest, "n"))
+      File.write(File.join(dest, "n", "i"), "i\n")
+      File.utime(OLD, OLD, File.join(dest, "n", "i"))
+      yield source, dest
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  private def assert_link_refused_copy_kept(dest : String, message : String) : Nil
+    assert File.directory?(File.join(dest, "n")), "#{message}: n stays a directory"
+    assert_equal "i\n", File.read(File.join(dest, "n", "i~")), "#{message}: the copy n/i~ is kept"
+    refute File.exists?(File.join(dest, "n", "i")), "#{message}: n/i was moved, not kept"
+    assert_equal "n\n", File.read(File.join(dest, "o")), "#{message}: o is the source's file"
+  end
+
   # What stock says and how it exits for a run that refuses its backup
   # directory, with the output both streams gave.
   private def stock_refusal(source : String, dest : String, args : Array(String)) : {Int32, String}
