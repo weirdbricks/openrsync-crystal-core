@@ -238,9 +238,9 @@ module OpenRsyncCrystalCore
       @chunks = nil
       @nodes = nil
       @skipped = [] of String
-      # A sending server at -vv says what its rules hide, once per name (stock
-      # says each name it hides once, and a name the walk meets again is not told
-      # again). The list is the same with or without it.
+      # A sending server at -vv says what its rules hide, each time the walk
+      # meets the name, as stock does (an argument given twice is told twice).
+      # The list is the same with or without it.
       if @server && @options.verbose > 1
         @rules.hiding_notice = ->(name : String, is_dir : Bool, pattern : String) do
           report_hiding(name, is_dir, pattern)

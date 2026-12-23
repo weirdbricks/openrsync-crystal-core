@@ -601,6 +601,9 @@ module OpenRsyncCrystalCore
     # tmpfs and ext4). A name's line therefore comes at the first candidate under
     # its directory, and the order of the deletions is the list's own.
     private def protects_by_entry(candidates : Array(Candidate)) : Hash(Int32, Array(Candidate))
+      told = {} of Int32 => Array(Candidate)
+      return told unless candidates.any?(&.protects?)
+
       first = {} of String => Int32
       candidates.each_with_index do |candidate, index|
         dir = File.dirname(candidate.path)
@@ -619,7 +622,6 @@ module OpenRsyncCrystalCore
           order << {first[dir], dir.count('/'), position, protected_name}
         end
       end
-      told = {} of Int32 => Array(Candidate)
       order.sort_by { |entry, depth, position, _| {entry, depth, position} }.each do |entry, _, _, protected_name|
         (told[entry] ||= [] of Candidate) << protected_name
       end
