@@ -4243,6 +4243,14 @@ entry points, so change the list in both places together.
     the cap has room at its turn (`dry_room_for_kept?`), and counts it against the cap, as
     stock does (measured at 27, 30 and 31, `-n` and `-b` too, every timing,
     caps 0 to 6: the counts and the names match).
+  - `[generator] protecting file|directory NAME` placement (`protects_by_entry`,
+    `Delete.apply`): stock tells a directory's protected names before anything
+    under that directory is deleted, the nearer directory first, then in the order
+    its entries are read (readdir, measured on tmpfs). A protected name's line is
+    told before the first candidate under its directory and the deletions keep
+    their order. Measured with rsync 3.5.0 at 27, 30 and 31 over four layouts,
+    every timing and `-n`: the same lines in the same order (96 cases). Trees at
+    `-a`, `-av` and `-avv` equal, 64 cases with `-b`, `-n`, `--max-delete`.
   - `cannot delete non-empty directory: NAME` under `-b` (`Delete.apply`,
     `left_behind`, `held_directory?`): a non-top directory a removal left behind
     that still holds a directory the run left behind is named a second time, as

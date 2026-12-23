@@ -594,6 +594,38 @@ module OpenRsyncCrystalCore
       false
     end
 
+    # The protected names of a list, keyed by the index of the candidate each is
+    # told before. Stock tells a directory's protected names before anything under
+    # that directory is deleted, the nearer directory first and then, within one
+    # directory, in the order its entries are read (measured with stock 3.5.0 on
+    # tmpfs and ext4). A name's line therefore comes at the first candidate under
+    # its directory, and the order of the deletions is the list's own.
+    private def protects_by_entry(candidates : Array(Candidate)) : Hash(Int32, Array(Candidate))
+      first = {} of String => Int32
+      candidates.each_with_index do |candidate, index|
+        dir = File.dirname(candidate.path)
+        loop do
+          first[dir] ||= index
+          parent = File.dirname(dir)
+          break if parent == dir
+          dir = parent
+        end
+      end
+      order = [] of Tuple(Int32, Int32, Int32, Candidate)
+      candidates.select(&.protects?).group_by { |named| File.dirname(named.path) }.each do |dir, held|
+        read = (Dir.children(dir) rescue [] of String)
+        held.each_with_index do |protected_name, index|
+          position = read.index(File.basename(protected_name.path)) || index
+          order << {first[dir], dir.count('/'), position, protected_name}
+        end
+      end
+      told = {} of Int32 => Array(Candidate)
+      order.sort_by { |entry, depth, position, _| {entry, depth, position} }.each do |entry, _, _, protected_name|
+        (told[entry] ||= [] of Candidate) << protected_name
+      end
+      told
+    end
+
     # A name a protecting rule keeps is told to `protecting` when the run says its
     # names (-vv): it becomes a candidate that #apply tells and does not count,
     # in the scan's order, so the line comes where stock's does. Nothing else
@@ -850,15 +882,16 @@ module OpenRsyncCrystalCore
       blocked = Set(String).new
       # The parents of the directories a removal left behind (see below).
       holding = Set(String).new
-      candidates.each do |candidate|
+      told_before = protects_by_entry(candidates)
+      candidates.each_with_index do |candidate, index|
         # Called before each name, so a run that was asked to stop does not
         # take the rest of a long list of removals with it.
         interrupt.try(&.call)
-        # A protected name is only told: it is neither removed nor counted.
-        if candidate.protects?
-          protecting.try(&.call(candidate))
-          next
-        end
+        # The protected names a directory holds are told before the first name
+        # under it (see #protects_by_entry); a protected name is only told, and
+        # is neither removed nor counted.
+        told_before[index]?.try(&.each { |protected_name| protecting.try(&.call(protected_name)) })
+        next if candidate.protects?
         if candidate.keeps?
           say_kept(candidate, options, kept, count, limit)
           if dry_room_for_kept?(candidate, options, limit, count)

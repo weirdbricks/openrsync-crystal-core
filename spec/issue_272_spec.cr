@@ -121,6 +121,25 @@ class Issue272WholeFileTest < Minitest::Test
     end
   end
 
+  # Stock tells the protected names of a directory before anything under it is
+  # deleted, so those lines come first and the deletions keep their order.
+  def test_a_protected_name_is_told_before_its_directory_is_deleted_from
+    sink, source = fixtures
+    with_dirs(sink, source) do |_root, src, dst|
+      Dir.mkdir_p(File.join(dst, "d"))
+      File.write(File.join(dst, "d", "keep"), "kept\n")
+      File.write(File.join(dst, "d", "z"), "gone\n")
+      File.write(File.join(dst, "d", "a"), "gone\n")
+      output = run_stock(["-avv", "--delete", "--filter=P keep", "--protocol=31",
+                          "-e", stand_in, "--rsync-path=#{server_binary}",
+                          "#{src}/", "host:#{dst}/"])
+      protecting = output.index("[generator] protecting file d/keep because of pattern keep") || -1
+      deleting = output.index("deleting d/z") || -1
+      assert(0 <= protecting && protecting < deleting, "the protecting line comes before d's deletions")
+      assert_includes output, "deleting d/a\n"
+    end
+  end
+
   # At -vv a sending server tells what its rules hide from a pull, as stock's
   # sender does, and the name is not sent.
   def test_a_hidden_name_is_told_at_verbose_two_on_a_pull
