@@ -140,6 +140,23 @@ class Issue272WholeFileTest < Minitest::Test
     end
   end
 
+  # Below protocol 29 a receiver names a hard link it made as `NAME => LEADER`
+  # under -i too, after the item lines (measured with rsync 3.5.0 at 27).
+  def test_a_made_hard_link_is_named_under_itemize_at_protocol_27
+    sink, source = fixtures
+    with_dirs(sink, source) do |_root, src, dst|
+      File.write(File.join(src, "ha"), "shared\n")
+      File.link(File.join(src, "ha"), File.join(src, "hb"))
+      output = run_stock(["-aHvvi", "--protocol=27",
+                          "-e", stand_in, "--rsync-path=#{server_binary}",
+                          "#{src}/", "host:#{dst}/"])
+      assert_includes output.lines, "ha => hb"
+      leader = OpenRsyncCrystalCore::FileIdentity.of(File.join(dst, "ha"))
+      follower = OpenRsyncCrystalCore::FileIdentity.of(File.join(dst, "hb"))
+      assert_equal leader, follower, "the follower is linked to its leader"
+    end
+  end
+
   # At -vv a sending server tells what its rules hide from a pull, as stock's
   # sender does, and the name is not sent.
   def test_a_hidden_name_is_told_at_verbose_two_on_a_pull

@@ -4294,11 +4294,15 @@ entry points, so change the list in both places together.
     own receiver is not given them).
   - A hard link a receiving server makes below 29 under `-v` is named
     `NAME => LEADER` after the transfer, as stock does (`report_made_link`,
-    measured at 27 with `-aHv` and `-aHvv`), and in a dry run where it stands in
-    the list (`dry_run_follower_name`, with `-aHvvn`). Still differing: under
-    `-i` at 27 stock prints the bare `NAME => LEADER` and this port prints none,
-    and at 31 a real run's arrow line comes after the file lines in stock and
-    before them here.
+    measured at 27 with `-aHv`, `-aHvv`, `-aHvi` and `-aHvvi`, one pair, and in a
+    dry run where it stands in the list (`dry_run_follower_name`, with `-aHvvn`).
+    Under `-i` the line is said too (the item line is the item's own; the arrow
+    line is an extra line below 29). Still differing: at -vv the arrow lines come
+    after stock's `total:` line, because this port makes the links once at the end
+    of the file phase (`link_followers`) and stock makes each as its leader
+    arrives; with several links stock's order is not the list's, and this port's
+    order is the same as before (base binary, `-aHv`); and at 29 and 31 the arrow
+    line comes before its follower's file line here and after it in stock.
 - **`Delete.scan_directory` pops its rules by hand, not in an `ensure`.** A build
   of Crystal 1.22.3 with incremental-compilation patches (LLVM 23) runs that
   `ensure` twice, so the scan lost the root's rule file and removed a name it

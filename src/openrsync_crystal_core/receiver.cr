@@ -9080,12 +9080,11 @@ module OpenRsyncCrystalCore
     end
 
     # Below protocol 29 a receiving server names a hard link it has just made as
-    # `NAME => LEADER` under `-v`, after the transfer, as stock does (measured at
-    # 27 with `-aHv` and `-aHvv`; from 29 the client prints it from the item
-    # flags). Under `-i` the line is the item's own, so nothing is said here.
+    # `NAME => LEADER` under `-v` (and under `-i`, which says the item lines too),
+    # after the transfer, as stock does (measured at 27 with `-aHv`, `-aHvv`,
+    # `-aHvi` and `-aHvvi`; from 29 the client prints it from the item flags).
     private def report_made_link(follower : String, leader : String) : Nil
       return unless @server && @session.protocol < 29 && @options.verbose > 0
-      return if @options.itemizing?
 
       InfoLines.new(@session.wire).puts("#{LogFile.escaped(follower)} => #{LogFile.escaped(leader)}")
     end
