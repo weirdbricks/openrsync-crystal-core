@@ -5942,7 +5942,12 @@ module OpenRsyncCrystalCore
     # sender's copy and the run exits 0). The offer has to be settled before any
     # of the request is written, or the failure would leave half of it on the
     # wire.
+    #
+    # Under `-W` nothing is offered: the sender answers with the whole file
+    # (measured: stock sends an empty block set, and its totals read
+    # `matches=0 hash_hits=0`, `data=` the file's length, issue 272).
     private def offer_for(index : Int32, entry : FileEntry, csum : Int32) : BlkSet
+      return empty_blocks if @options.whole_file
       append_request?(index) ? append_head(entry, path_for(entry)) : basis_blocks(entry, csum)
     rescue File::Error | BasisShrank
       empty_blocks

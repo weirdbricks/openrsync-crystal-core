@@ -3758,9 +3758,15 @@ entry points, so change the list in both places together.
   31); the local path an entry is read from still keeps the marker, only the
   wire name is measured from it.
 
-- **Whole-file and delta both work, but the receiver always offers blocks.**
-  It sends real block checksums when a copy exists, and the sender matches
-  them.
+- **Whole-file and delta both work.** The receiver sends real block checksums
+  when a copy exists, and the sender matches them, except under `-W`
+  (`Options#whole_file`, on either side): then it offers an empty block set
+  and the sender sends the file whole, as stock does. Measured against stock
+  3.5.0 at 27, 29, 30 and 31, push and pull, with `--inplace`, `--partial`,
+  `--no-inc-recursive`, `-H`, `--delete`, an empty destination, and
+  `--compare-dest`, `--copy-dest`, `--link-dest`, `--fuzzy` (the same trees and
+  exit statuses; the CLI prints nothing and has no `--fuzzy`). `-W --append` is
+  refused by both, with the same message.
 
 - **Extended attributes are rsync's, not openrsync's.** openrsync carries none
   at all, so the block and the request round follow stock rsync's format (see
@@ -4153,8 +4159,7 @@ entry points, so change the list in both places together.
   `total: matches=N  hash_hits=N  false_alarms=N data=N` (`BlkMatcher`'s
   `blocks_matched`, `hash_hits`, `false_alarms`, and the literal bytes). Not
   done: `-vvv`, and what issue 272 lists (`NAME exists`, `not creating new file`,
-  `protecting file`, the lines `-vvi` gives unchanged names, a skip count, and the
-  block sums still sent under `-W`).
+  `protecting file`, the lines `-vvi` gives unchanged names, a skip count).
 - **`Delete.scan_directory` pops its rules by hand, not in an `ensure`.** A build
   of Crystal 1.22.3 with incremental-compilation patches (LLVM 23) runs that
   `ensure` twice, so the scan lost the root's rule file and removed a name it
@@ -4610,8 +4615,7 @@ entry points, so change the list in both places together.
   The options that are read and act on nothing are the ones
   where doing nothing *is* the faithful answer: `--skip-compress`, whose per-file
   skip logic rsync 3.5 compiles out so the list changes no bytes, `-J` and `-O`
-  on a receiver, `-W` where the receiver always offers
-  blocks, `--stats` and `--info`, which name output this shard does not print,
+  on a receiver, `--stats` and `--info`, which name output this shard does not print,
   and a size filter on a receiving side, whose sender has already dropped what
   the filter hides.
 
@@ -4965,9 +4969,9 @@ it did when every answer took the second pass.
   writes `--no-W` when `--inplace` and an explicit `--no-W` come together (not
   with `--append`, and not for `--no-W` alone), so `ServerArgv` reads `-W`,
   `--whole-file`, `--no-W` and `--no-whole-file` last-one-wins, as stock does.
-  The flag only decides the `--append` refusal: the receiver offers blocks
-  whatever it is told (see "Deliberate divergences"), so `--no-W` changes no
-  delta. This port's client never writes `--no-W` and does not need to: a stock
-  server gives it a delta with or without the word.
+  The flag decides the `--append` refusal, and whether the receiver offers
+  block sums: `-W` offers none (issue 272), `--no-W` offers them. This port's
+  client never writes `--no-W` and does not need to: a stock server gives it a
+  delta with or without the word.
 
 [or]: https://github.com/kristapsdz/openrsync

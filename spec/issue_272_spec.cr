@@ -1,0 +1,183 @@
+require "./spec_helper"
+require "file_utils"
+
+# Issue 272: under `-W` the receiver sends no block sums, so the sender sends
+# the whole file (stock 3.5.0 totals read `matches=0`, `Matched data: 0`). The
+# push is against stock's own client with this side's server, and the pull is
+# this side's receiver against a stock sender. The other lines of the issue
+# are measured in AGENTS.md; this spec holds the transfer to stock's counts.
+class Issue272WholeFileTest < Minitest::Test
+  include OpenRsyncCrystalCore
+
+  STAND_IN = "#!/bin/sh\nhost=\"$1\"; shift\nexec /bin/sh -c \"$*\"\n"
+
+  OLD = Time.unix(1_600_000_000)
+
+  # The sink's copy is stamped apart from the source, or the run calls it up to date.
+  STALE = Time.unix(1_600_003_600)
+
+  TRANSFER_TIMEOUT = 2.minutes
+
+  @@server : String?
+  @@stand_in : String?
+
+  # The file the sink holds is the source with ten bytes changed, so a delta
+  # would match nearly every block and a whole-file offer matches none.
+  private def fixtures : {Bytes, Bytes}
+    source = Random.new(272).random_bytes(40_000)
+    sink = source.dup
+    "XXXXXXXXXX".to_slice.copy_to(sink[1_000, 10])
+    {sink, source}
+  end
+
+  # A stock client pushes into this side's server. Stock's own totals say
+  # what the sender sent: nothing matched, and the file as literal bytes.
+  def test_a_whole_file_push_sends_the_whole_file
+    sink, source = fixtures
+    [27, 31].each do |protocol|
+      [[] of String, ["--inplace"], ["--partial"]].each do |extra|
+        label = "protocol #{protocol}, #{extra.join(" ")}"
+        with_dirs(sink, source) do |_root, src, dst|
+          output = run_stock(["-a", "-W", "--stats", "--protocol=#{protocol}"] + extra +
+                             ["-e", stand_in, "--rsync-path=#{server_binary}",
+                              "#{src}/", "host:#{dst}/"])
+          matched, literal = stats_of(output)
+          assert_equal 0_i64, matched, "matched bytes: #{label}"
+          assert_equal source.size.to_i64, literal, "literal bytes: #{label}"
+          assert_equal source, File.read(File.join(dst, "f")).to_slice, "tree: #{label}"
+        end
+      end
+    end
+  end
+
+  # Without `-W` the same push matches most blocks, which shows the basis is
+  # really there for the whole-file run to ignore.
+  def test_the_same_push_without_whole_file_matches_blocks
+    sink, source = fixtures
+    with_dirs(sink, source) do |_root, src, dst|
+      output = run_stock(["-a", "--no-whole-file", "--stats", "--protocol=31",
+                          "-e", stand_in, "--rsync-path=#{server_binary}",
+                          "#{src}/", "host:#{dst}/"])
+      matched, _literal = stats_of(output)
+      assert matched > 30_000, "a delta should match most of the file (matched #{matched})"
+      assert_equal source, File.read(File.join(dst, "f")).to_slice
+    end
+  end
+
+  # This side's receiver under `-W` takes the whole file from a stock sender
+  # and leaves the sink's copy with the source's bytes.
+  def test_a_whole_file_pull_lands_the_source
+    sink, source = fixtures
+    [27, 31].each do |protocol|
+      with_dirs(sink, source) do |_root, src, dst|
+        options = Options.new(recursive: true, preserve_times: true, preserve_perms: true,
+          whole_file: true)
+        pull(options, src, dst, protocol)
+        assert_equal source, File.read(File.join(dst, "f")).to_slice, "protocol #{protocol}"
+      end
+    end
+  end
+
+  # Matched and literal bytes from stock's client `--stats`.
+  private def stats_of(output : String) : {Int64, Int64}
+    matched = output.match!(/Matched data: ([\d,]+) bytes/)[1].delete(',').to_i64
+    literal = output.match!(/Literal data: ([\d,]+) bytes/)[1].delete(',').to_i64
+    {matched, literal}
+  end
+
+  private def run_stock(argv : Array(String)) : String
+    output = IO::Memory.new
+    diagnostics = IO::Memory.new
+    process = Process.new("timeout", ["110", "rsync"] + argv, output: output, error: diagnostics)
+    status = process.wait
+    raise Error.new("rsync exited #{status.exit_code}: #{output}\n#{diagnostics}") unless status.success?
+
+    output.to_s
+  end
+
+  # This side's receiving role against a stock sender.
+  private def pull(options : Options, source : String, dest : String, protocol : Int32) : Nil
+    argv = ServerArgs.build(options, :receiver, sources: ["#{source}/"], protocol: protocol)
+    child = Transport::Child.new(argv)
+    begin
+      session = Session.new(Wire.new(child), local_version: protocol)
+      Handshake.client(session)
+      receiver = Receiver.new(session, options, dest, sources: ["#{source}/"])
+      finished = Channel(Exception?).new(1)
+      spawn do
+        error = nil
+        begin
+          receiver.run
+        rescue ex
+          error = ex
+        end
+        finished.send(error)
+      end
+      select
+      when result = finished.receive
+        raise result if result
+      when timeout(TRANSFER_TIMEOUT)
+        child.terminate
+        raise Error.new("the pull did not finish")
+      end
+      child.close_write
+      stderr = child.stderr.gets_to_end
+      status = child.wait(30.seconds)
+      assert_equal 0, status, "rsync exited #{status}: #{stderr}"
+    ensure
+      child.close
+    end
+  end
+
+  private def with_dirs(sink : Bytes, source : Bytes, &)
+    root = File.join(Dir.tempdir, "openrsync-issue272-#{Random::Secure.hex(6)}")
+    src = File.join(root, "src")
+    dst = File.join(root, "dst")
+    begin
+      Dir.mkdir_p(src)
+      Dir.mkdir_p(dst)
+      File.write(File.join(src, "f"), source)
+      File.utime(OLD, OLD, File.join(src, "f"))
+      File.write(File.join(dst, "f"), sink)
+      File.utime(STALE, STALE, File.join(dst, "f"))
+      yield root, src, dst
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  private def stand_in : String
+    @@stand_in ||= begin
+      root = File.join(Dir.tempdir, "openrsync-issue272-prog-#{Random::Secure.hex(6)}")
+      Dir.mkdir_p(root)
+      path = File.join(root, "stand-in")
+      File.write(path, STAND_IN)
+      File.chmod(path, 0o755)
+      at_exit { FileUtils.rm_rf(root) }
+      path
+    end
+  end
+
+  private def server_binary : String
+    @@server ||= build_server
+  end
+
+  private def build_server : String
+    root = File.join(Dir.tempdir, "openrsync-issue272-server-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    binary = File.join(root, "rsync-server")
+    source = File.expand_path("support/rsync_server.cr", __DIR__)
+    command = ["crystal", "build", "--no-debug", source, "-o", binary]
+    lock = File.join(ENV["HOME"]? || Dir.tempdir, ".cache", "agent-compile.lock")
+    if File.directory?(File.dirname(lock)) && Process.run("flock", ["-n", lock, "true"]).success?
+      command = ["flock", lock] + command
+    end
+    output = IO::Memory.new
+    status = Process.run(command.first, command[1..], output: output, error: output,
+      chdir: File.expand_path("..", __DIR__))
+    raise "could not build #{source}:\n#{output}" unless status.success?
+
+    at_exit { FileUtils.rm_rf(root) }
+    binary
+  end
+end
