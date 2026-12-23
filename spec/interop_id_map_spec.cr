@@ -1155,7 +1155,7 @@ class InteropIdMapTest < Minitest::Test
   end
 
   # The refused owners are said in stock's order, not only as a set (issue 244):
-  # the generator's lines first, the transfer root before anything, then each
+  # the generator's lines, the transfer root before anything, then each
   # directory in the walk; then the receiver's, each file in the walk. The walk
   # puts a directory's files before its subdirectories, and sorts a directory
   # as its name with a `/` after it (`sib-x` before `sib`). At protocol 27 the
@@ -1186,7 +1186,14 @@ class InteropIdMapTest < Minitest::Test
           assert_equal stock_status, status, "the exit status differs from stock #{label}"
           assert_equal 23, status, "a refused chown is not a clean run #{label}"
           refute_empty theirs, "stock described no refused chown #{label}"
-          assert_equal theirs, ours, "the refused chowns are said in another order than stock's #{label}"
+          # Stock's generator and receiver are two processes, and under load its
+          # receiver's lines come among its generator's (measured at 30 and 31).
+          # Only the order within each is stock's to keep.
+          ["[generator]", "[receiver]"].each do |role|
+            assert_equal theirs.select(&.includes?(role)), ours.select(&.includes?(role)),
+              "the refused chowns of the #{role} are said in another order than stock's #{label}"
+          end
+          assert_equal theirs.sort, ours.sort, "the refused chowns differ from stock's #{label}"
           assert_equal walk_state(reference), walk_state(dest), "the tree differs from stock's #{label}"
         end
       end
