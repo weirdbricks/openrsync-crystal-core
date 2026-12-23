@@ -2491,6 +2491,10 @@ module OpenRsyncCrystalCore
         # A backup directory that is not one is refused here, before anything
         # is written (issue 262).
         scheme.check_directory!
+        # The receiving server says which backup directory it uses, at `-vv`
+        # and before any file line (stock does the same; a pull's client does
+        # not, so only the server tells it).
+        scheme.named_line.try { |line| tell_peer(line) } if @server && @options.verbose > 1
         scheme.dress = ->(name : String) { backup_dress(name) }
         # A copy of a file keeps the owner and group of the file it copies, as
         # stock's does (issue 204): the old file's ids, by the rules that

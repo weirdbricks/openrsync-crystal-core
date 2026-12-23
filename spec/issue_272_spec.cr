@@ -235,6 +235,43 @@ class Issue272WholeFileTest < Minitest::Test
     end
   end
 
+  # At `-vv` a receiving server names the `--backup-dir` it uses before any file
+  # line: `(new) backup_dir is NAME` when the directory is not there yet, and
+  # without `(new)` when it is, with the trailing slash dropped (stock with
+  # rsync 3.5.0, push at 27 and 31). `-v` names none of it.
+  def test_a_backup_dir_is_named_before_the_file_lines
+    sink, source = fixtures
+    [27, 31].each do |protocol|
+      with_dirs(sink, source) do |_root, src, dst|
+        File.write(File.join(src, "keep"), "new\n")
+        File.write(File.join(dst, "keep"), "old\n")
+        output = run_stock(["-avv", "--backup-dir=bk/", "--protocol=#{protocol}",
+                            "-e", stand_in, "--rsync-path=#{server_binary}",
+                            "#{src}/", "host:#{dst}/"])
+        named = output.index("(new) backup_dir is bk\n") || -1
+        file = output.index("keep") || -1
+        assert(0 <= named && named < file, "the directory is named first at protocol #{protocol}")
+      end
+      with_dirs(sink, source) do |_root, src, dst|
+        Dir.mkdir_p(File.join(dst, "bk"))
+        File.write(File.join(src, "keep"), "new\n")
+        File.write(File.join(dst, "keep"), "old\n")
+        output = run_stock(["-avv", "--backup-dir=bk", "--protocol=#{protocol}",
+                            "-e", stand_in, "--rsync-path=#{server_binary}",
+                            "#{src}/", "host:#{dst}/"])
+        assert_includes output, "backup_dir is bk\n", "an existing directory is named"
+        refute_includes output, "(new) backup_dir", "an existing directory is not new"
+      end
+      with_dirs(sink, source) do |_root, src, dst|
+        File.write(File.join(src, "keep"), "new\n")
+        output = run_stock(["-av", "--backup-dir=bk", "--protocol=#{protocol}",
+                            "-e", stand_in, "--rsync-path=#{server_binary}",
+                            "#{src}/", "host:#{dst}/"])
+        refute_includes output, "backup_dir", "-v names no backup directory"
+      end
+    end
+  end
+
   # At -vv a sending server tells what its rules hide from a pull, as stock's
   # sender does, and the name is not sent.
   def test_a_hidden_name_is_told_at_verbose_two_on_a_pull

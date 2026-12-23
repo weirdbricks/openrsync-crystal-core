@@ -183,6 +183,21 @@ module OpenRsyncCrystalCore
       raise Refused.new("Failed to stat #{@dir_given}: #{reason}", 11)
     end
 
+    # The line a receiving server tells at `-vv` for a `--backup-dir`: `backup_dir
+    # is NAME`, with `(new) ` before it when the directory is not there yet
+    # (measured with rsync 3.5.0, push at 27 to 31, with and without `-n`). The
+    # name is as given, without its trailing slashes. Nil without a directory.
+    def named_line : String?
+      given = @dir_given
+      dir = @dir
+      return unless given && dir
+
+      name = given.rstrip('/')
+      name = "/" if name.empty?
+      prefix = File.info?(dir) ? "" : "(new) "
+      "#{prefix}backup_dir is #{name}"
+    end
+
     # The name a copy of *name* takes, with *name* as the file list spells it.
     #
     # The name is only as trustworthy as the peer that sent it, so every

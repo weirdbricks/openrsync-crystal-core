@@ -4368,8 +4368,16 @@ entry points, so change the list in both places together.
     `--backup-dir` as given with the name (`bk/d/g`, or the absolute form). Measured
     as a push to this server at 27 to 31, with -b, --backup-dir (relative and
     absolute), --suffix, --max-delete and -n: the same lines in the same order.
-    Not done: stock's `backup_dir is DIR` line (and `(new)` at 27) at -vv, which the
-    port does not print.
+  - `(new) backup_dir is NAME` at -vv on a receiving server, first among the lines
+    (`Backup#named_line`, told from `Receiver#build_backup`): `(new) ` when the
+    directory is not there yet, the name as given without trailing slashes. Measured
+    as a push at 27 to 31, with and without `-n`; a pull's client says none of it.
+    `-v` says none. Measured at 27, 29, 30 and 31 (the line is the same at each).
+  - `backed up NAME to COPY` for a regular file that a transfer overwrites, under -b
+    or `--backup-dir` at -vv (stock: `backed up top to top~`, `backed up top to
+    bk/top`, after the file's own line). The port says nothing there, at 27, 29 and
+    31, with and without `--backup-dir`. Not done: the copy is made by the transfer's
+    replace path, not by `Delete`, and that path is not measured for its line order.
   - Not done, with the reasons (the rest of the list in issue 272 is above):
     - `Deletions stopped due to --max-delete limit (N skipped)` with
       `--delete-after` and `--delete-delay` under a cap. At 27 and 28 stock prints
@@ -4389,8 +4397,13 @@ entry points, so change the list in both places together.
       says it there (`backed up x to x~`, measured with a directory over a file at
       31), the port does not. The line would go in `keep_or_refuse` (receiver.cr),
       which all of those paths use; the paths other than make-way are not measured.
-    - Under `-b` stock's `backup_dir is DIR` line, and `(new)` at 27, are not
-      said at `-vv`, and an unwritable `--backup-dir` (a file in its way) gives
+    - `d/` under `-avvi --backup-dir --delete` at 27: the port named an existing
+      directory whose time a removal moved in 1 of 10 runs, stock in 0 of 10, with
+      the times left as the test made them. With every time pinned to one past
+      second both print it in every run, so this is a timing race in the one-second
+      comparison, not a message difference. No `./` line appeared at 27 in any case
+      (with or without `-i`, a root removal, `-n`); `./` agreed at 29 and 31.
+    - An unwritable `--backup-dir` (a file in its way) gives
       stock's usage error with exit 1 where the port's server says nothing.
   - Left out, needs the CLI (not done here, no change to the CLI repo): the
     client side of a push, where stock's own sender says the `hiding` lines and
