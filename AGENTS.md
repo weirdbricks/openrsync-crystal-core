@@ -4347,7 +4347,14 @@ entry points, so change the list in both places together.
     Measured: a relative source, the marker form, `-R` with a directory and with
     a `/.` argument, and two arguments, same lines as stock. Not done here: two arguments given in
     reverse order, or `-m` with several arguments, come out in the order given,
-    which stock does not do (the base build has the same order).
+    which stock does not do (the base build has the same order; the file-list lines
+    come out in that order too, so the hiding lines follow the transfer's order).
+    A `--files-from` list in any order matches stock's hiding lines, without `-r`
+    and at 27, 29 and 31. With `-r` and a list that names a file under a directory
+    the list also names a sibling of, stock walks the implied directory when its
+    first child comes up, so a hidden name of that directory is told there, while
+    the port tells it at its own list entry (measured with `c/k7`, `a/sub/k3`, `b`,
+    `a/k2`: stock's order `a/k2` before `b/k5`, the port's after; stable in 6 runs).
   - A `--files-from` list that reaches a directory twice tells that directory's
     hidden names once, as stock does under incremental recursion (`i` in the
     compat letters): `Rules#listed_hidden` is set by `LocalTree.from_list` only
