@@ -6591,8 +6591,21 @@ module OpenRsyncCrystalCore
       path = path_for(entry)
       path = root_path(path) if entry.name == "."
       stat = replaced_below?(entry.name) ? nil : File.info?(path, follow_symlinks: false)
-      return false if stat && (same_kind?(entry, stat) || symlink_follower?(entry, links))
+      return false if stat && held_as_made?(entry, stat, links)
       !refused_entry?(entry, stat, path, links)
+    end
+
+    # Whether what the sink holds at the entry's name is already the name the
+    # run would make, so it is not counted as created: the same kind, a hard
+    # link of a symlink (issue 254), or a dry run's hard-link follower over a
+    # name of another kind. A dry run makes no name, so stock counts none of
+    # those, where a real run counts the link it makes (issue 257: `hf.s.p.....`
+    # over a symlink, a fifo or a directory, measured with `-n` at 31, pushing
+    # and pulling).
+    private def held_as_made?(entry : FileEntry, stat : File::Info, links : HardLinks?) : Bool
+      return true if same_kind?(entry, stat) || symlink_follower?(entry, links)
+
+      !@options.dry_run.disabled? && !links.try(&.followers[entry.name]?).nil?
     end
 
     # Whether an entry is a hard link of a symlink. Stock says such a link `hL...p`

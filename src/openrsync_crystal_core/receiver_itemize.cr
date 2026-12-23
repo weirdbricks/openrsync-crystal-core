@@ -374,8 +374,87 @@ module OpenRsyncCrystalCore
       leader = links.try(&.followers[entry.name]?)
       return true if entry.regular? && !leader.nil? && refused_name?(leader)
       return false unless stat
+      return false if entry.directory? || !stat.directory?
+      return true if way_refused?(path)
 
-      stat.directory? && !entry.directory? && way_refused?(path)
+      !leader.nil? && follower_way_stays?(entry, path)
+    end
+
+    # Whether the removal that makes way for a hard-link follower standing on a
+    # directory leaves that directory standing, so the follower earns no line
+    # and no count (stock says nothing for it, issue 257). Asked before the
+    # transfer, when the lines are said; it removes nothing. The removal itself
+    # still runs in #link_followers, after the transfer, so an answer of "stays"
+    # has to be what that removal finds. Each reason is one it would meet too: an
+    # unreadable directory, a name a rule protects, a backup copy left in place,
+    # a cap `--max-delete` has no room for, and a candidate whose directory cannot
+    # be written (a link or a special gets no owner write bit, a regular file
+    # does, as #clear_replaced_directory gives it). The room left is what is left
+    # now, which is at least what is left when the link is made, so a "stays"
+    # here stays true then.
+    private def follower_way_stays?(entry : FileEntry, path : String) : Bool
+      return false unless @options.dry_run.disabled?
+      return false unless @options.force_delete || deleting?
+
+      scanned = follower_scan(entry, path)
+      return true unless scanned
+
+      candidates, kept = scanned
+      kept || cap_keeps?(candidates) || copy_keeps?(candidates) ||
+        unwritable_below?(entry, path, candidates)
+    end
+
+    # What a removal of the follower's directory would take, and whether
+    # something stays, as `Delete.scan_replaced` answers it; an empty directory
+    # takes nothing, and one that cannot be listed gives nil (it stays).
+    private def follower_scan(entry : FileEntry, path : String) : {Array(Delete::Candidate), Bool}?
+      begin
+        return {[] of Delete::Candidate, false} if Dir.empty?(path)
+      rescue File::Error
+        return
+      end
+
+      # The scan reports nothing (no trouble callback). It gives the owner write
+      # bit to the directories below the name, as the removal does, so the
+      # removal meets them the same way.
+      Delete.scan_replaced(path, entry.name, @rules, @options,
+        backup: backup_protect, trouble: nil, protocol: @session.protocol)
+    end
+
+    # Whether `--max-delete` has no room left for the names a removal would take.
+    private def cap_keeps?(candidates : Array(Delete::Candidate)) : Bool
+      limit = @options.max_delete
+      !limit.nil? && candidates.size.to_i64 > Math.max(limit - @deleted_total, 0_i64)
+    end
+
+    # Whether an in-place backup scheme leaves a copy in the directory for a
+    # file the removal would take (a name that is already a copy is deleted).
+    private def copy_keeps?(candidates : Array(Delete::Candidate)) : Bool
+      scheme = @backup
+      return false unless scheme && scheme.dir.nil?
+
+      candidates.any? { |candidate| !candidate.directory? && !scheme.copy_of_backup?(candidate.name) }
+    end
+
+    # Whether a name the removal would take sits in a directory it cannot write
+    # to. The follower's own directory gets the owner write bit only from a
+    # regular file's removal (#clear_replaced_directory); the directories below
+    # it get it when the scan enters them, as the removal does.
+    private def unwritable_below?(entry : FileEntry, path : String,
+                                  candidates : Array(Delete::Candidate)) : Bool
+      top_writable = (entry.regular? && !@options.super_user) || owner_writable?(path)
+      candidates.any? do |candidate|
+        parent = File.dirname(candidate.path)
+        parent == path ? !top_writable : !owner_writable?(parent)
+      end
+    end
+
+    # Whether a directory has the owner's write bit, or the superuser writes it
+    # anyway (what #make_writable gives it, and what a removal from it needs).
+    private def owner_writable?(path : String) : Bool
+      return true if Permissions.root?
+
+      (Permissions.mode_of(File.info(path)) & 0o200_u32) != 0
     end
 
     # The links an entry is read with. A link or a special follower whose
@@ -519,8 +598,11 @@ module OpenRsyncCrystalCore
       # A link or a special that is a hard-link follower is compared by its
       # attributes over whatever kind of name the sink holds (measured: stock
       # prints `hL...p` for it over a file or a directory, and a regular
-      # follower over the same names is a new name, `+`).
-      replaces = !follower || entry.regular?
+      # follower over the same names is a new name, `+`). A dry run makes no
+      # name, so a regular follower over another kind is compared too, as
+      # stock's `hf.s.p.....` over a link or a directory and `hf.s.......` over
+      # a fifo (issue 257).
+      replaces = replaces_name?(entry, follower)
       if stat.nil? || (replaces && !same_kind?(entry, stat))
         # A new file came from the peer, so it is a transfer; a new directory
         # or link was made here, so it is a local change.
@@ -546,6 +628,15 @@ module OpenRsyncCrystalCore
         xattr: xattr_moved?(entry, path),
         preserving_times: times,
       )
+    end
+
+    # Whether an entry makes the name it describes, so that what the sink holds
+    # there is replaced rather than compared (see #item_flags). A dry run makes
+    # no name, so a regular follower is compared as well.
+    private def replaces_name?(entry : FileEntry, follower : Bool) : Bool
+      return true unless follower
+
+      entry.regular? && @options.dry_run.disabled?
     end
 
     # The flags of one name: a special the sink does not hold is compared with

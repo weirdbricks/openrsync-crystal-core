@@ -2116,12 +2116,33 @@ tree its runs leave behind — and each has a spec of its own in
   them. The lines of the names after the first such name wait with it, so the
   list's order is kept. Measured at 31 with `--delete -b`, `--max-delete=0`, `--force -b` and
   `-n`: the port prints the follower's line in the round, where stock prints it
-  at the link, so their order differs. A dry run of a follower over a symlink
-  still says `hf+++` and counts it, where stock says `hf...p` and counts nothing
-  (not fixed). Still read before the removal, and so still itemized and counted when
-  the removal refuses it: a follower whose own name holds a directory that the
-  link removes, whose refusal comes at its link after the transfer. Stock prints
-  nothing for it there, which is not fixed (issue 254).
+  at the link, so their order differs (still so: a follower's line comes before
+  its leader's `<f`, where stock's comes after).
+  A follower whose own name holds a directory that its link's removal will not
+  clear earns no line and no count, and the refusal is said at the link as
+  before (issue 257). That is decided before the transfer by
+  `#follower_way_stays?`, a read-only answer from `Delete.scan_replaced`: the
+  removal itself still runs in `#link_followers`, after the transfer, and the
+  answer says "stays" only where that removal would stay too. It stays for an
+  unreadable directory, a name a rule protects, a copy `-b` leaves in place, a
+  cap with no room left, and a candidate whose directory cannot be written (a
+  link gets no owner write bit, a regular file gets one, as
+  `#clear_replaced_directory` gives it). Measured with `--delete -b`,
+  `--delete --max-delete=0`, `--delete --exclude=i` and `--delete --super` (at
+  31) over a directory of mode `0755`, `0555` and `0000`, with a regular
+  leader, a symlink group and a fifo group, a plain list and a list chunked
+  over two directories, pushing and pulling, at 27, 29, 30 and 31. Not fixed:
+  a cap that a removal made after the lines are said uses up (the during-run's
+  deferred names, the delay run) is not known yet at that point, so the line
+  and the count are still given (`--max-delete=1` with a removal the run makes
+  first). `--force -b` over a directory still differs from stock's tree (stock
+  removes the copy too, this port keeps the directory).
+  A dry run's follower over another kind of name is compared with what the name
+  holds and is not counted (issue 257): `hf.s.p.....` over a symlink or a
+  directory, `hf.s.......` over a fifo, as stock prints them (measured with `-n`
+  at 31, pushing and pulling). A dry run over a directory it would clear (`-n
+  --delete`) gives the same line. A dry run makes no name, so this is the
+  comparison, not a `+`. The real run is unchanged: it makes the link and counts it.
   Otherwise a link is made beside its name first and
   moved in once the directory is gone (`link_beside`), and a directory that
   replaces a file moves the file aside first (`make_directory_over`), so a

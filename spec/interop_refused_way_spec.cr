@@ -39,6 +39,74 @@ class InteropRefusedWayTest < Minitest::Test
       status: 0, protocols: [29, 30, 31], itemized: true, root: true, chunked: false, lines_only: true, in_order: true)])
   end
 
+  # A follower whose own name holds a directory the run cannot clear is refused
+  # at its link, and stock prints no line for it and counts nothing (issue 257).
+  def test_a_follower_over_a_directory_it_cannot_clear_earns_no_line_or_count
+    run_shapes(follower_way_shapes)
+  end
+
+  # Under `-n` a follower over a name of another kind is compared with what that
+  # name holds, and is not counted as created (issue 257).
+  def test_a_dry_run_follower_over_another_kind_is_compared_and_not_counted
+    run_shapes(dry_follower_shapes)
+  end
+
+  private def follower_way_shapes : Array(Shape)
+    list = [] of Shape
+    [false, true].each do |pushing|
+      # The follower `a` holds a non-empty directory and is linked to the leader
+      # `b`, a regular file.
+      dir_follower = ->(s : String, d : String, _x : String) {
+        put(File.join(s, "a"), "aaa\n")
+        File.link(File.join(s, "a"), File.join(s, "b"))
+        put(File.join(d, "a", "inner"))
+      }
+
+      list << Shape.new("a hard link over a non-empty directory, deleted with a backup, itemized",
+        dir_follower, ["-aiH", "--delete", "-b", "--stats"], ["@SRC@/"],
+        ->(_x : String) { base(hard_links: true, del: DeleteMode::Unspecified, backup: true) },
+        protocols: [29, 30, 31], itemized: true, links: true, chunked: false, push_lines: pushing, lines_only: true, stats: true)
+
+      list << Shape.new("a hard link over a non-empty directory, deleted with --max-delete=0, itemized",
+        dir_follower, ["-aiH", "--delete", "--max-delete=0", "--stats"], ["@SRC@/"],
+        ->(_x : String) { base(hard_links: true, del: DeleteMode::Unspecified, max_delete: 0_i64) },
+        protocols: [29, 30, 31], itemized: true, links: true, chunked: false, push_lines: pushing, lines_only: true, stats: true)
+
+      list << Shape.new("a symlink group over a non-empty directory, deleted with a backup, itemized",
+        ->(s : String, d : String, _x : String) {
+          File.symlink("target", File.join(s, "a"))
+          File.link(File.join(s, "a"), File.join(s, "b"))
+          put(File.join(d, "a", "inner"))
+        },
+        ["-aiH", "--delete", "-b", "--stats"], ["@SRC@/"],
+        ->(_x : String) { base(hard_links: true, del: DeleteMode::Unspecified, backup: true) },
+        protocols: [29, 30, 31], itemized: true, links: true, chunked: false, push_lines: pushing, lines_only: true, stats: true)
+    end
+    list
+  end
+
+  private def dry_follower_shapes : Array(Shape)
+    list = [] of Shape
+    [false, true].each do |pushing|
+      [
+        {"a symlink", ->(d : String) { File.symlink("elsewhere", File.join(d, "a")) }},
+        {"a fifo", ->(d : String) { LibC.mkfifo(File.join(d, "a"), 0o644) }},
+        {"an empty directory", ->(d : String) { Dir.mkdir(File.join(d, "a")) }},
+      ].each do |kind, hold|
+        list << Shape.new("a hard link over #{kind}, dry run with a deletion, itemized",
+          ->(s : String, d : String, _x : String) {
+            put(File.join(s, "a"), "aaa\n")
+            File.link(File.join(s, "a"), File.join(s, "b"))
+            hold.call(d)
+          },
+          ["-aiH", "--delete", "-n", "--stats"], ["@SRC@/"],
+          ->(_x : String) { base(hard_links: true, del: DeleteMode::Unspecified, dry_run: DryRun::Full) },
+          status: 0, protocols: [29, 30, 31], itemized: true, links: true, chunked: false, push_lines: pushing, lines_only: true, stats: true)
+      end
+    end
+    list
+  end
+
   private def leader_shapes : Array(Shape)
     list = [] of Shape
     [false, true].each do |pushing|
