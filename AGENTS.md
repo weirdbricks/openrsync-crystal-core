@@ -2562,10 +2562,9 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   `rsync: [generator]` or `rsync: [receiver]` prefix of its `rsyserr()` and the
   strerror and errno in brackets. Names are written as stock writes them: a
   removal's name is relative to the destination and unquoted (see "Deletions
-  that fail are counted"), and a message's bytes are escaped as `\#ooo` by
-  `message_text` (a byte below 0x20 except TAB, 0x7f and every byte from 0x80,
-  and a backslash that starts `\#` and three octal digits; measured at stock's
-  client under C, C.UTF-8 and en_US.UTF-8), cut at `MAX_PROBLEM_TEXT` by
+  that fail are counted"). What this side writes itself is escaped by
+  `LogFile.escaped`, the rule of every other line (a valid UTF-8 character stays,
+  as stock's does under a UTF-8 locale), and cut at `MAX_PROBLEM_TEXT` by
   `problem_text`, which does not escape. A server writes its line to its client
   raw, because the stock client escapes what it prints (an escape made on the
   wire would be escaped again); a client role keeps the escaped line in
@@ -2694,7 +2693,7 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   failed` or `rmdir(sub/x)`, relative to the destination and unquoted (a root
   name is `unlink(x)`). A missing argument's removal under
   `--delete-missing-args` is refused the same way (`refuse_removal`, which
-  `perform_deletions` and `remove_missing` share). Under `--backup`, a regular
+  is what `perform_deletions` calls). Under `--backup`, a regular
   file whose copy is kept first is said in three lines, as stock says them: the
   copy's `open "T"` (only when its directory can be made, else the last line
   alone), `keep_backup failed: "P" -> "C"`, and `delete_file: make_backup(NAME)

@@ -7430,7 +7430,7 @@ module OpenRsyncCrystalCore
     # where stock has one). A server sends it to its client as a transfer error,
     # which stock's client prints on stderr; a client writes it to its diagnostics.
     private def report_problem(line : String) : Nil
-      shown = message_text(line)
+      shown = LogFile.escaped(line)
       keep_problem(shown)
       if @server && @session.wire.multiplex_writes?
         @session.wire.write_bytes("#{line}\n".to_slice, IOTag::ErrorXfer)
@@ -7443,7 +7443,7 @@ module OpenRsyncCrystalCore
     # non-regular file": stdout on the client, which a server sends as an info
     # message. It is not an error and is not counted.
     private def report_info(line : String) : Nil
-      shown = message_text(line)
+      shown = LogFile.escaped(line)
       keep_problem(shown)
       if @server
         return unless @session.wire.multiplex_writes?
@@ -7505,38 +7505,13 @@ module OpenRsyncCrystalCore
     # MAX_PROBLEM_TEXT and otherwise kept as it is. What a server sends is kept
     # raw, because the client prints it and escapes it there, as stock does (a
     # name escaped twice reached a stock client as `\#134#012`, measured).
+    # What this side writes itself, or keeps in #problems, goes through
+    # `LogFile.escaped`, so a peer's name cannot move the cursor or forge a line.
+    # Every caller must end in one of the two.
     private def problem_text(text : String) : String
       return text if text.bytesize <= MAX_PROBLEM_TEXT
 
       String.new(text.to_slice[0, MAX_PROBLEM_TEXT]) + "..."
-    end
-
-    # A line as this side writes it itself (a client's diagnostics, the kept
-    # #problems): every byte that is not printable ASCII is written out in
-    # rsync's `\#ooo` form, whether or not it is part of a valid UTF-8 character
-    # (a tab stays as it is), and so is a backslash that starts such a form
-    # (`\#012` becomes `\#134#012`). Measured at 3.5.0 in three locales, for the
-    # lines about removals and stat failures, which stock's client prints this way.
-    # A peer's name thus cannot move the cursor or forge a second line.
-    private def message_text(line : String) : String
-      bytes = line.to_slice
-      String.build do |io|
-        bytes.each_with_index do |byte, index|
-          if (byte < 0x20 && byte != 0x09) || byte >= 0x7f || escape_start?(bytes, index)
-            io << "\\#" << byte.to_s(8).rjust(3, '0')
-          else
-            io.write_byte(byte)
-          end
-        end
-      end
-    end
-
-    # Whether the byte at *index* is a backslash followed by `#` and three octal
-    # digits, which the escaped form of a byte would read as.
-    private def escape_start?(bytes : Bytes, index : Int32) : Bool
-      return false unless bytes[index] == '\\'.ord && index + 4 < bytes.size && bytes[index + 1] == '#'.ord
-
-      bytes[index + 2, 3].all? { |byte| byte >= '0'.ord && byte <= '7'.ord }
     end
 
     # Whether *name* lies below a directory this run kept in place of a
