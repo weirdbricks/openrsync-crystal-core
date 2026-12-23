@@ -4024,8 +4024,6 @@ entry points, so change the list in both places together.
   exit 0. An over-ceiling refusal cannot be run end to end on this machine
   within the 8 GB limit (a list of about 20 million names would be needed); the
   refusal is covered by `spec/receiver_fix_spec.cr` with an injected ceiling.
-- **A receive of a list can stall (#202).** See the issue for the repro and
-  the measurements; not fixed under issue 176.
 
 - **`--log-file` is one line per item, and the line was measured.** A
   receiving side writes `<YYYY/MM/DD HH:MM:SS> [<pid>] <format>` into the file,
