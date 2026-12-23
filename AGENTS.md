@@ -3642,24 +3642,21 @@ entry points, so change the list in both places together.
   "`--files-from`, and where its list lives"; three things there are this
   port's own and are listed below.
 
-- **A name that arrives over the connection is refused, not folded.** rsync
+- **A `..` in a name that arrives over the connection is refused, not folded.** rsync
   cleans every `--files-from` entry with `sanitize_path()` at depth zero
-  whichever side reads it, so a remote list holding `../hello.txt` or
-  `/sub/nested.txt` transfers `hello.txt` and `sub/nested.txt`; measured, on a
-  push and on a pull. This port folds a list *file* the same way (those names
-  are the caller's, and folding cannot leave the root), but a name that arrives
-  over the connection is the *peer's*: `FilesFrom.parse_connection` refuses an
-  absolute name, any `..` component and a doubled slash with a
-  `ProtocolError`, rather than silently sending a file the caller never named.
-  So a stock client pushing `--files-from=:list` with such an entry against
-  this port's server is refused where stock folds it — deliberate, and the one
-  place where a stock-legal list is not accepted. A `.` component is read as
+  whichever side reads it, so a remote list holding `../hello.txt` transfers
+  `hello.txt`; measured, on a push and on a pull. This port folds a list *file*
+  the same way (those names are the caller's, and folding cannot leave the root),
+  but a name that arrives over the connection is the *peer's*:
+  `FilesFrom.parse_connection` refuses any `..` component with a `ProtocolError`,
+  rather than silently sending a file the caller never named. Deliberate, and a
+  stock-legal list that is not accepted. An absolute name and a doubled slash were
+  refused too until issue 276 (next bullet). A `.` component is read as
   a relative-root marker, as a list file's is (`a/./b` is `b` under `a`, and a
-  leading `./` implies the root), and it cannot escape: only a `..` is refused.
+  leading `./` implies the root), and it cannot escape.
 
 - **Issue 276: a forwarded leading slash or doubled slash folds, as a list file's
-  does.** The bullet above refuses an absolute name and a doubled slash; that is
-  superseded for both. `FilesFrom.parse_connection` now folds them with `shape`,
+  does.** `FilesFrom.parse_connection` folds them with `shape`,
   the fold a list file's names go through, so `/a/f`, `//a/f` and `a//f` are
   `a/f` below the transfer root, `/` and `//` are the root's contents, and
   `/etc/passwd` is `ROOT/etc/passwd`, never the system file. Measured against
@@ -4346,9 +4343,7 @@ entry points, so change the list in both places together.
     says it (`/tmp/x/a/f.o`); the match and the wire name have none
     (`Rules#note_absolute_root`, `Rules#notice_name`, `Steps#note_absolute`).
     Measured: a relative source, the marker form, `-R` with a directory and with
-    a `/.` argument, and two arguments, same lines as stock. Not done here (issue 276): an
-    absolute `--files-from` entry is refused ("a forwarded name is absolute", exit
-    2, as the base build does) where stock sends it; and two arguments given in
+    a `/.` argument, and two arguments, same lines as stock. Not done here: two arguments given in
     reverse order, or `-m` with several arguments, come out in the order given,
     which stock does not do (the base build has the same order).
   - A `--files-from` list that reaches a directory twice tells that directory's
