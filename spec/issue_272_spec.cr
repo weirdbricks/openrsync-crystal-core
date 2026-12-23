@@ -173,6 +173,23 @@ class Issue272WholeFileTest < Minitest::Test
     end
   end
 
+  # A --files-from list that reaches a directory twice tells the names it hides
+  # once, as stock does under incremental recursion (measured with rsync 3.5.0).
+  def test_a_files_from_list_reaching_a_directory_twice_tells_its_hidden_names_once
+    sink, source = fixtures
+    with_dirs(sink, source) do |root, src, dst|
+      Dir.mkdir_p(File.join(src, "a"))
+      File.write(File.join(src, "a", "f.o"), "object\n")
+      list = File.join(root, "list")
+      File.write(list, ".\na/\n")
+      output = run_stock(["-avv", "-r", "--exclude=*.o", "--files-from=#{list}", "--protocol=31",
+                          "-e", stand_in, "--rsync-path=#{server_binary}",
+                          "host:#{src}/", "#{dst}/."])
+      assert_equal 1, output.scan("hiding file a/f.o because of pattern *.o").size,
+        "a/f.o is told once"
+    end
+  end
+
   # At -vv a sending server tells what its rules hide from a pull, as stock's
   # sender does, and the name is not sent.
   def test_a_hidden_name_is_told_at_verbose_two_on_a_pull

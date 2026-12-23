@@ -69,6 +69,10 @@ module OpenRsyncCrystalCore
     # it. Nil otherwise, so a run without -vv does no extra work.
     property hiding_notice : Proc(String, Bool, String, Nil)? = nil
 
+    # The names a walk of the current `--files-from` list has told as hidden,
+    # with their kind; nil outside such a list (see #notice_hiding).
+    property listed_hidden : Set({String, Bool})? = nil
+
     # The wire names of the `--relative` arguments given as absolute paths (with
     # no `/./` marker). Stock's hiding notice says such a name with its leading
     # slash, as the path was given (`/a/b/f.o`), while the names it sends and
@@ -780,9 +784,14 @@ module OpenRsyncCrystalCore
 
     # Tells the hiding notice, when one is set, that the sender's rules hide
     # *name* and why. The verdict is #match's, so nothing here changes it.
-    def notice_hiding(name : String, is_dir : Bool) : Nil
+    #
+    # With *once*, and while a `--files-from` list is read (#listed_hidden), a
+    # name a walk of the list hides is told once: stock tells a directory's
+    # contents once when the list reaches the directory twice.
+    def notice_hiding(name : String, is_dir : Bool, once : Bool = false) : Nil
       notice = @hiding_notice
       return unless notice
+      return if once && (told = @listed_hidden) && !told.add?({name, is_dir})
 
       pattern = hiding_pattern(name, is_dir)
       notice.call(notice_name(name), is_dir, pattern) if pattern

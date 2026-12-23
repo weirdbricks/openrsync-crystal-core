@@ -4333,6 +4333,17 @@ entry points, so change the list in both places together.
     2, as the base build does) where stock sends it; and two arguments given in
     reverse order, or `-m` with several arguments, come out in the order given,
     which stock does not do (the base build has the same order).
+  - A `--files-from` list that reaches a directory twice tells that directory's
+    hidden names once, as stock does under incremental recursion (`i` in the
+    compat letters): `Rules#listed_hidden` is set by `LocalTree.from_list` only
+    then, and `collect`'s child check passes `once:` to `notice_hiding`. Without
+    `i` (`-m` drops it, so the list is sent whole) stock tells them twice, and so
+    does the port; an argument given twice is told as before. Measured at 30 and
+    31 with `-r`, `-m`, `--delete` and `-n` over five lists (`.` with `a/`, `a/b`
+    with `.`, `a/b/` with `a/`, `a/` with a file it holds): the same counts as stock.
+    Not matched: the order. Stock prints a list's hidden names in reverse-sorted
+    walk order (`top.o a/f.o a/b/h.o`); the port prints them in the order its list
+    names them (`a/f.o a/b/h.o top.o`), as the base build does.
   - Left out, needs the CLI (not done here, no change to the CLI repo): the
     client side of a push, where stock's own sender says the `hiding` lines and
     the port client says none (its sender has no output IO for them; the CLI would

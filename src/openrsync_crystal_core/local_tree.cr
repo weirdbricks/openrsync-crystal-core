@@ -563,11 +563,12 @@ module OpenRsyncCrystalCore
       end
 
       # Whether the sender's rules leave this entry out of the transfer.
-      private def hidden?(rules : Rules?, name : String, stat : FileStat::Info) : Bool
+      private def hidden?(rules : Rules?, name : String, stat : FileStat::Info,
+                          once : Bool = false) : Bool
         return false unless rules
 
         hidden = rules.match(name, stat.directory?, Side::Sender) == -1
-        rules.notice_hiding(name, stat.directory?) if hidden
+        rules.notice_hiding(name, stat.directory?, once) if hidden
         hidden
       end
 
@@ -950,6 +951,11 @@ module OpenRsyncCrystalCore
       contents = Set(String).new
       device = listed_device(root, follow, one_file_system, walk_device, errors)
       rules.try(&.base = root) unless root.empty?
+      # Under incremental recursion (`i` in the compat letters) a directory the
+      # list reaches twice is walked once for its names, so stock tells them
+      # once; a list sent whole (no `i`, as with `-m`) is walked twice, and
+      # stock tells the names twice (measured with rsync 3.5.0).
+      rules.try(&.listed_hidden = recursive && missing.inc_recurse ? Set({String, Bool}).new : nil)
 
       names.each do |name|
         add_listed_name(nodes, seen, walked, contents, root, name,
@@ -957,6 +963,7 @@ module OpenRsyncCrystalCore
       rescue error : File::Error
         problems.argument(name.path.empty? ? root : File.join(root, name.path), error)
       end
+      rules.try(&.listed_hidden = nil)
 
       nodes = merge_described(nodes)
       nodes.reject!(&.entry.no_content?) if skip_mounts
@@ -1381,7 +1388,7 @@ module OpenRsyncCrystalCore
           problems.try(&.unexaminable(child_path, error))
           next
         end
-        next if hidden?(rules, name, stat)
+        next if hidden?(rules, name, stat, once: true)
 
         entry = node(name, child_path, stat)
         next if entry.nil?
