@@ -2384,20 +2384,21 @@ module OpenRsyncCrystalCore
       backup
     end
 
-    # How a directory the backup directory has to make is dressed (issue 70):
-    # like the directory it stands for, which stock reads from the list when the
-    # directory is in it and from the sink's own copy when it is not (a
-    # directory being deleted, say). The mode is the sender's under `-p` and
-    # what the sink holds now otherwise, the sink's being the one that was opened
-    # up for the run when it lacked `rwx`, and the owner and group follow `-o` and
-    # `-g` by the same rules as a landed name (#apply_owner).
+    # How a directory the backup directory has to make is dressed (issue 70),
+    # as stock dresses it. Under `-p` that is the list's mode, once the sink's
+    # directory has been given it: an owner or group that was set, or none asked
+    # for. A refused one leaves the sink's own mode (issue 255). Otherwise it is
+    # the sink's mode now, with the one a run opened up counting as opened. The
+    # owner and group follow `-o` and `-g` by the same rules as a landed name
+    # (#apply_owner), and the list supplies them when the directory is in it.
     private def backup_dress(name : String) : Backup::Dress?
       held = FileStat.of?(path_for_name(name))
       return unless held && held.directory?
 
       entry = @backup_dirs[fold_name(name)]?
-      mode = entry && @options.preserve_perms? ? entry.mode : held.permissions
       uid, gid = backup_ids(entry, held)
+      owned = (uid == NO_ID || held.uid == uid) && (gid == NO_ID || held.gid == gid)
+      mode = entry && @options.preserve_perms? && owned ? entry.mode : held.permissions
       {mode, uid, gid}
     end
 

@@ -4002,8 +4002,16 @@ entry points, so change the list in both places together.
   needs `dir/a` and `dir/a/b`, and stock dresses each one it makes like the
   directory it stands for: the mode, exactly (not the umask's), with `rwx` for
   the owner added (`0555` is made `0755`, `0300` `0700`; measured); the mode
-  the *list* holds under `-p` and the mode the sink holds now otherwise (one
-  opened up for the run counts as opened); the group under `-g` and the owner
+  the *list* holds under `-p` once the owner and group were set (or none was
+  asked for), and otherwise the mode the sink holds when the copy is made (one
+  opened up for the run counts as opened). So a refused owner or group leaves
+  the sink's mode, and a `750` sent over a `755` sink gives `755` below the
+  backup directory, where an accepted owner gives `750` (issue 255). Measured
+  against stock at protocols 27, 29, 30 and 31, push and pull, with `--super
+  --usermap=*:root` and `--groupmap=*:root`, with and without `-O`,
+  `--delay-updates`, `--no-inc-recursive`, `--delete` of a directory only the
+  sink holds, a relative `--backup-dir`, one made beforehand, and nested
+  directories. The group under `-g` and the owner
   under `-o` as root, from the list when the directory is in it and from the
   sink's copy when it is not (a directory under `--delete`). The stamp is not
   copied (it is the time the copy was made), a directory the backup directory

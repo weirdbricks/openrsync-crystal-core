@@ -480,6 +480,88 @@ class InteropIdMapTest < Minitest::Test
     end
   end
 
+  # A copy below a directory goes under the backup directory in a directory made
+  # like the one it stands for, and that one takes the mode the sink's directory
+  # holds when the copy is made. A refused owner leaves the sink's mode alone, so
+  # a sender's `750` over a sink's `755` gives `755` under the backup directory;
+  # an accepted owner, or none asked for, gives the sender's mode (issue 255).
+  # Measured against stock at protocols 29, 30 and 31.
+  def test_super_backup_dir_takes_the_mode_the_sink_holds_when_the_owner_is_refused
+    [true, false].each do |refused|
+      [0o755, 0o750].each do |sub_mode|
+        [0o755, 0o750, 0o700].each do |held|
+          [29, 30, 31].each do |protocol|
+            with_pair(->(root : String) { build_super_tree(root, sub_mode) }) do |source, dest, reference|
+              prepare_super_sink(dest, held)
+              prepare_super_sink(reference, held)
+              args = refused ? ["--super", "--usermap=*:root"] : ["--super"]
+              backup = File.join(File.dirname(dest), "bk-port")
+              reference_backup = File.join(File.dirname(reference), "bk-stock")
+              label = "#{refused ? "refused" : "accepted"} owner, sink #{held.to_s(8)}, " \
+                      "sender #{sub_mode.to_s(8)} at protocol #{protocol}"
+
+              copies = ["--backup"]
+              port_argv = ["-rltpg"] + args + copies + ["--backup-dir=#{backup}"]
+              port_argv += ["--protocol=#{protocol}", "-e", stand_in]
+              port_argv += ["--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"]
+              status, _ = run_rsync_output(port_argv)
+              stock_argv = args + copies + ["--backup-dir=#{reference_backup}"]
+              stock_status, _ = stock_push_output(reference, stock_argv, protocol)
+
+              assert_equal stock_status, status, "the exit status differs from stock (#{label})"
+              assert_equal refused ? 23 : 0, status, "the owner's refusal is not the premise (#{label})"
+              expected = refused ? held : sub_mode
+              assert_equal expected, mode_of(File.join(reference_backup, "sub")),
+                "stock's backup directory mode is not the premise of this test (#{label})"
+              assert_equal mode_of(File.join(reference_backup, "sub")), mode_of(File.join(backup, "sub")),
+                "the backup directory's mode differs from stock (#{label})"
+            end
+          end
+        end
+      end
+    end
+  end
+
+  # The pull side of the test above: this side receives, its own options decide
+  # the mode, and stock's pull is the reference (issue 255).
+  def test_a_pull_backup_dir_takes_the_mode_the_sink_holds_when_the_owner_is_refused
+    [true, false].each do |refused|
+      [0o755, 0o750].each do |sub_mode|
+        [0o755, 0o750, 0o700].each do |held|
+          [29, 30, 31].each do |protocol|
+            with_pair(->(root : String) { build_super_tree(root, sub_mode) }) do |source, dest, reference|
+              prepare_super_sink(dest, held)
+              prepare_super_sink(reference, held)
+              twin = twin_of(dest)
+              backup = File.join(File.dirname(dest), "bk-port")
+              reference_backup = File.join(File.dirname(reference), "bk-stock")
+              label = "#{refused ? "refused" : "accepted"} owner, sink #{held.to_s(8)}, " \
+                      "sender #{sub_mode.to_s(8)} at protocol #{protocol}"
+              options = Options.new(recursive: true, preserve_times: true,
+                preserve_perms: true, preserve_links: true, super_user: true,
+                usermap: refused ? "*:root" : nil, backup: true, backup_dir: backup)
+              problems = pull_problems(options, source, dest, protocol,
+                inc_recurse: protocol >= 30)
+              stock_args = ["-rltpg", "-t", "--super"]
+              stock_args += ["--usermap=*:root"] if refused
+              stock_argv = stock_args + ["--backup", "--backup-dir=#{reference_backup}"]
+              stock_argv += ["--protocol=#{protocol}", "-e", stand_in, "host:#{twin}/", "#{reference}/"]
+              stock_status, _ = run_rsync_output(stock_argv)
+
+              assert_equal refused, !problems.empty?, "a refused owner was not said (#{label})"
+              assert_equal refused ? 23 : 0, stock_status, "stock's pull is not the premise (#{label})"
+              expected = refused ? held : sub_mode
+              assert_equal expected, mode_of(File.join(reference_backup, "sub")),
+                "stock's backup directory mode is not the premise of this test (#{label})"
+              assert_equal mode_of(File.join(reference_backup, "sub")), mode_of(File.join(backup, "sub")),
+                "the pulled backup directory's mode differs from stock (#{label})"
+            end
+          end
+        end
+      end
+    end
+  end
+
   # An existing directory the sink holds without its owner's `rwx` is not made
   # usable when its owner is refused (issue 250): stock leaves it as it is, so
   # nothing new is made in it and its files are not written. A nested one below

@@ -20,10 +20,11 @@ module OpenRsyncCrystalCore
   #   leaves a directory that still holds something where it is;
   # * the directories a backup directory has to make for a copy are made like the
   #   ones they stand for, not with the umask's mode: the mode the original
-  #   holds (or will hold, under `-p`) with `rwx` for the owner added, and its
-  #   group and owner where this side may set them. Nothing else is copied (not
-  #   the stamp), and a directory the backup directory already holds is left as
-  #   it is (measured against stock rsync 3.5.0, issue 70);
+  #   holds (or will hold, under `-p` once its owner is set; issue 255) with
+  #   `rwx` for the owner added, and its group and owner where this side may
+  #   set them. Nothing else is copied (not the stamp), and a directory the
+  #   backup directory already holds is left as it is (measured against stock
+  #   rsync 3.5.0, issue 70);
   # * an in-place scheme never copies a copy. A removed name that already ends
   #   in the suffix is simply removed, and under `--delete` such a name is
   #   protected from the scan before that. A directory that takes such a name,
