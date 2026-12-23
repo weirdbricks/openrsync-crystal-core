@@ -2385,21 +2385,35 @@ module OpenRsyncCrystalCore
     end
 
     # How a directory the backup directory has to make is dressed (issue 70),
-    # as stock dresses it. Under `-p` that is the list's mode, once the sink's
-    # directory has been given it: an owner or group that was set, or none asked
-    # for. A refused one leaves the sink's own mode (issue 255). Otherwise it is
-    # the sink's mode now, with the one a run opened up counting as opened. The
-    # owner and group follow `-o` and `-g` by the same rules as a landed name
-    # (#apply_owner), and the list supplies them when the directory is in it.
+    # as stock dresses it. Under `-p` that is the list's mode, unless the owner
+    # or group the list names is refused, which leaves the sink's own mode
+    # (issue 255). Otherwise it is the sink's mode now, with the one a run opened
+    # up counting as opened. The owner and group follow `-o` and `-g` by the same
+    # rules as a landed name (#apply_owner), and the list supplies them when the
+    # directory is in it.
     private def backup_dress(name : String) : Backup::Dress?
-      held = FileStat.of?(path_for_name(name))
+      path = path_for_name(name)
+      held = FileStat.of?(path)
       return unless held && held.directory?
 
       entry = @backup_dirs[fold_name(name)]?
       uid, gid = backup_ids(entry, held)
-      owned = (uid == NO_ID || held.uid == uid) && (gid == NO_ID || held.gid == gid)
-      mode = entry && @options.preserve_perms? && owned ? entry.mode : held.permissions
-      {mode, uid, gid}
+      sent = entry && @options.preserve_perms? && !dir_owner_refused?(entry, path, uid, gid, held)
+      {entry && sent ? entry.mode : held.permissions, uid, gid}
+    end
+
+    # Whether the owner or group the list names for a directory of the sink is
+    # refused. The closing pass asks for it, which is after the copies are made,
+    # so without an answer yet it is asked for here, as stock's generator has by
+    # then. A refusal is not said here: the closing pass meets it again and says
+    # it in its place.
+    private def dir_owner_refused?(entry : FileEntry, path : String, uid : UInt32,
+                                   gid : UInt32, held : FileStat::Info) : Bool
+      settled = @owner_settled[entry.name]?
+      return !settled unless settled.nil?
+      return false if (uid == NO_ID && gid == NO_ID) || owner_held?(uid, gid, held)
+
+      !LibC.lchown(path, uid, gid).zero?
     end
 
     # The owner and group a backup directory or a copy of a file is given: those

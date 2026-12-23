@@ -524,6 +524,39 @@ class InteropIdMapTest < Minitest::Test
 
   # The pull side of the test above: this side receives, its own options decide
   # the mode, and stock's pull is the reference (issue 255).
+
+  # A group this process may set is accepted, though the closing pass sets it
+  # after the copies are made: the sender's mode is the backup directory's
+  # (issue 255). Skipped where the process has one group.
+  def test_a_backup_dir_takes_the_senders_mode_when_the_group_is_accepted
+    return unless gid = second_group
+
+    [[] of String, ["--super"]].each do |extra|
+      [0o755, 0o700].each do |held|
+        [29, 31].each do |protocol|
+          with_pair(->(root : String) { build_super_tree(root, 0o750) }) do |source, dest, reference|
+            prepare_super_sink(dest, held)
+            prepare_super_sink(reference, held)
+            backup = File.join(File.dirname(dest), "bk-port")
+            reference_backup = File.join(File.dirname(reference), "bk-stock")
+            args = ["--groupmap=*:#{gid}", "--backup"] + extra
+            label = "#{extra.join(' ')} sink #{held.to_s(8)} at protocol #{protocol}"
+
+            status, _ = run_rsync_output(["-rltpg"] + args + ["--backup-dir=#{backup}",
+                                                              "--protocol=#{protocol}", "-e", stand_in,
+                                                              "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+            stock_status, _ = stock_push_output(reference, args + ["--backup-dir=#{reference_backup}"], protocol)
+
+            assert_equal [0, 0], [stock_status, status], "a group that is ours was refused (#{label})"
+            assert_equal 0o750, mode_of(File.join(reference_backup, "sub")), "stock's mode is not the premise (#{label})"
+            assert_equal 0o750, mode_of(File.join(backup, "sub")), "the backup directory's mode differs (#{label})"
+            assert_equal gid, File.info(File.join(dest, "sub")).group_id.to_u32, "the group was not set (#{label})"
+          end
+        end
+      end
+    end
+  end
+
   def test_a_pull_backup_dir_takes_the_mode_the_sink_holds_when_the_owner_is_refused
     [true, false].each do |refused|
       [0o755, 0o750].each do |sub_mode|
@@ -1559,5 +1592,15 @@ class InteropIdMapTest < Minitest::Test
       offset += 8
     end
     ids
+  end
+
+  # A group of this process other than its own.
+  private def second_group : UInt32?
+    count = LibC.getgroups(0, nil)
+    return if count <= 0
+
+    groups = Array(LibC::GidT).new(count, LibC::GidT.new(0))
+    LibC.getgroups(count, groups.to_unsafe)
+    groups.map(&.to_u32).find { |gid| gid != LibC.getegid.to_u32 }
   end
 end

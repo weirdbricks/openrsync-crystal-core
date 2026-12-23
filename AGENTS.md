@@ -4002,9 +4002,11 @@ entry points, so change the list in both places together.
   needs `dir/a` and `dir/a/b`, and stock dresses each one it makes like the
   directory it stands for: the mode, exactly (not the umask's), with `rwx` for
   the owner added (`0555` is made `0755`, `0300` `0700`; measured); the mode
-  the *list* holds under `-p` once the owner and group were set (or none was
-  asked for), and otherwise the mode the sink holds when the copy is made (one
-  opened up for the run counts as opened). So a refused owner or group leaves
+  the *list* holds under `-p` unless the owner or group is refused, and
+  otherwise the mode the sink holds when the copy is made (one opened up for the
+  run counts as opened). The closing pass sets the owner after the copies are
+  made, so `dir_owner_refused?` asks for it at the first copy, without a line of
+  its own. So a refused owner or group leaves
   the sink's mode, and a `750` sent over a `755` sink gives `755` below the
   backup directory, where an accepted owner gives `750` (issue 255). Measured
   against stock at protocols 27, 29, 30 and 31, push and pull, with `--super
