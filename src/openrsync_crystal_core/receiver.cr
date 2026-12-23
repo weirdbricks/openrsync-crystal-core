@@ -5577,8 +5577,9 @@ module OpenRsyncCrystalCore
     # without `-p`, the first member an alternate basis directory holds a copy of
     # (the file is then built from that copy, so it keeps the copy's mode and is
     # not hard-linked to another name's copy: issue 183); else the first member a
-    # `--copy-dest` or `--link-dest` directory settles; a group that holds none
-    # transfers its last member. A member an option leaves alone
+    # `--copy-dest` or `--link-dest` directory settles; a member before that one
+    # with a partial copy or a near name under `--fuzzy` leads instead
+    # (#started_before); a group that holds none transfers its last member. A member an option leaves alone
     # (`--update` keeps it, `--existing`, `--ignore-existing`, a size limit) is
     # nobody's leader and is not linked; one a `--compare-dest` directory holds
     # does not lead either (#kept_elsewhere?). A chunked list only knows the
@@ -5590,10 +5591,30 @@ module OpenRsyncCrystalCore
         candidates = members.reject { |entry| left_alone?(entry) || kept_elsewhere?(entry) }
         leader = candidates.find { |entry| holds_regular?(entry) } ||
                  (@options.preserve_perms? ? nil : candidates.find { |entry| basis_copy?(entry) }) ||
-                 candidates.find { |entry| holds_for_link?(entry) } ||
-                 candidates.last?
+                 candidates.find { |entry| holds_for_link?(entry) }
+        leader = started_before(candidates, leader) || leader || candidates.last?
         leader.try(&.name)
       end
+    end
+
+    # The first member ahead of *held* (of them all when it is nil) that has
+    # something to start from though the sink holds no file under its name: a
+    # partial copy, or a near name under `--fuzzy`. Stock takes the first member
+    # with a basis of any kind, in list order (measured at 27, 29, 30 and 31,
+    # issue 278), except that an append starts from the name's own file alone.
+    # The scan is the election's own: `@fuzzy` keeps the directory it scanned
+    # last, and a request must see it as the removals left it.
+    private def started_before(candidates : Array(FileEntry), held : FileEntry?) : FileEntry?
+      return if @options.appending? || (@partial_dir.nil? && @fuzzy.nil?)
+
+      scan = @fuzzy.try { |fuzzy| FuzzyBasis.new(fuzzy.extras) }
+      candidates.each do |entry|
+        return if entry.same?(held)
+
+        path = path_for(entry)
+        return entry if partial_basis(entry, path) || scan.try(&.find(entry, path))
+      end
+      nil
     end
 
     # The list carries a group's one digest on one of its names, zeros on the
@@ -6468,9 +6489,7 @@ module OpenRsyncCrystalCore
       # A relative holding directory that is not made of real directories
       # below the destination's own parent is no place to read a basis from:
       # the partial copy is ignored rather than described (issue 83).
-      partial = partial_path(entry, path)
-      if partial && broken_holding_parent(path).nil? &&
-         usable_copy?(partial) && partial_basis_inside?(partial, path)
+      if partial = partial_basis(entry, path)
         return {partial, true}
       end
 
@@ -6485,6 +6504,15 @@ module OpenRsyncCrystalCore
       # The destination's own name, which the question above already proved is
       # no copy to read: the caller need not ask a third time.
       {path, false}
+    end
+
+    # The partial copy a previous run kept of this file, when it is one this run
+    # may read.
+    private def partial_basis(entry : FileEntry, path : String) : String?
+      partial = partial_path(entry, path)
+      return unless partial && broken_holding_parent(path).nil?
+
+      partial if usable_copy?(partial) && partial_basis_inside?(partial, path)
     end
 
     # Whether a copy in an alternate basis directory is the file the sender

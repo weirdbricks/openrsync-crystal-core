@@ -19,6 +19,12 @@ class InteropHardLeaderTest < Minitest::Test
     run_shapes(option_shapes)
   end
 
+  # A name with something to start from leads though the sink does not hold it:
+  # a near name under --fuzzy, a kept partial copy (issue 278).
+  def test_a_name_with_a_basis_of_another_kind_leads
+    run_shapes(started_shapes)
+  end
+
   # A directory standing at a follower's name is made way for as an ordinary
   # file at that name is (issue 171): it goes with what is in it when the run
   # deletes or forces, and the group is linked to its leader. Stock finishes
@@ -315,6 +321,20 @@ class InteropHardLeaderTest < Minitest::Test
     lines = held.empty? ? !more.nil? : held.any? { |name| name != "z/h3" }
     Shape.new(label, setup, all, ["@SRC@/"], ->(x : String) { parsed(all, x) },
       **{status: 0, links: true, itemized: true, lines_chunked: lines}.merge(extra))
+  end
+
+  private def started_shapes : Array(Shape)
+    near = ->(name : String) {
+      ->(_s : String, d : String, _x : String) { put(File.join(d, name), "hellO\n", old: true) }
+    }
+    fuzzy = [29, 30, 31]
+    [
+      shape("--fuzzy with a name near h0", ["--fuzzy"], NONE, near.call("h0near"), protocols: fuzzy),
+      shape("--fuzzy with a name near z/h3, nothing else", ["--fuzzy"], NONE, near.call("z/h3near"), protocols: fuzzy),
+      shape("--fuzzy with h0 held", ["--fuzzy"], ["h0"], near.call("z/h3near"), protocols: fuzzy),
+      shape("a partial copy of h1", ["--partial-dir=.p"], NONE, near.call(".p/h1")),
+      shape("a partial copy of h1 before h2, held", ["--partial-dir=.p"], ["h2"], near.call(".p/h1")),
+    ]
   end
 
   private def held_shapes : Array(Shape)

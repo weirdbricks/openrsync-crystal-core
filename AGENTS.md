@@ -3238,7 +3238,11 @@ chunked, all four roles; `spec/interop_changing_source_spec.cr`).
   file, else, without `-p`, by the first name an alternate basis directory holds
   a copy of (the file is then built from that copy: it keeps the copy's mode and
   is not linked to another name's copy, issue 183), else by the last name of
-  the group; names an option leaves alone (`-u`, `--existing`,
+  the group. A name earlier in the list than that leader which has a partial
+  copy or, under `--fuzzy`, a near name to start from leads instead
+  (`Receiver#started_before`, issue 278; not under `--append`). Under `--delete`
+  stock has removed the near name by then and another name leads: the tree
+  agrees, the `-i` lines do not. Names an option leaves alone (`-u`, `--existing`,
   `--ignore-existing`, size limits) never lead (`HardLinks#elect`, issue 58). A
   group that holds a link or a special is led by its first name in the list, not
   by the name the sender marked (stock does the same, measured with a sender that
@@ -3258,9 +3262,11 @@ chunked, all four roles; `spec/interop_changing_source_spec.cr`).
   echo is `echo_only?`), and every removal is a `MSG_DELETED` frame (a directory
   ends in a NUL byte). Below 29 a removal is an `Info` line and a dry run names
   only the files by index. Known divergences left: the chunked list knows only
-  the members that arrived, so a fresh group is led by the last name known
-  (stock: the last of all) and a name held only in a later chunk cannot lead
-  (trees agree, `-i` lines differ); a `--copy-dest` basis-only follower prints
+  the members of the first burst (or, after it and under
+  `--remove-source-files`, of the chunk), so a fresh group is led by the last
+  name known (stock: the last of all) and a name held only in a chunk after
+  that cannot lead (trees agree, but without `-p` the mode can be another
+  name's, and `-i` lines differ); a `--copy-dest` basis-only follower prints
   `+++` where stock prints `hf          h2 => h0`; a leader that fails is not
   replaced by another member; protocol 27 (stock prints `>f?????????` and no
   other line for `-H`); what a pushing sender prints (nothing; a stock server's
