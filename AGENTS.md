@@ -4273,9 +4273,16 @@ entry points, so change the list in both places together.
     earlier> [per-dir .cvsignore]`, and `--delete-excluded`, `-m`, `--files-from`,
     `-R`, symlinks and protocols 27 to 31 match stock (measured line for line, 90
     combinations of options and protocols on pulls).
-  - Still not done: the client side of a push (the stock client prints the
-    hiding lines of its own sender; this port does not print them when it is the
-    client), and the protecting lines of a pull by the port client.
+  - Left out, needs the CLI (not done here, no change to the CLI repo): the
+    client side of a push, where stock's own sender says the `hiding` lines and
+    the port client says none (its sender has no output IO for them; the CLI would
+    have to give the sender an info IO at -vv), and the `protecting` lines of a
+    pull by the port client. The receiver's client path would print them through
+    `tell_peer` (its `itemize_io`, which the CLI sets only under `-i`), but the CLI
+    passes `options.verbose` 0 to the client, so no protected candidate is made
+    (`port-cli -avvi` pull prints none, stock prints them). A core-only change to
+    print them was tried and reverted for that reason: the CLI would need to pass
+    the verbose level and an output for -vv.
   - `[generator] protecting file|directory NAME because of pattern P` under `-vv`
     (`note_protected`, `Rules#protecting_pattern`, `Delete.apply`'s `protecting`):
     a protected name is a candidate that is only told and not counted, so the
@@ -4288,10 +4295,11 @@ entry points, so change the list in both places together.
     rules at 31 under every timing, and at 27 and with `-n` too. Every reader of
     the candidates has to skip these (`protects?`): `settled_at_end` took one for a
     name the start scan would remove, and `-avv --delete-after` then deleted what
-    `-av` keeps. Still differing: the order within a listed directory (a protected
-    name there can come after the deletions of that directory; stock says it
-    first), and a pull by the port client does not print the lines (the client's
-    own receiver is not given them).
+    `-av` keeps. Their line comes before the first deletion under its directory,
+    in the directory's read order (`protects_by_entry`), in a listed directory
+    too (measured with `src/d` as the argument, with and without `--delete-after`).
+    Still differing: `deleting in .` at `--delete-after` for a listed `src/d`
+    where stock says `deleting in d` (base binary has the same; not this change).
   - A hard link a receiving server makes below 29 under `-v` is named
     `NAME => LEADER` after the transfer, as stock does (`report_made_link`,
     measured at 27 with `-aHv`, `-aHvv`, `-aHvi` and `-aHvvi`, one pair, and in a
