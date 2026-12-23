@@ -280,9 +280,12 @@ module OpenRsyncCrystalCore
     # made at link time (#link_followers), and is not waited for here.
     private def pending_way?(entry : FileEntry, links : HardLinks?) : Bool
       return false if entry.directory?
-      # Without a delete a removal is never tried, and a name is refused only
-      # by a non-empty directory it stands on (#make_way!).
-      return refused_way_pending?(entry, links) unless @options.force_delete || deleting?
+      unless @options.force_delete || deleting?
+        # Without a delete a removal is never tried, and a name is refused only
+        # by a non-empty directory it stands on (#make_way!). Only an "is
+        # uptodate" line has to wait for that, so no other run looks each name up.
+        return @server && uptodate_lines_asked? && refused_way_pending?(entry, links)
+      end
 
       leader = links.try(&.followers[entry.name]?)
       return held_directory?(leader || entry.name) if entry.regular?

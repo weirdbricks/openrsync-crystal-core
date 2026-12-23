@@ -1118,7 +1118,9 @@ module OpenRsyncCrystalCore
     def sort_by_name!(protocol : Int32 = Session::DEFAULT_PROTOCOL,
                       on_repeat : Proc(String, Int32, Nil)? = nil) : Nil
       @entries.sort! { |a, b| FileList.compare_entries(a, b, protocol) }
-      FileList.each_repeat(@entries, 0) { |name, position| on_repeat.try &.call(name, position) } if on_repeat
+      if told = on_repeat
+        FileList.each_repeat(@entries, 0) { |name, position| told.call(name, position) }
+      end
       place_survivors!
     end
 

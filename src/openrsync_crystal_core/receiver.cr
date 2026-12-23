@@ -802,7 +802,7 @@ module OpenRsyncCrystalCore
       # A pushing client may send its one-piece list in walk order, as stock
       # rsync 3.5.0 does at protocol 27, so the listing must sort it here too
       # (issue 164).
-      list.sort_by_name!(@session.protocol, ->(name : String, index : Int32) { report_duplicate(name, index) })
+      list.sort_by_name!(@session.protocol, duplicate_notice)
       wait_for(forwarding)
       errors = @session.protocol >= 30 ? list.io_error : @session.wire.read_int
       record_io_error(errors)
@@ -830,8 +830,16 @@ module OpenRsyncCrystalCore
     private def new_chunks : FileChunks
       chunks = FileChunks.new(flist_options(inline_ids: true))
       chunks.requested = @requested
-      chunks.on_duplicate = ->(name : String, index : Int32) { report_duplicate(name, index) }
+      chunks.on_duplicate = duplicate_notice
       chunks
+    end
+
+    # What a list sort tells its repeats to: nothing below `-vv`, so the sorted
+    # list is not looked through for them.
+    private def duplicate_notice : Proc(String, Int32, Nil)?
+      return unless @options.verbose > 1
+
+      ->(name : String, index : Int32) { report_duplicate(name, index) }
     end
 
     # Stock's line for a repeat its list sort removes, at `-vv`: the name as
@@ -840,9 +848,7 @@ module OpenRsyncCrystalCore
     # Measured with rsync 3.5.0 as a push (the receiving server says it) and as a
     # pull (the receiving client says it).
     private def report_duplicate(name : String, index : Int32) : Nil
-      return unless @options.verbose > 1
-
-      report_info("removing duplicate name #{name} from file list (#{index})")
+      report_info("removing duplicate name #{problem_text(name)} from file list (#{index})")
     end
 
     # The listing of a walk that arrives in chunks: incremental recursion.
@@ -1087,7 +1093,7 @@ module OpenRsyncCrystalCore
 
       # The peer indexes files by their sorted position, so the order has to
       # match the sender's before any request goes out.
-      list.sort_by_name!(@session.protocol, ->(name : String, index : Int32) { report_duplicate(name, index) })
+      list.sort_by_name!(@session.protocol, duplicate_notice)
       list.assign_idents(@options.flist_options(@session.protocol,
         @session.safe_flist?, @session.varint_flist_flags?,
         @session.checksum_length))

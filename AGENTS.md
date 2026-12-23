@@ -3334,6 +3334,11 @@ Known, and not to be filed again:
   a second `.f...p` line for a linked name; `cd+++` against `.d..t` for
   directories under `-R --no-implied-dirs`; no `cd` line for a directory whose
   `mkdir` failed.
+- `-m` with one source given twice (`-rlm s/ s/`, 29 and up): stock keeps an empty
+  directory it prunes when the source is given once; the port prunes it.
+- `deleting in .` under `-avv --delete` when only a file is named, at 27 and 29:
+  stock does not say it. Nothing is deleted on either side.
+- The line orders listed as not done under issues 272 and 277 (closed so).
 - `skipped` in the summary of `fuzz` counts runs where one side refused an
   option or the tester itself failed (`HARNESS`); look at the latter.
 
@@ -4294,7 +4299,9 @@ entry points, so change the list in both places together.
   first at 27; a stock client that receives says `cannot delete` first at every
   protocol (`say_refused_way`, `make_way!`, the special path in `Receiver`). Only
   a run that deletes or forces could refuse a way by a held name; any run can by
-  a non-empty directory (`pending_way?`, so its line waits for settlement).
+  a non-empty directory (`pending_way?`, so its line waits for settlement). A run
+  that neither deletes nor forces looks for that only when "is uptodate" lines are
+  asked for: it costs a `stat` for each file.
   A list that names a repeat (`rsync -avv s/d s/d h:t/`) makes the receiving side
   say `removing duplicate name NAME from file list (N)` at `-vv` (not `-v`, not
   `--info=flist2`), one line per removed copy, in the sorted list's order. The
