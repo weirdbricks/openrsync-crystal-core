@@ -1259,6 +1259,48 @@ class LocalTreeTest < Minitest::Test
     LocalTree.from_list(@root, names, recursive, rules, relative: relative)
   end
 
+  # ---- a list that reaches one directory twice (issue 273) -----------------
+
+  # `sub` walks everything below it and `sub/deep` names one of those again:
+  # each entry is in the list once, and the copy the list spells out is the
+  # one kept, so the directory is named (`named`) and carries its contents.
+  def test_a_directory_walked_and_named_is_described_once
+    nodes = from_list("sub", "sub/deep", recursive: true)
+
+    assert_equal ["sub", "sub/b.txt", "sub/deep", "sub/deep/c.txt"], names(nodes)
+    assert nodes.find! { |node| node.entry.name == "sub/deep" }.named
+  end
+
+  def test_a_name_listed_three_times_is_described_once
+    nodes = from_list("sub", "sub/", "sub/deep", recursive: true)
+
+    assert_equal ["sub", "sub/b.txt", "sub/deep", "sub/deep/c.txt"], names(nodes)
+  end
+
+  def test_a_file_listed_inside_a_walked_directory_is_described_once
+    assert_equal ["sub", "sub/b.txt", "sub/deep", "sub/deep/c.txt"],
+      names(from_list("sub/b.txt", "sub", recursive: true))
+  end
+
+  # The implied parents of `sub/deep/c.txt` describe `sub` and `sub/deep` as
+  # parents only. Walking `sub` reaches `sub/deep` as a directory with its
+  # contents, and that copy is the one the list keeps.
+  def test_an_implied_parent_the_walk_reaches_is_kept_as_its_content_copy
+    nodes = from_list("sub/deep/c.txt", "sub", recursive: true)
+
+    assert_equal ["sub", "sub/b.txt", "sub/deep", "sub/deep/c.txt"], names(nodes)
+    refute nodes.find! { |node| node.entry.name == "sub/deep" }.entry.implied_dir?
+    refute nodes.find! { |node| node.entry.name == "sub" }.entry.implied_dir?
+  end
+
+  # Without --relative the names lose their place: the contents of `sub/` put
+  # `deep` at the top, and a bare `sub/deep` names it again. One entry each.
+  def test_without_relative_a_directory_reached_twice_is_described_once
+    nodes = from_list("sub/", "sub/deep", relative: false, recursive: true)
+
+    assert_equal [".", "b.txt", "deep", "deep/c.txt"], names(nodes)
+  end
+
   # ---- a name the list gives that is not there (issue 240) -----------------
 
   # Under --delete-missing-args a name the list gives under a directory it also

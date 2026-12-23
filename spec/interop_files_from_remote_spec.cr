@@ -735,6 +735,28 @@ class ServerInteropFilesFromRemoteTest < Minitest::Test
     end
   end
 
+  # A list that reaches one directory twice (issue 273): a name with its
+  # contents and a name below it. The directory's contents go out once, so the
+  # stock client at 30 and up does not refuse the list ("refusing flist for
+  # cleared dir_ndx"), and the tree is the one a single walk makes.
+  def test_a_stock_client_pull_of_a_list_that_reaches_a_directory_twice
+    [{30, "--inc-recursive"}, {31, "--inc-recursive"}, {31, "--no-inc-recursive"}].each do |protocol, inc|
+      ["sub\nsub/deep\n", "sub/deep\nsub\n"].each do |text|
+        with_trees do |source, dest, program|
+          list = File.join(File.dirname(source), "twice-list")
+          File.write(list, text)
+
+          run_rsync(["-r", "-t", inc, "--protocol=#{protocol}", "-e", program,
+                     "--rsync-path=#{server_binary}", "--files-from=#{list}",
+                     "host:#{source}/", "#{dest}/"])
+
+          assert_equal ["sub", "sub/deep", "sub/deep/more.txt", "sub/nested.txt"],
+            tree_names(dest), "at protocol #{protocol} #{inc} for #{text.inspect}"
+        end
+      end
+    end
+  end
+
   # A stock client that asks for a chunked list is answered with one whole
   # list, because this server never announces `CF_INC_RECURSE` — and it still
   # forwards the names it was told to read.

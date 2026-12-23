@@ -937,6 +937,7 @@ module OpenRsyncCrystalCore
         problems.argument(name.path.empty? ? root : File.join(root, name.path), error)
       end
 
+      nodes = merge_described(nodes)
       nodes.reject!(&.entry.no_content?) if skip_mounts
       mark_top_dirs(nodes, recursive, contents)
       # A listed directory that is not walked (no `-r`, no trailing slash) is a
@@ -945,6 +946,53 @@ module OpenRsyncCrystalCore
       # a receiving side reads that as "named, not implied" (issue 205).
       bare_dirs(nodes, contents) unless recursive
       nodes
+    end
+
+    # Keeps one node for each name and kind of a `--files-from` list, where the
+    # list reaches the same entry twice: a directory named and then walked below
+    # another name (`a/b` with `a/b/sub`, `.` with `a/b/`), a name with a
+    # directory's contents and the same name listed bare, a file a walk and a
+    # name both give. Both copies describe the same file, so they differ only in
+    # their marks, and the one kept is the copy the list spells out, then the
+    # copy that is not an implied parent (`Walk#imply` keeps the same rule for an
+    # argument another names itself). The first copy keeps its place. A second
+    # chunk for a directory made a stock receiver refuse the list (issue 273:
+    # `refusing flist for cleared dir_ndx`), and a second copy of an entry is
+    # the same name twice, so one copy per name and kind is what stock sends.
+    private def merge_described(nodes : Array(Node)) : Array(Node)
+      merged = [] of Node
+      index = {} of {String, Bool} => Int32
+      nodes.each do |node|
+        key = {node.entry.name, node.entry.directory?}
+        if at = index[key]?
+          merged[at] = described_once(merged[at], node)
+        else
+          index[key] = merged.size
+          merged << node
+        end
+      end
+      merged
+    end
+
+    # The copy of two that describes one name and kind (see #merge_described).
+    # Content travels if either copy carries it, as `FileList.settle_repeat`
+    # reads two copies: the merged entry is without content only when both are.
+    # A named directory's children are listed, so a walk's mount-point mark does
+    # not survive a named copy that is walked.
+    private def described_once(first : Node, second : Node) : Node
+      named = first.named || second.named
+      winner, other =
+        if first.named != second.named
+          first.named ? {first, second} : {second, first}
+        elsif first.entry.implied_dir? && !second.entry.implied_dir?
+          {second, first}
+        else
+          {first, second}
+        end
+      winner.entry.no_content = winner.entry.no_content? && other.entry.no_content?
+      return winner if winner.named == named
+
+      Node.new(winner.entry, winner.path, named)
     end
 
     # One name of a `--files-from` list: the entry it becomes, the

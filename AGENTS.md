@@ -1908,6 +1908,29 @@ asked for `--no-relative`, and must remember the other half of rsync's rule:
 1) recurse = 0`, which leaves an *explicit* `-r` standing), so a list that names
 a directory is only walked into when `recursive` was asked for.
 
+**A list that reaches one directory twice (issue 273).** A list can name a
+directory a walk of another name already reached (`a/b` with `a/b/sub`, `.`
+with `a/b/`, `sub/` with a bare `sub/deep`, `a/b/f` with `a/b`). Stock sends each
+entry once. The port used to send the second copy as well, and a stock receiver
+at 30 and up refuses the second chunk for that directory (`refusing flist for
+cleared dir_ndx`, exit 2). `LocalTree.from_list` now keeps one node per name and
+kind (`merge_described`, as `Walk#admit?` does for a chunked walk). The copy the
+list spells out is kept, then a walk's copy, and an implied parent comes last;
+the merged entry has no content only when both copies have none (as
+`FileList.settle_repeat` reads two copies). The directory is still walked once
+for each name that reaches it. Measured against
+stock 3.5.0 at 27, 29, 30 and 31, pulls and pushes, chunked and whole, with and
+without `--delete`, `-n`, `-a -H`, `--no-implied-dirs`, `-d`, `--no-relative`,
+the `/./` marker, `..`, a symlink to a directory, an unreadable directory and
+three repeats of one name: the trees, exit status and `--list-only` entries
+agree wherever stock and the port agree on the list.
+
+Known, not fixed (base the same): with `--exclude=b/` and `a/b/sub` named, stock
+sends `a/b` as the implied parent of `a/b/sub` and its client refuses it
+("rejecting excluded file-list name", exit 4); the port drops the name and exits
+0. The same for `--exclude=*/` with `--include=a/ ...` and `a/b/f`. The port
+drops a name whose implied parent its rules exclude (`add_parents`).
+
 **Without `--relative` a sender's names lose their place (issue 216).**
 `LocalTree.from_list(relative: false)` sends each name's last component and no
 implied parent: stock's sender lists `a/b/f` as `f`, and a stock client refuses
