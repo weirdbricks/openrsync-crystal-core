@@ -4060,7 +4060,8 @@ entry points, so change the list in both places together.
   **The directories `--backup-dir` makes (issue 70).** A copy at `dir/a/b/f`
   needs `dir/a` and `dir/a/b`, and stock dresses each one it makes like the
   directory it stands for: the mode, exactly (not the umask's), with `rwx` for
-  the owner added (`0555` is made `0755`, `0300` `0700`; measured); the mode
+  the owner added (`0555` is made `0755`, `0300` `0700`; measured without
+  `--super`, where the owner's bits are not added; see issue 259 below); the mode
   the *list* holds under `-p` unless the owner or group is refused, and
   otherwise the mode the sink holds when the copy is made (one opened up for the
   run counts as opened). The closing pass sets the owner after the copies are
@@ -4083,6 +4084,49 @@ entry points, so change the list in both places together.
   only) and a name under `--fake-super`, which gets the mode alone here. Not
   changed and seen on the way: `--delete` with `--backup-dir` inside the
   destination, chunked, can move the backup directory into itself (`bk/bk`).
+
+  **Under `--super` no `rwx` is added (issue 259).** The receiver adds the
+  owner's bits in `backup_dress` only when `--super` is not in force, as stock
+  does: stock never adds them under `--super` (#252), so a sender's `555`
+  directory gives a `555` copy directory, and nothing can be copied into it.
+  Measured with stock 3.5.0 at protocols 27, 29, 30 and 31, push, `--inplace`,
+  with an accepted owner, a refused one, none asked for, and source modes 755,
+  555, 500, 300 and 600 (sink modes 755, 700 and 555), and at 30 and 31 under
+  every timing with a backup directory made beforehand at 755 or 555 or made by
+  the run. Without `--super`, and with `--fake-super`, the mode is as before.
+
+  **A copy that cannot be made (issue 259).** `Backup#keep` raises
+  `Backup::CopyFailed` when it is asked to name the step (`named:`: an in-place
+  copy, and a delayed rename or a rename that replaces a name). The step is named
+  as stock names it: `open "<copy>"` when the copy itself fails, and
+  `backup mkdir <dir> failed` when a directory it needs cannot be made. An
+  in-place answer is refused with that line (`refuse_copy_in_place`): the
+  destination keeps its bytes, the answer is read and dropped, and the run goes
+  on with exit 23, which is what stock does. A delayed rename leaves its staged
+  file in the holding directory and goes on the same way (exit 23). Where the copy
+  itself failed, stock also says `keep_backup failed: "<dest>" -> "<copy>"`, and
+  so does the port, for a delayed or a rename-path copy. A rename whose copy fails
+  ends the run with exit 11, as stock does (`keep_replaced_copy`); the closing
+  line is the port's own. Measured with stock, push: under `--super` at
+  protocols 27 to 31 with `--inplace` (960 runs); without `--super` at 27 and 31
+  with `--inplace` and `--delete --inplace` (640 runs); and at 30 and 31 under
+  each timing (1,008 runs). Exit status, destination tree and backup tree match
+  in all of them except 16 runs of the timing set (below). In the timing set the
+  error lines of the runs that end with exit 23 differ only in the removals (below)
+  and in how often `backup mkdir` repeats with them. The runs that end with exit
+  11 or 12 differ after the abort: the port's closing line, the lines stock's
+  peer prints for it, and the owner's `chown` lines that stock says at the end of
+  the run and an aborted run does not reach (the base aborts the same way). Still
+  different, not fixed: a removal whose copy cannot be made
+  reports `delete_file: unlink(...) failed` where stock reports
+  `make_backup(<name>) failed` with the lines before it (the file is kept in
+  both); and after an exit-11 run a directory the closing pass would set
+  (`sub/in`) keeps its old mode where stock's is set (16 of 1,008 runs, the
+  `--delete-during` and `--delete-delay` ones under a read-only backup
+  directory; the base does the same in the rename case checked by hand). Without
+  `--super` this changes the runs that refused an in-place copy: they exited 11
+  or 12 and now exit 23, as stock does (320 of 640 runs, all with a read-only
+  backup directory; the others are as before).
 
 - **An alternate basis directory is read, never written.** `BasisDirs` searches
   the caller's `--compare-dest`/`--copy-dest`/`--link-dest` directories in the

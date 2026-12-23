@@ -20,11 +20,11 @@ module OpenRsyncCrystalCore
   #   leaves a directory that still holds something where it is;
   # * the directories a backup directory has to make for a copy are made like the
   #   ones they stand for, not with the umask's mode: the mode the original
-  #   holds (or will hold, under `-p` once its owner is set; issue 255) with
-  #   `rwx` for the owner added, and its group and owner where this side may
-  #   set them. Nothing else is copied (not the stamp), and a directory the
-  #   backup directory already holds is left as it is (measured against stock
-  #   rsync 3.5.0, issue 70);
+  #   holds (or will hold, under `-p` once its owner is set; issue 255), with
+  #   `rwx` for the owner added unless `--super` is in force (issue 259), and its
+  #   group and owner where this side may set them. Nothing else is copied (not
+  #   the stamp), and a directory the backup directory already holds is left as
+  #   it is (measured against stock rsync 3.5.0, issue 70);
   # * an in-place scheme never copies a copy. A removed name that already ends
   #   in the suffix is simply removed, and under `--delete` such a name is
   #   protected from the scan before that. A directory that takes such a name,
@@ -69,12 +69,33 @@ module OpenRsyncCrystalCore
     # keeps the old stamp either way (see #keep).
     @preserve_times : Bool
 
-    # What a directory made for a copy is dressed with: its mode, and the owner
-    # and group to give it (`NO_ID` for one that is not to be set).
+    # What a directory made for a copy is dressed with: its mode, which is set
+    # exactly, and the owner and group to give it (`NO_ID` for one that is not
+    # to be set). The owner's `rwx` is the receiver's to add or not.
     alias Dress = Tuple(UInt32, UInt32, UInt32)
 
     # Not an id to set.
     NO_ID = UInt32::MAX
+
+    # A copy of an in-place name that could not be made. `what` is the line
+    # stock says for the step that failed ("open ..." or "backup mkdir ...
+    # failed"), and `reason` is the error it raised (issue 259).
+    class CopyFailed < Exception
+      getter what : String
+      getter reason : File::Error
+      getter target : String
+
+      def initialize(@what : String, @reason : File::Error, @target : String)
+        super(@reason.message)
+      end
+
+      # Whether stock also says `keep_backup failed` for this step: it does when
+      # the copy itself failed, and not when a directory the copy needed could
+      # not be made, which is said alone.
+      def keep_backup_named? : Bool
+        @what.starts_with?("open ")
+      end
+    end
 
     # The copies this run made inside the sink as new names, as sink-relative
     # names: a name a copy took over was in the sink before the run, so it is
@@ -208,7 +229,12 @@ module OpenRsyncCrystalCore
     # issue 195: `z~` is gone after a directory takes its place, and `z~~` is
     # not made), while a link or a regular file over a regular file still copies
     # it. The in-place form always copies: its delta is read from that copy.
-    def keep(name : String, path : String, in_place : Bool = false, deleting : Bool = false) : Bool
+    #
+    # *named* makes a failed copy raise `CopyFailed`, which names the step that
+    # failed as stock does. It is the in-place form's by default; the other
+    # callers that name a failure (a delayed rename) ask for it.
+    def keep(name : String, path : String, in_place : Bool = false, deleting : Bool = false,
+             named : Bool = in_place) : Bool
       info = File.info?(path, follow_symlinks: false)
       return false unless info
       return false if info.directory?
@@ -223,15 +249,38 @@ module OpenRsyncCrystalCore
       # are directories belongs before the move too.
       parent = File.dirname(target)
       guard_directories(parent)
-      make_directories(parent)
-      existed = !File.info?(target, follow_symlinks: false).nil?
-      if in_place
-        duplicate(path, target, info)
-      else
-        move(path, target, info)
-      end
+      existed = copy_to(path, target, info, in_place, named)
       record(target) unless existed
       true
+    end
+
+    # Makes the copy at *target* of the file at *path*, with its directories, and
+    # returns whether *target* was there already. A copy that fails is named the
+    # way stock names the step that failed, so the caller can refuse the answer,
+    # or warn, with that line (issue 259); without *named* the error is raised as
+    # it is.
+    private def copy_to(path : String, target : String, info : File::Info,
+                        in_place : Bool, named : Bool) : Bool
+      begin
+        make_directories(File.dirname(target))
+      rescue error : File::Error
+        raise error unless named
+
+        raise CopyFailed.new("backup mkdir #{error.target || File.dirname(target)} failed", error, target)
+      end
+      existed = !File.info?(target, follow_symlinks: false).nil?
+      begin
+        if in_place
+          duplicate(path, target, info)
+        else
+          move(path, target, info)
+        end
+      rescue error : File::Error
+        raise error unless named
+
+        raise CopyFailed.new(%(open "#{target}"), error, target)
+      end
+      existed
     end
 
     # Notes a copy or a directory this run made, when it is inside the sink.
@@ -281,15 +330,14 @@ module OpenRsyncCrystalCore
 
     # Gives a directory this side just made the mode, group and owner of the one
     # it stands for. The mode goes on exactly, which the umask would have
-    # narrowed, with `rwx` for the owner added so the copy can be put in it. The
-    # ids are only tried: stock leaves a refusal unreported, since a copy is this
-    # side's bookkeeping.
+    # narrowed. The ids are only tried: stock leaves a refusal unreported, since
+    # a copy is this side's bookkeeping.
     private def dress_directory(path : String, name : String) : Nil
       dress = @dress.try(&.call(name))
       return unless dress
 
       mode, uid, gid = dress
-      LibC.fchmodat(LibC::AT_FDCWD, path, (mode & 0o7777_u32) | 0o700_u32, LibC::AT_SYMLINK_NOFOLLOW)
+      LibC.fchmodat(LibC::AT_FDCWD, path, mode & 0o7777_u32, LibC::AT_SYMLINK_NOFOLLOW)
       LibC.lchown(path, uid, gid) unless uid == NO_ID && gid == NO_ID
     end
 

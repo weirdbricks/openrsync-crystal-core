@@ -525,6 +525,133 @@ class InteropIdMapTest < Minitest::Test
   # The pull side of the test above: this side receives, its own options decide
   # the mode, and stock's pull is the reference (issue 255).
 
+  # Under `--super` stock never adds the owner's `rwx` to a directory it makes
+  # below the backup directory (issue 259), so a sender's directory without
+  # owner write (`555`, `500`, `300`, `600`) gives a copy directory that takes
+  # no copy. The answer is refused with stock's line for the step, the sink keeps
+  # its bytes, and the run goes on with exit 23 (`--inplace`, which copies the
+  # old bytes in place). Measured against stock at protocols 29, 30 and 31, with
+  # an accepted owner and a refused one.
+  def test_super_backup_dir_takes_no_owner_write_when_the_copy_is_in_place
+    [true, false].each do |refused|
+      [0o555, 0o500, 0o300, 0o600].each do |sub_mode|
+        [29, 30, 31].each do |protocol|
+          with_pair(->(root : String) { build_super_tree(root, sub_mode) }) do |source, dest, reference|
+            prepare_super_sink(dest, 0o755)
+            prepare_super_sink(reference, 0o755)
+            [dest, reference].each { |root| File.write(File.join(root, "sub", "b"), "old\n") }
+            backup = File.join(File.dirname(dest), "bk-port")
+            reference_backup = File.join(File.dirname(reference), "bk-stock")
+            label = "#{refused ? "refused" : "accepted"} owner, sender #{sub_mode.to_s(8)} " \
+                    "at protocol #{protocol}"
+
+            args = refused ? ["--super", "--usermap=*:root"] : ["--super"]
+            port_argv = ["-rltpg"] + args + ["--backup", "--inplace", "--backup-dir=#{backup}"]
+            port_argv += ["--protocol=#{protocol}", "-e", stand_in]
+            port_argv += ["--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"]
+            status, _ = run_rsync_output(port_argv)
+            stock_status, _ = stock_push_output(reference,
+              args + ["--backup", "--inplace", "--backup-dir=#{reference_backup}"], protocol)
+
+            assert_equal stock_status, status, "the exit status differs from stock (#{label})"
+            if sub_mode == 0o555
+              assert_equal refused ? 0o755 : 0o555, mode_if_made(File.join(reference_backup, "sub")),
+                "stock's copy directory is not the premise of this test (#{label})"
+            end
+            assert_equal mode_if_made(File.join(reference_backup, "sub")),
+              mode_if_made(File.join(backup, "sub")), "the backup directory's mode differs (#{label})"
+            assert_equal File.exists?(File.join(reference_backup, "sub", "b")),
+              File.exists?(File.join(backup, "sub", "b")), "a copy differs from stock (#{label})"
+            assert_same_sink_bytes(reference, dest, label)
+          ensure
+            reopen_tree(File.dirname(dest))
+          end
+        end
+      end
+    end
+  end
+
+  # A copy of an in-place name that the backup directory cannot take is refused,
+  # not a reason to end the run (issue 259). Stock says `open "<bk>/f"` from its
+  # generator, leaves the file as it was, and goes on with exit 23 (measured at
+  # protocols 29, 30 and 31, push). The port ended the run with exit 11.
+  def test_an_in_place_copy_the_backup_dir_refuses_leaves_the_file_and_the_run_goes_on
+    [29, 30, 31].each do |protocol|
+      with_pair do |source, dest, reference|
+        File.write(File.join(dest, "hello.txt"), "old\n")
+        File.write(File.join(reference, "hello.txt"), "old\n")
+        backup = File.join(File.dirname(dest), "bk-port")
+        reference_backup = File.join(File.dirname(reference), "bk-stock")
+        [backup, reference_backup].each do |dir|
+          Dir.mkdir(dir)
+          File.chmod(dir, 0o555)
+        end
+        label = "at protocol #{protocol}"
+
+        status, _ = run_rsync_output(["-rlt", "--backup", "--inplace", "--backup-dir=#{backup}",
+                                      "--protocol=#{protocol}", "-e", stand_in,
+                                      "--rsync-path=#{server_binary}", "#{source}/", "host:#{dest}/"])
+        stock_status, _ = stock_push_output(reference,
+          ["--backup", "--inplace", "--backup-dir=#{reference_backup}"], protocol)
+
+        assert_equal 23, stock_status, "stock's run is not the premise of this test (#{label})"
+        assert_equal stock_status, status, "the exit status differs from stock (#{label})"
+        assert_equal "old\n", File.read(File.join(dest, "hello.txt")),
+          "the destination's bytes were lost (#{label})"
+        assert_equal File.read(File.join(reference, "hello.txt")),
+          File.read(File.join(dest, "hello.txt")), "the destination differs from stock (#{label})"
+        assert_equal Dir.children(reference_backup).sort, Dir.children(backup).sort,
+          "the backup directory differs from stock (#{label})"
+      ensure
+        reopen_tree(File.dirname(dest))
+      end
+    end
+  end
+
+  # The pull side of the push test above: this side receives, so its own options
+  # decide the copy directory's mode, and stock's pull is the reference (issue
+  # 259). Measured at protocols 29, 30 and 31 with an accepted and a refused owner.
+  def test_a_pull_backup_dir_takes_no_owner_write_when_the_copy_is_in_place
+    [true, false].each do |refused|
+      [0o555, 0o500, 0o300, 0o600].each do |sub_mode|
+        [29, 30, 31].each do |protocol|
+          with_pair(->(root : String) { build_super_tree(root, sub_mode) }) do |source, dest, reference|
+            prepare_super_sink(dest, 0o755)
+            prepare_super_sink(reference, 0o755)
+            [dest, reference].each { |root| File.write(File.join(root, "sub", "b"), "old\n") }
+            twin = twin_of(dest)
+            backup = File.join(File.dirname(dest), "bk-port")
+            reference_backup = File.join(File.dirname(reference), "bk-stock")
+            label = "#{refused ? "refused" : "accepted"} owner, sender #{sub_mode.to_s(8)} " \
+                    "at protocol #{protocol}"
+            options = Options.new(recursive: true, preserve_times: true,
+              preserve_perms: true, preserve_links: true, super_user: true,
+              usermap: refused ? "*:root" : nil, backup: true, inplace: true, backup_dir: backup)
+
+            pull_problems(options, source, dest, protocol, inc_recurse: protocol >= 30)
+            stock_args = ["-rltpg", "-t", "--super"]
+            stock_args += ["--usermap=*:root"] if refused
+            stock_argv = stock_args + ["--backup", "--inplace", "--backup-dir=#{reference_backup}"]
+            stock_argv += ["--protocol=#{protocol}", "-e", stand_in, "host:#{twin}/", "#{reference}/"]
+            run_rsync_output(stock_argv)
+            if sub_mode == 0o555
+              assert_equal refused ? 0o755 : 0o555, mode_if_made(File.join(reference_backup, "sub")),
+                "stock's copy directory is not the premise of this test (#{label})"
+            end
+
+            assert_equal mode_if_made(File.join(reference_backup, "sub")),
+              mode_if_made(File.join(backup, "sub")), "the pulled backup directory's mode differs (#{label})"
+            assert_equal File.exists?(File.join(reference_backup, "sub", "b")),
+              File.exists?(File.join(backup, "sub", "b")), "a pulled copy differs from stock (#{label})"
+            assert_same_sink_bytes(reference, dest, label)
+          ensure
+            reopen_tree(File.dirname(dest))
+          end
+        end
+      end
+    end
+  end
+
   # A group this process may set is accepted, though the closing pass sets it
   # after the copies are made: the sender's mode is the backup directory's
   # (issue 255). Skipped where the process has one group.
@@ -1050,6 +1177,32 @@ class InteropIdMapTest < Minitest::Test
 
   # The read-only directory the fixture makes cannot be emptied by a non-root
   # process, so it is opened again before the fixture is removed.
+  # The permission bits of *path*, or nil when nothing is there. A `600` or
+  # `500` sender directory may leave the copy directory missing, which stock
+  # also does.
+  private def mode_if_made(path : String) : Int32?
+    File.info?(path, follow_symlinks: false).try { |info| (info.permissions.value & 0o777).to_i32 }
+  end
+
+  # The bytes of the sink's file after a run. A directory the run left without
+  # search permission is opened for the read, which is what the test is about:
+  # the bytes, not the mode.
+  private def assert_same_sink_bytes(reference : String, dest : String, label : String) : Nil
+    [reference, dest].each do |root|
+      sub = File.join(root, "sub")
+      File.chmod(sub, 0o755) if File.directory?(sub)
+    end
+    assert_equal File.read(File.join(reference, "sub", "b")), File.read(File.join(dest, "sub", "b")),
+      "the sink's bytes differ from stock (#{label})"
+  end
+
+  # Opens every directory under *root* again, the ones a case leaves without
+  # owner write (`--super` gives a sender's `555` to the sink's and the copy
+  # directories), so the fixture can be removed by a process that is not root.
+  private def reopen_tree(root : String) : Nil
+    Process.run("chmod", ["-R", "u+rwX", root])
+  end
+
   private def reopen_read_only(root : String) : Nil
     ro = File.join(root, "ro")
     File.chmod(ro, 0o755) if File.directory?(ro)

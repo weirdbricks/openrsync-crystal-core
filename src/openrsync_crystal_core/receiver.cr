@@ -2442,7 +2442,12 @@ module OpenRsyncCrystalCore
       entry = @backup_dirs[fold_name(name)]?
       uid, gid = backup_ids(entry, held)
       sent = entry && @options.preserve_perms? && !dir_owner_refused?(entry, path, uid, gid, held)
-      {entry && sent ? entry.mode : held.permissions, uid, gid}
+      mode = entry && sent ? entry.mode : held.permissions
+      # `rwx` for the owner is added so a copy can be put in the directory, but
+      # not under `--super`: stock never adds it there, so a `555` directory
+      # stays `555` and takes no copy (issue 259, measured).
+      mode |= 0o700_u32 unless super_directory?
+      {mode, uid, gid}
     end
 
     # Whether the owner or group the list names for a directory of the sink is
@@ -6771,7 +6776,7 @@ module OpenRsyncCrystalCore
                 # bytes are known to be good: the destination was this file's
                 # delta basis while the tokens were read, and a transfer that
                 # failed must not have moved aside the copy it failed to replace.
-                keep_backup(entry.name, path, deleting: File.symlink?(path))
+                keep_replaced_copy(entry, path)
                 File.delete(path) if File.symlink?(path)
                 rename_into_place(temp, path, entry)
               end
@@ -6839,10 +6844,17 @@ module OpenRsyncCrystalCore
           # was told the answer comes from.
           source = backup.path_for(entry.name)
           vetted = nil
-        elsif keep_backup(entry.name, path, in_place: true)
-          @in_place_backups << entry.name
-          source = backup.path_for(entry.name)
-          vetted = nil
+        else
+          begin
+            copied = backup.keep(entry.name, path, in_place: true)
+          rescue error : Backup::CopyFailed
+            return refuse_copy_in_place(entry, path, blocks, digest, error)
+          end
+          if copied
+            @in_place_backups << entry.name
+            source = backup.path_for(entry.name)
+            vetted = nil
+          end
         end
       end
       lend_basis_mode(entry, source)
@@ -6899,6 +6911,24 @@ module OpenRsyncCrystalCore
         ensure
           close_spent(file)
         end
+      ensure
+        basis.close
+      end
+    end
+
+    # Refuses an in-place answer whose copy of the destination could not be made
+    # (`Backup::CopyFailed`). The destination keeps its bytes, the answer is read
+    # and dropped, and the file counts as failed with the line stock gives for
+    # the step that failed, from its generator, not as a run that ends (issue 259;
+    # measured: `open "<bk>/f": Permission denied`, `backup mkdir <dir> failed`,
+    # exit 23 with the rest of the run done).
+    private def refuse_copy_in_place(entry : FileEntry, path : String, blocks : BlkSet,
+                                     digest : Checksum::Stream,
+                                     error : Backup::CopyFailed) : Landing
+      source, vetted = basis_path(entry, path)
+      basis = Basis.new(source, blocks, @options.open_noatime, vetted, entry.offered_size)
+      begin
+        refuse_answer(entry, blocks, basis, digest, "generator", error.what, error.reason)
       ensure
         basis.close
       end
@@ -7397,7 +7427,19 @@ module OpenRsyncCrystalCore
         @session.wire.check_stopped!
         guard_parents!(entry.name)
         guard_holding_parent!(entry, path)
-        keep_backup(entry.name, path, deleting: File.symlink?(path))
+        begin
+          @backup.try(&.keep(entry.name, path, deleting: File.symlink?(path), named: true))
+        rescue error : Backup::CopyFailed
+          # A copy that cannot be made leaves the file staged and the destination
+          # as it was; the run goes on with exit 23, as stock's does, and says
+          # the step and the rename it gave up on (issue 259).
+          mark_not_landed(entry.name)
+          entry_failed("receiver", error.what, error.reason)
+          if error.keep_backup_named?
+            report_problem(%(rsync: [receiver] keep_backup failed: "#{problem_text(path)}" -> "#{problem_text(error.target)}": #{system_message(error.reason)}))
+          end
+          next
+        end
         File.delete(path) if File.symlink?(path)
         File.rename(copy, path)
         @landed_files << entry.name
@@ -7589,7 +7631,28 @@ module OpenRsyncCrystalCore
       backup = @backup
       return false unless backup
 
-      backup.keep(name, path, in_place: in_place, deleting: deleting)
+      backup.keep(name, path, in_place: in_place, deleting: deleting, named: false)
+    rescue error : File::Error
+      @backup_failure = error
+      raise error
+    end
+
+    # The copy of a name a rename is about to replace. A copy that cannot be made
+    # ends the run, as stock's does (exit 11), after the two lines stock says for
+    # it: the step that failed, and the `keep_backup` it gave up on (issue 259).
+    private def keep_replaced_copy(entry : FileEntry, path : String) : Nil
+      backup = @backup
+      return unless backup
+
+      backup.keep(entry.name, path, deleting: File.symlink?(path), named: true)
+    rescue error : Backup::CopyFailed
+      entry_failed("receiver", error.what, error.reason)
+      if error.keep_backup_named?
+        report_problem(%(rsync: [receiver] keep_backup failed: "#{problem_text(path)}" -> ) +
+                       %("#{problem_text(error.target)}": #{system_message(error.reason)}))
+      end
+      @backup_failure = error.reason
+      raise error.reason
     rescue error : File::Error
       @backup_failure = error
       raise error
