@@ -4751,6 +4751,9 @@ module OpenRsyncCrystalCore
       return if settle_basis_special(entry, path)
 
       info = File.info?(path, follow_symlinks: false)
+      # Without `-p` the node takes the mode the name held (see #held_special_mode),
+      # and it is read before anything below removes the name.
+      entry.sink_mode = held_special_mode(info)
 
       if info && !same_special?(entry, info, path)
         cleared = clear_for_special(entry, path, info)
@@ -4919,6 +4922,36 @@ module OpenRsyncCrystalCore
       false
     end
 
+    # The mode a fifo, socket or device node lends to the node that takes its
+    # name when `-p` is off: the mode of whatever regular file, fifo, socket or
+    # device the name held, kept or replaced (measured against stock 3.5.0: a
+    # fifo over a 0600 file is 0600, over a 0444 file 0444, over an existing
+    # fifo it keeps that fifo's mode, and over a socket the socket's 0700). A
+    # file the process cannot read lends its mode all the same (0000 and 0200
+    # measured). A symbolic link lends nothing, since stock would give its 0777
+    # and this port never takes a link's mode for a file, and an empty directory
+    # lends nothing either: the node gets the sender's mode under the umask, as
+    # a new name does. Under `--fake-super` the stored stat says what the name
+    # held, so nothing is lent here.
+    private def held_special_mode(info : File::Info?) : UInt32?
+      return if @options.fake_super
+      return unless info
+      return if info.directory? || info.symlink?
+
+      Permissions.mode_of(info)
+    end
+
+    # The permission bits a new fifo or node is made with. It is the mode
+    # `apply_mode()` sets once the entry exists: `mkfifo()` and `mknod()` only
+    # remove bits with the umask, so the node is never open to more users than
+    # its final mode allows, even for the moment before the chmod.
+    private def special_mode(entry : FileEntry) : UInt32
+      return entry.mode & 0o7777_u32 if @options.preserve_perms?
+
+      Permissions.dest_mode(entry.mode, entry.sink_mode, @options.executability,
+        @default_perms) & 0o7777_u32
+    end
+
     # Makes one fifo or node. The mode is set by `apply_metadata()` once the
     # entry exists, because `mkfifo()` answers to the umask. A device number
     # the peer sent as a negative int is taken as the bits it carries rather
@@ -4935,13 +4968,13 @@ module OpenRsyncCrystalCore
       end
 
       if entry.fifo?
-        raise File::Error.from_errno("mknod", file: path) unless LibC.mkfifo(path, (entry.mode & 0o7777).to_u).zero?
+        raise File::Error.from_errno("mknod", file: path) unless LibC.mkfifo(path, special_mode(entry).to_u).zero?
         return
       end
 
       kind = LibC::ModeT.new(entry.mode & FileEntry::FORMAT_MASK)
       device = LibC::DevT.new(entry.rdev.unsafe_as(UInt32))
-      raise File::Error.from_errno("mknod", file: path) unless LibC.mknod(path, kind | (entry.mode & 0o7777).to_u, device).zero?
+      raise File::Error.from_errno("mknod", file: path) unless LibC.mknod(path, kind | special_mode(entry).to_u, device).zero?
     end
 
     # Asks for every regular file of one batch that is missing or differs, and
@@ -5784,10 +5817,11 @@ module OpenRsyncCrystalCore
       entry.sink_mode = fake_stored_mode(path) || entry.sink_mode
     end
 
-    # The mode a name lends to the file that lands on it: a regular file's own,
-    # nothing for a link, a directory or a special (they are replaced), and
-    # nothing for a file this process cannot read either (measured: stock ends a
-    # file it could not open as a basis with the sender's mode, as a new one).
+    # The mode a name lends to the regular file that lands on it: a regular
+    # file's own, nothing for a link, a directory or a special (they are
+    # replaced; a special lends through #held_special_mode), and nothing for a
+    # file this process cannot read either (measured: stock ends a file it
+    # could not open as a basis with the sender's mode, as a new one).
     private def lent_mode(info : File::Info?, path : String) : UInt32?
       return unless info && info.file?
       return if !@options.preserve_perms? && !File::Info.readable?(path)
@@ -8586,9 +8620,9 @@ module OpenRsyncCrystalCore
       if prior.nil? && (stored = fake_stored_mode(path))
         prior = stored
       end
-      # A directory, link or special the sink held is left as it is (a directory
-      # opened for the run is put back by #close_directory).
-      return if prior && !entry.regular?
+      # A directory or link the sink held is left as it is (a directory opened
+      # for the run is put back by #close_directory).
+      return if prior && !mode_held_by_name?(entry)
 
       # A file the sink held keeps its own mode, and one that arrived through a
       # temporary file (made `0600`) has to be given it back: the compare below
@@ -8605,6 +8639,13 @@ module OpenRsyncCrystalCore
       return if current_mode(path).try { |held| (held & Permissions::CHMOD_BITS) == (mode & Permissions::CHMOD_BITS) }
 
       change_mode(entry, path, mode)
+    end
+
+    # Whether the mode a name held decides the mode of the entry that lands on
+    # it: a regular file does, and so does a special (#held_special_mode), except
+    # under `--fake-super`, where its stored stat is the description and stays.
+    private def mode_held_by_name?(entry : FileEntry) : Bool
+      entry.regular? || (special?(entry) && !@options.fake_super)
     end
 
     # One `chmod` of a landed name. A refusal is that entry's failure and the

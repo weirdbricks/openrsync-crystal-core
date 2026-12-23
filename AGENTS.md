@@ -1741,14 +1741,34 @@ transfer against stock rsync 3.5.0).
   `Receiver#request_file`, nil for a name that was not there — because by the
   time the mode is applied the temporary copy has hidden whether the name
   existed.
-  Only a **regular file** lends its mode: a link (0777), a directory or a fifo
-  at the name is replaced, so the file that takes its place is new and gets the
-  sender's mode under the umask (a file that replaced a link used to land
-  world-writable). Measured against 3.5.0 for `--no-p`, `-E`, `--inplace`,
-  `--delay-updates`, `--backup`, `--partial-dir`, `-c` and several umasks, in
-  both directions. One deliberate difference: with `--copy-dest` and a matching
-  basis, stock keeps the link's or the fifo's own mode (0777 for a link); this
-  port gives the new file the sender's mode as everywhere else.
+  Only a **regular file** lends its mode to a regular file that replaces it: a
+  link (0777), a directory or a fifo at the name is replaced, so the file that
+  takes its place is new and gets the sender's mode under the umask (a file that
+  replaced a link used to land world-writable). Measured against 3.5.0 for
+  `--no-p`, `-E`, `--inplace`, `--delay-updates`, `--backup`, `--partial-dir`,
+  `-c` and several umasks, in both directions. One deliberate difference: with
+  `--copy-dest` and a matching basis, stock keeps the link's or the fifo's own
+  mode (0777 for a link); this port gives the new file the sender's mode as
+  everywhere else.
+- **A fifo, socket or node lends its mode to the node that takes its name
+  (issue 281).** Without `-p` stock gives a fifo that takes a name the mode of
+  what stood there, as for a regular file: over a 0600 file 0600, over a 0444
+  file 0444, over an existing fifo that fifo's own mode (stock leaves it), over a
+  socket 0700. The port did give the sender's mode, so a fifo could end up open
+  to more users. `Receiver#held_special_mode` reads it before the name is
+  cleared, `Receiver#special_mode` makes the node with that mode (so a node is
+  never open wider than its final mode, the umask only removing bits), and
+  `apply_mode` sets it. A symbolic link at the name lends nothing: stock gives
+  the link's 0777, which this port does not take (see "Known, and not to be
+  filed again"), and an empty directory lends nothing either. Measured with a
+  push to the port as server and a pull by the port's CLI, protocols 27 and 31,
+  umask 022: a new name, a fifo of 0600 and 0644, a regular file of 0600, 0644,
+  0755 and 0444, a symlink, an empty directory, `-rtD` with and without
+  `--chmod=go-r`, and `-a` (which keeps the sender's mode). Not measured here:
+  other umasks, sockets as the destination, protocols 29 and 30, the basis
+  directories and the port CLI's pushes (it refuses `-i` on a push). A wider
+  matrix (`-E`, `-b`, `--existing`, `--fake-super`, `--delete`, `-H` groups)
+  showed no change against stock where the port already matched it.
 - **`-p` wins, and so does the `-p` that `-A` implies.** rsync reads `-E` only
   in the `else` branch of `if (preserve_perms)`, so `Options#executability?` is
   `executability && !preserve_perms?` and every reader asks that; `-a -E` writes
