@@ -1151,17 +1151,6 @@ module OpenRsyncCrystalCore
       false
     end
 
-    # The canonical form a scan compares against: no leading or doubled
-    # slash, no `.` component anywhere, and no trailing slash. `validate_path!`
-    # accepts all of those on the wire, so a list name and the same name met
-    # on disk only line up once both are folded this way. `..` cannot reach
-    # here, because the receiving side refuses a backtracking name before it
-    # enters the list.
-    #
-    # One of three near-twins: like `LocalTree.normalise` it folds to "." when
-    # everything folds away, but unlike it this leaves a `..` alone; unlike
-    # `FilesFrom.parse` it keeps a surplus `..` and returns "." where that
-    # returns "".
     # The top-level directories the list names, in the list's order, each once
     # (a "." top stands for the transfer root). A scan walks them in this order,
     # and a `-vv` run names each one's pass in this order too (see #apply).
@@ -1179,6 +1168,17 @@ module OpenRsyncCrystalCore
       tops.rindex { |top| top == "." || name == top || name.starts_with?("#{top}/") } || -1
     end
 
+    # The canonical form a scan compares against: no leading or doubled
+    # slash, no `.` component anywhere, and no trailing slash. `validate_path!`
+    # accepts all of those on the wire, so a list name and the same name met
+    # on disk only line up once both are folded this way. `..` cannot reach
+    # here, because the receiving side refuses a backtracking name before it
+    # enters the list.
+    #
+    # One of three near-twins: like `LocalTree.normalise` it folds to "." when
+    # everything folds away, but unlike it this leaves a `..` alone; unlike
+    # `FilesFrom.parse` it keeps a surplus `..` and returns "." where that
+    # returns "".
     private def normalise(name : String) : String
       parts = name.split('/').reject { |part| part.empty? || part == "." }
       parts.empty? ? "." : parts.join('/')
