@@ -748,6 +748,7 @@ module OpenRsyncCrystalCore
     def apply(candidates : Array(Candidate), options : Options,
               report : IO? = nil, backup : Backup? = nil,
               warn : Proc(Candidate, File::Error, Nil)? = nil,
+              copy_refused : Proc(Candidate, Backup::CopyFailed, Nil)? = nil,
               kept : Proc(Candidate, Nil)? = nil,
               announce : Proc(Candidate, Nil)? = nil,
               interrupt : Proc(Nil)? = nil,
@@ -787,7 +788,10 @@ module OpenRsyncCrystalCore
           next
         end
 
-        unless remove(candidate, backup, kept) { |error| failed += 1; warn.try(&.call(candidate, error)) }
+        unless remove(candidate, backup, kept, copy_refused: ->(refused : Backup::CopyFailed) do
+                 failed += 1
+                 copy_refused.try(&.call(candidate, refused))
+               end) { |error| failed += 1; warn.try(&.call(candidate, error)) }
           # A name that is still there keeps its parent from being empty.
           blocked << File.dirname(candidate.path) if still_there?(candidate.path)
           next
@@ -907,7 +911,11 @@ module OpenRsyncCrystalCore
     # name the sink already had survives in the place the caller named. Only a
     # name that is not there, which loses no data, and one that is already a
     # copy fall through to the removal.
+    #
+    # A link or a special whose copy cannot be made is refused through
+    # *copy_refused*, which says the step that failed; the name stays (issue 261).
     private def remove(candidate : Candidate, backup : Backup?, kept : Proc(Candidate, Nil)?,
+                       copy_refused : Proc(Backup::CopyFailed, Nil)? = nil,
                        & : File::Error ->) : Bool
       if candidate.directory?
         # A name inside kept the directory alive, which is not an error: the run
@@ -920,12 +928,19 @@ module OpenRsyncCrystalCore
         Dir.delete(candidate.path)
       else
         scheme = backup
+        # A regular file's copy keeps the old reporting (issue 259); any other
+        # name is refused with the step its copy failed at.
+        info = File.info?(candidate.path, follow_symlinks: false)
+        named = info ? !info.file? : false
         return true if scheme && !scheme.copy_of_backup?(candidate.name) &&
-                       scheme.keep(candidate.name, candidate.path)
+                       scheme.keep(candidate.name, candidate.path, named: named)
 
         File.delete(candidate.path)
       end
       true
+    rescue error : Backup::CopyFailed
+      copy_refused.try(&.call(error))
+      false
     rescue error : File::Error
       # A directory that filled in between the check and the removal is the same
       # report as one that was not empty to begin with.

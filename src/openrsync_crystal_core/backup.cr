@@ -77,15 +77,20 @@ module OpenRsyncCrystalCore
     # Not an id to set.
     NO_ID = UInt32::MAX
 
-    # A copy of an in-place name that could not be made. `what` is the line
-    # stock says for the step that failed ("open ..." or "backup mkdir ...
-    # failed"), and `reason` is the error it raised (issue 259).
+    # A copy that could not be made. `what` is the line stock says for the step
+    # that failed ("open ...", "link ... -> ...", "mknod ... failed" or "backup
+    # mkdir ... failed"), and `reason` is the error it raised (issue 259).
+    # `stat_error` is the error of the lstat stock makes of the copy's name
+    # after a link or a node could not be made, nil when that name is there
+    # (issue 261).
     class CopyFailed < Exception
       getter what : String
       getter reason : File::Error
       getter target : String
+      getter stat_error : File::Error?
 
-      def initialize(@what : String, @reason : File::Error, @target : String)
+      def initialize(@what : String, @reason : File::Error, @target : String,
+                     @stat_error : File::Error? = nil)
         super(@reason.message)
       end
 
@@ -259,6 +264,11 @@ module OpenRsyncCrystalCore
     # way stock names the step that failed, so the caller can refuse the answer,
     # or warn, with that line (issue 259); without *named* the error is raised as
     # it is.
+    #
+    # The step depends on the kind of name copied: a symlink is made again as a
+    # link (`link "<copy>" -> "<target>"`), a fifo, socket or device as a node
+    # (`mknod "<copy>" failed`), and a regular file is opened (`open "<copy>"`),
+    # which is what stock says (issue 261). An in-place copy is always `open`.
     private def copy_to(path : String, target : String, info : File::Info,
                         in_place : Bool, named : Bool) : Bool
       begin
@@ -278,9 +288,23 @@ module OpenRsyncCrystalCore
       rescue error : File::Error
         raise error unless named
 
-        raise CopyFailed.new(%(open "#{target}"), error, target)
+        if in_place || info.file? || info.directory?
+          raise CopyFailed.new(%(open "#{target}"), error, target)
+        end
+        if info.symlink?
+          raise CopyFailed.new(%(link "#{target}" -> "#{File.readlink(path)}"), error, target, lstat_error(target))
+        end
+        raise CopyFailed.new(%(mknod "#{target}" failed), error, target, lstat_error(target))
       end
       existed
+    end
+
+    # The error of the lstat of *target*, or nil when it is there.
+    private def lstat_error(target : String) : File::Error?
+      File.info(target, follow_symlinks: false)
+      nil
+    rescue error : File::Error
+      error
     end
 
     # Notes a copy or a directory this run made, when it is inside the sink.

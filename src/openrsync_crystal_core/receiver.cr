@@ -2057,8 +2057,13 @@ module OpenRsyncCrystalCore
         tell_peer("cannot delete non-empty directory: #{candidate.name}")
         nil
       end
+      # A link or a special whose copy cannot be made stays, and the step is said
+      # as stock says it (issue 261).
+      copy_refused = ->(candidate : Delete::Candidate, error : Backup::CopyFailed) do
+        refuse_copy(candidate.name, candidate.path, error)
+      end
       counts = Delete.apply(deletions, options, report, backup: @backup, warn: refused,
-        kept: kept, announce: deletion_announcer, interrupt: -> { @session.wire.check_stopped! },
+        copy_refused: copy_refused, kept: kept, announce: deletion_announcer, interrupt: -> { @session.wire.check_stopped! },
         log: @log, counted: @counted_skips)
       @deleted_total += counts.total
       @stats.count_deletions(counts) if in_stats
@@ -3727,7 +3732,17 @@ module OpenRsyncCrystalCore
       # Whatever the directory replaces is kept when a backup scheme is on, so
       # a file becoming a directory leaves its old bytes beside it rather than
       # losing them; rsync does the same.
-      kept = info && !info.directory? && keep_backup(entry.name, path, deleting: true)
+      kept = false
+      if info && !info.directory?
+        # A copy that cannot be made refuses the directory: the name stays and
+        # nothing below it is tried (issue 261).
+        answer = keep_or_refuse(entry.name, path, deleting: true)
+        if answer.nil?
+          @failed_dirs << entry.name
+          return false
+        end
+        kept = answer
+      end
       if info && !info.directory? && !kept
         make_directory_over(path)
         @made_dirs << entry.name
@@ -4179,8 +4194,8 @@ module OpenRsyncCrystalCore
         # because the stored stat and the stamp are what make it a link.
         unless placeholder_settled?(path, target)
           return unless make_way_for_link(entry, path)
+          return unless clear_for_link(entry, path)
 
-          clear_for_link(entry, path)
           write_placeholder(path, target)
         end
         apply_metadata(entry, path)
@@ -4223,7 +4238,8 @@ module OpenRsyncCrystalCore
           File.delete?(temp) if temp
         end
       else
-        clear_for_link(entry, path)
+        return unless clear_for_link(entry, path)
+
         File.symlink(target, path)
       end
     end
@@ -4282,11 +4298,18 @@ module OpenRsyncCrystalCore
     # regular file a link takes the place of, and the copy of a link is the link
     # itself. A directory is left alone here: making way for a non-directory is
     # `--force`'s business (`make_way!`).
-    private def clear_for_link(entry : FileEntry, path : String) : Nil
+    #
+    # Answers whether the name may take the link: a copy that cannot be made
+    # refuses it, and the name stays (issue 261).
+    private def clear_for_link(entry : FileEntry, path : String) : Bool
       info = File.info?(path, follow_symlinks: false)
-      return if info.nil? || info.directory?
+      return true if info.nil? || info.directory?
 
-      File.delete(path) unless keep_backup(entry.name, path)
+      kept = keep_or_refuse(entry.name, path)
+      return false if kept.nil?
+
+      File.delete(path) unless kept
+      true
     end
 
     # What the alternate basis directories make of one symlink, and whether
@@ -4445,7 +4468,10 @@ module OpenRsyncCrystalCore
       info = File.info?(path, follow_symlinks: false)
 
       if info && !same_special?(entry, info, path)
-        unless clear_for_special(entry, path, info)
+        cleared = clear_for_special(entry, path, info)
+        # A copy that could not be made said why, and the name stays (issue 261).
+        return if cleared.nil?
+        unless cleared
           @refused_ways << entry.name
           @errors += 1
           report_problem("could not make way for new special file: #{problem_text(entry.name)}")
@@ -4564,14 +4590,19 @@ module OpenRsyncCrystalCore
     # unlinked: rsync copies a regular file a fifo takes the place of, so the
     # bytes are still there afterwards. A directory is never copied, so an
     # empty one goes the way it always did.
+    #
+    # Answers true when the name is clear, false when it could not be, and nil
+    # when its copy could not be made and the name is refused (issue 261).
     private def clear_for_special(entry : FileEntry, path : String,
-                                  info : File::Info) : Bool
+                                  info : File::Info) : Bool?
       if info.directory?
         cleared = clear_replaced_directory(entry.name, path, entry.regular?)
         tell_peer("cannot delete non-empty directory: #{entry.name}") unless cleared
         return cleared
       else
-        return true if keep_backup(entry.name, path)
+        kept = keep_or_refuse(entry.name, path)
+        return if kept.nil?
+        return true if kept
 
         File.delete(path)
       end
@@ -6103,7 +6134,10 @@ module OpenRsyncCrystalCore
       info = File.info?(path, follow_symlinks: false)
       return true if info.nil? || info.directory?
 
-      File.delete(path) unless keep_replaced(entry, path)
+      kept = keep_replaced(entry, path)
+      return false if kept.nil?
+
+      File.delete(path) unless kept
       true
     rescue error : File::Error
       raise error if error.same?(@backup_failure)
@@ -6115,11 +6149,14 @@ module OpenRsyncCrystalCore
     # The backup of a link or a special that a basis directory's copy replaces.
     # A regular file there is not kept: stock rsync 3.5.0 makes no copy of one it
     # takes away or links over in this case (measured, issue 78).
-    private def keep_replaced(entry : FileEntry, path : String) : Bool
+    #
+    # Answers nil when the copy could not be made and the name is refused (issue
+    # 261).
+    private def keep_replaced(entry : FileEntry, path : String) : Bool?
       info = File.info?(path, follow_symlinks: false)
       return false if info.nil? || info.file? || info.directory?
 
-      keep_backup(entry.name, path)
+      keep_or_refuse(entry.name, path)
     end
 
     # Builds the destination from a copy in a basis directory: a local copy,
@@ -6144,7 +6181,12 @@ module OpenRsyncCrystalCore
         end
         apply_temp_xattrs(entry, file, from)
         apply_temp_acls(entry, file)
-        keep_backup(entry.name, path)
+        if keep_or_refuse(entry.name, path, rename: true).nil?
+          # The name stays as it was, and the copy is discarded (issue 261).
+          close_spent(file)
+          settle_temp(temp, entry, path, landed: false, discard: true)
+          return
+        end
         File.delete(path) if File.symlink?(path)
         rename_into_place(temp, path, entry)
         file.close
@@ -6181,7 +6223,12 @@ module OpenRsyncCrystalCore
       # following it.
       temp = link_temp(path, from)
       begin
-        keep_replaced(entry, path)
+        if keep_replaced(entry, path).nil?
+          # Refused: the copy said why, the name stays, and nothing is linked
+          # or copied in its place (issue 261).
+          File.delete?(temp)
+          return true
+        end
         File.rename(temp, path)
         @landed_files << entry.name
         true
@@ -6763,6 +6810,7 @@ module OpenRsyncCrystalCore
         # again rather than a transfer that was cut short.
         landed = false
         redo = false
+        refused = false
         failure = nil.as(File::Error?)
 
         begin
@@ -6815,11 +6863,11 @@ module OpenRsyncCrystalCore
                 # bytes are known to be good: the destination was this file's
                 # delta basis while the tokens were read, and a transfer that
                 # failed must not have moved aside the copy it failed to replace.
-                keep_replaced_copy(entry, path)
-                File.delete(path) if File.symlink?(path)
-                rename_into_place(temp, path, entry)
+                # A link or a special whose copy cannot be made stays, and the new
+                # bytes are discarded (issue 261).
+                refused = !replace_by_rename(entry, path, temp)
               end
-              landed = true
+              landed = !refused
             rescue error : File::Error
               failure = error
             end
@@ -6828,12 +6876,17 @@ module OpenRsyncCrystalCore
         ensure
           close_spent(file)
           @owner_settled.delete(entry.name) unless landed
-          settle_temp(temp, entry, path, landed: landed, discard: redo)
+          # A refused copy's bytes are discarded, as a redo's are.
+          settle_temp(temp, entry, path, landed: landed, discard: redo | refused)
         end
 
         if failure
           mark_not_landed(entry.name)
           entry_failed("receiver", %(rename "#{problem_text(temp)}" -> "#{problem_text(path)}" failed), failure)
+          return Landing::Failed
+        end
+        if refused
+          mark_not_landed(entry.name)
           return Landing::Failed
         end
 
@@ -7676,25 +7729,74 @@ module OpenRsyncCrystalCore
       raise error
     end
 
-    # The copy of a name a rename is about to replace. A copy that cannot be made
-    # ends the run, as stock's does (exit 11), after the two lines stock says for
-    # it: the step that failed, and the `keep_backup` it gave up on (issue 259).
-    private def keep_replaced_copy(entry : FileEntry, path : String) : Nil
+    # The backup scheme's copy of the name *name* at *path*, made before the name
+    # is replaced. Answers true when the copy was moved aside, false when there
+    # was nothing to keep (no scheme, or nothing at the name), and nil when the
+    # copy could not be made: the name is then refused and stays as it is (issue
+    # 261; see #refuse_copy).
+    #
+    # With *rename* the name is replaced by a rename, which is stock's regular
+    # file path: a regular file whose copy fails there ends the run (exit 11),
+    # after the lines stock says for it (issue 259). A link or a special at the
+    # name is refused in every case.
+    private def keep_or_refuse(name : String, path : String, deleting : Bool = false,
+                               rename : Bool = false) : Bool?
       backup = @backup
-      return unless backup
+      return false unless backup
 
-      backup.keep(entry.name, path, deleting: File.symlink?(path), named: true)
+      backup.keep(name, path, deleting: deleting, named: true)
     rescue error : Backup::CopyFailed
-      entry_failed("receiver", error.what, error.reason)
-      if error.keep_backup_named?
-        report_problem(%(rsync: [receiver] keep_backup failed: "#{problem_text(path)}" -> ) +
-                       %("#{problem_text(error.target)}": #{system_message(error.reason)}))
+      if rename && regular_path?(path)
+        entry_failed("receiver", error.what, error.reason)
+        if error.keep_backup_named?
+          report_problem(%(rsync: [receiver] keep_backup failed: "#{problem_text(path)}" -> ) +
+                         %("#{problem_text(error.target)}": #{system_message(error.reason)}))
+        end
+        @backup_failure = error.reason
+        raise error.reason
       end
-      @backup_failure = error.reason
-      raise error.reason
+      refuse_copy(name, path, error)
+      nil
     rescue error : File::Error
       @backup_failure = error
       raise error
+    end
+
+    # Puts the bytes of a file in place of the name it replaces, by a rename, once
+    # the name's copy is made. Answers false when the copy could not be made and
+    # the name is refused (issue 261).
+    private def replace_by_rename(entry : FileEntry, path : String, temp : String) : Bool
+      return false unless keep_replaced_copy(entry, path)
+
+      File.delete(path) if File.symlink?(path)
+      rename_into_place(temp, path, entry)
+      true
+    end
+
+    # Refuses the name *name* at *path* because the copy that should keep its
+    # old bytes could not be made (issue 261). Stock replaces such a name without
+    # its copy, which would throw away the only copy of what `--backup` keeps; the
+    # port keeps the name as it was instead. The step is said as stock says it,
+    # and the lstat of the copy too when a link or a node was the step. The name
+    # counts as one failed entry, is kept out of the itemized and created names,
+    # and the run goes on (exit 23).
+    private def refuse_copy(name : String, path : String, error : Backup::CopyFailed) : Nil
+      @refused_ways << name
+      entry_failed("generator", error.what, error.reason)
+      if error.keep_backup_named?
+        report_problem(%(rsync: [generator] keep_backup failed: "#{problem_text(path)}" -> ) +
+                       %("#{problem_text(error.target)}": #{system_message(error.reason)}))
+      end
+      if stat = error.stat_error
+        report_problem(%(rsync: [generator] stat "#{problem_text(error.target)}" failed: #{system_message(stat)}))
+      end
+    end
+
+    # The copy of a name a rename is about to replace. Answers whether the rename
+    # may go on: a regular file whose copy cannot be made ends the run, as stock's
+    # does (exit 11, issue 259), and a link or a special is refused (issue 261).
+    private def keep_replaced_copy(entry : FileEntry, path : String) : Bool
+      !keep_or_refuse(entry.name, path, deleting: File.symlink?(path), rename: true).nil?
     end
 
     # Removes the partial copy of a file that has arrived, and the directory
@@ -8629,7 +8731,10 @@ module OpenRsyncCrystalCore
         # as a backup stays a symlink (issue 111). A follower this same run
         # wrote is no copy from before the run, so backing it up would only
         # leave a spurious copy of the first copy (issue 154).
-        keep_backup(follower, follower_path) if follower_info && !@landed_files.includes?(follower)
+        if follower_info && !@landed_files.includes?(follower)
+          # A copy that cannot be made refuses the link, and the name stays (issue 261).
+          next if keep_or_refuse(follower, follower_path).nil?
+        end
         begin
           clear_for_link(follower_path)
           File.link(leader_path, follower_path)

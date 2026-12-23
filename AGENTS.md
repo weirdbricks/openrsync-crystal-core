@@ -4173,11 +4173,53 @@ entry points, so change the list in both places together.
   or 12 and now exit 23, as stock does (320 of 640 runs, all with a read-only
   backup directory; the others are as before).
 
-  Two more differences seen in the review. A symlink, or a hard-link follower
-  over one, whose copy cannot be made still ends the run (issue 261). And at
-  protocol 27 with `--inplace` stock leaves an empty copy directory
-  (`bk/sub`) for a file whose data turned out to be the same; the port makes
-  the directory only for a copy.
+  **A name whose copy cannot be made is refused (issue 261).** This differs from
+  stock on purpose: a name whose copy failed is never destroyed. A symlink, a
+  special (fifo, socket, device), a hard-link follower over one, or a directory
+  over one is refused when the copy that keeps its old bytes cannot be made
+  (`Backup#keep` raises `Backup::CopyFailed`; `Receiver#refuse_copy` says it).
+  The name stays exactly as it was: nothing is linked, copied, renamed or removed
+  in its place, and the new bytes are dropped. The step is said as stock says it:
+  `link "<copy>" -> "<target>"` for a symlink, `mknod "<copy>" failed` for a
+  special, `open "<copy>"` for a regular file, the `stat "<copy>" failed` line
+  stock adds after a failed link or node, and `keep_backup failed` where stock
+  says it. The name is one failed entry: it is not itemized, and not counted as
+  created or removed. The other names are transferred, and the run exits 23. A
+  `--delete` removal of a link or a special whose copy cannot be made is refused
+  the same way. Under `--remove-source-files` the source of a refused name is
+  kept. A regular file whose rename copy fails still ends the run with exit 11
+  or 12, as before (issue 259); the copy directory's own failure (`backup mkdir
+  ... failed`) refuses the name with exit 23.
+
+  Stock does not do this. Where its copy fails it replaces the name anyway (exit
+  23, with the link and stat lines), so the only copy of what `--backup` keeps is
+  lost. When the copy's sub-directory cannot be made (`backup mkdir <dir>/sub
+  failed`), stock exits 0 for a symlink, special or follower and the port exits
+  23 for the same refused name. Stock also did not finish in some hard-link
+  follower shapes (killed after 20 s, exit 124; 16 of 850 runs at protocol 31,
+  12 of 595 at 30, 4 of 595 at 27), and exited 2 for a hard-link leader under a
+  sub-directory; the port exits 23 in those.
+
+  Measured with stock (client and server), the base and the port, push and pull,
+  protocols 27 to 31: 17 sink and source kinds, five backup shapes (writable,
+  read-only, read-only sub-directory, non-directory, read-only sink with
+  `--suffix`), and the options `--inplace --delay-updates --delete --force
+  --remove-source-files -n -i --stats --no-inc-recursive`. The 1,326 configs with
+  a writable backup directory give the same output as the base in every one. The
+  pull configs with `--delay-updates` or `--remove-source-files` (680) are not
+  measured: `port-cli` rejects both options. Pull through `port-cli` prints none
+  of the words of a refused name (the CLI gives the receiver no diagnostics
+  stream, and the base prints none for a failed rename either), so there only the
+  exit status and the trees show the refusal. Still different from stock, not
+  fixed: a non-directory `--backup-dir` (stock exits 1, `The backup-dir is not a
+  directory`; the port does not check it); the port's closing line on the exit
+  11 and 12 paths; and under `--inplace` at protocol 27, stock exits 23 with a
+  `backup mkdir` line for three unrelated sub-directory names where the port
+  exits 0 (the base does the same).
+
+  Another difference seen in the review: at protocol 27 with `--inplace` stock
+  leaves an empty copy directory (`bk/sub`) for a file whose data turned out to
+  be the same; the port makes the directory only for a copy.
 
 - **An alternate basis directory is read, never written.** `BasisDirs` searches
   the caller's `--compare-dest`/`--copy-dest`/`--link-dest` directories in the
