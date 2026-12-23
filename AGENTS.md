@@ -4261,8 +4261,10 @@ entry points, so change the list in both places together.
   directory is named, in a dry run or a real one, when its time or attributes
   differ from the sender's (a removal inside it moves its time, so `./` appears
   with `--delete`). It also sends `NAME -> TARGET` for a symlink a run creates or
-  replaces, `created directory PATH` for a destination it makes, `deleting in .`
-  under `-vv` for a before- or after-run (every protocol, measured at 27 to 31),
+  replaces, `created directory PATH` for a destination it makes, `deleting in NAME`
+  under `-vv` for a before- or after-run, once for each listed top-level directory
+  (`.` for the transfer root) in the list's order, each before its first removal
+  (every protocol, measured at 27 to 31; a listed `src/d` is `deleting in d`),
   and the removal lines of a missing argument. `-i` and `--out-format`
   name none of these. Still left out: the `./` line of a destination a real run
   makes at 29 and up (not measured again for issue 270), and the order of the
@@ -4415,8 +4417,11 @@ entry points, so change the list in both places together.
     `-av` keeps. Their line comes before the first deletion under its directory,
     in the directory's read order (`protects_by_entry`), in a listed directory
     too (measured with `src/d` as the argument, with and without `--delete-after`).
-    Still differing: `deleting in .` at `--delete-after` for a listed `src/d`
-    where stock says `deleting in d` (base binary has the same; not this change).
+    A `-vv` before- or after-run names each listed top-level directory's pass
+    (`deleting in d`, `deleting in e`), in list order, whether or not it removes
+    anything, and tells its removals after that name (`Delete.tops_of`,
+    `Delete.owning_top`); a blocked run names them all at once. Measured with
+    stock as a push at 27, 29, 30 and 31, with and without `-n`.
   - A hard link a receiving server makes below 29 under `-v` is named
     `NAME => LEADER` after the transfer, as stock does (`report_made_link`,
     measured at 27 with `-aHv`, `-aHvv`, `-aHvi` and `-aHvvi`, one pair, and in a

@@ -152,14 +152,11 @@ module OpenRsyncCrystalCore
       # protocol 30), but it is not a directory this transfer owns: the scan
       # starts at the named directories alone, or a `--delete` would remove
       # everything beside every implied parent (issue 149).
-      tops = list.entries.select do |entry|
-        entry.directory? && entry.top_level? && !entry.implied_dir? && described?(entry)
-      end.map { |entry| normalise(entry.name) }
+      tops = tops_of(list)
       return candidates if tops.empty?
 
       # Different spellings of one top fold to the same path; walking it once
-      # is enough.
-      tops.uniq!
+      # is enough (tops_of has already dropped the repeats).
 
       # A "." top directory already covers everything below it, and walking
       # the others as well would scan those trees twice; openrsync skips them
@@ -872,7 +869,9 @@ module OpenRsyncCrystalCore
               log : LogFile? = nil,
               counted : Set(String)? = nil,
               protecting : Proc(Candidate, Nil)? = nil,
-              backed_up : Proc(Candidate, String, Nil)? = nil) : Counts
+              backed_up : Proc(Candidate, String, Nil)? = nil,
+              tops : Array(String)? = nil,
+              told_top : Proc(String, Nil)? = nil) : Counts
       limit = options.max_delete
       format = LogFile::Format.parse(options.out_format || LogFile::DEFAULT_FORMAT, "--out-format") if report
       counts = Counts.new
@@ -886,10 +885,14 @@ module OpenRsyncCrystalCore
       # The parents of the directories a removal left behind (see below).
       holding = Set(String).new
       told_before = protects_by_entry(candidates)
+      # The passes of the tops are named in the list's order, each before the
+      # first name it owns (see #owning_top), and any left over at the end.
+      next_top = 0
       candidates.each_with_index do |candidate, index|
         # Called before each name, so a run that was asked to stop does not
         # take the rest of a long list of removals with it.
         interrupt.try(&.call)
+        next_top = tell_passes(tops, told_top, next_top, candidate.name)
         # The protected names a directory holds are told before the first name
         # under it (see #protects_by_entry); a protected name is only told, and
         # is neither removed nor counted.
@@ -945,8 +948,24 @@ module OpenRsyncCrystalCore
         report_deletion(report, candidate, format, log)
         announce.try(&.call(candidate))
       end
+      tell_passes(tops, told_top, next_top, nil)
       Counts.new(counts.regular, counts.dirs, counts.symlinks, counts.devices,
         counts.specials, skipped, failed)
+    end
+
+    # Names the passes of the tops from *next_top* through the one *name* belongs
+    # to (every top when *name* is nil), in order. Returns the next top still to
+    # name. Nothing is named without a list or a teller.
+    private def tell_passes(tops : Array(String)?, told_top : Proc(String, Nil)?,
+                            next_top : Int32, name : String?) : Int32
+      return next_top unless tops && told_top
+
+      owner = name ? owning_top(name, tops) : tops.size - 1
+      while next_top <= owner
+        told_top.call(tops[next_top])
+        next_top += 1
+      end
+      next_top
     end
 
     # A name a removal left behind keeps its parent from being empty. A directory
@@ -1143,6 +1162,23 @@ module OpenRsyncCrystalCore
     # everything folds away, but unlike it this leaves a `..` alone; unlike
     # `FilesFrom.parse` it keeps a surplus `..` and returns "." where that
     # returns "".
+    # The top-level directories the list names, in the list's order, each once
+    # (a "." top stands for the transfer root). A scan walks them in this order,
+    # and a `-vv` run names each one's pass in this order too (see #apply).
+    def tops_of(list : FileList) : Array(String)
+      tops = list.entries.select do |entry|
+        entry.directory? && entry.top_level? && !entry.implied_dir? && described?(entry)
+      end.map { |entry| normalise(entry.name) }
+      tops.uniq!
+      tops
+    end
+
+    # The index of the top whose pass a name belongs to: the last top in the list
+    # that holds it, so a named directory below the "." top is its own pass.
+    def owning_top(name : String, tops : Array(String)) : Int32
+      tops.rindex { |top| top == "." || name == top || name.starts_with?("#{top}/") } || -1
+    end
+
     private def normalise(name : String) : String
       parts = name.split('/').reject { |part| part.empty? || part == "." }
       parts.empty? ? "." : parts.join('/')

@@ -532,6 +532,7 @@ module OpenRsyncCrystalCore
       @message_io_error = false
       @deleted_total = 0_i64
       @dry_named = Set(String).new
+      @scan_tops = [] of String
       @scan_failures = [] of String
       @way_failures = [] of String
       @skip_announced = false
@@ -1258,8 +1259,7 @@ module OpenRsyncCrystalCore
     # removals just moved are the sender's again.
     private def delete_then_close(deletions : Array(Delete::Candidate)?, list : FileList) : Nil
       deletions = settled_at_end(deletions, list) if deletions
-      announce_deletion_scan if deletions
-      apply_deletions(deletions, late: true) if deletions
+      apply_deletions(deletions, late: true, scan: true) if deletions
       close_directories(list)
     end
 
@@ -1315,6 +1315,9 @@ module OpenRsyncCrystalCore
       open_directories(list) unless timing.deletes_first?
       return unless deleting?
 
+      @scan_tops = Delete.tops_of(list)
+      @scan_tops = ["."] if @scan_tops.empty?
+
       @rules.snapshot! if @rules.per_directory?
       kept = names_left_alone(list)
       # Every timing reads only the directories the list holds as directories,
@@ -1367,8 +1370,7 @@ module OpenRsyncCrystalCore
       return unless deletions
       return unless first ? timing.deletes_first? : !(timing.deletes_first? || timing.after?)
 
-      announce_deletion_scan if timing.deletes_first?
-      apply_deletions(deletions, blocked)
+      apply_deletions(deletions, blocked, scan: timing.deletes_first?)
     end
 
     # How many requests of one chunk go out in one batch. The requests are
@@ -1985,16 +1987,18 @@ module OpenRsyncCrystalCore
     # closing word, in a chunk's, or later in a `MSG_IO_ERROR`, so it is read
     # when the removal is about to happen and not once at the start.
     private def apply_deletions(deletions : Array(Delete::Candidate),
-                                blocked : Bool? = nil, late : Bool = false) : Nil
+                                blocked : Bool? = nil, late : Bool = false,
+                                scan : Bool = false) : Nil
       if blocked.nil? ? deletions_blocked?(late) : blocked
         # Stock says so at the point it would have removed, even with nothing
         # to remove and in a dry run (measured at 27 to 31, every timing).
+        announce_deletion_tops if scan
         announce_skipped_deletions
         return
       end
 
       deletions, skipped = without_unsearched(deletions)
-      perform_deletions(deletions)
+      perform_deletions(deletions, scan_tops: scan ? @scan_tops : nil)
       # Stock says so when it reaches the first directory it skips, which is
       # after the removals of the directories before it.
       announce_skipped_deletions if skipped
@@ -2037,7 +2041,8 @@ module OpenRsyncCrystalCore
 
     # Removes (or, in a dry run, names) the candidates, within what `--max-delete`
     # has left of the run's cap, and keeps the run's tallies.
-    private def perform_deletions(deletions : Array(Delete::Candidate), in_stats : Bool = true) : Delete::Counts
+    private def perform_deletions(deletions : Array(Delete::Candidate), in_stats : Bool = true,
+                                  scan_tops : Array(String)? = nil) : Delete::Counts
       unless @options.dry_run.disabled?
         # A dry run removes nothing, so a name that two scans of the run both
         # find (the delete pass and the directory a link replaces) is named,
@@ -2092,7 +2097,8 @@ module OpenRsyncCrystalCore
       end
       counts = Delete.apply(deletions, options, report, backup: @backup, warn: refused,
         copy_refused: copy_refused, kept: kept, announce: deletion_announcer, interrupt: -> { @session.wire.check_stopped! },
-        log: @log, counted: @counted_skips, protecting: protecting, backed_up: backed_up_notice)
+        log: @log, counted: @counted_skips, protecting: protecting, backed_up: backed_up_notice,
+        tops: scan_tops, told_top: deletion_top_teller)
       @deleted_total += counts.total
       @stats.count_deletions(counts) if in_stats
       @deletions_skipped += counts.skipped
@@ -2439,14 +2445,30 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # `-vv` names the scan of a before- or after-run as `deleting in .`, once and
-    # whether or not anything is found, at every protocol (measured with rsync
-    # 3.5.0 as a push at 27, 29, 30 and 31). `--delete-during` and
-    # `--delete-delay` never do.
-    private def announce_deletion_scan : Nil
+    # `-vv` names the scan of a before- or after-run as `deleting in NAME`, once
+    # for each top-level directory the list names (`.` for the transfer root),
+    # in the list's order, whether or not anything is found, at every protocol
+    # (measured with rsync 3.5.0 as a push at 27, 29, 30 and 31). The name is
+    # the directory's own (`deleting in d` for a listed `d`). `--delete-during`
+    # and `--delete-delay` never do. The removals of each pass are told after
+    # its name (see Delete.apply); a blocked run tells all of them here.
+    private def announce_deletion_tops : Nil
       return unless @server && @options.verbose > 1
 
-      InfoLines.new(@session.wire).puts("deleting in .")
+      @scan_tops.each { |top| tell_deletion_top(top) }
+    end
+
+    private def deletion_top_teller : Proc(String, Nil)?
+      return unless @server && @options.verbose > 1
+
+      ->(top : String) do
+        tell_deletion_top(top)
+        nil
+      end
+    end
+
+    private def tell_deletion_top(top : String) : Nil
+      InfoLines.new(@session.wire).puts("deleting in #{top}")
     end
 
     # Tells a stock client's sender that this side removed `name`, the message

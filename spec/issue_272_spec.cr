@@ -207,6 +207,34 @@ class Issue272WholeFileTest < Minitest::Test
     end
   end
 
+  # `-vv` names the pass of each listed directory of a before- or after-run by
+  # the directory's own name, in the list's order, and tells its removals after
+  # that name (stock with rsync 3.5.0 as a push at 31: `deleting in d`, then
+  # `deleting in e`), not `deleting in .` for the whole run.
+  def test_a_listed_directory_is_named_in_its_deleting_line
+    sink, source = fixtures
+    with_dirs(sink, source) do |_root, src, dst|
+      Dir.mkdir_p(File.join(src, "d"))
+      Dir.mkdir_p(File.join(src, "e"))
+      File.write(File.join(src, "d", "a"), "a\n")
+      File.write(File.join(src, "e", "c"), "c\n")
+      Dir.mkdir_p(File.join(dst, "d"))
+      Dir.mkdir_p(File.join(dst, "e"))
+      File.write(File.join(dst, "d", "z"), "z\n")
+      File.write(File.join(dst, "e", "k"), "k\n")
+      output = run_stock(["-avv", "--delete-after", "--protocol=31",
+                          "-e", stand_in, "--rsync-path=#{server_binary}",
+                          "#{src}/d", "#{src}/e", "host:#{dst}/"])
+      first = output.index("deleting in d\n") || -1
+      removed_d = output.index("deleting d/z\n") || -1
+      second = output.index("deleting in e\n") || -1
+      removed_e = output.index("deleting e/k\n") || -1
+      assert(0 <= first && first < removed_d && removed_d < second && second < removed_e,
+        "each listed directory's line comes before its own removals")
+      refute_includes output, "deleting in .\n", "the run names no `.` pass"
+    end
+  end
+
   # At -vv a sending server tells what its rules hide from a pull, as stock's
   # sender does, and the name is not sent.
   def test_a_hidden_name_is_told_at_verbose_two_on_a_pull
