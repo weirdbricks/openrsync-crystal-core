@@ -133,6 +133,31 @@ class InteropServerItemizeTest < Minitest::Test
     run_shapes(list)
   end
 
+  # Under `-vv` a name `--ignore-existing` or `--existing` leaves out is said
+  # (`NAME exists`, `not creating new file "NAME"`), and with `-i` a name nothing
+  # changes for is itemized with its flags alone from protocol 29 (issue 272).
+  # Below 29 a special this run makes is named (`-av`).
+  def test_names_left_out_and_unchanged_items_follow_what_a_stock_server_prints
+    list = [] of Shape
+    list << names_shape("-avv --ignore-existing over settled names", ["-avv", "--ignore-existing"],
+      ["-vvlogDtpr", "--ignore-existing"], [27, 29, 30, 31], settled_setup)
+    list << names_shape("-avv --existing over settled names", ["-avv", "--existing"],
+      ["-vvlogDtpr", "--existing"], [27, 29, 30, 31], settled_setup)
+    list << names_shape("-avvi over settled names from 29", ["-avvi"],
+      ["-vvlogDtpr", "--log-format=%i"], [29, 30, 31], settled_setup)
+    list << names_shape("-av with a new fifo", ["-av"], ["-vlogDtpr"], [27, 28], new_fifo_setup)
+    run_shapes(list)
+  end
+
+  # A fifo the source holds and the destination does not.
+  private def new_fifo_setup : Proc(String, String, String, Nil)
+    ->(s : String, d : String, _x : String) {
+      LibC.mkfifo(File.join(s, "newf"), 0o644)
+      put(File.join(s, "z"), "zed\n", old: true)
+      put(File.join(d, "z"), "zed\n", old: true)
+    }
+  end
+
   # Names the destination holds already: some alike in everything, some with
   # another mode or time, and one file to send.
   private def settled_setup : Proc(String, String, String, Nil)

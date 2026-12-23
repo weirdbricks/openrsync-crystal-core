@@ -4158,8 +4158,36 @@ entry points, so change the list in both places together.
   From the sender, after its last file phase,
   `total: matches=N  hash_hits=N  false_alarms=N data=N` (`BlkMatcher`'s
   `blocks_matched`, `hash_hits`, `false_alarms`, and the literal bytes). Not
-  done: `-vvv`, and what issue 272 lists (`NAME exists`, `not creating new file`,
-  `protecting file`, the lines `-vvi` gives unchanged names, a skip count).
+  done: `-vvv`, and the rest of issue 272 (below).
+- **Issue 272, in part: `NAME exists`, `not creating new file`, the unchanged
+  items under `-vvi`, a new special named under `-v` at 27.** Measured with
+  rsync 3.5.0 as a push to this server, at 27 to 31 (`left_out_said`,
+  `unchanged_items_asked?`, `below_29_name` in receiver_itemize.cr):
+  - `NAME exists` for a name `--ignore-existing` leaves alone (the sink holds
+    it, and it is not a directory) and `not creating new file "NAME"` (or
+    `directory`) for a name `--existing` leaves out, both only at `-vv`
+    (`--info=name2` does not say them), with `-i` too, nothing at `-v`. They
+    come in the list's order with the "is uptodate" lines (`emit_said` now
+    keeps each name's uptodate line and its name below 29 in list order).
+  - Under `-vvi` from 29 a name nothing changes for is sent as an item (flags
+    alone, no transfer request), as `-ii` does: stock's rule is `-ii`, or `-i`
+    with `-vv` (`--log-format=%i`). Not counted as transferred; the counts of
+    `--stats` and `--remove-source-files` match stock. The byte totals of
+    `--stats` do not: the items cost more bytes than stock's (one file: sent 83
+    against stock's 80, received 60 against 53; base sent 73 and 46).
+  - Below 29 under `-v` a special this run makes is named (`NAME`, as a new
+    file is), at 27 and with `-n` too.
+  - Still differing from stock: the order of directory lines against the
+    file lines (the root's `./` at 29; `NAME/` and `not creating new directory`
+    at 30 and up, and `sub/x exists` against `d1/` at 31, where stock prints the
+    directory last). Measured with the lists above, not all cases.
+  - Still not done: `protecting file|directory NAME because of pattern P` (the
+    receiver's scan knows only that a rule protects the name, `Rules#evaluate`
+    returns the verdict and not the rule), the sender's
+    `[sender] hiding file NAME because of pattern P` (a port sender of a pull
+    prints none), `deleting NAME/` for a kept directory under `-n`, the
+    `--max-delete` skip count (8 in stock's example, 5 here), and `hm => hl` at
+    27 under `-aHvv`.
 - **`Delete.scan_directory` pops its rules by hand, not in an `ensure`.** A build
   of Crystal 1.22.3 with incremental-compilation patches (LLVM 23) runs that
   `ensure` twice, so the scan lost the root's rule file and removed a name it

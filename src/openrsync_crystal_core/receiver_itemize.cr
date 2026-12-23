@@ -113,13 +113,15 @@ module OpenRsyncCrystalCore
     # 27 to 31: a run of `c`, `d` uptodate and `a`, `b` changed prints `c`, `d`
     # before `a` and `b`).
     private def emit_said(saids : Array(ItemSaid)) : Nil
-      saids.each { |said| said.uptodate.try { |text| tell_peer(text) } }
       print_items(saids.compact_map(&.line))
-      names = saids.compact_map(&.name)
-      return if names.empty?
-
-      io = InfoLines.new(@session.wire)
-      names.each { |name| io.puts(LogFile.escaped(name)) }
+      io = InfoLines.new(@session.wire) if saids.any?(&.name)
+      # One name's "is uptodate" or "exists" line, then its name below protocol
+      # 29: the lines keep the list's order (a special made new is named between
+      # the uptodate lines of its neighbours, as stock does).
+      saids.each do |said|
+        said.uptodate.try { |text| tell_peer(text) }
+        said.name.try { |name| io.try(&.puts(LogFile.escaped(name))) }
+      end
     end
 
     # The second half of the report: the lines written to the caller's output
@@ -154,9 +156,36 @@ module OpenRsyncCrystalCore
     # The reading of one name as the list gives it, which is nothing for a name
     # that earns no line (see #unearned?).
     private def read_entry(entry : FileEntry, links : HardLinks?) : ItemReading
+      if left = left_out_said(entry)
+        return ItemReading.new(left, nil)
+      end
       return ItemReading.new(nil, nil) if unearned?(entry, links)
 
       ItemReading.new(said_for(entry, links), wire_item_for(entry, links))
+    end
+
+    # What a receiving server says for a name `--ignore-existing` or `--existing`
+    # leaves out, under `-vv` (`--info=name2` does not do it), with `-i` as well: `NAME exists`
+    # when the sink holds it, and `not creating new file "NAME"` (or `directory`)
+    # when it does not. A directory the sink holds is never said to exist.
+    # Measured with rsync 3.5.0 at 31, against a push: the lines come in the
+    # list's order with the "is uptodate" ones, and nothing at `-v`.
+    private def left_out_said(entry : FileEntry) : ItemSaid?
+      return unless @server && @options.verbose > 1
+      return if wanted?(entry)
+
+      name = entry.name
+      held = !File.info?(path_for_name(name), follow_symlinks: false).nil?
+      text = if held
+               "#{name} exists" if @options.ignore_existing && !(entry.directory? && sink_directory?(name))
+             elsif @options.ignore_non_existing
+               kind = entry.directory? ? "directory" : "file"
+               %(not creating new #{kind} "#{name}")
+             end
+      ItemSaid.new(nil, nil, text) if text
+    rescue error : File::Error
+      unreachable!(entry.name, error)
+      nil
     end
 
     # What a name says: its `-i` line when a line is printed, its name below
@@ -304,6 +333,13 @@ module OpenRsyncCrystalCore
         return unless named_directory?(entry, links)
 
         return entry.name == "." ? "./" : "#{entry.name}/"
+      end
+      if special?(entry)
+        # A special this run makes is named, as a new file is (measured at 27:
+        # `-av` and `-avn` name `NAME` for a fifo made new, and not one whose
+        # mode alone is set).
+        item = earned_item(entry, links)
+        return item.try { |(flags, _leader)| entry.name if flags.new_file? }
       end
       return unless entry.symlink?
 
@@ -555,13 +591,22 @@ module OpenRsyncCrystalCore
       old = @session.protocol < 29
       return if !@server || (old && !@options.dry_run.full?)
 
-      item = examined_item(entry, links, @options.itemize_all && !old)
+      item = examined_item(entry, links, unchanged_items_asked? && !old)
       return unless item
       # Below 29 no flags travel: a dry run names the files it would send by
       # their index alone, and nothing else is named.
       return if old && !(item[0].transfer? && entry.regular?)
 
       {wire_bits(entry, item[0], item[1]), item[1]}
+    end
+
+    # Whether the names that did not change are sent as items too: `-ii` (the
+    # peer's `%I`), or `-i` with the name level at two (`-vv`, or
+    # `--info=name2`). Measured with rsync 3.5.0 at 29 to 31 (push, `-avvi`
+    # prints `.d ./`, `.f q  sp`, `.L l1 -> f1`, and `-avi` none).
+    private def unchanged_items_asked? : Bool
+      @options.itemize_all ||
+        (@options.itemizing? && (@options.verbose > 1 || @options.info_level("NAME") > 1))
     end
 
     # A link or a special file made new says it changed as well (`c`).
