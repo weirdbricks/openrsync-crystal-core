@@ -17,6 +17,25 @@ module ShapeRunner
   # plain command line both give them.
   STAND_IN = "#!/bin/sh\nhost=\"$1\"; shift\nexec /bin/sh -c \"$*\"\n"
 
+  # A stand-in whose link pauses for a second once *bytes* have crossed it in
+  # each direction: the peer goes quiet in the middle of a list, as a slow link
+  # or a slow scan does. It is the same program as STAND_IN otherwise.
+  def self.paused_stand_in(bytes : Int32) : String
+    pause = "{ dd bs=1 count=#{bytes} 2>/dev/null; sleep 1; cat; }"
+    [
+      "#!/bin/sh",
+      "host=\"$1\"; shift",
+      "dir=$(mktemp -d)",
+      "mkfifo \"$dir/in\"",
+      "exec 3<&0",
+      "#{pause} <&3 > \"$dir/in\" &",
+      "feeder=$!",
+      "sh -c \"$*\" < \"$dir/in\" | #{pause}",
+      "kill $feeder 2>/dev/null",
+      "rm -rf \"$dir\"",
+    ].join("\n") + "\n"
+  end
+
   PROTOCOLS = [27, 30, 31]
 
   # The verdict a stock run settles on for a transfer that carried on past a
@@ -49,7 +68,7 @@ module ShapeRunner
     filters : Array(String) = [] of String, links : Bool = false,
     chunked : Bool = true, lines_chunked : Bool = true, push_lines : Bool = false,
     counts : Bool = false, messages : Bool = false, in_order : Bool = false,
-    stats : Bool = false, lines_only : Bool = false
+    stats : Bool = false, lines_only : Bool = false, paused : Int32? = nil
 
   # A fixture file with an old stamp, so a rewrite shows in the tree.
   private def put(path : String, text : String = "x\n", old : Bool = false) : Nil
@@ -951,7 +970,7 @@ module ShapeRunner
              "-e", program, "--rsync-path=#{server_binary}", *sources, "host:#{target}"])
     else
       pull(shape.options.call(aux), sources, shape.bare ? dest : target, protocol, chunked,
-        shape.filters)
+        shape.filters, program)
     end
   end
 
@@ -965,9 +984,10 @@ module ShapeRunner
 
   # This port's client: the exit status its caller would map the run to.
   private def pull(options : Options, sources : Array(String), dest : String,
-                   protocol : Int32, chunked : Bool, filters : Array(String) = [] of String) : Int32
+                   protocol : Int32, chunked : Bool, filters : Array(String) = [] of String,
+                   ssh : String? = nil) : Int32
     asks = chunked && ServerArgs.asks_for_inc_recurse?(options, protocol, TransferRole::Receiver)
-    options = options.copy_with(ssh_prog: stand_in)
+    options = options.copy_with(ssh_prog: ssh || stand_in)
     argv = ServerArgs.build(options, :receiver, sources: sources, protocol: protocol,
       inc_recurse: asks, host: "host")
     child = Transport::Child.new(argv)
@@ -1100,7 +1120,7 @@ module ShapeRunner
     begin
       Dir.mkdir_p(source)
       Dir.mkdir_p(dest)
-      File.write(program, STAND_IN)
+      File.write(program, shape.paused.try { |bytes| ShapeRunner.paused_stand_in(bytes) } || STAND_IN)
       File.chmod(program, 0o755)
       shape.setup.call(source, dest, aux)
       stamp_directories(source) if shape.times

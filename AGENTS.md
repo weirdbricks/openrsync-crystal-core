@@ -454,6 +454,53 @@ connection changes, so it is the one to be careful with.
   beside the sorted one and `LeaderLookup#leader_at` asks for it: a reference is
   an arrival position and a request is a sorted one, and only a chunked transfer
   can tell the two apart.
+- **Under `-H` the first burst is read before the first answer (issue 278).**
+  A stock sender writes its first entries and then waits for an answer, and it
+  stops writing once 1000 entries lie beyond its first chunk
+  (`FlistWriter::MIN_FILECNT_LOOKAHEAD`). Measured against stock 3.5.0, with the
+  port's sender both ways: the stop comes at exactly 1000, on lists whose chunks
+  give 998 to 1002 entries beyond the first, with one huge first chunk, one-file
+  directories, a one-entry first chunk, and directories with no content (a list
+  of 1100 empty directories is sent whole, with its end marker). So a receiver
+  cannot read to `NDX_FLIST_EOF` before it answers, or the two wait for each
+  other. `Receiver#read_ahead` reads on while fewer than 1000 entries lie beyond
+  the first chunk and no end marker has come. Fewer than that means the sender
+  has more to send, so the receiver waits for it with no timer; 1000 or more
+  means the sender has stopped, so the receiver answers at once. A list that
+  fits the burst is read to its end, and pays nothing. A safety silence covers a
+  peer that follows some other rule: after 20 s with no frame (keepalives count,
+  `Wire#await_data?`), or 0.8 times the `--timeout` the run was given when that
+  is shorter (`READ_AHEAD_SILENCE`, `Receiver#read_ahead_silence`), the burst is
+  taken as it stands. A sender that pauses mid-list (a second of silence, in the
+  spec's paused transport) keeps every entry. A read-ahead replay (`--read-batch`)
+  reads nothing ahead, since its recording already holds the answers.
+  The port's sender has one difference from stock here: when its walk ends
+  exactly at that limit, it withholds `NDX_FLIST_EOF` until the receiver
+  answers, where stock sends it at once. Both finish; it is not a deadlock.
+  Two things then follow from the burst. A hard-link group is elected once for
+  the whole burst (`Receiver#chunk_links` reads `@burst_links`), so a name the
+  sink holds in a later chunk of the burst leads its group, and the sink is not
+  looked at again for each chunk. And a removal under `-H` is judged by the
+  I/O-error bits the way stock sees them (`Receiver#chunk_blocked?`):
+  * for a list whose burst holds the whole list and which sends at most 500
+    entries (`WHOLE_LIST_ENTRIES`), by all the bits of the list;
+  * for a chunk inside a longer burst, by the bits through its own position, so
+    the directories before the error chunk go;
+  * for a chunk after the burst, by the bits read when it is walked (recorded
+    once per position, so a later read cannot change an earlier decision).
+  Measured against stock 3.5.0 (`spec/interop_hard_chunk_spec.cr`, protocols 27,
+  30 and 31): a dangling link in the last directory keeps every directory's extra
+  names under `--delete`, `--delete-delay`, `--delete-after`,
+  `--delete-excluded --force`, `--max-delete` and `-n`, and a group over three
+  directories is linked to the name the sink holds. The removal rule is measured
+  at 496 and 497 files beside the same dangling directory (500 and 501 sent
+  entries): stock keeps the early extras at 500 and removes them at 501, in both
+  directions. On 500 directories with the error in the first, middle or last one
+  (stock, 10 runs each), stock keeps 500, 250 and 166 directories and removes the
+  rest; the port keeps the same counts in every run (10 per position, push and
+  pull). A list longer than the burst keeps the per-chunk election after it. A
+  list that fits pays nothing; a list longer than the burst pays only the
+  count-based wait above, which ends as soon as the sender stops.
 - **Deletions follow the chunks on the receiving side of a push.** There a
   directory's extraneous names are decided when that directory's chunk retires
   (`Receiver#delete_chunk_directory`, rsync's `delete_in_dir()`), comparing that
@@ -466,7 +513,8 @@ connection changes, so it is the one to be careful with.
   after them, so a removal does not make its time look changed (issue 245). A
   chunked *pull* still deletes once the whole tree is known; the entries reached
   and the result are the same, only the moment differs (see "Deliberate
-  divergences").
+  divergences"). Under `-H` a pull's removals are judged by the I/O-error bits
+  as the first burst describes them (issue 278).
 - **The name stream comes before the first chunk.** `-i` changes nothing about
   *when* a `--files-from` list is read: a push whose list lives on the far end
   reads every forwarded name first, and only then writes the first chunk, so
@@ -3403,7 +3451,8 @@ entry points, so change the list in both places together.
   unanswered. One consequence of the one process remains: a chunked pull's
   deletions are applied after the last chunk instead of per directory. At 31
   each removal is judged by the bits of its own directory's chunk, so the result
-  is stock's (issue 233); the moment differs. The receiving side of a *push* is
+  is stock's (issue 233); the moment differs. Under `-H` the judge follows the
+  first burst (issue 278, "Under `-H` the first burst is read"). The receiving side of a *push* is
   not affected: its peer is a stock client's sender and it deletes per chunk, as
   the reference does. (The other
   consequence, a skipped file leaving the window's reader waiting, is closed by
