@@ -4234,12 +4234,16 @@ entry points, so change the list in both places together.
     file lines (the root's `./` at 29; `NAME/` and `not creating new directory`
     at 30 and up, and `sub/x exists` against `d1/` at 31, where stock prints the
     directory last). Measured with the lists above, not all cases.
+  - The `--max-delete` skip count (`Delete.apply`, `kept_under_cap`): a
+    directory the scan keeps that the cap comes too late for is one skip when it
+    is not a top directory, as stock counts a nested kept directory (measured
+    with `--filter='P keep'` at 27, 30 and 31, every timing, caps 0 to 6: the
+    counts and the names match).
   - Still not done: `protecting file|directory NAME because of pattern P` (the
     receiver's scan knows only that a rule protects the name, `Rules#evaluate`
     returns the verdict and not the rule), the sender's
     `[sender] hiding file NAME because of pattern P` (a port sender of a pull
-    prints none), `deleting NAME/` for a kept directory under `-n`, the
-    `--max-delete` skip count (8 in stock's example, 5 here), and `hm => hl` at
+    prints none), `deleting NAME/` for a kept directory under `-n`, and `hm => hl` at
     27 under `-aHvv`.
 - **`Delete.scan_directory` pops its rules by hand, not in an `ensure`.** A build
   of Crystal 1.22.3 with incremental-compilation patches (LLVM 23) runs that

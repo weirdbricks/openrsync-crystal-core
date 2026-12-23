@@ -580,6 +580,18 @@ module OpenRsyncCrystalCore
       false
     end
 
+    # A directory the scan found kept that the cap comes too late for is one skip
+    # when it is not a top directory: stock counts a nested kept directory the
+    # cap kept, as it counts a nested directory that still holds a name (issue
+    # 272; a kept top directory is named but not counted).
+    private def kept_under_cap(candidate : Candidate, count : Int, limit : Int64?,
+                               counted : Set(String)?) : Int32
+      return 0 if candidate.top? || limit.nil? || count.to_i64 < limit
+      return 0 unless counted.nil? || counted.add?(candidate.path)
+
+      1
+    end
+
     # Names a directory the scan found kept, by a rule or by what it holds. Stock
     # says it once for a directory of a listed one, under the cap and in a dry
     # run, and twice for one deeper down (measured). It is not a removal: it does
@@ -804,6 +816,7 @@ module OpenRsyncCrystalCore
         interrupt.try(&.call)
         if candidate.keeps?
           say_kept(candidate, options, kept, count, limit)
+          skipped += kept_under_cap(candidate, count, limit, counted)
           next
         end
         if limit && count.to_i64 >= limit

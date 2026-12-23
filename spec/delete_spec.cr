@@ -711,6 +711,24 @@ class DeleteTest < Minitest::Test
     rules
   end
 
+  # A directory a cap keeps that holds a name the rule keeps is one skip, as
+  # stock counts it: `inner` and `a` are the directories above `keep` and `junk`
+  # (measured with rsync 3.5.0 at 31 with `--filter='P keep'`, a cap of 0).
+  def test_a_nested_kept_directory_is_one_skip_under_the_cap
+    Dir.mkdir_p(File.join(@sink, "outer", "a", "inner"))
+    File.write(File.join(@sink, "outer", "a", "inner", "keep"), "kept\n")
+    File.write(File.join(@sink, "outer", "a", "inner", "junk"), "stale\n")
+    rules = Rules.new
+    rules.add("P keep")
+    options = Options.new(recursive: true, del: DeleteMode::Before, max_delete: 0_i64)
+
+    counts = Delete.apply(Delete.scan(@sink, list("keep.txt"), rules, options), options)
+
+    assert_equal 0, counts.total
+    assert_equal 3, counts.skipped
+    assert_equal %w[junk keep], Dir.children(File.join(@sink, "outer", "a", "inner")).sort!
+  end
+
   private def list(*names : String) : FileList
     entries = [FileEntry.new(".", mode: FileEntry::FORMAT_DIR, top_level: true)]
     names.each { |name| entries << FileEntry.new(name) }
