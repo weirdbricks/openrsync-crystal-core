@@ -1354,14 +1354,24 @@ a local run, a pull and a push.
   Nor does it search a directory such a name holds.
   Order differences, not fixed. The budget goes to other names here than in
   stock, but never to more names than the cap:
-  - A make-way of a regular file (a directory the list replaces with a file)
-    is done with the file's data here, after every missing argument of the
-    list. Stock makes it in list order. When the replaced name sorts before a
+  - A make-way (a directory the list replaces with a link, a special or a
+    file) is not in list order against a missing argument. Here the missing
+    arguments go first, then the links and specials are made (`prepare_ways`),
+    and a regular file's make-way is done with its data after all of them.
+    Stock makes each in list order. When the replaced name sorts before a
     missing argument and the cap bites, this side spends the cap on the missing
     argument and keeps the directory's contents, which stock removes first (and
     the skip count differs by the same amount). Measured: `-R --force
     --delete-missing-args --max-delete=1` with a directory `a` replaced by a file
-    and a missing `zz`.
+    and a missing `zz`; and, with no cap, a push of `-a --delete-before`, `-a
+    --delete-after` or `--force` with a link `lk` over the directory `lk/` and a
+    missing `zzm` (after `lk`): stock removes `lk/l` before `zzm`, this side
+    removes `zzm` first (the `*deleting` lines differ in order, not in the tree).
+    Not fixed (issue 258): the missing arguments would have to move into the
+    walk that makes the links and specials (`prepare_ways`), which runs after
+    `survey_items` and `prepare_directories`. That move was not measured. A
+    swap of the two steps is wrong: a missing argument listed before a link
+    must still go first.
   - Under `--delete-during` with a single list (29 and 27, or
     `--no-inc-recursive` at 30 and 31) a listed directory's removals still come
     after the missing arguments, where stock has them in list order: a `a/old`
