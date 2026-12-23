@@ -802,7 +802,7 @@ module OpenRsyncCrystalCore
       # A pushing client may send its one-piece list in walk order, as stock
       # rsync 3.5.0 does at protocol 27, so the listing must sort it here too
       # (issue 164).
-      list.sort_by_name!(@session.protocol)
+      list.sort_by_name!(@session.protocol, ->(name : String, index : Int32) { report_duplicate(name, index) })
       wait_for(forwarding)
       errors = @session.protocol >= 30 ? list.io_error : @session.wire.read_int
       record_io_error(errors)
@@ -823,6 +823,26 @@ module OpenRsyncCrystalCore
       expect_marker("the second phase")
       close_transfer
       @stats.count_wire(@session.wire)
+    end
+
+    # The chunk reader of this transfer, which says each repeat its list sort
+    # removes (#report_duplicate).
+    private def new_chunks : FileChunks
+      chunks = FileChunks.new(flist_options(inline_ids: true))
+      chunks.requested = @requested
+      chunks.on_duplicate = ->(name : String, index : Int32) { report_duplicate(name, index) }
+      chunks
+    end
+
+    # Stock's line for a repeat its list sort removes, at `-vv`: the name as
+    # the list gives it, and the repeat's position in stock's list (the transfer
+    # root counts when the wire does not name it, see FileChunks#sort_chunk).
+    # Measured with rsync 3.5.0 as a push (the receiving server says it) and as a
+    # pull (the receiving client says it).
+    private def report_duplicate(name : String, index : Int32) : Nil
+      return unless @options.verbose > 1
+
+      report_info("removing duplicate name #{name} from file list (#{index})")
     end
 
     # The listing of a walk that arrives in chunks: incremental recursion.
@@ -852,8 +872,7 @@ module OpenRsyncCrystalCore
     # non-zero count the moment a chunk brings one.
     private def run_listed_chunks(forwarding : Channel(Exception?)?) : Nil
       before = @session.wire.total_read
-      chunks = FileChunks.new(flist_options(inline_ids: true))
-      chunks.requested = @requested
+      chunks = new_chunks
       @chunks = chunks
       @list = chunks.list
       chunks.read_chunk(@session.wire)
@@ -1068,7 +1087,7 @@ module OpenRsyncCrystalCore
 
       # The peer indexes files by their sorted position, so the order has to
       # match the sender's before any request goes out.
-      list.sort_by_name!(@session.protocol)
+      list.sort_by_name!(@session.protocol, ->(name : String, index : Int32) { report_duplicate(name, index) })
       list.assign_idents(@options.flist_options(@session.protocol,
         @session.safe_flist?, @session.varint_flist_flags?,
         @session.checksum_length))
@@ -1395,8 +1414,7 @@ module OpenRsyncCrystalCore
     # order instead of one list.
     private def run_chunked(forwarding : Channel(Exception?)?) : Nil
       before = @session.wire.total_read
-      chunks = FileChunks.new(flist_options(inline_ids: true))
-      chunks.requested = @requested
+      chunks = new_chunks
       @chunks = chunks
       @list = chunks.list
       chunks.read_chunk(@session.wire)
@@ -4735,7 +4753,8 @@ module OpenRsyncCrystalCore
         unless cleared
           @refused_ways << entry.name
           @errors += 1
-          report_problem("could not make way for new special file: #{problem_text(entry.name)}")
+          way = "could not make way for new special file: #{problem_text(entry.name)}"
+          info.directory? ? say_refused_way(way, entry.name) : report_problem(way)
           return
         end
         info = nil
@@ -4857,9 +4876,7 @@ module OpenRsyncCrystalCore
     private def clear_for_special(entry : FileEntry, path : String,
                                   info : File::Info) : Bool?
       if info.directory?
-        cleared = clear_replaced_directory(entry.name, path, entry.regular?)
-        tell_peer("cannot delete non-empty directory: #{entry.name}") unless cleared
-        return cleared
+        return clear_replaced_directory(entry.name, path, entry.regular?)
       else
         kept = keep_or_refuse(entry.name, path)
         return if kept.nil?
@@ -5499,9 +5516,8 @@ module OpenRsyncCrystalCore
       return true if clear_replaced_directory(entry.name, path, entry.regular?)
 
       @refused_ways << entry.name
-      tell_peer("cannot delete non-empty directory: #{entry.name}")
       @errors += 1
-      report_problem("could not make way for new #{noun || way_noun(entry)}: #{problem_text(entry.name)}")
+      say_refused_way("could not make way for new #{noun || way_noun(entry)}: #{problem_text(entry.name)}", entry.name)
       false
     rescue error : File::Error
       @refused_ways << entry.name
@@ -5557,6 +5573,22 @@ module OpenRsyncCrystalCore
         @session.wire.write_bytes("#{line}\n".to_slice, IOTag::Info)
       else
         @itemize_io.try(&.puts(LogFile.escaped(line)))
+      end
+    end
+
+    # The two lines a refused way gets: the refusal and, where a non-empty
+    # directory stands, "cannot delete non-empty directory". The order is stock's
+    # (measured with rsync 3.5.0). A receiving server sends the refusal first from
+    # protocol 29 and the "cannot" line first at 27; a stock client that receives
+    # says "cannot delete" first at every protocol, push and pull.
+    private def say_refused_way(way : String, name : String) : Nil
+      cannot = "cannot delete non-empty directory: #{name}"
+      if @server && @session.protocol >= 29
+        report_problem(way)
+        tell_peer(cannot)
+      else
+        tell_peer(cannot)
+        report_problem(way)
       end
     end
 

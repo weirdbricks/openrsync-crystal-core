@@ -1115,9 +1115,27 @@ module OpenRsyncCrystalCore
     # slot of a two-copy run names the copy a fold emptied). The two copies
     # compare equal, so either can sort first; this puts the survivor there
     # whatever the sort did.
-    def sort_by_name!(protocol : Int32 = Session::DEFAULT_PROTOCOL) : Nil
+    def sort_by_name!(protocol : Int32 = Session::DEFAULT_PROTOCOL,
+                      on_repeat : Proc(String, Int32, Nil)? = nil) : Nil
       @entries.sort! { |a, b| FileList.compare_entries(a, b, protocol) }
+      FileList.each_repeat(@entries, 0) { |name, position| on_repeat.try &.call(name, position) } if on_repeat
       place_survivors!
+    end
+
+    # Each repeat of a sorted run of names, as stock's clean names it: every copy
+    # but the first of the run, with its position (*base* plus its slot in
+    # *entries*). A repeat is named whichever copy the fold emptied.
+    def self.each_repeat(entries : Array(FileEntry), base : Int32, &block : String, Int32 -> Nil) : Nil
+      index = 0
+      while index < entries.size
+        name = entries[index].name
+        stop = index + 1
+        while stop < entries.size && entries[stop].name == name
+          stop += 1
+        end
+        (index + 1...stop).each { |slot| block.call(name, base + slot) }
+        index = stop
+      end
     end
 
     # Moves the copy of a repeated name that kept it to the head of the run its

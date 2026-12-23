@@ -4285,6 +4285,42 @@ entry points, so change the list in both places together.
   `total: matches=N  hash_hits=N  false_alarms=N data=N` (`BlkMatcher`'s
   `blocks_matched`, `hash_hits`, `false_alarms`, and the literal bytes). Not
   done: `-vvv`, and the rest of issue 272 (below).
+- **Issue 277: a refused name is not "is uptodate", and a name given twice is said
+  removed.** Measured with rsync 3.5.0. A regular file, symlink or special whose
+  name a non-empty directory holds, with no `--delete`, `--force` or delete timing,
+  is refused (exit 23) and earns no `is uptodate` line. Under `-vv` the refusal
+  line and `cannot delete non-empty directory: NAME` come in stock's order: a
+  receiving server says the refusal first from protocol 29 and `cannot delete`
+  first at 27; a stock client that receives says `cannot delete` first at every
+  protocol (`say_refused_way`, `make_way!`, the special path in `Receiver`). Only
+  a run that deletes or forces could refuse a way by a held name; any run can by
+  a non-empty directory (`pending_way?`, so its line waits for settlement).
+  A list that names a repeat (`rsync -avv s/d s/d h:t/`) makes the receiving side
+  say `removing duplicate name NAME from file list (N)` at `-vv` (not `-v`, not
+  `--info=flist2`), one line per removed copy, in the sorted list's order. The
+  receiver says it, not the sender: stock's receiver prints it when a stock sender
+  pushes to it, and a stock client prints it when it pulls. `N` is the copy's
+  position in the sorted list: from 0 at 27 and 29, where the list is one piece
+  (`d d` gives `d (1)`, `d/f (3)`, `d/in (5)`, `d/in/g (7)`, because the children
+  repeat too); from 30, where the top-level chunk starts with the transfer root
+  that the wire does not name, so `d d` gives `d (2)` and `f f` `f (2)`, and a
+  child chunk counts from the wire index (`FileChunks#sort_chunk`,
+  `FileList.each_repeat`, `FileList#sort_by_name!`). Measured as a push to this
+  port at 27, 29, 30 and 31 with `-avv`, `-avvn` and `-avvi` (`d d`, `d d d`,
+  `f f`, `a/d b/d`); the same lines as stock except below. Not matched: `d d d`
+  at 30 and 31, where stock says each child's repeat twice and this port once;
+  a pull from this port as the sender at 31 says nothing (the port's sender merges
+  a repeated top-level name, `Walk`'s `merge_described`, so the list it sends has
+  one copy; stock sends two, and the tree is the same); a regular follower whose
+  own name holds a non-empty directory gets stock's second pair at its link and a
+  first one at its turn, this port only the one at its link (the follower's way is
+  decided at the link); the order of the refusal lines against the other names'
+  lines (a changed name is said before them here, after them in stock, as in the
+  base build, and the root's `./` as in issue 272). Not measured: an unwritable
+  directory refusal (stock writes into a 555 directory as its owner, so none was
+  made as a non-root user), and the port client's own lines, which this port's
+  command-line client does not print (it passes no verbosity, see the CLI note
+  under issue 272).
 - **Issue 272, in part: `NAME exists`, `not creating new file`, the unchanged
   items under `-vvi`, a new special named under `-v` at 27.** Measured with
   rsync 3.5.0 as a push to this server, at 27 to 31 (`left_out_said`,

@@ -270,15 +270,19 @@ module OpenRsyncCrystalCore
     end
 
     # Whether a name's way is one a removal may refuse, and so whose reading waits
-    # for the removal (issue 247). Only a run that deletes or forces can have one
-    # refused. A symlink or a special waits when something holds its name, or,
-    # as a follower, when its leader is such a name. A regular file waits when a
+    # for the removal (issue 247). A run that deletes or forces can have a way
+    # refused by a held name; any other run has one refused only where a
+    # non-empty directory stands (a removal is not tried then). A symlink or a
+    # special waits when something holds its name, or, as a follower, when its
+    # leader is such a name. A regular file waits when a
     # directory holds its name, or, as a follower, its leader's name: that way is
     # made when the data is asked for (#request_file). A follower's own name is
     # made at link time (#link_followers), and is not waited for here.
     private def pending_way?(entry : FileEntry, links : HardLinks?) : Bool
-      return false unless @options.force_delete || deleting?
       return false if entry.directory?
+      # Without a delete a removal is never tried, and a name is refused only
+      # by a non-empty directory it stands on (#make_way!).
+      return refused_way_pending?(entry, links) unless @options.force_delete || deleting?
 
       leader = links.try(&.followers[entry.name]?)
       return held_directory?(leader || entry.name) if entry.regular?
@@ -286,6 +290,17 @@ module OpenRsyncCrystalCore
 
       leader_entry = links.try(&.member(leader))
       !leader_entry.nil? && !leader_entry.regular? && held_name?(leader)
+    end
+
+    # #pending_way? for a run that neither deletes nor forces: a name waits when
+    # the non-empty directory its way is refused by stands in the sink.
+    private def refused_way_pending?(entry : FileEntry, links : HardLinks?) : Bool
+      leader = links.try(&.followers[entry.name]?)
+      return refused_name?(leader || entry.name) if entry.regular?
+      return refused_name?(entry.name) unless leader
+
+      leader_entry = links.try(&.member(leader))
+      !leader_entry.nil? && !leader_entry.regular? && refused_name?(leader)
     end
 
     # Whether something is at *name* in the sink, a link or a directory included.
