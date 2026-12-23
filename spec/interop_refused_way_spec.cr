@@ -24,19 +24,19 @@ class InteropRefusedWayTest < Minitest::Test
   end
 
   # The names after a cleared one keep their place: its line waits for its
-  # request, and theirs wait behind it. At 29 stock's removals come first too, so
-  # the whole output can be compared in order.
+  # request, and theirs wait behind it. The directory is empty, as the place of
+  # a `*deleting` line is another matter (AGENTS.md, issue 258).
   def test_the_lines_after_a_cleared_name_keep_the_lists_order
-    run_shapes([Shape.new("a regular file where a non-empty directory is, among others, deleted, itemized",
+    run_shapes([Shape.new("a regular file where an empty directory is, among others, deleted, itemized",
       ->(s : String, d : String, _x : String) {
         put(File.join(s, "a"), "aaa\n")
         put(File.join(s, "n"), "nnn\n")
         put(File.join(s, "z"), "zzz\n")
-        put(File.join(d, "n", "inner"))
+        Dir.mkdir(File.join(d, "n"))
       },
-      ["-rli", "--delete", "--stats"], ["@SRC@/"],
+      ["-rlti", "--delete", "--stats"], ["@SRC@/"],
       ->(_x : String) { base(del: DeleteMode::Unspecified) },
-      status: 0, protocols: [29], itemized: true, root: true, chunked: false, lines_only: true, in_order: true)])
+      status: 0, protocols: [29, 30, 31], itemized: true, root: true, chunked: false, lines_only: true, in_order: true)])
   end
 
   private def leader_shapes : Array(Shape)
@@ -81,7 +81,7 @@ class InteropRefusedWayTest < Minitest::Test
           put(File.join(s, "a"), "aaa\n")
           put(File.join(d, "a", "inner"))
         },
-        ["-rli", "--delete", "-b", "--stats"], ["@SRC@/"],
+        ["-rlti", "--delete", "-b", "--stats"], ["@SRC@/"],
         ->(_x : String) { base(del: DeleteMode::Unspecified, backup: true) },
         itemized: true, root: true, push_lines: pushing, messages: true, stats: true)
 
@@ -90,7 +90,7 @@ class InteropRefusedWayTest < Minitest::Test
           put(File.join(s, "a"), "aaa\n")
           put(File.join(d, "a", "inner"))
         },
-        ["-rli", "--delete", "--stats"], ["@SRC@/"],
+        ["-rlti", "--delete", "--stats"], ["@SRC@/"],
         ->(_x : String) { base(del: DeleteMode::Unspecified) },
         status: 0, protocols: [30, 31], itemized: true, root: true, push_lines: pushing, messages: true, stats: true)
     end
@@ -105,7 +105,7 @@ class InteropRefusedWayTest < Minitest::Test
           File.symlink("target", File.join(s, "a_link"))
           put(File.join(d, "a_link", "inner"))
         },
-        ["-rli", "--force", "--stats"], ["@SRC@/"],
+        ["-rlti", "--force", "--stats"], ["@SRC@/"],
         ->(_x : String) { base(force_delete: true) },
         status: 0, protocols: [30, 31], itemized: true, root: true, push_lines: pushing, lines_only: true, stats: true)
 
@@ -114,7 +114,7 @@ class InteropRefusedWayTest < Minitest::Test
           LibC.mkfifo(File.join(s, "ff"), 0o644)
           put(File.join(d, "ff", "inner"))
         },
-        ["-rlDi", "--force", "-b", "--stats"], ["@SRC@/"],
+        ["-rltDi", "--force", "-b", "--stats"], ["@SRC@/"],
         ->(_x : String) { base(specials: true, force_delete: true, backup: true) },
         itemized: true, root: true, push_lines: pushing, lines_only: true, stats: true)
 
@@ -123,7 +123,7 @@ class InteropRefusedWayTest < Minitest::Test
           put(File.join(s, "a"), "aaa\n")
           put(File.join(d, "a", "inner"))
         },
-        ["-rli", "--force", "--stats"], ["@SRC@/"],
+        ["-rlti", "--force", "--stats"], ["@SRC@/"],
         ->(_x : String) { base(force_delete: true) },
         status: 0, protocols: [30, 31], itemized: true, root: true, push_lines: pushing, lines_only: true, stats: true)
     end

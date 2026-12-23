@@ -1075,6 +1075,21 @@ module ShapeRunner
     seconds > 1_700_000_000 ? "now" : seconds.to_s
   end
 
+  # Gives each source directory the setup left with the time of this moment one
+  # fixed older time. The sink's directories are made in the same moment, so an
+  # itemized line said `t` or not by whether a second had passed between them.
+  private def settle_new_directories(path : String) : Nil
+    Dir.each_child(path) do |child|
+      full = File.join(path, child)
+      settle_new_directories(full) if File.info(full, follow_symlinks: false).directory?
+    end
+    return if File.info(path).modification_time < Time.utc - 1.hour
+
+    File.utime(Time.unix(1_500_000_000), Time.unix(1_500_000_000), path)
+  rescue File::Error
+    # A directory the setup closed keeps its time.
+  end
+
   private def with_roots(shape : Shape, &)
     root = File.join(Dir.tempdir, "openrsync-local-errors-#{Random::Secure.hex(5)}")
     source = File.join(root, "source")
@@ -1089,6 +1104,7 @@ module ShapeRunner
       File.chmod(program, 0o755)
       shape.setup.call(source, dest, aux)
       stamp_directories(source) if shape.times
+      settle_new_directories(source) if shape.itemized
       yield source, dest, aux, program
     ensure
       unlock(root)
