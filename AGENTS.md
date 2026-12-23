@@ -2170,14 +2170,15 @@ tree its runs leave behind — and each has a spec of its own in
   every old copy; stock's own push lost them in 204 (its pull in 204 too), all under
   `--force -b`, with or without a suffix. A push through `port-cli` to a stock
   server loses the same copies as stock's push, because the stock receiver makes
-  that removal. The second run is another run, and stock's rule decides it:
-  copies are never removed under `--delete` (any timing, `-b` alone or with a
-  suffix), and a `--backup-dir` copy is not removed either, absolute or
-  relative. Under `--force -b` without `--delete`, a second run removes the
-  copies the first run left in a directory it replaces with a file or a link,
-  and stock's second run does the
-  same on this side's first-run state (72 of 72 configurations, protocol 31, a
-  single list). Exit statuses match stock's except in 72 configurations where
+  that removal. A second run is another run, and stock's rule decides it. Under
+  `--delete -b` at every timing, and under `--force -b --backup-dir` (absolute
+  or relative), a second run removes no copy (measured: none lost in any
+  configuration). Under `--force -b` and `--force -b --suffix=.old` without
+  `--delete`, a second run removes the copies the first run left in a directory
+  it replaces with a file or a link: 336 of 336 configurations. Stock's second
+  run does the same on this side's first-run state (72 of 72 configurations,
+  protocol 31, a single list, a push and a pull). Exit statuses match stock's
+  except in 72 configurations where
   stock exits 13 (three-name symlink or fifo groups, chunked, at 30 and 31, the
   directory at a follower's name) and this side exits 23 with the same copies.
   Pinned by `test_a_pull_keeps_the_copy_a_run_makes_where_a_link_cannot_replace_its_directory`
