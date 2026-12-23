@@ -4355,6 +4355,28 @@ entry points, so change the list in both places together.
     absolute), --suffix, --max-delete and -n: the same lines in the same order.
     Not done: stock's `backup_dir is DIR` line (and `(new)` at 27) at -vv, which the
     port does not print.
+  - Not done, with the reasons (the rest of the list in issue 272 is above):
+    - `Deletions stopped due to --max-delete limit (N skipped)` with
+      `--delete-after` and `--delete-delay` under a cap. At 27 and 28 stock prints
+      it last, as the port does. At 29 to 31 stock prints it first, before the
+      after or delay pass's `deleting` and `cannot delete` lines (measured with the
+      stock client's stdout and stderr unbuffered, `stdbuf -o0 -e0`; the summary is
+      an error message from 29). The port knows the skip count only when the pass
+      has ended (`Delete.apply`), so moving the line first would mean holding the
+      pass's own lines back until then, which changes the receiver's output across
+      the whole pass.
+    - The arrow lines `NAME => LEADER` when there are several, at 27 to 31: their
+      order and their place among the file lines come from when and in what order
+      `link_followers` makes the links, which is the link timing being merged
+      (issue 269), so they are left as they are.
+    - `backed up NAME to COPY` for a copy made where a directory takes a file's
+      place (make-way), and for the other paths that call `keep_or_refuse`: stock
+      says it there (`backed up x to x~`, measured with a directory over a file at
+      31), the port does not. The line would go in `keep_or_refuse` (receiver.cr),
+      which all of those paths use; the paths other than make-way are not measured.
+    - Under `-b` stock's `backup_dir is DIR` line, and `(new)` at 27, are not
+      said at `-vv`, and an unwritable `--backup-dir` (a file in its way) gives
+      stock's usage error with exit 1 where the port's server says nothing.
   - Left out, needs the CLI (not done here, no change to the CLI repo): the
     client side of a push, where stock's own sender says the `hiding` lines and
     the port client says none (its sender has no output IO for them; the CLI would
