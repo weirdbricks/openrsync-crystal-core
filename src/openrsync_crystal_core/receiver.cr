@@ -201,7 +201,8 @@ module OpenRsyncCrystalCore
     # The chunks read ahead of the first answer under `-H` (see #read_ahead):
     # how many chunks that burst holds, and its hard-link groups, elected once
     # over every entry of the burst. Both are nil when nothing was read ahead
-    # (no `-H`, or a replay), in which case each chunk is elected on its own.
+    # (no `-H`, or a replay), and the groups also in a run that removes source
+    # files, in which case each chunk is elected on its own.
     @burst_chunks : Int32? = nil
     @burst_links : HardLinks? = nil
 
@@ -1608,6 +1609,12 @@ module OpenRsyncCrystalCore
       refuse_io_errors(chunks)
       @burst_complete = chunks.eof?
       @burst_chunks = chunks.chunks.size
+      # A run that reports what landed (`--remove-source-files`) keeps the election
+      # by chunk: a leader in a later chunk would have its followers linked after
+      # their own chunk was retired, too late to report, and their sources would
+      # stay where stock removes them.
+      return if @options.modern_removal?
+
       @burst_links = elect_leaders(HardLinks.build(FileList.new(chunks.entries)))
     end
 

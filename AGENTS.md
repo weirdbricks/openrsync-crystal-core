@@ -480,7 +480,10 @@ connection changes, so it is the one to be careful with.
   Two things then follow from the burst. A hard-link group is elected once for
   the whole burst (`Receiver#chunk_links` reads `@burst_links`), so a name the
   sink holds in a later chunk of the burst leads its group, and the sink is not
-  looked at again for each chunk. And a removal under `-H` is judged by the
+  looked at again for each chunk. A run with `--remove-source-files` keeps the
+  election by chunk: a leader in a later chunk has its followers linked after
+  their chunk is retired, too late to be reported, and their sources stayed
+  (`test_every_name_of_a_hard_linked_file_is_removed`). And a removal under `-H` is judged by the
   I/O-error bits the way stock sees them (`Receiver#chunk_blocked?`):
   * for a list whose burst holds the whole list and which sends at most 500
     entries (`WHOLE_LIST_ENTRIES`), by all the bits of the list;

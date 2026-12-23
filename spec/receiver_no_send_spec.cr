@@ -121,6 +121,7 @@ class ReceiverNoSendTest < Minitest::Test
     peer = Wire.new(SpecDuplex.new(peer_in, peer_out), true)
     begin
       open_walk(peer, transfer, chunks[0])
+      chunks, ending = write_burst(peer, transfer, chunks, ending)
 
       # The script runs on a fiber of its own with a deadline, because a
       # receiver that never answers leaves it reading for ever: a regression
@@ -175,6 +176,19 @@ class ReceiverNoSendTest < Minitest::Test
     peer.write_int(0) unless transfer.del.none?
     peer.write_bytes(chunk)
     peer.flush
+  end
+
+  # Under `-H` the receiver reads the first burst before it answers (issue 278),
+  # and a stock sender writes a list this short whole, its end included. Returns
+  # what is left for the script to write: nothing then, and all of it without `-H`.
+  private def write_burst(peer : Wire, transfer : OpenRsyncCrystalCore::Options,
+                          chunks : Array(Bytes), ending : Bytes) : {Array(Bytes), Bytes}
+    return {chunks, ending} unless transfer.hard_links
+
+    peer.write_bytes(chunks[1])
+    peer.write_bytes(ending)
+    peer.flush
+    {[chunks[0], Bytes.empty], Bytes.empty}
   end
 
   private def cleanup(dest : String) : Nil
