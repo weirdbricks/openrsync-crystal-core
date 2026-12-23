@@ -61,10 +61,20 @@ module OpenRsyncCrystalCore
       end
 
       # A `--files-from` name that is not there and was not asked to be ignored
-      # (`link_stat` for the name itself, `change_dir` for its directory). Both
-      # are I/O errors, exit 23, as stock counts them.
-      def missing_argument(what : String, path : String) : Nil
-        announce(%(rsync: [sender] #{what} "#{path}" failed: No such file or directory (2)))
+      # (`link_stat` for the name itself): an error, exit 23, and announced, but
+      # not an I/O error in the sense of `IOERR_GENERAL`. Stock still lets the
+      # receiving side delete (measured: `.` and a missing name with `--delete`
+      # ends 23 and removes the extra files, issue 274).
+      def missing_argument(path : String) : Nil
+        announce(%(rsync: [sender] link_stat "#{path}" failed: No such file or directory (2)),
+          io_error: false)
+      end
+
+      # A `--files-from` name whose directory the sender cannot enter
+      # (`change_dir`, without `--relative`): an I/O error, exit 23, which stops
+      # the receiving side's deletions as stock's does (AGENTS.md, issue 240).
+      def unenterable_directory(path : String) : Nil
+        announce(%(rsync: [sender] change_dir "#{path}" failed: No such file or directory (2)))
       end
 
       # An entry the walk could not examine: gone since the directory was
@@ -118,10 +128,11 @@ module OpenRsyncCrystalCore
         announce(%(rsync: [sender] opendir "#{path}" failed: #{Errno::ELOOP.message} (#{Errno::ELOOP.value})))
       end
 
-      # Records one failure line on the error and failure lists and announces it.
-      private def announce(line : String) : Nil
+      # Records one error line on the error list, and on the failure list
+      # unless it is not an I/O error, and announces it.
+      private def announce(line : String, io_error : Bool = true) : Nil
         @errors.try(&.<<(line))
-        @failures.try(&.<<(line))
+        @failures.try(&.<<(line)) if io_error
         @diagnostics.try(&.puts(LogFile.escaped(line)))
       rescue IO::Error
         # A stream nobody reads is not a reason to stop the transfer.
@@ -1068,7 +1079,7 @@ module OpenRsyncCrystalCore
       dir = (relative ? name.relative_path : name.path).rpartition('/')[0]
       gone = missing_parents(root, dir)
       if gone.present? && !relative
-        problems.missing_argument("change_dir", File.join(root, dir))
+        problems.unenterable_directory(File.join(root, dir))
         return
       end
       return add_missing_below_gone(nodes, seen, root, wire, path, gone, recursive, missing, problems) if gone.present?
@@ -1078,7 +1089,7 @@ module OpenRsyncCrystalCore
       # nothing for the name, not even its parents (measured with the port as
       # the sender, `a/./b/nothere` sends no `b`).
       unless missing.delete_missing
-        return problems.missing_argument("link_stat", path) unless missing.ignore_missing
+        return problems.missing_argument(path) unless missing.ignore_missing
 
         return
       end
@@ -1095,7 +1106,7 @@ module OpenRsyncCrystalCore
                                        root : String, wire : String, path : String,
                                        gone : Array(String), recursive : Bool,
                                        missing : MissingNames, problems : Problems) : Nil
-      return problems.missing_argument("link_stat", path) unless missing.ignore_missing
+      return problems.missing_argument(path) unless missing.ignore_missing
       return unless missing.delete_missing
 
       held = recursive && missing.inc_recurse

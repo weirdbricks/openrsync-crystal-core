@@ -1316,14 +1316,37 @@ class LocalTreeTest < Minitest::Test
     assert_empty vanished
   end
 
-  # The same name with no option is an I/O error (exit 23) and no entry, and
+  # The same name with no option is an error (exit 23) and no entry, and
   # stock says so in its words: a link_stat of the name's full path.
-  def test_a_missing_nested_name_without_an_option_is_an_io_error
+  def test_a_missing_nested_name_without_an_option_is_an_error
     nodes, errors, _ = missing_list("sub/gone\n", missing: LocalTree::MissingNames.new)
 
     refute nodes.any? { |node| node.entry.name == "sub/gone" }
     assert_equal ["rsync: [sender] link_stat \"#{File.join(@root, "sub/gone")}\" failed: " \
                   "No such file or directory (2)"], errors
+  end
+
+  # That error is not an I/O error for the receiving side: IOERR_GENERAL stops
+  # its deletions, and stock lets them run past a missing name (measured at 27,
+  # 30 and 31, issue 274). The change_dir failure without --relative still is one.
+  def test_a_missing_listed_name_is_an_error_but_not_an_io_failure
+    errors = [] of String
+    failures = [] of String
+    LocalTree.from_list(@root, FilesFrom.parse_all("sub/gone\n"), true,
+      errors: errors, failures: failures)
+
+    assert_equal 1, errors.size
+    assert_empty failures
+  end
+
+  def test_a_name_whose_directory_cannot_be_entered_is_an_io_failure
+    errors = [] of String
+    failures = [] of String
+    LocalTree.from_list(@root, FilesFrom.parse_all("nope/gone\n"), true, relative: false,
+      errors: errors, failures: failures)
+
+    assert_equal 1, errors.size
+    assert_equal errors, failures
   end
 
   # --ignore-missing-args alone drops the name in silence.

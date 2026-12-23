@@ -757,6 +757,27 @@ class ServerInteropFilesFromRemoteTest < Minitest::Test
     end
   end
 
+  # A list that names a file the source does not have is exit 23, but it does
+  # not stop the stock client's deletions (issue 274): the copy the list does
+  # not name goes, as it does under stock's own sender.
+  def test_a_stock_client_pull_deletes_past_a_missing_listed_name
+    [27, 30, 31].each do |protocol|
+      with_trees do |source, dest, program|
+        list = File.join(File.dirname(source), "missing-listed")
+        File.write(list, ".\ngone\n")
+        File.write(File.join(dest, "extra.txt"), "old\n")
+
+        status = run_rsync_expecting_failure(["-r", "-t", "--delete", "--protocol=#{protocol}",
+                                              "-e", program, "--rsync-path=#{server_binary}",
+                                              "--files-from=#{list}", "host:#{source}/", "#{dest}/"])
+
+        assert_equal 23, status, "at protocol #{protocol}"
+        refute File.exists?(File.join(dest, "extra.txt")), "at protocol #{protocol}"
+        assert_equal "hello\n", File.read(File.join(dest, "hello.txt"))
+      end
+    end
+  end
+
   # A stock client that asks for a chunked list is answered with one whole
   # list, because this server never announces `CF_INC_RECURSE` — and it still
   # forwards the names it was told to read.

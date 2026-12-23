@@ -1968,6 +1968,13 @@ by whether the name's directory is there and by the missing-argument option
   directory and sends no entry for the name.
 - With `--no-relative` a missing directory is `change_dir "DIR" failed: No such
   file or directory (2)` (exit 23) whatever the option.
+- The `link_stat` line of a name that is not there is an error (exit 23) but
+  **not an I/O error** (issue 274): the receiving side still deletes. Measured
+  at 27, 29, 30 and 31, with and without `-r`, inc-recursive and
+  `--no-inc-recursive`, `--delete`, `--delete-before`, `--delete-after -n`,
+  `--ignore-errors` and `--delete-missing-args`: stock and the port both leave
+  the copy a list does not name removed (`.` and `gone` with `-r --delete`).
+  The `change_dir` line is an I/O error, as before.
 
 `LocalTree.from_list` takes these as `MissingNames`. Known, not measured: a
 missing directory in a list with `--no-implied-dirs`, and an exclusion rule with
