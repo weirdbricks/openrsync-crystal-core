@@ -5878,6 +5878,10 @@ module OpenRsyncCrystalCore
         # of the delta below, which is what `basis_path` finds.
         if settle_from_basis(entry, path).settled?
           report_confirmed(index, entry)
+          # A copy that differs from the basis in an attribute is a line of its
+          # own, which a receiving server sends as an item with no data (as an
+          # unchanged file's attributes are); a link or a full copy has none.
+          request_item(index, entry, requests)
           return
         end
 
@@ -6474,26 +6478,41 @@ module OpenRsyncCrystalCore
     # content alone, as the basis of a local copy; a `--compare-dest` name whose
     # attributes differ is transferred, where leaving it absent would lose it.
     private def settling_copy(dirs : BasisDirs, entry : FileEntry) : String?
-      full = dirs.match(entry.name) { |candidate| linkable?(dirs, entry, candidate) }
-      return full if full || dirs.mode.compare?
-      return if size_only_basis_waits?(entry)
+      return dirs.match(entry.name) { |candidate| linkable?(dirs, entry, candidate) } if dirs.mode.compare?
+
+      # A regular file the sink holds, which the quick check refused, is not
+      # replaced by a copy of a basis copy that agrees in size and stamp alone:
+      # stock transfers the source (measured, issue 280). A `--link-dest` copy
+      # that agrees in every attribute still stands in for it, and a
+      # `--copy-dest` copy never does.
+      if held_regular?(entry)
+        return if dirs.mode.copy?
+
+        return dirs.match(entry.name) { |candidate| linkable?(dirs, entry, candidate) }
+      end
+
+      full = dirs.match(entry.name) { |candidate| same_copy?(entry, candidate) }
+      return full if full
 
       dirs.match(entry.name) { |candidate| basis_agrees?(entry, candidate) }
     end
 
-    # Whether a basis copy that agrees in content alone has to stand aside for
-    # the sink's own name. Under `--size-only` stock rsync 3.5.0 lets such a copy
-    # (one a link cannot use, or any `--copy-dest` copy) stand in only for a
-    # name the sink does not hold: where the sink holds one, its own size
-    # decides, so it is kept as it is or transferred, and the basis copy of the
-    # same size is not read for it (measured, issue 80). `--checksum` outranks
-    # `--size-only` and keeps the ordinary answer. Only a regular file counts as
-    # held: a directory, a link or a special at the name is no file of any size,
-    # and stock uses the basis copy there as for an absent name (measured). Whether
-    # the name was held is asked once, before this run writes to it.
-    private def size_only_basis_waits?(entry : FileEntry) : Bool
-      return false if @options.checksum || !@options.size_only
+    # Whether a basis copy is the file the sender described in content and in
+    # every attribute the run preserves. A copy of that kind is taken whatever
+    # the family, and before a copy that agrees in size and stamp alone, which
+    # is what stock does with two directories (measured, issue 280).
+    private def same_copy?(entry : FileEntry, candidate : String) : Bool
+      basis_agrees?(entry, candidate) && link_agrees?(entry, candidate)
+    end
 
+    # Whether the sink holds this name as a regular file, asked once, before this
+    # run writes to it. Under `--size-only` stock rsync 3.5.0 lets a basis copy
+    # that agrees in size stand in only for a name the sink does not hold as a
+    # regular file (measured, issue 80), and the same holds for the quick check
+    # (issue 280). Only a regular file counts: a directory, a link or a special
+    # at the name is no file of any size, and stock uses the basis copy there as
+    # for an absent name (measured).
+    private def held_regular?(entry : FileEntry) : Bool
       @held_at_start.fetch(entry.name) do |name|
         @held_at_start[name] = File.info?(path_for(entry), follow_symlinks: false).try(&.file?) || false
       end
@@ -6592,6 +6611,23 @@ module OpenRsyncCrystalCore
       return false unless dirs
 
       !settling_copy(dirs, entry).nil?
+    end
+
+    # Whether a basis directory answers for the entry with no line of its own:
+    # a `--compare-dest` name, a link, or a copy whose attributes already agree.
+    # A copy that differs in an attribute is a local change against the copy,
+    # and stock prints it (`cf...p.....`, measured issue 280).
+    private def basis_quiet?(entry : FileEntry) : Bool
+      dirs = @basis
+      return false unless dirs
+
+      matched = settling_copy(dirs, entry)
+      return false unless matched
+
+      return true if dirs.mode.compare?
+      return false unless dirs.mode.link? || @options.preserve_times
+
+      link_agrees?(entry, matched)
     end
 
     # Removes the sink's own copy of a file the basis directories answered for.

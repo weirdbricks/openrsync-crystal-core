@@ -4862,6 +4862,28 @@ entry points, so change the list in both places together.
   copy is preferred over the caller's directories, where rsync keeps both in
   one list.
 
+- **A basis copy that agrees only in size and stamp settles a name the sink
+  holds nothing at (issue 280).** Measured against stock rsync 3.5.0 at 27, 29,
+  30 and 31 with the basis copy differing in content or mode. For a name the
+  sink holds nothing at, or holds a symlink, fifo or empty directory at, a copy
+  that agrees in every preserved attribute (`linkable?`) comes first, in
+  directory order: `--link-dest` links it, `--copy-dest` copies it with no line,
+  `--compare-dest` leaves the name absent. Without one, a quick match settles
+  it: `--link-dest` and `--copy-dest` make a local copy of the basis copy's bytes
+  with the source's attributes, itemized against that copy (`cf...p.....`;
+  `cf..T......` without `-t`); `--compare-dest` copies the bytes too, which this
+  port does not (stock's fault, above). Where the sink holds a regular file the
+  quick check refuses, stock transfers the source, and so does a full
+  `--copy-dest` copy; a full `--link-dest` copy still links over it. A transfer
+  into a name whose basis copy exists is itemized against that copy
+  (`>f.s.p.....`, not `>f+++++++++`), and at protocol 27, where stock prints
+  `>f?????????` for it, this port prints `>f.s.p.....`. Not matched, and not
+  fixed: a destination that is a hard link to the basis copy (the same inode)
+  takes the source's mode through the shared inode, so the basis copy's mode
+  changes; stock does the same (measured with `-a` under all three options, and
+  the base commit the same). `settling_copy` (receiver.cr) and `basis_file_flags`
+  (receiver_itemize.cr) carry this. (`spec/interop_basis_quick_spec.cr`.)
+
 - **A fifo, socket or device node in a basis directory settles its name like a
   symlink (issue 188).** Measured against stock 3.5.0 at 27, 29, 30 and 31: a
   basis node of the same kind with the attributes this run preserves
@@ -4916,18 +4938,15 @@ entry points, so change the list in both places together.
   only copy and this port keeps it (`same_name?`). With `-H` a name the
   compare directory holds never leads its group (`kept_elsewhere?`); stock lets it,
   and then a name the directory does not hold is in neither place.
-  (`spec/interop_link_dest_same_spec.cr`.) Under `--size-only` (without `-c`,
-  which outranks it) a basis copy that is not a full match (a link's attributes
-  differ, or any `--copy-dest` copy) stands in only for a name the sink does not
-  hold as a regular file (`size_only_basis_waits?`, issues 80 and 81; a
-  directory, a link or a special at the name counts as no file): where the sink
-  holds one, its own
-  size decides, so it is kept or transferred and the basis copy is not read.
-  Not matched: stock's `--compare-dest --size-only` copies a basis copy of
-  another stamp or mode into an absent name (the basis content, not the
-  source's); this port transfers the source's. Its `-i` line for a basis copy
-  that differs in attributes (`cf...p`) is not printed either
-  (`spec/interop_type_change_spec.cr`).
+  (`spec/interop_link_dest_same_spec.cr`.) Where the sink holds a regular file, a basis copy settles the name only as a
+  full match (`held_regular?` in `settling_copy`, issues 80 and 81; a directory,
+  a link or a special at the name counts as no file). Under `--size-only`
+  (without `-c`, which outranks it) the sink's own size decides a name it holds,
+  so the file is kept or transferred and the basis copy is not read.
+  Not matched: stock's `--compare-dest` copies a basis copy that passes the
+  quick check into an absent name (the basis content, not the source's), and
+  under `--size-only` one of another stamp or mode too; this port transfers the
+  source's. See the next paragraph (issue 280) for the rest of that rule.
 
 - **Device and inode travel for every regular file.** At protocol 27 the
   identity is sent for all regular entries, not only for names with `nlink >

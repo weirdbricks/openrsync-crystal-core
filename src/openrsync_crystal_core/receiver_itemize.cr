@@ -485,12 +485,13 @@ module OpenRsyncCrystalCore
     # touches, so it earns no line: stock rsync 3.5.0 prints none for one under
     # `--compare-dest`, `--copy-dest` or `--link-dest` alike, even though two of
     # the three do leave a copy or a link behind. A hard-link follower is the
-    # exception: its link is a line of its own.
+    # exception: its link is a line of its own. A local copy of a basis copy
+    # that differs in an attribute is a change, and earns its `cf` line (issue 280).
     private def basis_answers?(entry : FileEntry, links : HardLinks?) : Bool
       return false unless link_leader(entry, links).nil?
       return !settling_special(entry).nil? if special?(entry)
 
-      entry.regular? && basis_settles?(entry)
+      entry.regular? && basis_quiet?(entry)
     end
 
     # Whether an alternate basis directory already holds a directory at the
@@ -801,8 +802,48 @@ module OpenRsyncCrystalCore
       if stat.nil? && !follower && special?(entry) && (copy = basis_node(entry))
         return basis_node_flags(entry, copy)
       end
+      if !follower && entry.regular? && !(stat && stat.file?) && (copy = basis_file(entry))
+        return basis_file_flags(entry, moved, copy)
+      end
 
       item_flags(entry, stat, moved, path, follower)
+    end
+
+    # The first regular copy of the entry's name in an alternate basis
+    # directory, the copy a local copy is made from or a transfer is compared
+    # with when the sink holds no regular file there (issue 280).
+    private def basis_file(entry : FileEntry) : String?
+      dirs = @basis
+      return unless dirs
+
+      settling_copy(dirs, entry) || dirs.first_copy(entry.name)
+    end
+
+    # The flags of a regular file the sink does not hold, when a basis copy is
+    # there. Stock compares what it makes with that copy: a copy made from it
+    # is a local change (`cf`, with the attributes that differ from the copy),
+    # and a transfer over it is a change against it (`>f...p`, measured issue
+    # 280), not a new name (`>f+++++++++`). A copy's attribute slots come from
+    # the same comparison as a transfer's, without the data-moved slots.
+    private def basis_file_flags(entry : FileEntry, moved : Bool, copy : String) : Itemized
+      held = File.info?(copy, follow_symlinks: false)
+      return Itemized.new(new_file: true, transfer: moved, local_change: !moved,
+        preserving_times: @options.preserve_times) unless held && held.file?
+
+      # A settled copy is made instead of the transfer the verdict names, so it
+      # is not moved; `--compare-dest` settles by leaving the name alone.
+      dirs = @basis
+      local = !dirs.nil? && !dirs.mode.compare? && !settling_copy(dirs, entry).nil?
+      flags = item_flags(entry, held, moved && !local, copy, false)
+      return flags unless local
+
+      # Without `-t` the copy is stamped with the time it was made, which is not
+      # the basis copy's, so the time slot is `T` (measured: `cf..T......`).
+      Itemized.new(local_change: true, size: flags.size?,
+        time: flags.time? || !@options.preserve_times,
+        perms: flags.perms?, owner: flags.owner?, group: flags.group?,
+        atime: flags.atime?, acl: flags.acl?, xattr: flags.xattr?,
+        preserving_times: flags.preserving_times?)
     end
 
     # The first node of the basis directories a special the sink does not hold
