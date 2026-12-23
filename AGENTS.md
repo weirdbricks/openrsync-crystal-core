@@ -4128,6 +4128,12 @@ entry points, so change the list in both places together.
   or 12 and now exit 23, as stock does (320 of 640 runs, all with a read-only
   backup directory; the others are as before).
 
+  Two more differences seen in the review. A symlink, or a hard-link follower
+  over one, whose copy cannot be made still ends the run (issue 261). And at
+  protocol 27 with `--inplace` stock leaves an empty copy directory
+  (`bk/sub`) for a file whose data turned out to be the same; the port makes
+  the directory only for a copy.
+
 - **An alternate basis directory is read, never written.** `BasisDirs` searches
   the caller's `--compare-dest`/`--copy-dest`/`--link-dest` directories in the
   order given (an absolute one as it stands, a relative one against the
