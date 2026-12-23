@@ -309,6 +309,16 @@ module OpenRsyncCrystalCore
       true
     end
 
+    # Whether `keep` would make a copy of *name* at *path*: something is there
+    # and it is not a directory, and a copy of a copy a removal takes away is
+    # removed without one. A dry run asks this, since it makes nothing.
+    def would_copy?(name : String, path : String, deleting : Bool = false) : Bool
+      info = File.info?(path, follow_symlinks: false)
+      return false if info.nil? || info.directory?
+
+      !(deleting && copy_of_backup?(name))
+    end
+
     # Makes the copy at *target* of the file at *path*, with its directories, and
     # returns whether *target* was there already. A copy that fails is named the
     # way stock names the step that failed, so the caller can refuse the answer,

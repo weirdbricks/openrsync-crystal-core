@@ -22,7 +22,8 @@ module OpenRsyncCrystalCore
   class Receiver
     # One name of the report: its `-i` line, and below protocol 29 under `-v` its
     # name (see #survey_items).
-    private record ItemSaid, line : LogFile::Line?, name : String?, uptodate : String? = nil
+    private record ItemSaid, line : LogFile::Line?, name : String?, uptodate : String? = nil,
+      backup : String? = nil
 
     # What one reading of a name earns: what it says, and the wire item a receiving
     # server keeps for it.
@@ -119,6 +120,7 @@ module OpenRsyncCrystalCore
       # 29: the lines keep the list's order (a special made new is named between
       # the uptodate lines of its neighbours, as stock does).
       saids.each do |said|
+        said.backup.try { |text| tell_peer(text) }
         said.uptodate.try { |text| tell_peer(text) }
         said.name.try { |name| io.try(&.puts(LogFile.escaped(name))) }
       end
@@ -150,7 +152,24 @@ module OpenRsyncCrystalCore
       if wire = reading.wire
         @wire_items[entry.name] = wire
       end
-      reading.said
+      said = reading.said
+      if said && @session.protocol < 29 && (copy = dry_directory_copy(entry))
+        said = ItemSaid.new(said.line, said.name, said.uptodate, copy)
+      end
+      said
+    end
+
+    # The `backed up` line a dry run gives a directory that a real run would make
+    # over a name holding something else. Stock says it before the directory's
+    # own line (measured at 27 and 31 with -b, -vv and -n); the copy is only named.
+    private def dry_directory_copy(entry : FileEntry) : String?
+      return unless @options.dry_run.full? && entry.directory? && entry.name != "."
+      return if undescribed?(entry) || under_failed_dir?(entry.name) || unwanted_directory?(entry)
+
+      path = path_for(entry)
+      return if keep_dirlink?(path)
+
+      dry_backup_line(entry.name, path, deleting: true)
     end
 
     # The reading of one name as the list gives it, which is nothing for a name

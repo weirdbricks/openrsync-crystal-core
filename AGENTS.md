@@ -4385,8 +4385,8 @@ entry points, so change the list in both places together.
     `Receiver#tell_backup_copy` from `keep_or_refuse` once the copy is made (not for
     a copy of a backup). Measured as a push at 27, 29 and 31 (a directory over a
     file: the copy before the directory's line, `x~` and `bk/x`; a single file over
-    a file: the same as stock). Not done, see below: a dry run, a link's order, and
-    several overwritten files.
+    a file: the same as stock). Not done, see below: a link's order, and several
+    overwritten files.
   - Not done, with the reasons (the rest of the list in issue 272 is above):
     - `Deletions stopped due to --max-delete limit (N skipped)` with
       `--delete-after` and `--delete-delay` under a cap. At 27 and 28 stock prints
@@ -4401,12 +4401,24 @@ entry points, so change the list in both places together.
       order and their place among the file lines come from when and in what order
       `link_followers` makes the links, which is the link timing being merged
       (issue 269), so they are left as they are.
-    - `backed up NAME to COPY` in a dry run for a name a real run would replace (a
-      directory over a file, a link over a file, a file over a link): stock says it,
-      though it makes no copy, and with `--backup-dir` at 31 it says the copy twice.
-      The port's dry run does not reach `keep_or_refuse`, which makes the copy, and a
-      dry run skips the whole directory preparation (`prepare_directories`). Not
-      measured further.
+    - `backed up NAME to COPY` in a dry run (`Receiver#dry_backup_line`,
+      `dry_directory_copy`, `Backup#would_copy?`): a dry run says the copy a real run
+      would make, and makes none, for a directory over a file, a link over a file or
+      a link, and a file over a link (said before its line), under `-b` or
+      `--backup-dir` at -vv; a file over a file says nothing, as stock does. Measured
+      with `-n` at 27 to 31 with one or two names: the copy lines match stock (the
+      directory lines at 30 and up do not, above). A directory's
+      copy comes before its own line at 27 (said with the line), and from 29 in the
+      step before the transfer's lines. With `--backup-dir` and times kept (`-t`, not
+      `-O`) at 30 and 31, stock says a directory's copy twice, and so does the port.
+      Not matched: several replaced names in one dry run, where stock's order of the
+      copies among each other and against the directory lines differs (measured at
+      31 with `-avvn --backup-dir`, a file over a link and a directory over a file:
+      stock `backed up y`, `backed up x`, `y`, `backed up x`, `x/`; the port's
+      `backed up x` comes first), and the directory lines at 30 and up (above).
+      Also not matched, not in this item: a dry run with `--backup-dir` says
+      `(new) backup_dir is bk` after `delta-transmission enabled` at 31, as base does
+      (stock says it before).
     - The `backed up NAME to COPY` of a link or a file over a link is said after the
       link's `NAME -> TARGET` line, where stock says it before (under `-b`, at 27 to
       31). The link is made under a temporary name and renamed into place (issue 269

@@ -3843,11 +3843,15 @@ module OpenRsyncCrystalCore
       list.entries.each do |entry|
         next unless entry.directory?
         next if unwanted_directory?(entry)
-        # A dry run makes nothing; it only learns which directories a real run
-        # would not make.
-        next unless @options.dry_run.disabled?
         next if undescribed?(entry)
         next if under_failed_dir?(entry.name)
+        # A dry run makes no directory. From protocol 29 its `backed up` line for
+        # a copy is told here, before the lines of the transfer; below it the
+        # directory's own line carries it (#survey_entry).
+        unless @options.dry_run.disabled?
+          dry_directory_copy(entry).try { |line| tell_peer(line) } if @session.protocol >= 29
+          next
+        end
 
         path = path_for(entry)
         # The sink itself is the caller's, not something a list creates, but
@@ -4659,6 +4663,11 @@ module OpenRsyncCrystalCore
       return unless way_made?(entry)
 
       path = path_for(entry)
+      # A link a real run would put at a name that holds something else keeps
+      # that something as a copy, which a dry run tells as well.
+      if entry.symlink? && !link_settled?(path, entry.link || "")
+        dry_backup_line(entry.name, path).try { |line| tell_peer(line) }
+      end
       make_way!(entry, path, File.info?(path, follow_symlinks: false))
     rescue error : File::Error
       unreachable!(entry.name, error)
@@ -4936,6 +4945,14 @@ module OpenRsyncCrystalCore
       # A follower whose leader's way is not settled yet is sent by #settle_late.
       return if @late_names.includes?(entry.name)
 
+      # Stock's dry run says a directory's copy a second time, just before the
+      # directory's line, when it keeps the times of directories under
+      # `--backup-dir` (measured at 30 and 31, not at 27 or 29, not with `-b`,
+      # `-O` or `--no-times`).
+      if @session.protocol >= 30 && @options.dry_run.full? && @options.backup_dir &&
+         @options.preserve_times && !omit_dir_times?
+        dry_directory_copy(entry).try { |line| tell_peer(line) }
+      end
       request(index, entry, transfer: false)
       request_sent(requests)
     end
@@ -5826,6 +5843,9 @@ module OpenRsyncCrystalCore
         # A dry run still works out what it would do, but asks for nothing:
         # there is no file to write, and the sender is told -n too.
         if @options.dry_run.full?
+          # A link a real run would replace is kept as a copy before the file's
+          # line, which a dry run tells too (stock; a file over a file is not).
+          dry_backup_line(entry.name, path, deleting: true).try { |line| tell_peer(line) } if File.symlink?(path)
           # Nothing is asked for, but stock counts the files a real run would
           # have moved, so the transferred lines count them too.
           @stats.files_transferred += 1
@@ -8209,7 +8229,24 @@ module OpenRsyncCrystalCore
     private def tell_backup_copy(backup : Backup, name : String) : Nil
       return unless @server && @options.verbose > 1
 
-      tell_peer("backed up #{problem_text(name)} to #{problem_text(backup.copy_name(name))}")
+      tell_peer(backup_line(backup, name))
+    end
+
+    # The `backed up NAME to COPY` line of a copy.
+    private def backup_line(backup : Backup, name : String) : String
+      "backed up #{problem_text(name)} to #{problem_text(backup.copy_name(name))}"
+    end
+
+    # The `backed up` line for the copy a real run would make of *name* at
+    # *path*, which a dry run tells at -vv as stock does, though nothing is
+    # copied (measured at 31: a directory over a file, a link over a file or a
+    # link, and a file over a link). Only what `Backup#would_copy?` says is a copy.
+    private def dry_backup_line(name : String, path : String, deleting : Bool = false) : String?
+      backup = @backup
+      return unless backup && @server && @options.verbose > 1
+      return unless backup.would_copy?(name, path, deleting: deleting)
+
+      backup_line(backup, name)
     end
 
     # Puts the bytes of a file in place of the name it replaces, by a rename, once

@@ -291,6 +291,35 @@ class Issue272WholeFileTest < Minitest::Test
     end
   end
 
+  # A dry run says the copy a real run would make of each name it replaces, as
+  # stock does, and makes none: a directory over a file, a file over a link and
+  # a link over a file, under `-b` at 27 and 31 (measured with rsync 3.5.0).
+  def test_a_dry_run_says_the_copy_a_real_run_would_make
+    sink, source = fixtures
+    [27, 31].each do |protocol|
+      with_dirs(sink, source) do |_root, src, dst|
+        Dir.mkdir_p(File.join(src, "x"))
+        File.write(File.join(src, "x", "k"), "k\n")
+        File.write(File.join(src, "y"), "new\n")
+        File.symlink("t", File.join(src, "z"))
+        File.write(File.join(dst, "x"), "old\n")
+        File.write(File.join(dst, "z"), "old\n")
+        File.symlink("nowhere", File.join(dst, "y"))
+        output = run_stock(["-avvn", "-b", "--protocol=#{protocol}",
+                            "-e", stand_in, "--rsync-path=#{server_binary}",
+                            "#{src}/", "host:#{dst}/"])
+        copied = output.index("backed up x to x~\n") || -1
+        named = output.index("x/\n") || -1
+        assert(0 <= copied && copied < named, "a dry run says the copy first at #{protocol}")
+        assert_includes output, "backed up y to y~\n", "a file over a link at #{protocol}"
+        assert_includes output, "backed up z to z~\n", "a link over a file at #{protocol}"
+        assert_equal "old\n", File.read(File.join(dst, "x")), "nothing is copied at #{protocol}"
+        refute File.exists?(File.join(dst, "x~")), "no copy is made at #{protocol}"
+        refute File.symlink?(File.join(dst, "y~")), "no copy is made at #{protocol}"
+      end
+    end
+  end
+
   # At -vv a sending server tells what its rules hide from a pull, as stock's
   # sender does, and the name is not sent.
   def test_a_hidden_name_is_told_at_verbose_two_on_a_pull
