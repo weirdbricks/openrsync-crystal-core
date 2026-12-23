@@ -4471,6 +4471,9 @@ entry points, so change the list in both places together.
       Found, not changed: a real push at 27 with `-avv --backup-dir=bk` on a directory
       over a file says `x/` before `backed up x to bk/x`; stock says the copy first.
       Base does the same, so it is not this item's change (`-rlvv -b` matches).
+      The names are looked at only when such a line can be said, and one that cannot be
+      looked at (a link that leads to itself on the way) has no line and is no failure
+      (issue 279; a plain `-n` ended with exit 23 there).
     - The `backed up NAME to COPY` of a link or a file over a link is said after the
       link's `NAME -> TARGET` line, where stock says it before (under `-b`, at 27 to
       31). The link is made under a temporary name and renamed into place (issue 269

@@ -163,13 +163,16 @@ module OpenRsyncCrystalCore
     # over a name holding something else. Stock says it before the directory's
     # own line (measured at 27 and 31 with -b, -vv and -n); the copy is only named.
     private def dry_directory_copy(entry : FileEntry) : String?
-      return unless @options.dry_run.full? && entry.directory? && entry.name != "."
+      return unless @options.dry_run.full? && dry_copies_told?
+      return unless entry.directory? && entry.name != "."
       return if undescribed?(entry) || under_failed_dir?(entry.name) || unwanted_directory?(entry)
 
       path = path_for(entry)
       return if keep_dirlink?(path)
 
       dry_backup_line(entry.name, path, deleting: true)
+    rescue File::Error
+      nil
     end
 
     # The reading of one name as the list gives it, which is nothing for a name

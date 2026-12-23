@@ -5886,7 +5886,7 @@ module OpenRsyncCrystalCore
         if @options.dry_run.full?
           # A link a real run would replace is kept as a copy before the file's
           # line, which a dry run tells too (stock; a file over a file is not).
-          dry_backup_line(entry.name, path, deleting: true).try { |line| tell_peer(line) } if File.symlink?(path)
+          dry_backup_line(entry.name, path, deleting: true, link: true).try { |line| tell_peer(line) }
           # Nothing is asked for, but stock counts the files a real run would
           # have moved, so the transferred lines count them too.
           @stats.files_transferred += 1
@@ -8282,12 +8282,24 @@ module OpenRsyncCrystalCore
     # *path*, which a dry run tells at -vv as stock does, though nothing is
     # copied (measured at 31: a directory over a file, a link over a file or a
     # link, and a file over a link). Only what `Backup#would_copy?` says is a copy.
-    private def dry_backup_line(name : String, path : String, deleting : Bool = false) : String?
+    # With *link*, only of a symlink. A name that cannot be looked at (a link that
+    # leads to itself on the way) has no line and is no failure (issue 279).
+    private def dry_backup_line(name : String, path : String, deleting : Bool = false,
+                                link : Bool = false) : String?
       backup = @backup
-      return unless backup && @server && @options.verbose > 1
+      return unless backup && dry_copies_told?
+      return if link && !File.symlink?(path)
       return unless backup.would_copy?(name, path, deleting: deleting)
 
       backup_line(backup, name)
+    rescue File::Error
+      nil
+    end
+
+    # Whether a `backed up` line can be said at all. A run that says none looks
+    # nothing up for it.
+    private def dry_copies_told? : Bool
+      @server && @options.verbose > 1 && !@backup.nil?
     end
 
     # Puts the bytes of a file in place of the name it replaces, by a rename, once

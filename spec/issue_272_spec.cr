@@ -344,6 +344,26 @@ class Issue272WholeFileTest < Minitest::Test
     end
   end
 
+  # A directory over a symlink that leads to itself: the names below it cannot
+  # be looked at, which is no failure of a dry run (stock exits 0; issue 279).
+  def test_a_dry_run_over_a_looping_link_is_no_failure
+    sink, source = fixtures
+    [["-ain"], ["-avvn", "-b"], ["-avvn", "--backup-dir=bk"], ["-avvn", "-b", "-K"]].each do |options|
+      [27, 29, 31].each do |protocol|
+        with_dirs(sink, source) do |_root, src, dst|
+          Dir.mkdir_p(File.join(src, "x", "in"))
+          File.write(File.join(src, "x", "k"), "k\n")
+          File.write(File.join(src, "x", "in", "m"), "m\n")
+          File.symlink("x", File.join(dst, "x"))
+          output = run_stock(options + ["--protocol=#{protocol}", "-e", stand_in,
+                                        "--rsync-path=#{server_binary}", "#{src}/", "host:#{dst}/"])
+          refute_includes output, "failed to stat", "#{options} at #{protocol}"
+          assert File.symlink?(File.join(dst, "x")), "a dry run keeps the link"
+        end
+      end
+    end
+  end
+
   # At -vv a sending server tells what its rules hide from a pull, as stock's
   # sender does, and the name is not sent.
   def test_a_hidden_name_is_told_at_verbose_two_on_a_pull
