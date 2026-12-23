@@ -190,6 +190,9 @@ class InteropTransferRootTest < Minitest::Test
       File.symlink("same", File.join(s, "ls"))
       File.symlink("old", File.join(d, "l"))
       File.symlink("same", File.join(d, "ls"))
+      # One time for the links both sides hold, or a second that passes between
+      # them puts a `t` in the line.
+      Process.run("touch", ["-h", "-d", "2020-01-01"] + [s, d].flat_map { |side| [File.join(side, "l"), File.join(side, "ls")] })
       File.symlink("tgt", File.join(s, "lf"))
       put(File.join(d, "lf"), "was a file\n")
       put(File.join(s, "ld"), "was a directory\n")
