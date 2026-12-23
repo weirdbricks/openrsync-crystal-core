@@ -1407,14 +1407,15 @@ a local run, a pull and a push.
     `-n`, `-b`, `--backup-dir`, `--existing`, `--ignore-existing`, `--update`
     and `--max-size` were measured in their own passes with no check the old
     build passed failing now.
-  - Still differs (issue 269): the walk can empty a follower whose leader then
-    does not land: a leader refused at its own place (a cap spent before it), or
-    a transfer that fails. The directory is then gone and not linked. This
-    matches stock for a refused leader (the issue's table: at `--max-delete=1`
-    stock removes `a`'s contents and `a`, and links nothing). A transfer that
-    fails was not compared with stock: an unreadable source ends stock's own run
-    in a protocol error. Against the rule that a directory is not emptied when
-    its link cannot be made (#257, #261, #264), this is deliberate.
+  - The walk can empty a follower's directory whose leader then does not land: a
+    leader refused at its own place (a cap spent before it), or one that cannot be
+    read. The directory is then gone and nothing is linked, as with stock. Measured
+    with an unreadable leader and five followers, four of them over directories that
+    hold files, at 27, 30 and 31, with `--delete-before`, `--delete-after`, the same
+    with `--max-delete=2`, `--force`, and no delete option: the files left are
+    stock's in all of them. At 30 and 31 stock's own run then ends with a protocol error (exit 2)
+    under `--delete-before` and `--delete-after`, and hangs with no delete option;
+    the port ends with 23. The build before kept these directories.
   - Not fixed, a pull where the port is the sender (`--rsync-path` of a pull):
     under a cap with `--delete-during`, `--delete-delay` or `--force` at 30 and
     31 it can hang, as the old build does (90 of 4,800 configurations for each;
