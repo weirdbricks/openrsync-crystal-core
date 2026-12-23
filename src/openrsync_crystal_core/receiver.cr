@@ -1294,8 +1294,22 @@ module OpenRsyncCrystalCore
       return unless deleting?
 
       @rules.snapshot! if @rules.per_directory?
+      kept = names_left_alone(list)
+      # A before-run reads only the directories the list holds as directories,
+      # as stock does. A name the list holds as a link or a file is made way for
+      # later, and what is in its directory goes then, in the list's order
+      # (issue 258).
+      kept |= names_not_directories(list) if timing.deletes_first?
       Delete.scan(@sink, list, @rules, @options, backup: backup_protect,
-        trouble: delete_trouble, protocol: @session.protocol, kept: names_left_alone(list))
+        trouble: delete_trouble, protocol: @session.protocol, kept: kept)
+    end
+
+    # The names the list holds as something other than a directory. A scan does
+    # not go into a directory under one of them (see #scan_for_removals).
+    private def names_not_directories(list : FileList) : Set(String)
+      names = Set(String).new
+      list.entries.each { |entry| names << entry.name unless entry.directory? }
+      names
     end
 
     # Runs the deletions at the moment the timing names: before the transfer

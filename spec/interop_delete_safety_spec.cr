@@ -354,6 +354,28 @@ class InteropDeleteSafetyTest < Minitest::Test
     end
   end
 
+  # A before-run reads only the directories the list holds as directories. The
+  # sink's `lk` is a directory the list holds as a symlink: stock does not look
+  # inside it before the link makes way, so `--max-delete` spends its budget on
+  # `a/old` and `z/old` first and `lk/l` goes with the make-way (issue 258).
+  # Compared line by line: with no missing argument the order is stock's.
+  def test_a_before_run_leaves_a_directory_the_list_holds_as_a_link_to_its_make_way
+    [31, 30, 29, 27].each do |protocol|
+      [0, 1, 2, 3, 4, 100].each do |limit|
+        words = ["-i", "--stats", "--delete-before", "--max-delete=#{limit}"]
+        what = "push #{words.join(' ')} at #{protocol}"
+        reference = stock_run(:push, words, protocol, :linked_dir, ours: false)
+        ours = stock_run(:push, words, protocol, :linked_dir, ours: true)
+
+        assert_equal reference.exit_code, ours.exit_code, what
+        assert_equal reference.dest, ours.dest, what
+        assert_equal limit_lines(reference.diagnostics), limit_lines(ours.diagnostics), what
+        assert_equal deleting_lines(reference.output), deleting_lines(ours.output), what
+        assert_equal deleted_count_lines(reference.output), deleted_count_lines(ours.output), what
+      end
+    end
+  end
+
   # === this shard's client ===
 
   # This shard's client pulls from a stock sender: the unreadable directory is
@@ -607,6 +629,8 @@ class InteropDeleteSafetyTest < Minitest::Test
   # * `:nested`: nothing is unreadable; the sink holds `z/deep/inner/b`, an
   #   empty `z/deep/empty` and an empty `e1`, so a cap stops inside a directory,
   #   between two of them and before one.
+  # * `:linked_dir`: the source holds a symlink `lk` to `top`, and the sink holds
+  #   a directory `lk` with a file `l` in it, which a make-way empties (issue 258).
   # * `:missing_names`: the source holds a file `mf` where the sink holds a
   #   directory `mf/q` (a make-way), and `n/keep`; the sink holds the names of
   #   `MISSING_NAMES` (`gd/a`, `gd/sub/b`, `gf`, an empty `gone`, a symlink `ln`,
@@ -670,6 +694,11 @@ class InteropDeleteSafetyTest < Minitest::Test
     if shape == :unreadable_sink || shape == :unreadable_both
       Dir.mkdir_p(File.join(dest, "a", "locked"))
       File.write(File.join(dest, "a", "locked", "precious"), "precious\n")
+    end
+    if shape == :linked_dir
+      File.symlink("top", File.join(source, "lk"))
+      Dir.mkdir_p(File.join(dest, "lk"))
+      File.write(File.join(dest, "lk", "l"), "l\n")
     end
     if shape == :missing_names
       Dir.mkdir_p(File.join(source, "n"))
