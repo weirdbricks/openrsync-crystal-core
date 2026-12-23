@@ -666,13 +666,16 @@ module OpenRsyncCrystalCore
     # with a read-only directory a protected name keeps: it stays `0755`). A
     # dry run changes nothing, and neither does the superuser (stock's
     # `am_root`: it can write what its mode says it cannot, measured in a user
-    # namespace), a name that is not a directory (a link is never followed) or
-    # one whose mode already has the bit. A directory this run may not change
-    # (one another user owns) keeps its mode: the read and the removals inside
-    # it report what that costs.
+    # namespace), nor a run with `--super` (measured as a normal user: a `555`
+    # directory that is not in the list is not given the bit, and its names
+    # are refused as in any other read-only directory, exit 23), a name that is
+    # not a directory (a link is never followed) or one whose mode already has
+    # the bit. A directory this run may not change (one another user owns)
+    # keeps its mode: the read and the removals inside it report what that
+    # costs.
     def make_writable(path : String, options : Options) : Nil
       return unless options.dry_run.disabled?
-      return if Permissions.root?
+      return if Permissions.root? || options.super_user
 
       info = File.info?(path, follow_symlinks: false)
       return unless info && info.directory?

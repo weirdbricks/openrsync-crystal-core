@@ -115,6 +115,7 @@ module OpenRsyncCrystalCore
         raise Error.new("a backup suffix of #{@suffix.bytesize} bytes is too long")
       end
 
+      @dir_given = backup_dir
       @dir = backup_dir.try { |name| resolve(name) }
       if @dir.nil? && @suffix.empty?
         raise Error.new("a backup suffix cannot be empty without a backup directory")
@@ -135,6 +136,16 @@ module OpenRsyncCrystalCore
       return "#{File.join(@sink, relative)}#{@suffix}" unless dir
 
       "#{File.join(dir, relative)}#{@suffix}"
+    end
+
+    # The copy's name as stock writes it in its messages: the backup directory
+    # as it was given, then the name, or the name with the suffix when there is
+    # no directory (`bk/sub/x` and `sub/x~`).
+    def copy_name(name : String) : String
+      given = @dir_given
+      return "#{relative(name)}#{@suffix}" unless given
+
+      File.join(given, relative(name))
     end
 
     # Whether *name* is a copy this scheme already made, which is what keeps a

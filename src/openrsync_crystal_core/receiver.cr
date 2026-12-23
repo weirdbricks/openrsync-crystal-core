@@ -1848,6 +1848,8 @@ module OpenRsyncCrystalCore
         path = path_for_name(name)
         if what == Delete::READ_FAILED
           entry_failed("generator", %(opendir "#{problem_text(path)}" failed), error)
+        elsif what == Delete::LOOK_FAILED
+          entry_failed("generator", %(readlink_stat("#{problem_text(path)}") failed), error)
         else
           entry_failed("generator", %(recv_generator: failed to stat "#{problem_text(path)}"), error)
         end
@@ -1974,8 +1976,7 @@ module OpenRsyncCrystalCore
         options = options.copy_with(max_delete: Math.max(limit - @deleted_total, 0_i64))
       end
       refused = ->(candidate : Delete::Candidate, error : File::Error) do
-        call = candidate.directory? ? "rmdir" : "unlink"
-        entry_failed("generator", %(delete_file: #{call}("#{problem_text(candidate.path)}") failed), error)
+        refuse_removal(candidate.name, candidate.path, candidate.directory?, error)
       end
       report = @itemize_io
       if @server && @session.protocol < 29
@@ -5032,13 +5033,13 @@ module OpenRsyncCrystalCore
     # A line of ordinary output, which stock prints on the client's side: a
     # receiving server sends it as an info message, a client prints it.
     private def tell_peer(line : String) : Nil
-      text = LogFile.escaped(line)
       if @server
         return unless @session.wire.multiplex_writes?
 
-        @session.wire.write_bytes("#{text}\n".to_slice, IOTag::Info)
+        # Raw, as #report_problem sends: the client escapes what it prints.
+        @session.wire.write_bytes("#{line}\n".to_slice, IOTag::Info)
       else
-        @itemize_io.try(&.puts(text))
+        @itemize_io.try(&.puts(LogFile.escaped(line)))
       end
     end
 
@@ -7429,11 +7430,12 @@ module OpenRsyncCrystalCore
     # where stock has one). A server sends it to its client as a transfer error,
     # which stock's client prints on stderr; a client writes it to its diagnostics.
     private def report_problem(line : String) : Nil
-      keep_problem(line)
+      shown = message_text(line)
+      keep_problem(shown)
       if @server && @session.wire.multiplex_writes?
         @session.wire.write_bytes("#{line}\n".to_slice, IOTag::ErrorXfer)
       else
-        describe(line)
+        describe(shown)
       end
     end
 
@@ -7441,14 +7443,50 @@ module OpenRsyncCrystalCore
     # non-regular file": stdout on the client, which a server sends as an info
     # message. It is not an error and is not counted.
     private def report_info(line : String) : Nil
-      keep_problem(line)
+      shown = message_text(line)
+      keep_problem(shown)
       if @server
         return unless @session.wire.multiplex_writes?
 
         @session.wire.write_bytes("#{line}\n".to_slice, IOTag::Info)
       else
-        @info_output.try(&.puts(line))
+        @info_output.try(&.puts(shown))
       end
+    end
+
+    # Says what stock says when the removal of the name *name* (at *path*) is
+    # refused: `delete_file:` with the name relative to the destination, and
+    # for a regular file under `--backup` the three lines of its failed copy
+    # (see below). The name is counted once.
+    private def refuse_removal(name : String, path : String, directory : Bool, error : File::Error) : Nil
+      if (scheme = @backup) && !directory && regular_path?(path) && !scheme.copy_of_backup?(name)
+        # A regular file the backup scheme keeps is copied first, and stock says so
+        # in three lines: where the copy was opened, that it could not be kept,
+        # and that the removal's make_backup failed (measured at 27, 29, 30 and
+        # 31, every timing, with and without --backup-dir, where the lines are
+        # the same; the run goes on and ends in 23). A symlink or a fifo is not
+        # measured the same way (stock
+        # says `link` and `stat`, or nothing), so it keeps its line.
+        # A copy whose directory could not be made is not opened, and stock says
+        # only the last line then (measured at the transfer root under a
+        # read-only backup directory).
+        target = scheme.path_for(name)
+        if File.directory?(File.dirname(target))
+          report_problem(%(rsync: [generator] open "#{target}": #{system_message(error)}))
+          report_problem(%(rsync: [generator] keep_backup failed: "#{path}" -> "#{scheme.copy_name(name)}": #{system_message(error)}))
+        end
+        entry_failed("generator", %(delete_file: make_backup(#{problem_text(name)}) failed), error)
+      else
+        call = directory ? "rmdir" : "unlink"
+        entry_failed("generator", %(delete_file: #{call}(#{problem_text(name)}) failed), error)
+      end
+    end
+
+    # Whether the path is a regular file (a link or a special is not).
+    private def regular_path?(path : String) : Bool
+      File.info?(path, follow_symlinks: false).try(&.file?) || false
+    rescue File::Error
+      false
     end
 
     # Keeps one line about a failed entry, while MAX_PROBLEMS of them are kept.
@@ -7463,24 +7501,42 @@ module OpenRsyncCrystalCore
     rescue IO::Error
     end
 
-    # A name or a system message as it goes into a line: control bytes are
-    # written out in rsync's `\#ooo` form, so a peer's name cannot move the
-    # cursor or forge a second line, and the text is cut at MAX_PROBLEM_TEXT.
+    # A name or a system message as it goes into a line: the text is cut at
+    # MAX_PROBLEM_TEXT and otherwise kept as it is. What a server sends is kept
+    # raw, because the client prints it and escapes it there, as stock does (a
+    # name escaped twice reached a stock client as `\#134#012`, measured).
     private def problem_text(text : String) : String
-      String.build do |io|
-        text.to_slice.each_with_index do |byte, index|
-          if index >= MAX_PROBLEM_TEXT
-            io << "..."
-            break
-          end
+      return text if text.bytesize <= MAX_PROBLEM_TEXT
 
-          if byte < 0x20 || byte == 0x7f
+      String.new(text.to_slice[0, MAX_PROBLEM_TEXT]) + "..."
+    end
+
+    # A line as this side writes it itself (a client's diagnostics, the kept
+    # #problems): every byte that is not printable ASCII is written out in
+    # rsync's `\#ooo` form, whether or not it is part of a valid UTF-8 character
+    # (a tab stays as it is), and so is a backslash that starts such a form
+    # (`\#012` becomes `\#134#012`). Measured at 3.5.0 in three locales, for the
+    # lines about removals and stat failures, which stock's client prints this way.
+    # A peer's name thus cannot move the cursor or forge a second line.
+    private def message_text(line : String) : String
+      bytes = line.to_slice
+      String.build do |io|
+        bytes.each_with_index do |byte, index|
+          if (byte < 0x20 && byte != 0x09) || byte >= 0x7f || escape_start?(bytes, index)
             io << "\\#" << byte.to_s(8).rjust(3, '0')
           else
             io.write_byte(byte)
           end
         end
-      end.scrub
+      end
+    end
+
+    # Whether the byte at *index* is a backslash followed by `#` and three octal
+    # digits, which the escaped form of a byte would read as.
+    private def escape_start?(bytes : Bytes, index : Int32) : Bool
+      return false unless bytes[index] == '\\'.ord && index + 4 < bytes.size && bytes[index + 1] == '#'.ord
+
+      bytes[index + 2, 3].all? { |byte| byte >= '0'.ord && byte <= '7'.ord }
     end
 
     # Whether *name* lies below a directory this run kept in place of a

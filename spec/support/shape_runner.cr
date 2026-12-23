@@ -902,7 +902,9 @@ module ShapeRunner
     end
     return [] of String unless shape.itemized
 
-    lines = @report.to_s.lines.map(&.chomp)
+    # Each mode runs in a root of its own, so the root is written as ROOT in a
+    # message that names a path below it (stock's `readlink_stat` and `unlink`).
+    lines = @report.to_s.gsub(@report_root, "ROOT").lines.map(&.chomp)
     # A shape about refusals compares the messages too: the port's own carry the
     # `rsync: ` prefix that stock's client prints on a server's, and stock's local
     # run prints none, so both are compared bare.
@@ -1079,6 +1081,7 @@ module ShapeRunner
     dest = File.join(root, "dest")
     aux = File.join(root, "aux")
     program = File.join(root, "stand-in")
+    @report_root = root
     begin
       Dir.mkdir_p(source)
       Dir.mkdir_p(dest)
@@ -1116,6 +1119,7 @@ module ShapeRunner
   @@server : String?
   @stand_in : String?
   @report = IO::Memory.new
+  @report_root = ""
   @tree_times = false
   @tree_groups = false
   @tree_root = false

@@ -1447,8 +1447,11 @@ a local run, a pull and a push.
   else (measured at 31: `0555` becomes `0755`, `0100` `0300`, `0000` `0200`). The
   mode is not put back when the directory is kept (a protected name, `--max-delete`,
   a backup suffix). It happens even under `--max-delete=0`, not in a dry run, and
-  not for the superuser (stock's `am_root`, measured in `unshare -r`).
-  `Delete.make_writable` does it in `scan_child`, and in `clear_replaced_directory`
+  not for the superuser (stock's `am_root`, measured in `unshare -r`), nor under
+  `--super` as a process that is not root (`am_root` is 2 there too: a directory
+  not in the source keeps its 555 for the scan, and its removals fail with 23,
+  measured, issue 256). `Delete.make_writable` does it in `scan_child`, and in
+  `clear_replaced_directory`
   for a directory a file replaces. A directory it cannot read, or an entry in one
   it cannot search, is one failure (exit 23) and is kept. A directory another user
   owns keeps its mode (not measured: it needs a second user). A listed directory
@@ -2557,10 +2560,17 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   the first `MAX_PROBLEMS` are kept; stock describes every failure, so every one
   is still said, measured at 1100). The line is rsync's own words, with the
   `rsync: [generator]` or `rsync: [receiver]` prefix of its `rsyserr()` and the
-  strerror and errno in brackets; names are quoted as stock quotes them (the
-  full path, measured), escaped as `\#ooo` and cut at `MAX_PROBLEM_TEXT`. A
-  server sends it to its client as a transfer error (stderr there; a client
-  role writes it to `#diagnostics`). The lines stock sends as info, such as
+  strerror and errno in brackets. Names are written as stock writes them: a
+  removal's name is relative to the destination and unquoted (see "Deletions
+  that fail are counted"), and a message's bytes are escaped as `\#ooo` by
+  `message_text` (a byte below 0x20 except TAB, 0x7f and every byte from 0x80,
+  and a backslash that starts `\#` and three octal digits; measured at stock's
+  client under C, C.UTF-8 and en_US.UTF-8), cut at `MAX_PROBLEM_TEXT` by
+  `problem_text`, which does not escape. A server writes its line to its client
+  raw, because the stock client escapes what it prints (an escape made on the
+  wire would be escaped again); a client role keeps the escaped line in
+  `#diagnostics`. The line goes to the client as a transfer error (stderr
+  there, as above). The lines stock sends as info, such as
   `skipping non-regular file "p"`, go to stdout (`report_info`, `#info_output`
   on a client). The sites: a directory (`make_directory`; its name goes
   into `@failed_dirs` and everything below it is skipped with rsync's one
@@ -2586,7 +2596,14 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   keeps it quietly), paths longer than `PATH_MAX` (stock succeeds), and a name
   under a loop whose parent a `--delay-updates` run makes after the wire-items
   pass: its file arrives as stock's does, but the `-i` line the client gets
-  reads unchanged where stock reads new.
+  reads unchanged where stock reads new. A `--delete` scan that finds a name the
+  sink cannot look at says it as stock does (issue 256): `readlink_stat("PATH")
+  failed` for a name in a directory the scan cannot search, `opendir "PATH"
+  failed` for that directory, and a name the source holds keeps its
+  `recv_generator: failed to stat "PATH"` where stock says it. Rule-file
+  trouble keeps its own line. Measured at 27, 30 and 31, with and without `-n`;
+  at `--delete-after` the scan's lines come after the transfer's in the port and
+  before them in stock (order only; the text is the same).
 - **The wire stays in step.** A file whose copy cannot be opened has its answer
   read to the end and dropped (`refuse_answer`), read to its end whatever
   its length (`Discard`, no limit: a file that grew while its answer was being
@@ -2673,6 +2690,21 @@ run cannot go on", measured against stock rsync 3.5.0 (not as root; protocols
   directory's own stamp the sender's. `--delete-before` and, below protocol 30, plain `--delete` run
   before the directories are opened, as stock's do, and fail in a read-only
   one (23, the file stays).
+  The line names the entry as stock does (issue 256): `delete_file: unlink(sub/x)
+  failed` or `rmdir(sub/x)`, relative to the destination and unquoted (a root
+  name is `unlink(x)`). A missing argument's removal under
+  `--delete-missing-args` is refused the same way (`refuse_removal`, which
+  `perform_deletions` and `remove_missing` share). Under `--backup`, a regular
+  file whose copy is kept first is said in three lines, as stock says them: the
+  copy's `open "T"` (only when its directory can be made, else the last line
+  alone), `keep_backup failed: "P" -> "C"`, and `delete_file: make_backup(NAME)
+  failed`. Measured at 27 to 31, every timing, with a suffix and with
+  `--backup-dir` (the lines; the directory the copy makes under `--backup-dir`
+  is mode 755 where stock's is 555, a separate difference); at 29 and 27 with
+  `--delete-during` the removal's line may
+  come before the transfer's `mkstemp` line where stock prints it first (order
+  only). A symlink or a fifo keeps the one line: stock's sequence for those
+  differs (a `link` and a `stat` line, or no removal line) and is not matched.
 - **A stamp or a mode that cannot be set is that entry's failure**
   (`stamp_entry`, `change_mode`; rsync's "failed to set times on"). The
   transfer root is one of those entries ("The transfer root" below).

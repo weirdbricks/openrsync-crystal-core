@@ -751,8 +751,10 @@ class InteropIdMapTest < Minitest::Test
                 backup_dir = extra.any?(&.starts_with?("--backup-dir"))
                 assert_equal full_shape_of(reference, !backup_dir), full_shape_of(dest, !backup_dir),
                   "the tree differs from stock (#{label})"
-                assert_equal without_deletions(said_lines(stock_output, reference)),
-                  without_deletions(said_lines(output, dest)),
+                # Sorted, as the test above is: where a removal's line falls against the
+                # transfer's differs at 27 and 29 with `--delete-during` (AGENTS.md, the
+                # removals of a failed entry); the lines themselves are compared.
+                assert_equal said_lines(stock_output, reference).sort, said_lines(output, dest).sort,
                   "the lines said differ from stock (#{label})"
               ensure
                 [source, twin_of(dest), dest, reference].each { |root| reopen_sink(root) }
@@ -976,15 +978,6 @@ class InteropIdMapTest < Minitest::Test
   private def said_lines(text : String, root : String) : Array(String)
     text.lines.reject { |line| line.starts_with?("rsync error:") || line.empty? }
       .map { |line| normalize_said(line.lchop("rsync: "), root) }
-  end
-
-  # The lines without a failed removal. Stock names the removal as `unlink(NAME)`
-  # with the name the sink knows it by, and this side writes `unlink("PATH")`,
-  # and a non-`--super` run prints no such line at all: a divergence in the
-  # deletion messages that is not the one this family is about, so those lines
-  # are left out of the comparison here.
-  private def without_deletions(lines : Array(String)) : Array(String)
-    lines.reject(&.includes?("delete_file:"))
   end
 
   # One line with the tree's own path as ROOT, and a temporary file's name as
