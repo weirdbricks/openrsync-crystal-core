@@ -421,6 +421,34 @@ class InteropIssueFixesTest < Minitest::Test
     end
   end
 
+  # A directory in the way that cannot be read is an I/O error of the generator:
+  # the names of every directory reached after it stay, and a `--delete-after`
+  # run removes nothing. `--ignore-errors` removes them anyway. Compared with
+  # stock, run beside it.
+  def test_an_unreadable_directory_in_the_way_stops_the_later_removals
+    return if root?
+
+    timings = ["--delete-before", "--delete-during", "--delete-delay", "--delete-after"]
+    lines = ["opendir", "IO error encountered", "could not make way"]
+    [31, 30, 29].each do |protocol|
+      (timings.map { |timing| [timing] } + [["--delete-after", "--ignore-errors"]]).each do |words|
+        runs = [[] of String, ["--rsync-path=#{server_binary}"]].map do |peer|
+          with_replaced_directory("symlink", 0o000) do |source, dest|
+            Dir.mkdir_p(File.join(source, "zsub"))
+            put(File.join(dest, "zsub", "extra"))
+            put(File.join(dest, "extra"))
+            outcome = stock_push(source, dest, ["-a"] + words + peer, protocol)
+            File.chmod(File.join(dest, "keep"), 0o755)
+            said = lines.map { |line| outcome.stderr.lines.count(&.includes?(line)) }
+            {outcome.status.exit_code, files_under(dest), said}
+          end
+        end
+        assert_equal runs[0], runs[1], "#{words.join(' ')} at #{protocol}"
+        assert_includes runs[1][1], "zsub/extra" if words == ["--delete-after"]
+      end
+    end
+  end
+
   # The source holds `keep` as `kind` (a symlink, a fifo or a regular file) and
   # `other`. The destination holds `keep/w`, and `keep` at *mode*, with `keep/sub`
   # read-only under it when *nested* is set.

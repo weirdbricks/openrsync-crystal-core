@@ -1497,6 +1497,13 @@ a local run, a pull and a push.
   when the scan enters it. A dry run gives nothing. Not matched (issue 260): under
   `--super`, when something inside a nested read-only directory cannot go, stock
   also names `rmdir(sub) failed: Permission denied`, and this port does not.
+  A directory in the way that cannot be read is an I/O error of the generator
+  (`Receiver#way_trouble`, issue 260): `opendir "..." failed` is said whatever
+  the options, the names of each directory reached after the one it stands in
+  stay, for a during- and a delay-run alike, and a `--delete-after` run removes
+  nothing; `--ignore-errors` removes them. At protocol 27 a single list's
+  during- and delay-run keep one directory more than stock (one that sorts
+  before the name in the way).
   A directory it cannot read, or an entry in one it cannot search, is one failure
   (exit 23) and is kept. A directory another user
   owns keeps its mode (not measured: it needs a second user). A listed directory

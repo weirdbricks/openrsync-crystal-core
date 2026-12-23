@@ -397,6 +397,10 @@ module OpenRsyncCrystalCore
     # The names a delete scan could not read or look at (Delete::READ_FAILED and
     # LOOK_FAILED), and whether the skip message for them is out yet.
     @scan_failures : Array(String)
+    # The replaced directories, and the names in them, a make-way could not read
+    # (#way_trouble): stock's I/O error of the generator, which stops the
+    # removals of every directory it reaches later (issue 260).
+    @way_failures : Array(String)
     @skip_announced : Bool
     # Whether the `--max-delete` line is out yet (#announce_delete_limit).
     @limit_announced : Bool
@@ -525,6 +529,7 @@ module OpenRsyncCrystalCore
       @deleted_total = 0_i64
       @dry_named = Set(String).new
       @scan_failures = [] of String
+      @way_failures = [] of String
       @skip_announced = false
       @limit_announced = false
       @counted_skips = Set(String).new
@@ -1900,6 +1905,16 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # What a make-way reports when it cannot read the directory it is to empty.
+    # The same lines as the delete scan's, and the name counts for every timing.
+    private def way_trouble : Delete::Trouble
+      report = delete_trouble
+      ->(what : String, name : String, error : Exception) do
+        @way_failures << name if what == Delete::READ_FAILED || what == Delete::LOOK_FAILED
+        report.call(what, name, error)
+      end
+    end
+
     # Whether a removal in the chunk at *position* is held back by the sender's
     # I/O error bits. From protocol 31 the bits are the ones the chunks up to
     # and including that one carried, and what the wire has reported: stock's
@@ -1994,13 +2009,14 @@ module OpenRsyncCrystalCore
     # directory or look at an entry: it skips each directory it reaches after
     # that, and says so once. A `--delete-delay` run is not held back by it
     # (measured at 27, 29, 30 and 31: the delay pass checks once, before it
-    # scans), and `--ignore-errors` deletes anyway.
+    # scans), and `--ignore-errors` deletes anyway. A directory in the way that
+    # could not be read holds a delay-run back too (issue 260, measured).
     private def without_unsearched(deletions : Array(Delete::Candidate)) : {Array(Delete::Candidate), Bool}
-      return {deletions, false} if @scan_failures.empty? || @options.ignore_errors
-      return {deletions, false} if delete_timing == DeleteMode::Delay
+      failures = delete_timing == DeleteMode::Delay ? @way_failures : @scan_failures
+      return {deletions, false} if failures.empty? || @options.ignore_errors
       return {deletions, false} unless list = @list
 
-      Delete.keep_before_failure(deletions, @scan_failures, list)
+      Delete.keep_before_failure(deletions, failures, list)
     end
 
     # Removes (or, in a dry run, names) the candidates, within what `--max-delete`
@@ -2118,6 +2134,7 @@ module OpenRsyncCrystalCore
 
       return false if @options.ignore_errors
       return true if late && @not_sent > 0 && !vanished_only?
+      return true if late && !@way_failures.empty?
 
       !(@peer_io_error & (FileList::IOERR_GENERAL | FileList::IOERR_DEL_LIMIT)).zero?
     end
@@ -5120,13 +5137,18 @@ module OpenRsyncCrystalCore
       # A link or a special that replaces it gets no such bit, so the directory
       # stays read-only and what is inside it is refused (measured).
       Delete.make_writable(path, @options) if regular
-      empty = Dir.empty?(path)
+      empty = begin
+        Dir.empty?(path)
+      rescue error : File::Error
+        way_trouble.call(Delete::READ_FAILED, name, error)
+        return false
+      end
       unless empty
         return false unless @options.force_delete || deleting?
 
         guard_parents!(name)
         candidates, kept = Delete.scan_replaced(path, name, @rules, @options,
-          backup: backup_protect, trouble: delete_trouble, protocol: @session.protocol)
+          backup: backup_protect, trouble: way_trouble, protocol: @session.protocol)
         counts = perform_deletions(candidates)
         return false if !@options.dry_run.disabled? && (kept || counts.skipped > 0 || counts.failed > 0)
       end
