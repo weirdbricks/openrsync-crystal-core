@@ -515,6 +515,7 @@ module OpenRsyncCrystalCore
       @group_leaders = {} of String => String
       @wire_items = {} of String => {UInt16, String?}
       @refused_ways = Set(String).new
+      @early_ways = {} of String => Bool
       @late_names = Set(String).new
       @failed_files = Set(String).new
       @backup_failure = nil
@@ -1148,9 +1149,8 @@ module OpenRsyncCrystalCore
       slots = survey_before_removals(list, links, deletions, timing)
       waiting = apply_rooted_removals(deletions, timing, list, blocked_at_scan)
       # The missing arguments' removals come after the before-run, as stock's
-      # generator reaches them after its before-run (issue 253). The make-ways
-      # below come after them, as stock's generator makes them in list order.
-      delete_missing(list)
+      # generator reaches them after its before-run (issue 253). They are made
+      # by #prepare_ways, in list order with the make-ways (issue 263).
 
       open_directories(list) if timing.deletes_first?
       create_implied_dirs(list)
@@ -1560,7 +1560,6 @@ module OpenRsyncCrystalCore
       # A missing argument of this chunk goes once the directory's own removals
       # are made, before the chunk's ways, as stock's generator reaches it
       # (issue 253).
-      delete_missing(view)
       return if entries.empty?
 
       create_implied_dirs(view)
@@ -2347,9 +2346,10 @@ module OpenRsyncCrystalCore
       end
     end
 
-    # Deletes the sink's copy of every name the peer reported missing, which is
-    # `--delete-missing-args`: "each missing argument will become a deletion
-    # request of the corresponding destination file on the receiving side".
+    # Deletes the sink's copy of a name the peer reported missing (called for each
+    # such name, in list order, by #prepare_ways), which is `--delete-missing-args`:
+    # "each missing argument will become a deletion request of the corresponding
+    # destination file on the receiving side".
     # rsync's own limits come with it — a non-empty directory only goes under
     # `--force` or a delete timing, and a dry run removes nothing.
     #
@@ -2371,29 +2371,25 @@ module OpenRsyncCrystalCore
     # its client sent when `peer_sends_rules?`. A stock client sends no list
     # for this option alone, so a push without `--delete` removes a name its
     # client's protect rule names, as stock's server does (issue 232).
-    private def delete_missing(list : FileList) : Nil
+    private def delete_missing(entry : FileEntry) : Nil
       in_stats = @options.force_delete || deleting?
-      list.entries.each do |entry|
-        next unless entry.missing?
+      path = path_for(entry)
+      info = File.info?(path, follow_symlinks: false)
+      return unless info
 
-        path = path_for(entry)
-        info = File.info?(path, follow_symlinks: false)
-        next unless info
+      guard_parents!(entry.name)
+      return if Delete.protected?(entry.name, info, @rules, @options, false, backup_protect)
 
-        guard_parents!(entry.name)
-        next if Delete.protected?(entry.name, info, @rules, @options, false, backup_protect)
-
-        if info.directory? && !info.symlink?
-          delete_missing_directory(entry, path, in_stats)
-          next
-        end
-
-        perform_deletions([Delete::Candidate.new(entry.name, path, false)], in_stats)
-      rescue File::Error
-        # A name that would not go is a counted error, which is how every other
-        # removal here reports one.
-        @errors += 1
+      if info.directory? && !info.symlink?
+        delete_missing_directory(entry, path, in_stats)
+        return
       end
+
+      perform_deletions([Delete::Candidate.new(entry.name, path, false)], in_stats)
+    rescue File::Error
+      # A name that would not go is a counted error, which is how every other
+      # removal here reports one.
+      @errors += 1
     end
 
     # The directory a missing argument names: removed when empty, removed with
@@ -4167,28 +4163,33 @@ module OpenRsyncCrystalCore
     private def prepare_links(list : FileList, linked : Set(String)) : Nil
       return unless @options.dry_run.disabled?
 
-      list.entries.each do |entry|
-        next unless entry.symlink?
-        next if undescribed?(entry)
-        next if under_failed_dir?(entry.name)
-        next if linked.includes?(entry.name)
+      list.entries.each { |entry| prepare_link(entry, linked) }
+    end
 
-        # Without -l a link is a non-regular file to this side, and the reference
-        # says so as it does for a special it does not carry, then goes on.
-        unless @options.preserve_links
-          report_info(%(skipping non-regular file "#{problem_text(entry.name)}"))
-          next
-        end
-        target = entry.link
-        raise ProtocolError.new("#{entry.name}: symlink without a target") unless target
+    # One entry of #prepare_links. A list with a missing argument walks its
+    # entries in order instead (see #prepare_ways), so the links and the
+    # missing arguments are settled in the list's order.
+    private def prepare_link(entry : FileEntry, linked : Set(String)) : Nil
+      return unless entry.symlink?
+      return if undescribed?(entry)
+      return if under_failed_dir?(entry.name)
+      return if linked.includes?(entry.name)
 
-        # --safe-links drops a link whose target could leave the tree, and
-        # drops it silently: the reference creates nothing and reports
-        # nothing, since the peer is the one that offered the target.
-        next if @options.safe_links && LinkTarget.unsafe?(target, entry.name)
-
-        make_link(entry, target)
+      # Without -l a link is a non-regular file to this side, and the reference
+      # says so as it does for a special it does not carry, then goes on.
+      unless @options.preserve_links
+        report_info(%(skipping non-regular file "#{problem_text(entry.name)}"))
+        return
       end
+      target = entry.link
+      raise ProtocolError.new("#{entry.name}: symlink without a target") unless target
+
+      # --safe-links drops a link whose target could leave the tree, and
+      # drops it silently: the reference creates nothing and reports
+      # nothing, since the peer is the one that offered the target.
+      return if @options.safe_links && LinkTarget.unsafe?(target, entry.name)
+
+      make_link(entry, target)
     end
 
     # One symlink of the list. A link that cannot be made (a non-empty
@@ -4400,23 +4401,26 @@ module OpenRsyncCrystalCore
     private def prepare_specials(list : FileList, linked : Set(String)) : Nil
       return unless @options.dry_run.disabled?
 
-      list.entries.each do |entry|
-        next unless special?(entry)
-        next if undescribed?(entry)
-        next if under_failed_dir?(entry.name)
-        next if linked.includes?(entry.name)
+      list.entries.each { |entry| prepare_special(entry, linked) }
+    end
 
-        # The reference warns "skipping non-regular file" and goes on when the
-        # transfer does not carry the kind, or when a node needs a privilege
-        # this side does not have. It is a notice and not an error: stock still
-        # exits 0 (measured), and the itemized report has no line for it.
-        if skipped_special?(entry)
-          report_info(%(skipping non-regular file "#{problem_text(entry.name)}"))
-          next
-        end
+    # One entry of #prepare_specials (see #prepare_link for the walk in order).
+    private def prepare_special(entry : FileEntry, linked : Set(String)) : Nil
+      return unless special?(entry)
+      return if undescribed?(entry)
+      return if under_failed_dir?(entry.name)
+      return if linked.includes?(entry.name)
 
-        make_special(entry)
+      # The reference warns "skipping non-regular file" and goes on when the
+      # transfer does not carry the kind, or when a node needs a privilege
+      # this side does not have. It is a notice and not an error: stock still
+      # exits 0 (measured), and the itemized report has no line for it.
+      if skipped_special?(entry)
+        report_info(%(skipping non-regular file "#{problem_text(entry.name)}"))
+        return
       end
+
+      make_special(entry)
     end
 
     # What a dry run can say of the names a real run makes before any data
@@ -4426,15 +4430,18 @@ module OpenRsyncCrystalCore
     private def check_ways(list : FileList, linked : Set(String)) : Nil
       return if @options.dry_run.disabled?
 
-      list.entries.each do |entry|
-        next if linked.includes?(entry.name)
-        next unless way_made?(entry)
+      list.entries.each { |entry| check_way(entry, linked) }
+    end
 
-        path = path_for(entry)
-        make_way!(entry, path, File.info?(path, follow_symlinks: false))
-      rescue error : File::Error
-        unreachable!(entry.name, error)
-      end
+    # One entry of #check_ways.
+    private def check_way(entry : FileEntry, linked : Set(String)) : Nil
+      return if linked.includes?(entry.name)
+      return unless way_made?(entry)
+
+      path = path_for(entry)
+      make_way!(entry, path, File.info?(path, follow_symlinks: false))
+    rescue error : File::Error
+      unreachable!(entry.name, error)
     end
 
     # Whether a real run makes this link or special before any data arrives.
@@ -4713,6 +4720,22 @@ module OpenRsyncCrystalCore
       request_sent(requests)
     end
 
+    # The verdict for a regular file's request. A directory the walk of
+    # #prepare_ways already made way for (`early`) is gone, so its verdict is the
+    # transfer it was judged to be then.
+    private def request_verdict(entry : FileEntry, stat : File::Info?, path : String,
+                                early : Bool?) : Verdict
+      early.nil? ? verdict(entry, stat, path) : Verdict::Transfer
+    end
+
+    # Whether the way for a regular file's name is free when its request is
+    # written: made now, or made by the walk of #prepare_ways (`early`), where a
+    # refusal is `false`.
+    private def regular_way_free?(entry : FileEntry, path : String, stat : File::Info?,
+                                  early : Bool?) : Bool
+      early.nil? ? make_way!(entry, path, stat) : early
+    end
+
     # One entry's share of a batch: its transfer request, or its attribute
     # values alone when it is not a regular file, or nothing at all when the
     # list does not describe it as a name to write — which is a copy of a name
@@ -4904,11 +4927,63 @@ module OpenRsyncCrystalCore
     # What the list makes before anything is requested: the directories are done
     # above; here the links, specials and the ways they need are settled, leaving
     # out the followers that will be linked to their leader (issue 175).
+    #
+    # A list with a missing argument is walked once, in list order, as stock's
+    # generator walks it: a missing argument's removal, a link's or a special's
+    # way and a regular file's way are each made when their name comes up
+    # (issue 263), so a directory that a name replaces is emptied before the next
+    # missing name and not after it. A list without a missing argument keeps the
+    # passes it always had, so its lines come out as before.
     private def prepare_ways(list : FileList, links : HardLinks?) : Nil
       linked = links ? linked_followers(list, links) : Set(String).new
-      prepare_links(list, linked)
-      prepare_specials(list, linked)
-      check_ways(list, linked)
+      unless list.entries.any?(&.missing?)
+        prepare_links(list, linked)
+        prepare_specials(list, linked)
+        check_ways(list, linked)
+        return
+      end
+
+      list.entries.each_with_index do |entry, index|
+        if entry.missing?
+          delete_missing(entry)
+        elsif entry.regular?
+          make_way_early(entry, index, links)
+        elsif @options.dry_run.disabled?
+          prepare_link(entry, linked)
+          prepare_special(entry, linked)
+        else
+          check_way(entry, linked)
+        end
+      end
+    end
+
+    # Makes way early for a regular file that a directory holds, in the walk of
+    # #prepare_ways, when the request for the file would make it anyway: the
+    # verdict on the directory is a transfer, and the request is not held back
+    # by a link group or an earlier failure (which is what #request_entry
+    # checks). A follower of a hard-link group is asked for in its own place
+    # (#request_entry), so its way is left to that. Stock's generator empties
+    # the directory when it reaches the file, before it asks for the data, so
+    # the directory is empty even when the file then fails to transfer
+    # (measured with an unreadable source at 27 to 31). The refusal is kept in
+    # `@early_ways`, so #request_file does not ask for a file whose way was
+    # refused, and does not make way twice.
+    private def make_way_early(entry : FileEntry, index : Int32, links : HardLinks?) : Nil
+      return if @replayed.includes?(index)
+      return if undescribed?(entry) || under_failed_dir?(entry.name)
+      return if links && (links.follows?(entry.name) || spoiled_group?(entry.name, links))
+
+      path = path_for(entry)
+      stat = held_info(entry, path)
+      return unless stat && stat.directory?
+      return unless verdict(entry, stat, path) == Verdict::Transfer
+
+      guard_parents!(entry.name)
+      @early_ways[entry.name] = make_way!(entry, path, stat)
+    rescue error : File::Error
+      @early_ways[entry.name] = false
+      mark_not_landed(entry.name)
+      unreachable!(entry.name, error)
     end
 
     # The names of the followers that will be linked to their leader, among the
@@ -5401,7 +5476,8 @@ module OpenRsyncCrystalCore
       # a link (0777), a directory or a special at the name is replaced, and the
       # file that takes its place is new.
       entry.sink_mode = lent_mode(stat, path)
-      case verdict(entry, stat, path)
+      early = @early_ways[entry.name]?
+      case request_verdict(entry, stat, path, early)
       when Verdict::Skip
         nil
       when Verdict::Same
@@ -5427,7 +5503,7 @@ module OpenRsyncCrystalCore
       when Verdict::Transfer
         # A directory standing where the list describes a file has to go first.
         # An empty one always goes; a non-empty one only under `--force`.
-        return unless make_way!(entry, path, stat)
+        return unless regular_way_free?(entry, path, stat, early)
         # An appended transfer never makes a file shorter, so a destination that
         # is already at least as long as the source is left exactly as it is:
         # not transferred, not shortened, and — measured against stock rsync

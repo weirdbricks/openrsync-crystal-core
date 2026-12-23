@@ -376,6 +376,57 @@ class InteropDeleteSafetyTest < Minitest::Test
     end
   end
 
+  # A file or a link that replaces a directory empties it when the list reaches
+  # the name, as stock's generator does, so the missing arguments and the
+  # replaced names are removed in the list's order (issue 263). With a cap that
+  # bites, which names are left depends on that order. Pushes at every timing
+  # and protocol, with and without `--max-delete`.
+  def test_a_replaced_directory_is_emptied_in_list_order_with_the_missing_arguments_like_stock
+    [31, 30, 29, 27].each do |protocol|
+      ["--delete-before", "--delete-delay", "--delete-after", "--force", "--delete"].each do |timing|
+        [nil, 0, 1, 2, 3, 100].each do |limit|
+          words = ["-R", "-i", "--stats", "--delete-missing-args", timing]
+          words << "--max-delete=#{limit}" if limit
+          what = "push #{words.join(' ')} at #{protocol}"
+          reference = stock_run(:push, words, protocol, :replaced_order, ours: false)
+          ours = stock_run(:push, words, protocol, :replaced_order, ours: true)
+
+          assert_equal reference.exit_code, ours.exit_code, what
+          assert_equal reference.dest, ours.dest, what
+          assert_equal limit_lines(reference.diagnostics), limit_lines(ours.diagnostics), what
+          assert_equal deleting_lines(reference.output), deleting_lines(ours.output), what
+          assert_equal deleted_count_lines(reference.output), deleted_count_lines(ours.output), what
+        end
+      end
+    end
+  end
+
+  # The library's pull of the same tree: the sink ends as stock's does, and a
+  # cap that stops the run says so.
+  def test_our_client_pull_empties_a_replaced_directory_in_list_order_like_stock
+    [31, 27].each do |protocol|
+      ["--delete-before", "--delete-after", "--force"].each do |timing|
+        [nil, 1, 3].each do |limit|
+          words = ["-R", "--delete-missing-args", timing]
+          words << "--max-delete=#{limit}" if limit
+          what = "pull #{words.join(' ')} at #{protocol}"
+          reference = stock_run(:pull, words, protocol, :replaced_order, ours: false)
+          with_tree(:replaced_order) do |source, dest|
+            mode = timing == "--force" ? OpenRsyncCrystalCore::DeleteMode::None : delete_mode(timing)
+            outcome = run_client(:pull, source, dest, protocol, mode,
+              peer: :stock, max_delete: limit.try(&.to_i64),
+              names: ["#{source}/./"] + REPLACED_MISSING.map { |name| "#{source}/./#{name}" },
+              relative: true, missing_args: true, force: timing == "--force", links: true)
+            open_up(dest)
+
+            assert_equal reference.dest, tree(dest), what
+            assert_equal !limit_lines(reference.diagnostics).empty?, outcome.limit_reached, what
+          end
+        end
+      end
+    end
+  end
+
   # A single list's during-run takes the root's own names first, as stock's
   # generator reaches the root before any other entry: with a cap that bites,
   # `topold` goes before the missing arguments' removals (issue 258). The tree
@@ -604,6 +655,10 @@ class InteropDeleteSafetyTest < Minitest::Test
   # directory, each named by `-R`.
   ROOT_FIRST_NAMES = %w[gd gf gone]
 
+  # The missing arguments of the `:replaced_order` tree: two directories at the
+  # top and two under the listed `k`, each named by `-R`.
+  REPLACED_MISSING = %w[gb gy k/gb k/gy]
+
   private def missing_sources(source : String) : Array(String)
     ["#{source}/./"] + MISSING_NAMES.map { |name| "#{source}/./#{name}" }
   end
@@ -643,9 +698,10 @@ class InteropDeleteSafetyTest < Minitest::Test
       peer = ours ? ["--rsync-path=#{server_binary}"] : [] of String
       argv = ["-a", "--protocol=#{protocol}"] + words + ["-e", stand_in] + peer
       sources = case shape
-                when :missing_names then missing_sources(source)
-                when :root_first    then ["#{source}/./"] + ROOT_FIRST_NAMES.map { |name| "#{source}/./#{name}" }
-                else                     ["#{source}/"]
+                when :missing_names  then missing_sources(source)
+                when :root_first     then ["#{source}/./"] + ROOT_FIRST_NAMES.map { |name| "#{source}/./#{name}" }
+                when :replaced_order then ["#{source}/./"] + REPLACED_MISSING.map { |name| "#{source}/./#{name}" }
+                else                      ["#{source}/"]
                 end
       sources << "#{source}-gone" if shape == :missing_arg
       sources << "#{source}-barred/in/" if shape == :barred_arg
@@ -684,6 +740,11 @@ class InteropDeleteSafetyTest < Minitest::Test
   #   `gone` (`ROOT_FIRST_NAMES`), which the root's own removal must precede.
   # * `:linked_dir`: the source holds a symlink `lk` to `top`, and the sink holds
   #   a directory `lk` with a file `l` in it, which a make-way empties (issue 258).
+  # * `:replaced_order`: the source holds files `a` and `z` and a link `m`
+  #   where the sink holds directories of those names, with a file in each
+  #   (issue 263), and the same under the listed `k`; the sink also holds the
+  #   missing directories `gb` and `gy` (`REPLACED_MISSING`), so a replaced name
+  #   sorts before, between and after them.
   # * `:missing_names`: the source holds a file `mf` where the sink holds a
   #   directory `mf/q` (a make-way), and `n/keep`; the sink holds the names of
   #   `MISSING_NAMES` (`gd/a`, `gd/sub/b`, `gf`, an empty `gone`, a symlink `ln`,
@@ -757,6 +818,25 @@ class InteropDeleteSafetyTest < Minitest::Test
       File.write(File.join(dest, "gd", "sub", "b"), "b\n")
       File.write(File.join(dest, "gf"), "gf\n")
       Dir.mkdir_p(File.join(dest, "gone"))
+    end
+    if shape == :replaced_order
+      FileUtils.rm_rf(File.join(source, "a"))
+      FileUtils.rm_rf(File.join(source, "z"))
+      File.write(File.join(source, "a"), "a\n")
+      File.write(File.join(source, "z"), "z\n")
+      File.symlink("top", File.join(source, "m"))
+      Dir.mkdir_p(File.join(source, "k"))
+      File.write(File.join(source, "k", "a"), "a\n")
+      File.write(File.join(source, "k", "z"), "z\n")
+      File.symlink("../top", File.join(source, "k", "m"))
+      %w[m k/a k/m k/z].each do |name|
+        Dir.mkdir_p(File.join(dest, name))
+        File.write(File.join(dest, name, "i"), "i\n")
+      end
+      %w[gb gy k/gb k/gy].each do |name|
+        Dir.mkdir_p(File.join(dest, name))
+        File.write(File.join(dest, name, "x"), "x\n")
+      end
     end
     if shape == :linked_dir
       File.symlink("top", File.join(source, "lk"))
@@ -880,9 +960,10 @@ class InteropDeleteSafetyTest < Minitest::Test
                          inc_recurse : Bool = false,
                          diagnostics : IO? = nil, output : IO? = nil,
                          names : Array(String)? = nil, relative : Bool = false,
-                         missing_args : Bool = false, force : Bool = false) : ClientRun
+                         missing_args : Bool = false, force : Bool = false,
+                         links : Bool = false) : ClientRun
     transfer = OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
-      preserve_perms: true, del: mode, max_delete: max_delete,
+      preserve_perms: true, preserve_links: links, del: mode, max_delete: max_delete,
       delete_missing_args: missing_args, relative: relative, force_delete: force)
     sources = names || ["#{source}/"]
     role = if direction == :pull

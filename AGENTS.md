@@ -1352,35 +1352,61 @@ a local run, a pull and a push.
   --delete-missing-args --delete-before --max-delete=1`, an empty missing
   `gone` and an extraneous `topold`: stock removes `topold` and keeps `gone`).
   Nor does it search a directory such a name holds.
-  Order differences, not fixed. The budget goes to other names here than in
-  stock, but never to more names than the cap:
-  - A make-way (a directory the list replaces with a link, a special or a
-    file) is not in list order against a missing argument. Here the missing
-    arguments go first, then the links and specials are made (`prepare_ways`),
-    and a regular file's make-way is done with its data after all of them.
-    Stock makes each in list order. When the replaced name sorts before a
-    missing argument and the cap bites, this side spends the cap on the missing
-    argument and keeps the directory's contents, which stock removes first (and
-    the skip count differs by the same amount). Measured: `-R --force
-    --delete-missing-args --max-delete=1` with a directory `a` replaced by a file
-    and a missing `zz`; and, with no cap, a push of `-a --delete-before`, `-a
-    --delete-after` or `--force` with a link `lk` over the directory `lk/` and a
-    missing `zzm` (after `lk`): stock removes `lk/l` before `zzm`, this side
-    removes `zzm` first (the `*deleting` lines differ in order, not in the tree).
-    Not fixed (issue 258): the missing arguments would have to move into the
-    walk that makes the links and specials (`prepare_ways`), which runs after
-    `survey_items` and `prepare_directories`. That move was not measured. A
-    swap of the two steps is wrong: a missing argument listed before a link
-    must still go first.
+  Order differences. The budget goes to other names here than in stock, but
+  never to more names than the cap, and never to a name stock keeps (issue 263:
+  measured with the last rule over every case below, and no case that the old
+  build got right differs now).
+  - Fixed (issue 263): a make-way is in list order with the missing arguments.
+    A list with a missing argument is walked once, by `Receiver#prepare_ways`,
+    in list order: a missing argument's removal (`delete_missing`), a link's or
+    a special's make-way (`prepare_link`, `prepare_special`) and a regular
+    file's make-way (`make_way_early`) are made when their name comes up, as
+    stock's generator makes them. A regular file's directory is emptied in the
+    walk when its request would make the way anyway (the verdict on the
+    directory is a transfer, and the name is not a hard-link follower); a
+    refusal is kept in `@early_ways` and read by `#request_file`, which then
+    asks for nothing. Stock empties the directory before it asks for the data,
+    so the directory is empty even when the file then fails: measured with an
+    unreadable source at 27 to 31 under `--delete-after`, where the directory is
+    gone and no file lands. A list without a missing argument keeps the passes
+    it had (`prepare_links`, `prepare_specials`, `check_ways`), so its lines
+    do not change. Measured against stock 3.5.0 at 27, 29, 30 and 31, push and
+    pull, with a file, a link and a fifo over a directory, both list shapes,
+    missing names before, between and after the replaced ones, at top level and
+    under a listed `k`, with `--delete-before`, `--delete`, `--delete-delay`,
+    `--delete-after` and `--force`, caps 0 to 6, 8 and none, and with `-n`,
+    `-b`, `--backup-dir`, `--delay-updates`, `-u`, `--inplace`, unreadable
+    sources, a directory made 555 or 000, and a protect rule on a replaced name.
+    Push at `--no-inc-recursive` 30 and 31 too. The rest of this list is what
+    still differs.
+  - Not fixed, hard-link followers (`-H`): a name of a hard-link group that is
+    not its leader, over a directory, is cleared when its link is made, after
+    the transfer (`#link_followers`), where stock clears it in list order. With
+    a cap, and with a name that sorts between two others, the names left differ
+    (measured at 27 and 31 with a group `a`, `n`, `z` over directories, push and
+    pull, `--delete-before`, `--delete-after`, `--force`). No name the old build
+    kept is deleted that stock keeps. Matching it needs the follower's make-way
+    at its own place before the transfer; not done here.
+  - Not fixed, `-b` or `--backup-dir` with `--force` and no delete timing, and a
+    file or a link over a non-empty directory: stock refuses the way when it
+    reaches the name, printing `could not make way`, and empties the directory
+    later, one directory at a time. This side empties it at the name and then
+    refuses. With a cap the names left differ. With a plain list (no `-R`) and
+    a missing directory, this side also removes the backup copies `b/i~` that
+    stock keeps (`b/` stays in stock). The old build did the same (measured:
+    `--force -b`, push and pull, 27 and 31). No name the old build kept is
+    deleted that stock keeps.
+  - Not fixed, a pull at 27 (and an unreadable source at 31): the itemized line of
+    a regular file that waits for its request comes after a directory's line
+    where stock prints it before, with or without a missing argument (`>f` and
+    `.d` lines; the old build too). Only the order of those lines differs.
   - Under `--delete-during` with a single list (29 and 27, or
     `--no-inc-recursive` at 30 and 31) a listed directory's removals still come
-    after the missing arguments, where stock has them in list order: a `a/old`
-    under a listed `a` goes after `gd/sub/b` for a missing `gd` here, and stock
-    removes it first (pull at 27, `--no-inc-recursive`, caps 2 to 6, missing
-    arguments; issue 258). The missing arguments and the make-ways are not in
-    list order either (see the make-way of a regular file above).
-  - Under `--delete-after` and `--force` a file over a directory is made with the
-    file's data, as in the first case.
+    after the missing arguments and the make-ways, where stock has them in list
+    order: here a `k/old` under a listed `k` goes last, after `k/z/i`, and stock
+    removes it before `k/a/i` (push at 31 `--no-inc-recursive --delete` with
+    `-R`; pull at 27, `--no-inc-recursive`, caps 2 to 6; issue 258). The names
+    and the tree are the same.
   - Since issue 258 the before-run does not read a directory the list holds as
     a file, so that directory's contents go with the file's make-way, when its
     data is asked for. Its `*deleting` lines then come just before the file's
