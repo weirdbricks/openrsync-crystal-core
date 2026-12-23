@@ -347,10 +347,11 @@ module OpenRsyncCrystalCore
       read_chunk(wire, dir)
     end
 
-    # What rsync does when the very first chunk holds exactly one entry: the
-    # generator has nothing to walk yet, so the receiver reads one more message
-    # to see whether the walk carries on. Returns the chunk it read, or nil when
-    # the walk ended instead.
+    # Reads the next message of the walk: a chunk's marker and its entries, or
+    # the end marker. What rsync does when the very first chunk holds exactly one
+    # entry, and what a `-H` receiver reads ahead of its first answer (see
+    # `Receiver#read_ahead`). Returns the chunk it read, or nil when the walk
+    # ended instead.
     def read_extra(wire : Wire) : Chunk?
       return if @eof
 

@@ -1011,6 +1011,53 @@ module OpenRsyncCrystalCore
       @no_sends << IO::ByteFormat::LittleEndian.decode(Int32, payload)
     end
 
+    # Whether the peer sends more data within *span*: true at once when bytes
+    # are already waiting, false when the stream stays silent for the whole
+    # span. A chunked receiving side reads ahead with it, because a sending walk
+    # writes its first entries and then waits for an answer (see
+    # `Receiver#read_ahead`), so a silence that outlasts the span is that wait
+    # and not the end of the list. Frames that arrive meanwhile are taken as a
+    # read would take them. Without the reader fiber nothing can time out, so
+    # the answer is true and the caller reads as it always did.
+    def await_data?(span : Time::Span) : Bool
+      check_stopped!
+      return true if @pending_pos < @pending.size
+      reader = @reader
+      return true unless @multiplex_reads && reader
+
+      flush_before_wait
+      deadline = Time.instant + span
+      loop do
+        left = deadline - Time.instant
+        return false unless left.positive?
+
+        frame = nil
+        silent = false
+        begin
+          select
+          when value = reader.receive
+            frame = value
+          when timeout(left)
+            silent = true
+          end
+        rescue Channel::ClosedError
+          # The stream ended: the read that follows raises the failure, as
+          # #next_frame does.
+          return true
+        end
+        return false if silent
+        # The sentinel: the stream ended, and the read that follows says how.
+        return true unless frame
+
+        if frame.tag.data?
+          adopt_payload(frame.payload)
+          return true if @pending_pos < @pending.size
+        else
+          record_peer_message(frame)
+        end
+      end
+    end
+
     # Waits until the next read has a data byte to take or a no-send has been
     # queued, whichever comes first, and says which: false means the queue
     # holds something the caller has to deal with before it reads on.

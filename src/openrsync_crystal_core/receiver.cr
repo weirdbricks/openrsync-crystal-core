@@ -198,6 +198,12 @@ module OpenRsyncCrystalCore
     # list arrived at once.
     @chunks : FileChunks?
 
+    # The chunks read ahead of the first answer under `-H` (see #read_ahead):
+    # how many chunks and entries that burst holds, or nil when nothing was read
+    # ahead, in which case each chunk is elected on its own.
+    @burst_chunks : Int32? = nil
+    @burst_entries : Int32? = nil
+
     # The copies this transfer keeps, or nil when the caller asked for none.
     # Built once the destination has settled (see #build_backup), because a
     # relative `--backup-dir` hangs off whichever sink that turned out to be.
@@ -589,6 +595,8 @@ module OpenRsyncCrystalCore
       # the handshake settled on, so both are set once the transfer starts.
       @list = nil
       @chunks = nil
+      @burst_chunks = nil
+      @burst_entries = nil
       # Every path this side builds joins the sink to a received name, and the
       # prefix tests that keep a write inside it spell that prefix with one
       # slash, so a sink handed over with a trailing one is folded once here.
@@ -1457,6 +1465,7 @@ module OpenRsyncCrystalCore
       @basis = BasisDirs.for(@options, @sink)
       report_basis_notices
       @fuzzy = FuzzyBasis.for(@options, @basis, @session.protocol)
+      read_ahead(chunks)
       transfer_chunks(chunks)
 
       # Every chunk is in, so a directory `--prune-empty-dirs` takes back out is
@@ -1526,6 +1535,58 @@ module OpenRsyncCrystalCore
       @stats.count_wire(@session.wire)
     end
 
+    # Under `-H` the chunks a sending walk writes before it waits for an answer
+    # are read before the first answer goes out, so the hard-link groups and the
+    # I/O error bits of that first burst are known together.
+    #
+    # The walk does not wait for an answer until it has written its first few
+    # entries (measured against stock rsync 3.5.0 by holding back the receiver's
+    # output: the sender stops after its first chunks and does not go on until a
+    # request or a chunk's `NDX_DONE` arrives). A receiver that read to the end of
+    # the list before answering would therefore wait for a sender that waits for
+    # it. So this reads on only while the peer keeps sending, and gives up after
+    # READ_AHEAD_QUIET of silence; a list that fits the burst is read through to
+    # its end marker at once, and a longer one is read up to the first wait.
+    # Nothing is written here. How far the read goes depends on the peer's timing
+    # (how much of a burst has arrived when the silence starts), but the answers
+    # do not.
+    READ_AHEAD_QUIET = 0.5.seconds
+
+    private def read_ahead(chunks : FileChunks) : Nil
+      return if !@options.hard_links || @options.replaying?
+
+      wire = @session.wire
+      until chunks.eof?
+        break unless wire.await_data?(READ_AHEAD_QUIET)
+
+        chunks.read_extra(wire)
+      end
+      refuse_io_errors(chunks)
+      @burst_chunks = chunks.chunks.size
+      @burst_entries = chunks.entries.size
+    end
+
+    # The leaders and followers of one chunk under `-H`. A chunk of the first
+    # burst is elected over every entry of that burst, so a name the sink holds
+    # in a later chunk of the burst can lead its group (stock does the same, and
+    # a follower whose leader sits in a later chunk is not requested). The links
+    # keep only this chunk's followers, since the rest are placed when their own
+    # chunk is walked and linked at the end of the transfer; their members and
+    # leaders are the whole burst's. A chunk after the burst is elected over its
+    # own entries, as it always was.
+    private def chunk_links(chunks : FileChunks, position : Int32, view : FileList) : HardLinks
+      burst = @burst_entries
+      burst_chunks = @burst_chunks
+      unless burst && burst_chunks && position < burst_chunks
+        return elect_leaders(HardLinks.build(view))
+      end
+
+      elected = elect_leaders(HardLinks.build(FileList.new(chunks.entries[0, burst])))
+      names = view.entries.map(&.name).to_set
+      HardLinks.new(elected.followers.select { |name, _| names.includes?(name) },
+        elected.members, elected.irregular)
+    end
+
     # Walks the chunks as they arrive, one round of requests and answers each.
     # A chunk that arrives while the previous one is being answered joins the
     # queue rather than waiting for the round to end.
@@ -1585,7 +1646,7 @@ module OpenRsyncCrystalCore
       # The chunk says which of its names are one file, so the group is built
       # once for the chunk: a follower needs no request of its own, and the
       # leader it names may be in a chunk this one never carried.
-      links = @options.hard_links ? elect_leaders(HardLinks.build(view)) : nil
+      links = @options.hard_links ? chunk_links(chunks, position, view) : nil
       # The chunk's lines are worked out before its directory's extraneous names
       # go: the directory's own line compares its time, and a removal moves
       # that. Stock compares first, removes, and then says the line, so the
@@ -1971,7 +2032,12 @@ module OpenRsyncCrystalCore
       absorb_wire_io_error
       return false if @options.ignore_errors
 
-      bits = @wire_io_seen | chunks.io_error_through(position)
+      # Under `-H` the bits of the whole list read so far decide, not the bits
+      # through this chunk. A list that fits the first burst is read whole before
+      # its removals (#read_ahead), so the sender's error bit, wherever its chunk
+      # sits, keeps every directory's names (measured with stock 3.5.0 at 30 and
+      # 31, issue 278); without `-H` the position rule stands.
+      bits = @wire_io_seen | (@options.hard_links ? chunks.list.io_error : chunks.io_error_through(position))
       !(bits & (FileList::IOERR_GENERAL | FileList::IOERR_DEL_LIMIT)).zero?
     end
 
