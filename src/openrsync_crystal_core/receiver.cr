@@ -5490,8 +5490,6 @@ module OpenRsyncCrystalCore
       # A stream nobody reads is not a reason to stop the transfer.
     end
 
-    # A line of ordinary output, which stock prints on the client's side: a
-    # receiving server sends it as an info message, a client prints it.
     # A copy a removal makes is told at -vv by a receiving server, as stock says it
     # (`backed up NAME to COPY`); a client's own copies are not said here.
     private def backed_up_notice : Proc(Delete::Candidate, String, Nil)?
@@ -5503,6 +5501,8 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # A line of ordinary output, which stock prints on the client's side: a
+    # receiving server sends it as an info message, a client prints it.
     private def tell_peer(line : String) : Nil
       if @server
         return unless @session.wire.multiplex_writes?
