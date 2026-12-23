@@ -18,6 +18,28 @@ class InteropHardChunkTest < Minitest::Test
     run_shapes(group_shapes)
   end
 
+  # The sender goes quiet in the middle of the list for a second: the receiver
+  # must not take that silence for the end of the burst.
+  def test_a_paused_sender_does_not_end_the_burst
+    run_shapes([
+      dangling_shape("a dangling link in the last directory, -H --delete, the sender paused mid-list",
+        ["-aLHi", "--delete"], "z", paused: 120),
+    ])
+  end
+
+  # A list of up to 500 sent entries is judged by all of its I/O error bits, so
+  # the error in its last directory keeps the early directories' names (stock);
+  # one entry more is judged by the bits through each directory's position, and
+  # stock removes the early directories' names before the error chunk arrives.
+  # A long list (here 997 files) takes the second rule too.
+  def test_the_short_list_limit_for_removals
+    run_shapes([
+      limit_shape(496, "500 sent entries"),
+      limit_shape(497, "501 sent entries"),
+      limit_shape(997, "a long list"),
+    ])
+  end
+
   private def dangling_shapes : Array(Shape)
     [
       dangling_shape("a dangling link in the last directory, -H --delete", ["-aLHi", "--delete"], "z"),
@@ -33,7 +55,8 @@ class InteropHardChunkTest < Minitest::Test
   # The source: `k` in every directory, and a dangling link in `dangling`.
   # The destination holds an extra `x1` in each directory, so each removal
   # has something to lose.
-  private def dangling_shape(label : String, words : Array(String), dangling : String) : Shape
+  private def dangling_shape(label : String, words : Array(String), dangling : String,
+                             paused : Int32? = nil) : Shape
     setup = ->(s : String, d : String, _x : String) {
       ["", "a", "b", "b/c", "z"].each do |dir|
         put(File.join(s, dir, "k"), "k\n")
@@ -42,7 +65,21 @@ class InteropHardChunkTest < Minitest::Test
       File.symlink("nowhere", File.join(s, dangling, "dang"))
       nil
     }
-    shape_for(label, setup, words, status: PARTIAL)
+    shape_for(label, setup, words, status: PARTIAL, paused: paused)
+  end
+
+  # `big` files in `a`, then `z` holding a file and a dangling link (which is
+  # not sent): the list sends `big` + 4 entries.
+  private def limit_shape(big : Int32, note : String) : Shape
+    setup = ->(s : String, d : String, _x : String) {
+      big.times { |i| put(File.join(s, "a", "f%04d" % i)) }
+      put(File.join(s, "z", "k"), "k\n")
+      File.symlink("nowhere", File.join(s, "z", "dang"))
+      ["", "a", "z"].each { |dir| put(File.join(d, dir, "x1"), "x\n") }
+      nil
+    }
+    shape_for("#{note}: a dangling link in the last directory, -H --delete",
+      setup, ["-aLHi", "--delete"], PARTIAL, [30, 31])
   end
 
   private def group_shapes : Array(Shape)
@@ -93,10 +130,11 @@ class InteropHardChunkTest < Minitest::Test
   # sent from one that was linked (the tree alone cannot: both end the same).
   private def shape_for(label : String, setup : Proc(String, String, String, Nil),
                         words : Array(String), status : Int32,
-                        protocols : Array(Int32) = [27, 30, 31], itemized : Bool = false) : Shape
+                        protocols : Array(Int32) = [27, 30, 31], itemized : Bool = false,
+                        paused : Int32? = nil) : Shape
     Shape.new(label, setup, words, ["@SRC@/"], ->(x : String) { parsed(words, x) },
       status: status, protocols: protocols, links: true, times: true,
-      itemized: itemized, lines_chunked: true)
+      itemized: itemized, lines_chunked: true, paused: paused)
   end
 
   # The port's options for stock's words: `-a` is read as its letters and `i`

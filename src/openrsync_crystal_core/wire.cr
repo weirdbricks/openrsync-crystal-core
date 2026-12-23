@@ -1011,14 +1011,14 @@ module OpenRsyncCrystalCore
       @no_sends << IO::ByteFormat::LittleEndian.decode(Int32, payload)
     end
 
-    # Whether the peer sends more data within *span*: true at once when bytes
-    # are already waiting, false when the stream stays silent for the whole
-    # span. A chunked receiving side reads ahead with it, because a sending walk
-    # writes its first entries and then waits for an answer (see
-    # `Receiver#read_ahead`), so a silence that outlasts the span is that wait
-    # and not the end of the list. Frames that arrive meanwhile are taken as a
-    # read would take them. Without the reader fiber nothing can time out, so
-    # the answer is true and the caller reads as it always did.
+    # Whether the peer sends more data before *span* of silence: true at once
+    # when bytes are already waiting, false when nothing at all arrives for the
+    # whole span. Any frame counts as a sign of life, keepalives included, so the
+    # span is counted from the last frame, not from the call. A chunked receiving
+    # side waits with it for the next chunk of a sending walk (see
+    # `Receiver#read_ahead`). Frames that arrive meanwhile are taken as a read
+    # would take them. Without the reader fiber nothing can time out, so the
+    # answer is true and the caller reads as it always did.
     def await_data?(span : Time::Span) : Bool
       check_stopped!
       return true if @pending_pos < @pending.size
@@ -1049,6 +1049,7 @@ module OpenRsyncCrystalCore
         # The sentinel: the stream ended, and the read that follows says how.
         return true unless frame
 
+        deadline = Time.instant + span
         if frame.tag.data?
           adopt_payload(frame.payload)
           return true if @pending_pos < @pending.size
