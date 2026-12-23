@@ -1133,6 +1133,10 @@ module OpenRsyncCrystalCore
       # delay still delete there).
       blocked_at_scan = deletions_blocked?
       apply_timed(deletions, timing, blocked_at_scan, first: true)
+      # A single list's during-run takes the root's own names before the missing
+      # arguments and the make-ways, as stock's generator reaches the root first
+      # (issue 258). The rest waits for the transfer, as before.
+      waiting = apply_rooted_removals(deletions, timing, list, blocked_at_scan)
       # The missing arguments' removals come after the before-run, as stock's
       # generator reaches them after its before-run (issue 253). The make-ways
       # below come after them, as stock's generator makes them in list order.
@@ -1163,7 +1167,7 @@ module OpenRsyncCrystalCore
       # deleted from a tree that already holds what this run brought.
       apply_delayed_updates
 
-      apply_timed(deletions, timing, blocked_at_scan, first: false)
+      apply_timed(waiting, timing, blocked_at_scan, first: false)
 
       # The sender closes the first phase with its own marker. A file whose
       # bytes did not match its digest is asked for again in the round the
@@ -1295,11 +1299,11 @@ module OpenRsyncCrystalCore
 
       @rules.snapshot! if @rules.per_directory?
       kept = names_left_alone(list)
-      # A before-run reads only the directories the list holds as directories,
-      # as stock does. A name the list holds as a link or a file is made way for
-      # later, and what is in its directory goes then, in the list's order
-      # (issue 258).
-      kept |= names_not_directories(list) if timing.deletes_first?
+      # A before-run and a single list's during-run read only the directories the
+      # list holds as directories, as stock does. A name the list holds as a link
+      # or a file is made way for later, and what is in its directory goes then,
+      # in the list's order (issue 258).
+      kept |= names_not_directories(list) if timing.deletes_first? || timing.during?
       Delete.scan(@sink, list, @rules, @options, backup: backup_protect,
         trouble: delete_trouble, protocol: @session.protocol, kept: kept)
     end
@@ -1310,6 +1314,19 @@ module OpenRsyncCrystalCore
       names = Set(String).new
       list.entries.each { |entry| names << entry.name unless entry.directory? }
       names
+    end
+
+    # The removals of a single list's during-run that the root makes itself, run
+    # before the missing arguments and the make-ways (see #run_single). Returns
+    # the ones that wait for the transfer. A scan that could not read a directory
+    # keeps its order (`#without_unsearched`), so nothing moves then.
+    private def apply_rooted_removals(deletions : Array(Delete::Candidate)?, timing : DeleteMode,
+                                      list : FileList, blocked : Bool) : Array(Delete::Candidate)?
+      return deletions unless deletions && timing.during? && @scan_failures.empty?
+
+      rooted, deferred = Delete.split_rooted(deletions, list)
+      apply_deletions(rooted, blocked) unless rooted.empty?
+      deferred
     end
 
     # Runs the deletions at the moment the timing names: before the transfer

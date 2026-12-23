@@ -376,6 +376,29 @@ class InteropDeleteSafetyTest < Minitest::Test
     end
   end
 
+  # A single list's during-run takes the root's own names first, as stock's
+  # generator reaches the root before any other entry: with a cap that bites,
+  # `topold` goes before the missing arguments' removals (issue 258). The tree
+  # is `:root_first`, where no listed directory has a name to remove, so only
+  # the root's own removal and the missing arguments compete for the cap.
+  def test_a_single_list_during_run_takes_the_root_first_like_stock
+    [31, 30, 29, 27].each do |protocol|
+      [0, 1, 2, 3, 4, 100].each do |limit|
+        words = ["-R", "-i", "--stats", "--no-inc-recursive", "--delete-during",
+                 "--delete-missing-args", "--max-delete=#{limit}"]
+        what = "push #{words.join(' ')} at #{protocol}"
+        reference = stock_run(:push, words, protocol, :root_first, ours: false)
+        ours = stock_run(:push, words, protocol, :root_first, ours: true)
+
+        assert_equal reference.exit_code, ours.exit_code, what
+        assert_equal reference.dest, ours.dest, what
+        assert_equal limit_lines(reference.diagnostics), limit_lines(ours.diagnostics), what
+        assert_equal deleting_lines(reference.output), deleting_lines(ours.output), what
+        assert_equal deleted_count_lines(reference.output), deleted_count_lines(ours.output), what
+      end
+    end
+  end
+
   # === this shard's client ===
 
   # This shard's client pulls from a stock sender: the unreadable directory is
@@ -558,6 +581,10 @@ class InteropDeleteSafetyTest < Minitest::Test
   # whose parent is there, and a name the sink does not hold.
   MISSING_NAMES = %w[gd gf gone ln n/ex nothere]
 
+  # The missing arguments of the `:root_first` tree: a tree, a file and an empty
+  # directory, each named by `-R`.
+  ROOT_FIRST_NAMES = %w[gd gf gone]
+
   private def missing_sources(source : String) : Array(String)
     ["#{source}/./"] + MISSING_NAMES.map { |name| "#{source}/./#{name}" }
   end
@@ -596,7 +623,11 @@ class InteropDeleteSafetyTest < Minitest::Test
     with_tree(shape) do |source, dest|
       peer = ours ? ["--rsync-path=#{server_binary}"] : [] of String
       argv = ["-a", "--protocol=#{protocol}"] + words + ["-e", stand_in] + peer
-      sources = shape == :missing_names ? missing_sources(source) : ["#{source}/"]
+      sources = case shape
+                when :missing_names then missing_sources(source)
+                when :root_first    then ["#{source}/./"] + ROOT_FIRST_NAMES.map { |name| "#{source}/./#{name}" }
+                else                     ["#{source}/"]
+                end
       sources << "#{source}-gone" if shape == :missing_arg
       sources << "#{source}-barred/in/" if shape == :barred_arg
       if direction == :pull
@@ -629,6 +660,9 @@ class InteropDeleteSafetyTest < Minitest::Test
   # * `:nested`: nothing is unreadable; the sink holds `z/deep/inner/b`, an
   #   empty `z/deep/empty` and an empty `e1`, so a cap stops inside a directory,
   #   between two of them and before one.
+  # * `:root_first`: the sink's `a/old` and `z/old` are gone, so the only names
+  #   to remove are the root's `topold` and the missing arguments `gd`, `gf` and
+  #   `gone` (`ROOT_FIRST_NAMES`), which the root's own removal must precede.
   # * `:linked_dir`: the source holds a symlink `lk` to `top`, and the sink holds
   #   a directory `lk` with a file `l` in it, which a make-way empties (issue 258).
   # * `:missing_names`: the source holds a file `mf` where the sink holds a
@@ -656,6 +690,9 @@ class InteropDeleteSafetyTest < Minitest::Test
       stamp(source)
       stamp(dest)
       case shape
+      when :root_first
+        File.delete(File.join(dest, "a", "old"))
+        File.delete(File.join(dest, "z", "old"))
       when :unreadable then File.chmod(File.join(source, "locked"), 0o000)
       when :unreadable_both
         File.chmod(File.join(source, "locked"), 0o000)
@@ -694,6 +731,13 @@ class InteropDeleteSafetyTest < Minitest::Test
     if shape == :unreadable_sink || shape == :unreadable_both
       Dir.mkdir_p(File.join(dest, "a", "locked"))
       File.write(File.join(dest, "a", "locked", "precious"), "precious\n")
+    end
+    if shape == :root_first
+      Dir.mkdir_p(File.join(dest, "gd", "sub"))
+      File.write(File.join(dest, "gd", "a"), "a\n")
+      File.write(File.join(dest, "gd", "sub", "b"), "b\n")
+      File.write(File.join(dest, "gf"), "gf\n")
+      Dir.mkdir_p(File.join(dest, "gone"))
     end
     if shape == :linked_dir
       File.symlink("top", File.join(source, "lk"))

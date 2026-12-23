@@ -206,6 +206,19 @@ module OpenRsyncCrystalCore
       {kept, order.any? { |_, index| index > limit }}
     end
 
+    # Splits the candidates into the ones the root removes itself and the rest.
+    # A name the root removes is one no directory above it is listed as: stock's
+    # `--delete-during` reaches the root before any other entry of a single
+    # list, so these go before the missing arguments and the make-ways (issue
+    # 258). A name under a listed directory waits for that directory's turn.
+    def split_rooted(candidates : Array(Candidate), list : FileList) : {Array(Candidate), Array(Candidate)}
+      _, listed = described_names(list)
+      candidates.partition do |candidate|
+        parts = normalise(candidate.name).split('/')
+        (1...parts.size).none? { |size| listed.includes?(parts[0, size].join('/')) }
+      end
+    end
+
     # The position in the list of the directory a name belongs to: the name
     # itself when the list names it, else the nearest ancestor it names, and the
     # root (`.`, or -1 when the list does not name it) for a top-level name.

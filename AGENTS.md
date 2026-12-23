@@ -1363,19 +1363,26 @@ a local run, a pull and a push.
     --delete-missing-args --max-delete=1` with a directory `a` replaced by a file
     and a missing `zz`.
   - Under `--delete-during` with a single list (29 and 27, or
-    `--no-inc-recursive` at 30 and 31) the missing arguments and the make-ways go
-    before the root's own removals, where stock removes those first (issue 258).
+    `--no-inc-recursive` at 30 and 31) a listed directory's removals still come
+    after the missing arguments, where stock has them in list order: a `a/old`
+    under a listed `a` goes after `gd/sub/b` for a missing `gd` here, and stock
+    removes it first (pull at 27, `--no-inc-recursive`, caps 2 to 6, missing
+    arguments; issue 258). The missing arguments and the make-ways are not in
+    list order either (see the make-way of a regular file above).
   - Under `--delete-after` and `--force` a file over a directory is made with the
     file's data, as in the first case.
-  Under `--delete-before` the scan reads only the directories the list holds
-  as directories (issue 258). A name the list holds as a link or a file is not
-  searched: its directory is emptied when it makes way, in the list's order,
-  as stock does. Before this, the scan removed what was in such a directory
-  with the before-run, so a cap that bit spent itself on those names first.
-  Measured with a push and a pull (stock 3.5.0 and the port's CLI) at 27, 29,
-  30 and 31, with and without `-b`, `-n` and a missing argument, caps 0 to 6
-  and none, over a tree with a root scan and a symlink where the sink holds a
-  directory (`:linked_dir` in the safety spec, the lines compared in order).
+  Under `--delete-before` and a single list's `--delete-during` the scan reads
+  only the directories the list holds as directories (issue 258). A name the
+  list holds as a link or a file is not searched: its directory is emptied when
+  it makes way, in the list's order, as stock does. Before this, the scan removed
+  what was in such a directory first, so a cap that bit spent itself on those
+  names too early. A single list's during-run also takes the root's own removals
+  (a name no listed directory above it holds, `Delete.split_rooted`) before the
+  missing arguments and the make-ways, as stock's generator reaches the root
+  first. Measured with a push and a pull (stock 3.5.0 and the port's CLI) at 27,
+  29, 30 and 31, with and without `-b` and `-n`, caps 0 to 6 and none, both
+  list shapes (`-R` with `s/./.` and a plain `s/`), with and without missing
+  arguments (`:linked_dir` and `:root_first` in the safety spec).
   A protected-kept directory is not named (see the notices bullet below).
   The `--delete-missing-args` notices (`cannot delete non-empty directory`)
   come before the make-way's in this order, and stock prints them in list
