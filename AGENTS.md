@@ -4243,6 +4243,18 @@ entry points, so change the list in both places together.
     the cap has room at its turn (`dry_room_for_kept?`), and counts it against the cap, as
     stock does (measured at 27, 30 and 31, `-n` and `-b` too, every timing,
     caps 0 to 6: the counts and the names match).
+  - `cannot delete non-empty directory: NAME` under `-b` (`Delete.apply`,
+    `left_behind`, `held_directory?`): a non-top directory a removal left behind
+    that still holds a directory the run left behind is named a second time, as
+    stock names it (`top/keepd` when `top/keepd/q` is kept); the top one and the one
+    below it are named once. Measured with rsync 3.5.0 at 27, 30 and 31, every
+    timing, `-n` and `-b --max-delete`: the same names and counts, and the same
+    trees at `-a`, `-av` and `-avv`.
+  - Not done (found while measuring part 2): at `-vv` stock prints `backed up NAME to
+    NAME~` before each `-b` removal, and this port prints nothing there. Under
+    `--delete-after` and `--delete-delay` with a cap the `(N skipped)` summary line
+    comes before the kept-directory lines, where stock puts it last; the base
+    binary already does this, so the order is not from this change.
   - `[sender] hiding file|directory NAME because of pattern P` at -vv on a pull
     from this port as the sending server (`Rules#hiding_pattern`,
     `Rules#notice_hiding`, `Sender#report_hiding`): the notice is set on the

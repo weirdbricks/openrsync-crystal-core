@@ -103,6 +103,24 @@ class Issue272WholeFileTest < Minitest::Test
     end
   end
 
+  # Under -b a removal leaves a backed-up copy behind, so the directories above
+  # it stay: stock names a directory below the top that holds a directory it
+  # left a second time, and the top once (measured with rsync 3.5.0).
+  def test_a_backed_up_tree_names_its_kept_directories_as_stock_does
+    sink, source = fixtures
+    with_dirs(sink, source) do |_root, src, dst|
+      Dir.mkdir_p(File.join(dst, "top", "keepd", "q"))
+      File.write(File.join(dst, "top", "keepd", "q", "f"), "stale\n")
+      output = run_stock(["-avv", "--delete", "-b", "--filter=P keep", "--protocol=31",
+                          "-e", stand_in, "--rsync-path=#{server_binary}",
+                          "#{src}/", "host:#{dst}/"])
+      assert_equal 2, output.scan("cannot delete non-empty directory: top/keepd\n").size,
+        "top/keepd is named twice"
+      assert_equal 1, output.scan("cannot delete non-empty directory: top\n").size,
+        "top is named once"
+    end
+  end
+
   # At -vv a sending server tells what its rules hide from a pull, as stock's
   # sender does, and the name is not sent.
   def test_a_hidden_name_is_told_at_verbose_two_on_a_pull

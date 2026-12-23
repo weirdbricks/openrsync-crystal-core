@@ -848,6 +848,8 @@ module OpenRsyncCrystalCore
       # names). Candidates come children first, so a directory's answer is in
       # by the time its own turn comes.
       blocked = Set(String).new
+      # The parents of the directories a removal left behind (see below).
+      holding = Set(String).new
       candidates.each do |candidate|
         # Called before each name, so a run that was asked to stop does not
         # take the rest of a long list of removals with it.
@@ -897,7 +899,7 @@ module OpenRsyncCrystalCore
                  copy_refused.try(&.call(candidate, refused))
                end) { |error| failed += 1; warn.try(&.call(candidate, error)) }
           # A name that is still there keeps its parent from being empty.
-          blocked << File.dirname(candidate.path) if still_there?(candidate.path)
+          left_behind(candidate, blocked, holding, kept) if still_there?(candidate.path)
           next
         end
 
@@ -908,6 +910,25 @@ module OpenRsyncCrystalCore
       end
       Counts.new(counts.regular, counts.dirs, counts.symlinks, counts.devices,
         counts.specials, skipped, failed)
+    end
+
+    # A name a removal left behind keeps its parent from being empty. A directory
+    # below the top that holds a directory a removal left behind is named a second
+    # time (measured under -b with stock 3.5.0: `top/keepd` is named twice when
+    # `top/keepd/q` is kept).
+    private def left_behind(candidate : Candidate, blocked : Set(String), holding : Set(String),
+                            kept : Proc(Candidate, Nil)?) : Nil
+      blocked << File.dirname(candidate.path)
+      told_twice = held_directory?(candidate) && holding.includes?(candidate.path)
+      holding << File.dirname(candidate.path) if candidate.directory?
+      kept.try(&.call(candidate)) if told_twice
+    end
+
+    # Whether a name left behind is a directory with something in it, which is
+    # what stock names "cannot delete non-empty directory" for.
+    private def held_directory?(candidate : Candidate) : Bool
+      candidate.directory? && !candidate.top? && File.directory?(candidate.path) &&
+        !Dir.empty?(candidate.path)
     end
 
     # Adds one removed name to the counts. The kind is read from the sink, so
