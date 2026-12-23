@@ -969,7 +969,8 @@ module OpenRsyncCrystalCore
     # argument another names itself). The first copy keeps its place. A second
     # chunk for a directory made a stock receiver refuse the list (issue 273:
     # `refusing flist for cleared dir_ndx`), and a second copy of an entry is
-    # the same name twice, so one copy per name and kind is what stock sends.
+    # the same name twice, which a receiver folds: stock does list it twice, so
+    # its `--stats` count is higher than this side's.
     private def merge_described(nodes : Array(Node)) : Array(Node)
       merged = [] of Node
       index = {} of {String, Bool} => Int32

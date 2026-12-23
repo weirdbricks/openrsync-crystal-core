@@ -927,7 +927,8 @@ class SenderChunkedTest < Minitest::Test
 
   # A list already in hand breaks into one chunk per directory by cursor:
   # every planned chunk arrives exactly once, in plan order, and the chunk
-  # count the sender reports is the plan's length plus the first chunk.
+  # count the sender reports is the plan's length plus the first chunk. A file
+  # named beside its directory is listed once (issue 273).
   def test_a_chunked_push_of_a_list_in_hand_walks_the_whole_plan
     with_tree(dirs: 3, files: 1) do |source|
       names = OpenRsyncCrystalCore::FilesFrom.parse_all(
@@ -936,9 +937,9 @@ class SenderChunkedTest < Minitest::Test
         read = chunk_names(peer, chunks_reader(transfer), done)
 
         assert_equal [{nil, ["d0", "d1", "d2"]},
-                      {"d0", ["d0/f0.txt", "d0/f0.txt"]},
-                      {"d1", ["d1/f0.txt", "d1/f0.txt"]},
-                      {"d2", ["d2/f0.txt", "d2/f0.txt"]}], read
+                      {"d0", ["d0/f0.txt"]},
+                      {"d1", ["d1/f0.txt"]},
+                      {"d2", ["d2/f0.txt"]}], read
         assert_entries_sit_in_their_directory(read)
         assert_equal 4, sender.chunks_written
       end
@@ -994,7 +995,7 @@ class SenderChunkedTest < Minitest::Test
 
         assert_equal [{nil, ["d0"]},
                       {"d0", ["d0/deep", "d0/f0.txt"]},
-                      {"d0/deep", ["d0/deep/g0.txt", "d0/deep/g0.txt"]}], read
+                      {"d0/deep", ["d0/deep/g0.txt"]}], read
         assert_entries_sit_in_their_directory(read)
         assert_equal 3, sender.chunks_written
       end
