@@ -655,6 +655,33 @@ class InteropDeleteSafetyTest < Minitest::Test
     end
   end
 
+  # A chunked pull at protocol 31 removes a directory's extraneous names when that
+  # directory's chunk is handled, so their `*deleting` lines come before the item
+  # lines of the same directory, as stock's do (issue 286). Below 31 the removals
+  # wait for the last chunk, so this is only asserted at 31.
+  def test_our_chunked_pull_removes_a_directory_before_its_items_at_31
+    reference = stock_run(:pull, ["--delete-during", "-i"], 31, :stale, ours: false)
+    assert order_of(reference.output, "*deleting", "a/old") < order_of(reference.output, ">f+++++++++", "a/new"),
+      "stock's own order"
+
+    with_tree(:stale) do |source, dest|
+      itemized = IO::Memory.new
+      run_client(:pull, source, dest, 31, OpenRsyncCrystalCore::DeleteMode::During,
+        peer: :stock, output: itemized, inc_recurse: true)
+
+      assert_equal reference.dest, tree(dest), "the tree"
+      assert order_of(itemized.to_s, "*deleting", "a/old") < order_of(itemized.to_s, ">f+++++++++", "a/new"),
+        "our order: #{itemized}"
+    end
+  end
+
+  # The line number of the first line that starts with *start* and ends with
+  # *ending*, or the count of lines when there is none (which fails any `<`).
+  private def order_of(output : String, start : String, ending : String) : Int32
+    index = output.lines.index { |line| line.starts_with?(start) && line.ends_with?(ending) }
+    index || output.lines.size
+  end
+
   # Our client pulling says what stock says when the cap stops it: the line goes
   # to its diagnostics, the directories to its output (the lines a `-i` run
   # prints), and the tree and the cap's exit agree with stock's.

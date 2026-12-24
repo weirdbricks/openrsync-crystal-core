@@ -211,8 +211,8 @@ module OpenRsyncCrystalCore
     @burst_complete = false
 
     # The I/O error bits a directory after the first burst was judged with, by
-    # its chunk's position: a chunked pull removes after its last chunk, so the
-    # bits are kept from the walk (see #chunk_blocked?).
+    # its chunk's position: a chunk is judged when the walk reaches it, and the
+    # bits are kept from then on (see #chunk_blocked?).
     @judged_bits = {} of Int32 => Int32
 
     # The chunk position from which an I/O error the wire brought during the
@@ -1505,17 +1505,16 @@ module OpenRsyncCrystalCore
       # cannot disagree about what the sink holds.
       #
       # An untimed `--delete` does reach here at protocol 30 and above, where
-      # `DeleteMode#settled` reads it as a during-run (`compat.c:683`). On this
-      # side's *server* role — the receiving half of a push — that timing has
-      # already cleaned each directory as its chunk retired (#process_chunk),
-      # which is what the reference's generator does, and a second scan here
-      # would find nothing left to do. A chunked *pull* keeps the whole-list
-      # scan, for the reason recorded under "Deliberate divergences": its
-      # requests go out a window at a time, and knowing a directory is complete
-      # is exactly what a window cannot promise. Nothing a chunk describes is up
-      # for deletion (`Delete.scan` skips what the list names), so the entries
-      # reached and the tree left behind are the ones the reference's own
-      # during-run reaches.
+      # `DeleteMode#settled` reads it as a during-run (`compat.c:683`). A
+      # during- or delay-run is decided per directory as its chunk retires
+      # (#process_chunk, `#deletes_per_chunk?`), so a second scan here would find
+      # nothing left to do. A chunked *pull* below protocol 31 keeps the
+      # whole-list scan: stock keeps every directory once the I/O-error bit is in
+      # the list, and that bit can come in a later chunk than the directory's
+      # own, so only the end of the list says it (issue 286, "Deliberate
+      # divergences"). Nothing a chunk describes is up for deletion
+      # (`Delete.scan` skips what the list names), so the entries reached and the
+      # tree left behind are the ones the reference's own during-run reaches.
       apply_delayed_updates
       # A delay-run's removals, decided as each chunk retired, land here: after
       # the data is in and before the directories are closed (as the single
@@ -1852,8 +1851,9 @@ module OpenRsyncCrystalCore
     end
 
     # Whether the deletions of this transfer are decided as each chunk retires,
-    # which is the receiving side of a *push* under a during- or delay-run: the
-    # peer is a stock client's sender, and its generator decides a directory's
+    # which is the receiving side of a *push* under a during- or delay-run (and
+    # a pull from protocol 31, see below): the peer is a stock client's sender,
+    # and its generator decides a directory's
     # removals the moment that directory's chunk is done (`delete_in_dir()`),
     # not once the whole tree is known. A during-run removes them then; a
     # delay-run holds them until the transfer's data is in
@@ -1861,12 +1861,15 @@ module OpenRsyncCrystalCore
     # the chunk retires for both (measured at 30 and 31: a directory before the
     # sender's I/O error is cleaned, and the ones after it are not).
     #
-    # Only this side's *server* role decides per chunk. A chunked *pull* still
-    # scans once the last chunk is in, because its requests go out a window at
-    # a time and a window is not a promise that a directory is complete; the
-    # entries reached and the tree left behind are the same either way.
+    # A chunked *pull* decides per chunk too from protocol 31, where stock judges
+    # each directory by the I/O-error bits its own chunk carried (issue 233).
+    # Below 31 it still scans once the last chunk is in: stock's pull keeps every
+    # directory once the bit is in the list, and a later chunk can carry it
+    # (issue 286). The removals are then the same, only their moment differs.
     private def deletes_per_chunk? : Bool
-      @server && deleting? && (delete_timing.during? || delete_timing.delay?)
+      return false unless deleting? && (delete_timing.during? || delete_timing.delay?)
+
+      @server || @session.protocol >= 31
     end
 
     # Remembers the rule files of the directory a chunk is about as the sink holds
@@ -1978,8 +1981,8 @@ module OpenRsyncCrystalCore
     # its chunk has retired: a follower of a hard link that is not linked yet, a
     # delayed update's renames, and the removals still to come inside the
     # directory of a name the list does not name (a push's `--delete-delay`
-    # holds them to the end of the transfer, a pull makes them after its last
-    # chunk). A push's `--delete-during` removal is already made by now.
+    # holds them to the end of the transfer, a pull below 31 makes them after its
+    # last chunk). A push's `--delete-during` removal is already made by now.
     # Conservative where it cannot tell: a directory it cannot list counts as
     # having work left.
     private def work_left_in?(chunks : FileChunks, chunk : FileChunks::Chunk,
