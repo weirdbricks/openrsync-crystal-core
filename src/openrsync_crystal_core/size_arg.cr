@@ -163,7 +163,7 @@ module OpenRsyncCrystalCore
     private def refuse_range!(resolved : Int64, min_value : Int64, option : String,
                               value : String) : Int64
       raise too_large(option, value) if resolved < 0
-      raise too_small(option, value) if resolved < min_value && resolved != 0
+      raise too_small(option, value, min_value) if resolved < min_value && resolved != 0
 
       resolved
     end
@@ -176,9 +176,24 @@ module OpenRsyncCrystalCore
       Error.new("--#{option}=#{value} is too large")
     end
 
-    private def too_small(option : String, value : String) : Error
+    private def too_small(option : String, value : String, min_value : Int64) : Error
       Error.new("--#{option}=#{value} is too small " \
-                "(min: #{MIN_MAX_ALLOC_TEXT} or 0 for unlimited)")
+                "(min: #{big_num(min_value)} or 0 for unlimited)")
+    end
+
+    # rsync's `do_big_num(n, 3, NULL)` for a minimum: a plain count below a
+    # KiB, else three significant digits and a binary suffix (`512`, `1.00M`).
+    private def big_num(value : Int64) : String
+      return value.to_s if value < 1024
+
+      scaled = value.to_f
+      unit = 0
+      while scaled >= 1024 && unit < 5
+        scaled /= 1024
+        unit += 1
+      end
+      digits = scaled < 10 ? 2 : (scaled < 100 ? 1 : 0)
+      "%.#{digits}f%s" % {scaled, "KMGTP"[unit - 1]}
     end
   end
 end

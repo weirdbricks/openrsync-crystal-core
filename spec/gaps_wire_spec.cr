@@ -70,6 +70,16 @@ class GapsWireTest < Minitest::Test
     assert_includes error.message.to_s, "--bwlimit=5 is too small"
   end
 
+  # A size option names its own minimum, the way stock's `do_big_num` does:
+  # `--bwlimit` says 512 (its rate floor in bytes), not `--max-alloc`'s 1.00M.
+  def test_a_minimum_is_named_by_its_own_value
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      OpenRsyncCrystalCore::SizeArg.parse_size("1b", "bwlimit", 512_i64, 'K')
+    end
+    assert_equal "--bwlimit=1b is too small (min: 512 or 0 for unlimited)", error.message
+    assert_equal 512_i64, OpenRsyncCrystalCore::SizeArg.parse_size("0.5K", "bwlimit", 512_i64, 'K')
+  end
+
   def test_a_size_adjustment_below_the_minimum_is_too_small
     error = assert_raises(OpenRsyncCrystalCore::Error) do
       OpenRsyncCrystalCore::SizeArg.parse_max_alloc("1M-1")

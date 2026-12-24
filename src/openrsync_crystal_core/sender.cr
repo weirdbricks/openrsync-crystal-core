@@ -104,6 +104,11 @@ module OpenRsyncCrystalCore
     # command is the caller's: a server hands over its diagnostics stream.
     property diagnostics : IO?
 
+    # Where the lines stock prints as info go, such as "skipping directory
+    # NAME" for a listed directory under `--no-dirs`: stock's stdout, which
+    # the client hands over. Nil (the default) writes them nowhere.
+    property info_output : IO?
+
     # Whether this side is the server half of the connection, which is what
     # rsync's `am_server` decides in two places a sender can tell. Only a
     # client sends its filter list (`send_filter_list()` is the client's), so
@@ -854,7 +859,8 @@ module OpenRsyncCrystalCore
               "--files-from takes one source directory, got #{@sources.size}")
           end
 
-          LocalTree.from_list(@sources.first, names, @options.recursive, @rules,
+          skipped_dirs = [] of String
+          listed = LocalTree.from_list(@sources.first, names, @options.recursive, @rules,
             follow, @options.one_file_system > 0, errors: skipped,
             failures: @io_failures, vanished: @vanished_names,
             diagnostics: @diagnostics, relative: keeps_paths?,
@@ -862,7 +868,12 @@ module OpenRsyncCrystalCore
             missing: LocalTree::MissingNames.new(
               delete_missing: @options.delete_missing_args,
               ignore_missing: @options.missing_args_ignored?,
-              inc_recurse: @session.inc_recurse?))
+              inc_recurse: @session.inc_recurse?),
+            nodirs: @options.nodirs && !@server, skipped_dirs: skipped_dirs)
+          skipped_dirs.each do |name|
+            @info_output.try(&.puts(LogFile.escaped("skipping directory #{name}")))
+          end
+          listed
         else
           sources, missing = present_sources
           @missing = missing
@@ -909,7 +920,9 @@ module OpenRsyncCrystalCore
 
       sources = [] of String
       @sources.each do |source|
-        if parent_absent?(source)
+        if dir = LocalTree.unenterable_source(source)
+          report_message(%(rsync: [sender] change_dir "#{dir}" failed: No such file or directory (2)),
+            IOTag::Error)
           @skipped << "#{source}: change_dir failed: No such file or directory"
           @io_failures << source
         else
@@ -917,16 +930,6 @@ module OpenRsyncCrystalCore
         end
       end
       sources
-    end
-
-    # Whether the directory a source name sits in is not there, for a name that
-    # is not there either (a name that exists has a parent that does).
-    private def parent_absent?(source : String) : Bool
-      return false if File.directory?(File.dirname(source.rstrip('/')))
-
-      File.info?(source, follow_symlinks: false).nil?
-    rescue File::Error
-      false
     end
 
     # Hands the peer our rules so it can delete what they exclude, ported from

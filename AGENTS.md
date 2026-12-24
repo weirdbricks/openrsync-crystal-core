@@ -5193,6 +5193,41 @@ it did when every answer took the second pass.
 
 ## Smaller notes
 
+- **`-h` is a level of the statistics and the progress line (issue 285).**
+  `HumanLevel` is stock's `human_readable`: `Plain` (`--no-h`, digits), `Grouped`
+  (the default, commas), `Decimal` (`-h`, base 1000) and `Binary` (`-hh`, base
+  1024, and a third `h` changes nothing). `TransferStats#report` and `#summary`
+  take it, and so does `Progress.new`. Byte counts, the rate and the progress
+  column scale under `Decimal` and `Binary`; counts and the speedup keep their
+  commas; the progress counters (`xfr#`, `to-chk=`) are plain at every level.
+  `-i --out-format=%l|%b` ignores the level in stock (measured), so it has none.
+
+- **A source stock cannot change into is announced (issue 284).** Without
+  `--relative` the sender changes into the directory a name sits in, so a
+  missing parent (`no/such` names `no`) fails there, and a name with a trailing
+  slash is its own directory (`gone/` names `gone`, `s/sub/nope/` names
+  `s/sub/nope`). `LocalTree.unenterable_source` gives that directory, and the
+  sender writes `rsync: [sender] change_dir "ABS" failed: No such file or
+  directory (2)` on its diagnostics (the wire on a server), counts an I/O error
+  and leaves the name out, exit 23, even under `--ignore-missing-args`
+  (measured with stock 3.5.0). Under `--relative` nothing is changed into.
+
+- **`--no-dirs` skips a listed directory on a push (issue 283).** With
+  `--files-from` and no `-r`, a named directory (`dir`, `dir/`, `.`) is left
+  out, and a sending client prints "skipping directory NAME" on `info_output`,
+  as stock prints it on stdout (measured). That is `Options#nodirs`, which a
+  caller sets only when `--no-dirs` was written, since `dirs` is true by
+  default under a list. A server sender (a pull) never skips: stock's receiver
+  creates the directory it lists bare. Its parents still travel. Not matched:
+  under `--no-dirs`, a pull of `dir/` (stock refuses the contents with exit 4).
+
+- **`--bwlimit` reaches the peer in KiB rounded to the nearest, half up.**
+  Measured on stock 3.5.0: `0.5` and `1.5` (KiB) send 1 and 2, `1.9k` sends 2,
+  `1MB` sends 977, and a value under 512 bytes is refused as "too small (min:
+  512 or 0 for unlimited)". `ServerArgs` follows that rounding (it used to
+  truncate, and dropped anything under 1 KiB), and never sends 0 for a limit
+  that is set. The peer's value is read back through `SizeArg` as KiB.
+
 - **The peer's log channel is bounded in bytes.** Retained non-data frames are
   truncated to `Wire::PEER_MESSAGE_MAX` and the stash keeps under
   `Wire::PEER_MESSAGE_BUDGET` in total, so a peer streaming big `MSG_INFO`

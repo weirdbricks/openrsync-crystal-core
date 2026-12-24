@@ -14,6 +14,22 @@
 # OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 module OpenRsyncCrystalCore
+  # How stock's `-h` (`human_readable`) writes a number in the statistics and
+  # the progress line, measured with stock rsync 3.5.0. `--no-h` is Plain, the
+  # default is Grouped (commas), `-h` is Decimal (base 1000, K/M/G/T with two
+  # decimals) and `-hh` is Binary (base 1024); a third `h` changes nothing.
+  #
+  # Counts (`Number of files`, the breakdowns, the speedup) take commas at
+  # every level but Plain. Byte counts and rates are the ones Decimal and
+  # Binary scale, below 1000 (1024) as plain digits. The progress line's file
+  # counters (`to-chk=`, `xfr#`) are plain at every level.
+  enum HumanLevel
+    Plain   = 0
+    Grouped = 1
+    Decimal = 2
+    Binary  = 3
+  end
+
   # What one transfer did, the counters openrsync keeps in `struct sess` and
   # prints through `stats_output()` and `stats_log()` (`session.c`).
   #
@@ -170,15 +186,15 @@ module OpenRsyncCrystalCore
 
       # ` (reg: 3, dir: 2)`, naming only the kinds that have an entry, or an
       # empty string when there is none, as stock leaves the breakdown out.
-      def breakdown : String
+      def breakdown(level : HumanLevel = HumanLevel::Grouped) : String
         return "" if total.zero?
 
         parts = [] of String
-        parts << "reg: #{TransferStats.grouped(@regular)}" unless @regular.zero?
-        parts << "dir: #{TransferStats.grouped(@directories)}" unless @directories.zero?
-        parts << "link: #{TransferStats.grouped(@links)}" unless @links.zero?
-        parts << "dev: #{TransferStats.grouped(@devices)}" unless @devices.zero?
-        parts << "special: #{TransferStats.grouped(@specials)}" unless @specials.zero?
+        parts << "reg: #{TransferStats.count_text(@regular, level)}" unless @regular.zero?
+        parts << "dir: #{TransferStats.count_text(@directories, level)}" unless @directories.zero?
+        parts << "link: #{TransferStats.count_text(@links, level)}" unless @links.zero?
+        parts << "dev: #{TransferStats.count_text(@devices, level)}" unless @devices.zero?
+        parts << "special: #{TransferStats.count_text(@specials, level)}" unless @specials.zero?
         " (#{parts.join(", ")})"
       end
     end
@@ -211,6 +227,51 @@ module OpenRsyncCrystalCore
     def self.grouped_fixed(value : Float64) : String
       whole, fraction = ("%.2f" % value).split('.')
       "#{group_digits(whole)}.#{fraction}"
+    end
+
+    # A count at `level`: plain digits, or grouped with commas.
+    def self.count_text(value : Int64, level : HumanLevel) : String
+      level.plain? ? value.to_s : grouped(value)
+    end
+
+    # A byte count at `level`. Decimal and Binary print a count below 1000
+    # (1024) as it is, and a larger one in K, M, G or T with two decimals.
+    def self.size_text(value : Int64, level : HumanLevel) : String
+      case level
+      in .plain?   then value.to_s
+      in .grouped? then grouped(value)
+      in .decimal? then value < 1000 ? value.to_s : scaled(value.to_f, 1000.0)
+      in .binary?  then value < 1024 ? grouped(value) : scaled(value.to_f, 1024.0)
+      end
+    end
+
+    # A rate in bytes a second at `level`: two decimals, scaled the way
+    # #size_text scales a count.
+    def self.rate_text(value : Float64, level : HumanLevel) : String
+      case level
+      in .plain?   then "%.2f" % value
+      in .grouped? then grouped_fixed(value)
+      in .decimal? then value < 1000 ? "%.2f" % value : scaled(value, 1000.0)
+      in .binary?  then value < 1024 ? grouped_fixed(value) : scaled(value, 1024.0)
+      end
+    end
+
+    # The ratio the speedup prints: two decimals, commas at every level but
+    # Plain (it is never scaled).
+    def self.ratio_text(value : Float64, level : HumanLevel) : String
+      level.plain? ? "%.2f" % value : grouped_fixed(value)
+    end
+
+    # A value in the units `base` makes, K, M, G or T with two decimals (`1.25K`).
+    # The unit is the last one a value needs, so 999999 at base 1000 is
+    # `1000.00K`, as stock prints it.
+    private def self.scaled(value : Float64, base : Float64) : String
+      unit = 0
+      while value >= base && unit < 4
+        value /= base
+        unit += 1
+      end
+      "%.2f%s" % {value, unit.zero? ? "" : "KMGT"[unit - 1].to_s}
     end
 
     # Per-category ceiling for a deletion count a peer reports, rsync's
@@ -319,49 +380,55 @@ module OpenRsyncCrystalCore
     # out: created names below 29, deletions below 31. A breakdown is left out
     # when its count is zero, and the file-list times when neither this side
     # sent the list nor the peer sent its times (below 29).
-    def report(io : IO) : Nil
+    #
+    # `level` is stock's `-h` (see HumanLevel): the default is the counts and
+    # bytes with commas, as stock prints them without the option.
+    def report(io : IO, level : HumanLevel = HumanLevel::Grouped) : Nil
+      count = ->(value : Int64) { TransferStats.count_text(value, level) }
+      size = ->(value : Int64) { TransferStats.size_text(value, level) }
       io.puts
-      io.puts "Number of files: #{TransferStats.grouped(@total_files)}#{@listed.breakdown}"
+      io.puts "Number of files: #{count.call(@total_files)}#{@listed.breakdown(level)}"
       if @protocol >= 29
-        io.puts "Number of created files: #{TransferStats.grouped(@created.total)}#{@created.breakdown}"
+        io.puts "Number of created files: #{count.call(@created.total)}#{@created.breakdown(level)}"
       end
       if @protocol >= 31
         deleted = deleted_kinds
-        io.puts "Number of deleted files: #{TransferStats.grouped(@deleted_files)}#{deleted.breakdown}"
+        io.puts "Number of deleted files: #{count.call(@deleted_files)}#{deleted.breakdown(level)}"
       end
-      io.puts "Number of regular files transferred: #{TransferStats.grouped(@files_transferred)}"
-      io.puts "Total file size: #{TransferStats.grouped(@total_size)} bytes"
-      io.puts "Total transferred file size: #{TransferStats.grouped(@transferred_size)} bytes"
-      io.puts "Literal data: #{TransferStats.grouped(@unmatched)} bytes"
-      io.puts "Matched data: #{TransferStats.grouped(@matched)} bytes"
+      io.puts "Number of regular files transferred: #{count.call(@files_transferred)}"
+      io.puts "Total file size: #{size.call(@total_size)} bytes"
+      io.puts "Total transferred file size: #{size.call(@transferred_size)} bytes"
+      io.puts "Literal data: #{size.call(@unmatched)} bytes"
+      io.puts "Matched data: #{size.call(@matched)} bytes"
       # A sender prints no list size: stock counts the list it receives, so its
       # own list is 0 here whatever the bytes were (measured at 27 to 31).
       list_size = @sending ? 0_i64 : @file_list_size
-      io.puts "File list size: #{TransferStats.grouped(list_size)}"
+      io.puts "File list size: #{size.call(list_size)}"
       if @sending || @protocol >= 29
         io.puts "File list generation time: #{seconds_text(@file_list_build_ms)} seconds"
         io.puts "File list transfer time: #{seconds_text(@file_list_xfer_ms)} seconds"
       end
-      io.puts "Total bytes sent: #{TransferStats.grouped(@sent)}"
-      io.puts "Total bytes received: #{TransferStats.grouped(@received)}"
+      io.puts "Total bytes sent: #{size.call(@sent)}"
+      io.puts "Total bytes received: #{size.call(@received)}"
     end
 
     # The two lines every verbose run ends with, `stats_log()`: a blank line,
     # the bytes moved and the rate, then the size and the speedup, which gets
     # the summary note (` (DRY RUN)`) after it. Sums are taken as floats so a
     # peer's large counts cannot overflow.
-    def summary(io : IO, elapsed : Time::Span) : Nil
+    def summary(io : IO, elapsed : Time::Span,
+                level : HumanLevel = HumanLevel::Grouped) : Nil
       io.puts
       seconds = elapsed.total_seconds
       moved = @sent.to_f + @received.to_f
       rate = seconds > 0 ? moved / seconds : 0.0
-      io.puts "sent #{TransferStats.grouped(@sent)} bytes  received " \
-              "#{TransferStats.grouped(@received)} bytes  " \
-              "#{TransferStats.grouped_fixed(rate)} bytes/sec"
+      io.puts "sent #{TransferStats.size_text(@sent, level)} bytes  received " \
+              "#{TransferStats.size_text(@received, level)} bytes  " \
+              "#{TransferStats.rate_text(rate, level)} bytes/sec"
 
       speedup = moved > 0 ? @total_size.to_f / moved : 0.0
-      io.puts "total size is #{TransferStats.grouped(@total_size)}  " \
-              "speedup is #{TransferStats.grouped_fixed(speedup)}#{@summary_note}"
+      io.puts "total size is #{TransferStats.size_text(@total_size, level)}  " \
+              "speedup is #{TransferStats.ratio_text(speedup, level)}#{@summary_note}"
     end
 
     # A time in milliseconds as stock prints a file-list time: seconds to three
@@ -386,8 +453,10 @@ module OpenRsyncCrystalCore
     # Least time between two lines.
     DEFAULT_INTERVAL = 0.5.seconds
 
+    # *level* is stock's `-h` for the bytes-so-far column (see HumanLevel).
     def initialize(@io : IO, @interval : Time::Span = DEFAULT_INTERVAL,
-                   @clock : Proc(Time::Instant) = -> { Time.instant })
+                   @clock : Proc(Time::Instant) = -> { Time.instant },
+                   @level : HumanLevel = HumanLevel::Grouped)
       @started = nil.as(Time::Instant?)
       @last_time = nil.as(Time::Instant?)
       @last_bytes = 0_i64
@@ -448,7 +517,7 @@ module OpenRsyncCrystalCore
     private def progress_text(so_far : Int64, percent : Int64, bytes : Int64,
                               elapsed : Time::Span, owed : Time::Span) : String
       String.build do |io|
-        io << '\r' << TransferStats.grouped(so_far).rjust(15)
+        io << '\r' << TransferStats.size_text(so_far, @level).rjust(15)
         io << ' ' << ("%3d%%" % percent) << ' ' << rate_text(bytes, elapsed)
         io << ' ' << clock_text(owed)
       end
