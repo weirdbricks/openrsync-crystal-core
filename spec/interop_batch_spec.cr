@@ -52,6 +52,32 @@ class InteropBatchTest < Minitest::Test
     end
   end
 
+  # An `--append` recording of a file the destination holds the start of. Stock's
+  # parser sets `--inplace` for `--append`, so its recording carries that bit
+  # too, and a replay without it writes the kept prefix out as zeros (measured:
+  # exit 0 and `00 00 00 00` in front of the tail).
+  def test_an_append_batch_this_side_writes_replays_with_stock_rsync
+    root = File.join(Dir.tempdir, "openrsync-batch-append-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    begin
+      source = File.join(root, "source")
+      dest = File.join(root, "dest")
+      Dir.mkdir_p(source)
+      Dir.mkdir_p(dest)
+      File.write(File.join(source, "a"), "0123456789abcdef\n")
+      File.write(File.join(dest, "a"), "0123")
+      batch = File.join(root, "appended")
+
+      push(Options.new(recursive: true, preserve_times: true, preserve_perms: true,
+        preserve_links: true, write_batch: batch, append: AppendMode::Append),
+        source, dest, 31)
+
+      assert_equal tree(source), replay_with_stock(batch, {"a" => "0123"}, ["--append"])
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
   # The other direction of the same push: a stock client records its push while
   # this side's receiving server takes the bytes-free stream. The destination is
   # left as it was and the server writes no file named by the option.

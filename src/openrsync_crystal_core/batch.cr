@@ -203,7 +203,10 @@ module OpenRsyncCrystalCore
       # The stream-flags word: one bit per option that shaped the stream this
       # file records. It is what a replay reads to put itself in the same shape,
       # so a bit this side sets for an option it did *not* use would have the
-      # replay read a stream it was not given.
+      # replay read a stream it was not given. `--append` and `--append-verify`
+      # set the inplace bit too, as stock's parser sets `inplace` for both
+      # (measured: 0x3000 and 0x5000 from stock, 0x2000 and 0x4000 without it),
+      # and a replay without that bit writes the kept prefix out as zeros.
       def stream_flags : Int32
         {
           # `-d` and `-r` are separate bits: a recursive walk sets both, as
@@ -219,7 +222,7 @@ module OpenRsyncCrystalCore
           StreamFlag::Compress     => @options.compression?,
           StreamFlag::Acls         => @options.acls,
           StreamFlag::Xattrs       => @options.xattrs,
-          StreamFlag::Inplace      => @options.inplace,
+          StreamFlag::Inplace      => @options.inplace || @options.appending?,
           StreamFlag::Append       => @options.append.append?,
           StreamFlag::AppendVerify => @options.append.verify?,
         }.reduce(0) { |word, (flag, set)| set ? word | Batch.bit(flag) : word }
