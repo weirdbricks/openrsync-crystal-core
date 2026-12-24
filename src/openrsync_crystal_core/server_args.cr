@@ -577,6 +577,14 @@ module OpenRsyncCrystalCore
     # when recursion is off.
     dirs : Bool = false,
 
+    # `--no-dirs` as the caller wrote it, which is not the same as `dirs`
+    # left at its default: with `--files-from` and no recursion, a listed
+    # directory is skipped, with "skipping directory NAME" and nothing sent
+    # for it, as stock's sending client does. A sender that serves a pull
+    # (`Sender` with `server: true`) still lists it bare, and stock's receiver
+    # creates it (measured). Only a client that sends reads this.
+    nodirs : Bool = false,
+
     # `--prune-empty-dirs` (`-m`): leave out a directory that ends up with
     # nothing below it. The emptiness is judged after the filter rules, and a
     # chain of empty directories prunes as a whole.

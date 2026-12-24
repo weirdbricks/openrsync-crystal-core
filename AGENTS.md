@@ -5165,6 +5165,15 @@ it did when every answer took the second pass.
 
 ## Smaller notes
 
+- **`--no-dirs` skips a listed directory on a push (issue 283).** With
+  `--files-from` and no `-r`, a named directory (`dir`, `dir/`, `.`) is left
+  out, and a sending client prints "skipping directory NAME" on `info_output`,
+  as stock prints it on stdout (measured). That is `Options#nodirs`, which a
+  caller sets only when `--no-dirs` was written, since `dirs` is true by
+  default under a list. A server sender (a pull) never skips: stock's receiver
+  creates the directory it lists bare. Its parents still travel. Not matched:
+  under `--no-dirs`, a pull of `dir/` (stock refuses the contents with exit 4).
+
 - **`--bwlimit` reaches the peer in KiB rounded to the nearest, half up.**
   Measured on stock 3.5.0: `0.5` and `1.5` (KiB) send 1 and 2, `1.9k` sends 2,
   `1MB` sends 977, and a value under 512 bytes is refused as "too small (min:

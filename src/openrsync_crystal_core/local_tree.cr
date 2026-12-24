@@ -28,7 +28,13 @@ module OpenRsyncCrystalCore
       # is where those lines are announced.
       def initialize(@errors : Array(String)? = nil, @failures : Array(String)? = nil,
                      @vanished : Array(String)? = nil, @follow : Follow = Follow.new,
-                     @diagnostics : IO? = nil)
+                     @diagnostics : IO? = nil, @skipped_dirs : Array(String)? = nil)
+      end
+
+      # A directory a `--files-from` list names and the run does not walk
+      # (`--no-dirs`): stock's info line, which the sender writes to its stdout.
+      def skipped_directory(name : String) : Nil
+        @skipped_dirs.try(&.<<(name))
       end
 
       # A path the walk met and could not read.
@@ -943,8 +949,10 @@ module OpenRsyncCrystalCore
                   diagnostics : IO? = nil,
                   relative : Bool = true,
                   skip_mounts : Bool = false,
-                  missing : MissingNames = MissingNames.new) : Array(Node)
-      problems = Problems.new(errors, failures, vanished, follow, diagnostics)
+                  missing : MissingNames = MissingNames.new,
+                  nodirs : Bool = false,
+                  skipped_dirs : Array(String)? = nil) : Array(Node)
+      problems = Problems.new(errors, failures, vanished, follow, diagnostics, skipped_dirs)
       nodes = [] of Node
       seen = Set({String, Bool}).new
       walked = Set({String, String}).new
@@ -959,7 +967,8 @@ module OpenRsyncCrystalCore
 
       names.each do |name|
         add_listed_name(nodes, seen, walked, contents, root, name,
-          recursive, rules, follow, device, max_depth, problems, relative, missing)
+          recursive, rules, follow, device, max_depth, problems, relative, missing,
+          nodirs && !recursive)
       rescue error : File::Error
         problems.argument(name.path.empty? ? root : File.join(root, name.path), error)
       end
@@ -1024,6 +1033,27 @@ module OpenRsyncCrystalCore
       Node.new(winner.entry, winner.path, named)
     end
 
+    # Whether a `--files-from` name is a directory that `--no-dirs` leaves out
+    # (see #add_listed_name), and if so, names it for the sender to announce.
+    private def skipped_listed_directory?(wire : String, stat : FileStat::Info,
+                                          skip_dirs : Bool, problems : Problems) : Bool
+      return false unless skip_dirs && stat.directory?
+
+      problems.skipped_directory(wire)
+      true
+    end
+
+    # The stat of a `--files-from` name, or nil when the name is not there
+    # (the caller then decides what that means, see #add_missing_listed).
+    private def listed_stat(path : String, wire : String, follow : Follow,
+                            rules : Rules?) : FileStat::Info?
+      resolved(path, wire, follow, rules, argument: true)
+    rescue error : File::Error
+      raise error unless error.os_error == Errno::ENOENT
+
+      nil
+    end
+
     # One name of a `--files-from` list: the entry it becomes, the
     # directories it hangs off, and the walk into it when it is a directory.
     # A name the rules hide is left out with its parents.
@@ -1033,17 +1063,18 @@ module OpenRsyncCrystalCore
                                 recursive : Bool, rules : Rules?,
                                 follow : Follow, device : Int64?,
                                 max_depth : Int32, problems : Problems,
-                                relative : Bool, missing : MissingNames) : Nil
+                                relative : Bool, missing : MissingNames,
+                                skip_dirs : Bool = false) : Nil
       wire = listed_wire(name, relative)
       path = listed_path(root, name, relative)
-      stat = begin
-        resolved(path, wire, follow, rules, argument: true)
-      rescue error : File::Error
-        raise error unless error.os_error == Errno::ENOENT
+      stat = listed_stat(path, wire, follow, rules)
+      return add_missing_listed(nodes, seen, root, name, wire, path, rules,
+        follow, recursive, relative, missing, problems) unless stat
 
-        return add_missing_listed(nodes, seen, root, name, wire, path, rules,
-          follow, recursive, relative, missing, problems)
-      end
+      # `--no-dirs` with no recursion skips a named directory outright: no
+      # entry, no walk of its contents (stock's "skipping directory" case).
+      # Its parents, which `--relative` adds for a name below it, still travel.
+      return if skipped_listed_directory?(wire, stat, skip_dirs, problems)
 
       contents << wire if name.contents? && (relative || wire == ".")
       # A directory's contents named without `relative` go to the top of the

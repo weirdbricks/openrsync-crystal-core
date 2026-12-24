@@ -186,6 +186,26 @@ class SenderTest < Minitest::Test
     end
   end
 
+  # `--no-dirs` skips a directory the list names when this side is the client
+  # (issue 283), and keeps it when this side serves a pull: stock's receiver
+  # creates the directory a server sender lists bare (measured).
+  def test_no_dirs_skips_a_listed_directory_only_for_a_client
+    with_tree do |root|
+      Dir.mkdir_p(File.join(root, "sub"))
+      File.write(File.join(root, "sub", "inside.txt"), "inside\n")
+      File.write(File.join(root, "a.txt"), "a\n")
+      names = OpenRsyncCrystalCore::FilesFrom.parse_all("a.txt\nsub\n")
+      nodirs = OpenRsyncCrystalCore::Options.new(files_from: true, relative: true,
+        nodirs: true)
+
+      _client, pushed = send_pair(nodirs, root, [] of Int32, names: names)
+      assert_equal ["a.txt"], pushed.list.try(&.entries.map(&.name).sort!) || [] of String
+
+      _server, pulled = send_pair(nodirs, root, [] of Int32, names: names, server: true)
+      assert_equal ["a.txt", "sub"], pulled.list.try(&.entries.map(&.name).sort!) || [] of String
+    end
+  end
+
   # A named source this side does not have is a typeless entry only under
   # `--delete-missing-args`: the entry *is* the deletion request, and the
   # receiving side of a stock peer refuses one unless its own command line asked
@@ -495,8 +515,10 @@ class SenderTest < Minitest::Test
                         rules : OpenRsyncCrystalCore::Rules = OpenRsyncCrystalCore::Rules.new,
                         expect_rules : Bool = false, plan : PeerPlan = PeerPlan.new,
                         sources : Array(String)? = nil,
-                        diagnostics : IO? = nil) : {OpenRsyncCrystalCore::Sender, FakeReceiver}
-    owner, peer = pair(options, root, requests, rules, expect_rules, plan, sources)
+                        diagnostics : IO? = nil,
+                        names : Array(OpenRsyncCrystalCore::FilesFrom::Name)? = nil,
+                        server : Bool = false) : {OpenRsyncCrystalCore::Sender, FakeReceiver}
+    owner, peer = pair(options, root, requests, rules, expect_rules, plan, sources, names, server)
     owner.diagnostics = diagnostics
 
     done = Channel(Exception?).new(1)
@@ -521,8 +543,10 @@ class SenderTest < Minitest::Test
   private def pair(options : OpenRsyncCrystalCore::Options, root : String,
                    requests : Array(Int32), rules : OpenRsyncCrystalCore::Rules,
                    expect_rules : Bool, plan : PeerPlan,
-                   sources : Array(String)?) : {OpenRsyncCrystalCore::Sender, FakeReceiver}
-    owner, remote = wire_pair(options, root, rules, sources)
+                   sources : Array(String)?,
+                   names : Array(OpenRsyncCrystalCore::FilesFrom::Name)? = nil,
+                   server : Bool = false) : {OpenRsyncCrystalCore::Sender, FakeReceiver}
+    owner, remote = wire_pair(options, root, rules, sources, names, server)
     {owner, FakeReceiver.new(remote, options.flist_options, requests, expect_rules,
       plan.io_errors, plan.skipped, plan.drop, plan.shrink)}
   end
@@ -538,7 +562,9 @@ class SenderTest < Minitest::Test
 
   private def wire_pair(options : OpenRsyncCrystalCore::Options, root : String,
                         rules : OpenRsyncCrystalCore::Rules,
-                        sources : Array(String)? = nil)
+                        sources : Array(String)? = nil,
+                        names : Array(OpenRsyncCrystalCore::FilesFrom::Name)? = nil,
+                        server : Bool = false)
     ours_in, peer_out = IO.pipe
     peer_in, ours_out = IO.pipe
     session = OpenRsyncCrystalCore::Session.new(
@@ -546,7 +572,7 @@ class SenderTest < Minitest::Test
     session.negotiate(OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL, 0x1234)
 
     owner = OpenRsyncCrystalCore::Sender.new(session, options,
-      sources || ["#{root}/"], rules)
+      sources || ["#{root}/"], rules, names, server: server)
     {owner, OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer_in, peer_out))}
   end
 

@@ -98,6 +98,25 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # `--no-dirs` with a list: a push skips the listed directory, says so on its
+  # stdout as stock does, and sends nothing for it (issue 283).
+  def test_push_with_no_dirs_skips_a_listed_directory
+    with_trees do |source, dest|
+      names = OpenRsyncCrystalCore::FilesFrom.parse_all("hello.txt\nsub\n")
+      push = options.copy_with(recursive: false, nodirs: true)
+      info = IO::Memory.new
+
+      run_client(OpenRsyncCrystalCore::ServerArgs.build(push, :sender, sink: dest)) do |session|
+        sender = OpenRsyncCrystalCore::Sender.new(session, push, ["#{source}/"], names: names)
+        sender.info_output = info
+        sender.run
+      end
+
+      assert_equal "skipping directory sub\n", info.to_s
+      assert_equal tree(source).select { |name, _| name == "hello.txt" }, tree(dest)
+    end
+  end
+
   def test_pull_takes_only_the_names_an_explicit_list_holds
     with_trees do |source, dest|
       # `--files-from` implies `-R` in rsync's own parser, so that is what a
