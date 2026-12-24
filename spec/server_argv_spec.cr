@@ -249,6 +249,19 @@ class ServerArgvTest < Minitest::Test
     refute plain.options.acls
   end
 
+  # `-I` is the letter a stock client sends; this port's client writes the long
+  # form on a push, and a receiving server has to read it as the same switch.
+  def test_the_ignore_times_letter_and_its_long_form_are_read
+    short = parse_words("--server -rI . dest/")
+    assert short.options.ignore_times
+
+    long = parse_words("--server -r --ignore-times . dest/")
+    assert long.options.ignore_times
+
+    plain = parse_words("--server -r . dest/")
+    refute plain.options.ignore_times
+  end
+
   def test_a_repeated_x_is_the_doubled_one_file_system
     invocation = parse_words("--server -xxr . dest/")
 
