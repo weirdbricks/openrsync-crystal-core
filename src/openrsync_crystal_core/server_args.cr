@@ -1664,15 +1664,6 @@ module OpenRsyncCrystalCore
     private def validate!(options : Options, protocol : Int32) : Nil
       validate_suffix_and_block_size!(options, protocol)
 
-      # Compression only exists over the protocol-30 negotiation (or a named
-      # method only a protocol-30 rsync knows), so a run below 30 would tell the
-      # peer to compress and then have no way to agree on a stream both ends
-      # can write.
-      if options.compression? && protocol < 30
-        raise Error.new(
-          "compression needs protocol 30 or higher, and this run announces #{protocol}")
-      end
-
       # An attribute set is written with the byte-reduced integers protocol 30
       # added, so a run below it would put a block on the peer's command line
       # that this side cannot spell.

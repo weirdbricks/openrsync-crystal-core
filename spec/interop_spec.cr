@@ -1621,6 +1621,74 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # Below protocol 30 nothing is negotiated: a bare `-z` is the legacy `zlib`
+  # stream, which both ends write with no list and which feeds a changed file's
+  # matched blocks into the compressor's dictionary. Both directions at 27, 28
+  # and 29, with and without an older copy of the nested file at the destination.
+  def test_a_zlib_compressed_push_and_pull_reach_stock_rsync_below_30
+    [27, 28, 29].each do |protocol|
+      with_trees do |source, dest|
+        push_tree(options(compress: true), source, dest, protocol: protocol)
+
+        assert_same_tree source, dest
+      end
+
+      with_trees do |source, dest|
+        seed_changed_copy(dest)
+        push_tree(options(compress: true), source, dest, protocol: protocol)
+
+        assert_same_tree source, dest
+      end
+
+      with_trees do |source, dest|
+        seed_changed_copy(dest)
+        pull_tree(options(compress: true), source, dest, protocol: protocol)
+
+        assert_same_tree source, dest
+      end
+    end
+  end
+
+  # A named method below protocol 30 is the one the command line gave, as it is
+  # above: stock rsync at 27 and 29 writes what `--compress-choice` names.
+  def test_an_explicit_compression_choice_reaches_stock_rsync_below_30
+    methods = [OpenRsyncCrystalCore::Compression::Zstd,
+               OpenRsyncCrystalCore::Compression::Zlibx,
+               OpenRsyncCrystalCore::Compression::Zlib]
+    methods << OpenRsyncCrystalCore::Compression::Lz4 if OpenRsyncCrystalCore::Lz4.available?
+    methods.each do |method|
+      with_trees do |source, dest|
+        seed_changed_copy(dest)
+        push_tree(options(compress: true, compress_choice: method), source, dest, protocol: 27)
+
+        assert_same_tree source, dest
+      end
+
+      with_trees do |source, dest|
+        seed_changed_copy(dest)
+        pull_tree(options(compress: true, compress_choice: method), source, dest, protocol: 29)
+
+        assert_same_tree source, dest
+      end
+    end
+  end
+
+  # A level is the method's own number below protocol 30 too: a zlib level of
+  # zero turns the stream off on both ends, so the transfer is plain.
+  def test_a_zlib_compression_level_below_protocol_30_reaches_stock_rsync
+    with_trees do |source, dest|
+      push_tree(options(compress: true, compress_level: 9), source, dest, protocol: 28)
+
+      assert_same_tree source, dest
+    end
+
+    with_trees do |source, dest|
+      pull_tree(options(compress: true, compress_level: 0), source, dest, protocol: 28)
+
+      assert_same_tree source, dest
+    end
+  end
+
   # A named method travels to the peer on its command line and skips both name
   # lists, so these are the explicit-choice forms stock rsync has always used
   # (`--new-compress` for zlibx and `--compress-choice=zstd` for zstd).
@@ -2539,6 +2607,17 @@ class InteropTest < Minitest::Test
   # a clean exit with nothing on stderr. `protocol` is the version this side
   # announces; the peer answers with its own and the handshake settles on the
   # lower of the two.
+  # An older copy of the nested file at the destination, the same size with its
+  # first line changed, so a transfer matches most of the file and a legacy zlib
+  # stream has matched data to put in its dictionary.
+  private def seed_changed_copy(dest : String) : Nil
+    target = File.join(dest, "sub", "nested.txt")
+    Dir.mkdir_p(File.dirname(target))
+    File.write(target, NESTED_TEXT.sub("nested line", "changed line"))
+    old = Time.unix(1_600_000_000)
+    File.utime(old, old, target)
+  end
+
   private def push_tree(options : OpenRsyncCrystalCore::Options, source : String,
                         dest : String,
                         protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL) : Nil

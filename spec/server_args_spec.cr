@@ -452,16 +452,19 @@ class ServerArgsTest < Minitest::Test
     assert_includes at_ceiling, "-B131072"
   end
 
-  # Compression only exists as the `zlibx` method negotiated over the protocol
-  # 30 name lists, so a run below that is refused rather than told to compress
-  # into a stream this side cannot agree on.
-  def test_compression_below_protocol_30_is_refused
-    error = assert_raises(OpenRsyncCrystalCore::Error) do
-      ServerArgs.build(Options.new(compress: true), :receiver, host: REMOTE,
-        protocol: 29)
-    end
+  # Below protocol 30 compression is the command line's own: a bare `-z` is the
+  # legacy `zlib` stream and goes out as the flag alone, with no `e` capability
+  # string, because nothing is negotiated there.
+  def test_compression_below_protocol_30_is_sent_without_a_capability_string
+    argv = ServerArgs.build(Options.new(compress: true), :receiver, host: REMOTE,
+      protocol: 29)
 
-    assert_match(/needs protocol 30 or higher/, error.message)
+    assert_includes argv, "-z"
+    refute argv.any?(&.starts_with?("-e"))
+
+    named = ServerArgs.build(Options.new(compress_choice: OpenRsyncCrystalCore::Compression::Zlibx),
+      :receiver, host: REMOTE, protocol: 27)
+    assert_includes named, "--new-compress"
   end
 
   # The attribute block is written with the byte-reduced integers protocol 30

@@ -252,10 +252,6 @@ module OpenRsyncCrystalCore
         requested = true
       end
       @wants_compression = requested
-      if @wants_compression && @local_version < 30
-        raise ArgumentError.new(
-          "compression needs protocol 30 or higher, asked for #{@local_version}")
-      end
 
       @protocol = @local_version
       @remote_version = 0
@@ -330,12 +326,6 @@ module OpenRsyncCrystalCore
           "remote protocol #{remote_version} is older than the oldest this " \
           "port speaks (#{SUPPORTED_MIN})")
       end
-      if @wants_compression && negotiated < 30
-        raise ProtocolError.new(
-          "compression needs protocol 30 or higher, and this peer settled on " \
-          "#{negotiated}")
-      end
-
       @remote_version = remote_version
       @protocol = negotiated
       @seed = seed
@@ -591,6 +581,8 @@ module OpenRsyncCrystalCore
         session.negotiate_flags(value.to_u32)
         refuse_unnegotiable_compression(session)
         negotiate_strings(session)
+      else
+        settle_legacy_compression(session)
       end
 
       session.seed = session.wire.read_int
@@ -612,6 +604,18 @@ module OpenRsyncCrystalCore
       # would eat as a frame header. `Sender#run` and `Receiver#run` start the
       # fiber at the point their own framed reads begin, which is after that
       # window; `Server` does the same for its two roles.
+    end
+
+    # Below protocol 30 nothing is negotiated: there is no flag word and no name
+    # list. The method is the one the command line named, and a bare `-z` is
+    # the legacy `zlib` stream, which is what a stock peer at that version reads
+    # when it is given the same flag. The level goes through the same
+    # `CompressionLevel.resolve` a negotiated one does.
+    private def settle_legacy_compression(session : Session) : Nil
+      return unless session.wants_compression?
+
+      method = session.compression_choice || Compression::Zlib
+      session.settle_compression(method, session.compression_level_request)
     end
 
     # The secluded-arguments stream: one word per NUL, ended by an empty word,

@@ -39,21 +39,13 @@ class ServerTest < Minitest::Test
     assert_includes diagnostics, "older than the oldest this port speaks"
   end
 
-  # Compression only exists over the protocol-30 forms, so a peer that settled
-  # below it is refused with the version it settled on rather than handed a
-  # stream it never asked to read.
-  def test_a_compressed_command_line_below_protocol_30_is_refused
-    peer = IO::Memory.new
-    peer.write_bytes(27, IO::ByteFormat::LittleEndian)
-    peer.rewind
-    diagnostics = IO::Memory.new
+  # Below protocol 30 a `-z` on the command line is the legacy `zlib` stream,
+  # settled from the argv with nothing negotiated, so the run is not refused
+  # for it. The argv's method is what the session takes.
+  def test_a_compressed_command_line_below_protocol_30_settles_the_legacy_stream
+    invocation = OpenRsyncCrystalCore::ServerArgv.parse(%w[--server -zr . dest/])
 
-    status = OpenRsyncCrystalCore::Server.run(%w[--server -zr . dest/], peer,
-      IO::Memory.new, diagnostics)
-
-    assert_equal OpenRsyncCrystalCore::Server::EXIT_SYNTAX, status
-    assert_includes diagnostics.to_s, "protocol 30"
-    assert_includes diagnostics.to_s, "27"
+    assert_equal OpenRsyncCrystalCore::Compression::Zlib, invocation.compression
   end
 
   # `-X` and `-A` are protocol-30 file-list blocks, so a peer that settles below

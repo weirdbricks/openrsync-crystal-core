@@ -334,18 +334,13 @@ module OpenRsyncCrystalCore
     # level on their own are the legacy `zlib` method, a named choice is that
     # method, and `--no-compress` is none; the level rides along as the request
     # `CompressionLevel.resolve` reads, so a zlib level of zero leaves this side
-    # plain exactly as it leaves the peer. Compression is a protocol-30 feature
-    # here, so a peer that settled below it is refused with the version it
-    # settled on rather than handed a stream it never asked to read.
+    # plain exactly as it leaves the peer. Below protocol 30 nothing is
+    # negotiated, so this is the whole settlement: the same argv names the same
+    # stream a stock peer at that version writes.
     private def apply_compression(session : Session,
                                   invocation : ServerArgv::Invocation) : Nil
       method = invocation.compression
       return if method.none?
-
-      if session.protocol < 30
-        raise Error.new("refusing compression: it needs protocol 30 or higher, " \
-                        "and this run settled on #{session.protocol}")
-      end
 
       session.settle_compression(method, invocation.compression_level_request)
     end
