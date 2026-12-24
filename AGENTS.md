@@ -2875,7 +2875,10 @@ at all. What the server does that the client does not:
   negotiated at all: the method is the command line's, so a bare `-z` is the
   legacy `zlib` stream and a named choice is that method, in both roles
   (`Handshake.client` settles it through `settle_legacy_compression`, the
-  server through `Server#apply_compression`). Measured against stock rsync 3.5.0
+  server through `Server#apply_compression`). The same client path serves a
+  peer at 30 and above that does not announce `v` and gets no method named, so
+  this port's client and server settle on the legacy stream there too
+  (`Handshake.client`, covered by `spec/server_interop_spec.cr`). Measured against stock rsync 3.5.0
   at 27, 28 and 29, both directions: `-z`, `--compress-choice` set to zstd,
   lz4, zlibx and zlib, and `--compress-level` 9 and 0.
 - **The rule list travels the other way.** Only a client sends its own rules.
@@ -3609,10 +3612,11 @@ entry points, so change the list in both places together.
   throwing the output away, with the receiver rebuilding the same history from
   the blocks it copies out of its basis. That is why a `TokenWriter` in legacy
   mode needs the bytes the matcher found (they are not at the block's own
-  position in the source) and why `TokenReader#see_token` exists. This is the
-  client role's route to a method; the server role takes the other one, with no
-  `v` and no list at all, and so settles on the legacy `zlib` stream a stock
-  client's `-z` already means (see "The server role").
+  position in the source) and why `TokenReader#see_token` exists. The client
+  role takes this route to a method when the peer announces `v`. A peer that
+  does not (this port's own server, which never announces it) sends no lists,
+  and the client then settles on the legacy `zlib` stream without one, as the
+  server role does and as a stock client's `-z` does (see "The server role").
 
 - **Stats and progress are pulled, not pushed.** `TransferStats` and
   `Progress` hold and print the numbers openrsync keeps in `struct sess`, but

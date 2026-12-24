@@ -74,6 +74,27 @@ class ServerInteropTest < Minitest::Test
     end
   end
 
+  # This port's client against this port's server, compressed with no method
+  # named, which is the `-az` a user types. The server never announces `v`, so
+  # the client settles on the legacy `zlib` stream without a name list. A push
+  # and a pull, each over a destination with an older copy of the nested file,
+  # so the matched data runs the zlib dictionary on both ends.
+  def test_our_compressed_push_and_pull_between_our_client_and_server
+    with_trees do |source, dest, _program|
+      seed_changed_nested(dest)
+      run_our_client(:push, source, dest)
+
+      assert_same_tree source, dest
+    end
+
+    with_trees do |source, dest, _program|
+      seed_changed_nested(dest)
+      run_our_client(:pull, source, dest)
+
+      assert_same_tree source, dest
+    end
+  end
+
   # #211: a per-directory rule file this server cannot read is no rules, so the
   # pull still sends everything else. Stock's own sender ends such a run with
   # exit 23 for the file it could not open, and a directory's rule file that
@@ -807,6 +828,50 @@ class ServerInteropTest < Minitest::Test
     end
     assert_equal "", diagnostics.to_s, "the client complained on stderr"
     output.to_s
+  end
+
+  # This port's client, in this process, against this port's server program:
+  # the command line `-az` gives, driven the way spec/interop_no_send_spec.cr
+  # drives its client. A deadline ends a run that wedges, so a regression fails
+  # this spec instead of the suite.
+  private def run_our_client(direction : Symbol, source : String, dest : String) : Nil
+    protocol = 31
+    transfer = OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
+      preserve_perms: true, preserve_links: true, compress: true)
+    argv = if direction == :pull
+             OpenRsyncCrystalCore::ServerArgs.build(transfer, :receiver,
+               sources: ["#{source}/"], protocol: protocol)
+           else
+             OpenRsyncCrystalCore::ServerArgs.build(transfer, :sender,
+               sources: ["#{source}/"], sink: dest, protocol: protocol)
+           end
+    child = OpenRsyncCrystalCore::Transport::Child.new([server_binary] + argv[1..])
+    session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
+      local_version: protocol, wants_compression: transfer.compression?)
+    done = Channel(Exception?).new(1)
+    spawn do
+      OpenRsyncCrystalCore::Handshake.client(session)
+      if direction == :pull
+        OpenRsyncCrystalCore::Receiver.new(session, transfer, dest, sources: ["#{source}/"]).run
+      else
+        OpenRsyncCrystalCore::Sender.new(session, transfer, ["#{source}/"]).run
+      end
+      done.send(nil)
+    rescue error
+      done.send(error)
+    end
+
+    select
+    when result = done.receive
+      raise result if result
+    when timeout(2.minutes)
+      child.terminate
+      raise OpenRsyncCrystalCore::Error.new("our #{direction} did not finish")
+    end
+
+    child.close_write
+    status = child.wait(2.minutes)
+    assert_equal 0, status, "our #{direction} exited #{status}"
   end
 
   # The bytes a `--stats` run says it took from the copy already at the
