@@ -52,6 +52,34 @@ class InteropBatchTest < Minitest::Test
     end
   end
 
+  # The other direction of the same push: a stock client records its push while
+  # this side's receiving server takes the bytes-free stream. The destination is
+  # left as it was and the server writes no file named by the option.
+  def test_a_stock_push_with_only_write_batch_is_served_here_without_a_write
+    PROTOCOLS.each do |protocol|
+      with_pair do |source, dest, _reference, root|
+        batch = File.join(root, "stock-only")
+        before = tree(dest)
+        seeded = seed_of(dest)
+        cwd = File.join(root, "cwd")
+        Dir.mkdir_p(cwd)
+
+        output = IO::Memory.new
+        status = Process.run("rsync", ["-a", "--no-whole-file", "--only-write-batch=#{batch}",
+                                       "--protocol=#{protocol}", "-e", stand_in,
+                                       "--rsync-path=#{server_binary}",
+                                       "#{source}/", "host:#{dest}/"],
+          output: output, error: output, chdir: cwd)
+        assert status.success?, "rsync exited #{status.exit_code} at protocol #{protocol}: #{output}"
+
+        assert_equal before, tree(dest), "the destination changed at protocol #{protocol}"
+        refute File.exists?(File.join(cwd, "X")), "the server opened the batch name"
+        assert_equal transfer_with_stock(source, seeded), replay_with_stock(batch, seeded),
+          "the recording does not replay at protocol #{protocol}"
+      end
+    end
+  end
+
   # The same recording written from the receiving side: a pull records the
   # stream the sending peer wrote, and stock rsync can replay that too.
   def test_a_batch_this_side_writes_on_a_pull_replays_with_stock_rsync
@@ -179,15 +207,102 @@ class InteropBatchTest < Minitest::Test
       compress_choice: Compression::Zlib).refuse_batch_conflicts!
   end
 
-  # A sending side cannot honour a recording that must not reach the
-  # destination: the bytes it holds back are the peer's to read.
-  def test_only_write_batch_is_refused_by_a_sending_side
-    with_pair do |source, _dest, _reference, root|
-      sender = Sender.new(peer_session, options(only_write_batch: File.join(root, "x")),
-        ["#{source}/"])
+  # A push that only records: the peer keeps the bytes back, so the destination
+  # is left as it was, the recording holds the stream a `--write-batch` run would,
+  # and it replays to the tree that transfer would have left. Stock rsync is the
+  # peer, and this side replays the recording as well as stock does.
+  # Both with a single list and with incremental recursion, whose nested
+  # directories arrive in chunks.
+  def test_a_push_with_only_write_batch_leaves_the_destination_alone
+    PROTOCOLS.each do |protocol|
+      [false, true].each do |inc|
+        with_pair do |source, dest, _reference, root|
+          batch = File.join(root, "only-pushed")
+          before = tree(dest)
+          stamps_before = stamps(dest)
+          seeded = seed_of(dest)
+          shape = "at protocol #{protocol}, incremental recursion #{inc}"
 
-      error = assert_raises(Error) { sender.run }
-      assert_includes error.message.to_s, "--only-write-batch cannot be used by a sending side"
+          sender = push(options(only_write_batch: batch), source, dest, protocol, inc)
+
+          assert_equal inc, sender.chunks_written > 1, "the list shape is not #{shape}"
+          assert_equal before, tree(dest), "the destination changed #{shape}"
+          assert_equal stamps_before, stamps(dest), "a time changed #{shape}"
+          assert File.exists?(batch), "no batch file was written #{shape}"
+
+          expected = transfer_with_stock(source, seeded)
+          assert_equal expected, replay_with_stock(batch, seeded),
+            "stock does not replay the recording into the transfer's tree #{shape}"
+          replay = File.join(root, "replayed-here")
+          seed_sink(replay, seeded)
+          Batch.replay(batch, options, "#{replay}/")
+          assert_equal expected, tree(replay),
+            "this side does not replay the recording into the transfer's tree #{shape}"
+        end
+      end
+    end
+  end
+
+  # The peer is told the file data is not to be read, so none of it crosses the
+  # wire: the file goes into the recording only. The file is large enough that
+  # sending it would show.
+  def test_a_push_with_only_write_batch_sends_no_file_data
+    with_pair do |source, dest, _reference, root|
+      File.write(File.join(source, "bulk.bin"), Random::Secure.random_bytes(200_000))
+      batch = File.join(root, "bulk")
+
+      sender = push(options(only_write_batch: batch), source, dest, 31)
+
+      refute File.exists?(File.join(dest, "bulk.bin")), "the file was written"
+      assert File.size(batch) > 200_000, "the recording holds no file data"
+      assert sender.stats.sent < 10_000,
+        "the peer was sent #{sender.stats.sent} bytes, which is more than its file list and answers"
+    end
+  end
+
+  # A deletion is announced and not made: the name the sink holds that the
+  # source does not is still there, and the recording replays the deletion.
+  def test_a_push_with_only_write_batch_and_delete_removes_nothing
+    with_pair do |source, dest, _reference, root|
+      batch = File.join(root, "deleting")
+      before = tree(dest)
+      seeded = seed_of(dest)
+
+      push(options(only_write_batch: batch, del: DeleteMode::Before), source, dest, 31)
+
+      assert_equal before, tree(dest), "a name was deleted"
+      assert_equal transfer_with_stock(source, seeded, ["--delete"]),
+        replay_with_stock(batch, seeded, ["--delete"]),
+        "the recording does not replay the deletion"
+    end
+  end
+
+  # `-z`: the compressed tokens are the recording's too, and the recording is
+  # the zlib stream it has always been.
+  def test_a_push_with_only_write_batch_and_compression_records_the_compressed_stream
+    with_pair do |source, dest, _reference, root|
+      batch = File.join(root, "compressed")
+      before = tree(dest)
+      seeded = seed_of(dest)
+
+      push(options(only_write_batch: batch, compress: true), source, dest, 31)
+
+      assert_equal before, tree(dest), "the destination changed"
+      assert_equal transfer_with_stock(source, seeded, ["-z"]),
+        replay_with_stock(batch, seeded), "the compressed recording does not replay"
+    end
+  end
+
+  # A dry run records nothing, and stock writes no file under `-n` either.
+  def test_only_write_batch_under_a_dry_run_records_nothing
+    with_pair do |source, dest, _reference, root|
+      batch = File.join(root, "dry")
+      before = tree(dest)
+
+      push(options(only_write_batch: batch).copy_with(dry_run: DryRun::Full), source, dest, 31)
+
+      assert_equal before, tree(dest), "the destination changed"
+      refute File.exists?(batch), "a dry run wrote a batch file"
     end
   end
 
@@ -535,35 +650,46 @@ class InteropBatchTest < Minitest::Test
   # batch word on this side's command line is ignored the way rsync's server
   # ignores one. A sending side that may not update the destination is refused
   # where the role is known.
-  def test_the_remote_command_line_carries_no_batch_word
-    error = assert_raises(Error) do
-      ServerArgs.build(options(only_write_batch: "bat"), :sender,
-        sink: "dst/", host: "host", protocol: 31)
-    end
-    assert_includes error.message.to_s, "--only-write-batch cannot be used by a sending side"
+  def test_the_remote_command_line_carries_only_write_batch_on_a_push_only
+    pushed = ServerArgs.build(options(only_write_batch: "bat"), :sender,
+      sink: "dst/", host: "host", protocol: 31)
+    assert_includes pushed, "--only-write-batch=X"
+    refute_includes pushed, "--only-write-batch=bat"
+    refute_includes pushed, "bat"
 
-    pulled = ServerArgs.build(options(write_batch: "bat"), :receiver,
+    pulled = ServerArgs.build(options(only_write_batch: "bat"), :receiver,
       sources: ["src/"], host: "host", protocol: 31)
-    refute_includes pulled, "--write-batch=bat"
-    refute pulled.any?(&.starts_with?("--only-write-batch"))
+    refute pulled.any?(&.starts_with?("--only-write-batch")), "a pull sent: #{pulled}"
+
+    dry = ServerArgs.build(options(only_write_batch: "bat").copy_with(dry_run: DryRun::Full),
+      :sender, sink: "dst/", host: "host", protocol: 31)
+    refute dry.any?(&.starts_with?("--only-write-batch")), "a dry run sent: #{dry}"
+
+    pushed_write = ServerArgs.build(options(write_batch: "bat"), :sender,
+      sink: "dst/", host: "host", protocol: 31)
+    refute pushed_write.any?(&.starts_with?("--write-batch")), "--write-batch travelled"
 
     invocation = OpenRsyncCrystalCore::ServerArgv.parse(
-      %w[--server -logDtpre.iLsfxCIvu --write-batch=x --read-batch=y . /tmp/dst/])
+      %w[--server -logDtpre.iLsfxCIvu --only-write-batch=X . /tmp/dst/])
+    assert_equal "X", invocation.options.only_write_batch
     assert_nil invocation.options.write_batch
     assert_nil invocation.options.read_batch
   end
 
-  # What a stock client's `--only-write-batch` asks of this side's server is
-  # something this side cannot do without leaving the sender's data unread.
-  def test_a_server_command_line_naming_only_write_batch_is_refused
-    child = Transport::Child.new([server_binary, "--server", "--only-write-batch=x",
-                                  ".", "/tmp/openrsync-batch/"])
+  # A stock client's `--only-write-batch` asks a *receiving* server to take the
+  # file list and the answers and keep the bytes back, which this side does (the
+  # push specs above). A *sending* server cannot: its batch file is the one the
+  # recording side keeps. Stock fails there with RERR_STREAMIO (12), and so does
+  # this side.
+  def test_a_sending_server_naming_only_write_batch_fails_with_stream_status
+    child = Transport::Child.new([server_binary, "--server", "--sender",
+                                  "--only-write-batch=x", ".", Dir.tempdir])
     begin
       child.close_write
       stderr = child.stderr.gets_to_end
       status = child.wait(30.seconds)
 
-      assert_equal 1, status, "the server exited #{status}: #{stderr}"
+      assert_equal 12, status, "the server exited #{status}: #{stderr}"
       assert_includes stderr, "--only-write-batch"
     ensure
       child.close
@@ -571,20 +697,23 @@ class InteropBatchTest < Minitest::Test
   end
 
   private def options(write_batch : String? = nil, only_write_batch : String? = nil,
-                      read_batch : String? = nil) : Options
+                      read_batch : String? = nil, del : DeleteMode = DeleteMode::None,
+                      compress : Bool = false) : Options
     Options.new(recursive: true, preserve_times: true, preserve_perms: true,
       preserve_links: true, write_batch: write_batch,
-      only_write_batch: only_write_batch, read_batch: read_batch)
+      only_write_batch: only_write_batch, read_batch: read_batch, del: del,
+      compress: compress, compress_choice: compress ? Compression::Zlib : nil)
   end
 
   # The tree a stock transfer leaves when it starts from the same sink the batch
   # recording started from, which is what a replay has to reproduce.
-  private def transfer_with_stock(source : String, seeded : Hash(String, String)) : Hash(String, String)
+  private def transfer_with_stock(source : String, seeded : Hash(String, String),
+                                  args : Array(String) = [] of String) : Hash(String, String)
     root = File.join(Dir.tempdir, "openrsync-batch-ref-#{Random::Secure.hex(6)}")
     Dir.mkdir_p(root)
     begin
       seed_sink(root, seeded)
-      stock(source, root, [] of String)
+      stock(source, root, args)
       tree(root)
     ensure
       FileUtils.rm_rf(root)
@@ -593,13 +722,14 @@ class InteropBatchTest < Minitest::Test
 
   # Replays a batch with stock rsync into a sink seeded the way the original
   # destination was, and returns that sink's tree.
-  private def replay_with_stock(batch : String, seeded : Hash(String, String)) : Hash(String, String)
+  private def replay_with_stock(batch : String, seeded : Hash(String, String),
+                                args : Array(String) = [] of String) : Hash(String, String)
     root = File.join(Dir.tempdir, "openrsync-batch-replay-#{Random::Secure.hex(6)}")
     Dir.mkdir_p(root)
     begin
       seed_sink(root, seeded)
       output = IO::Memory.new
-      status = Process.run("rsync", ["-a", "--read-batch=#{batch}", "#{root}/"],
+      status = Process.run("rsync", ["-a", "--read-batch=#{batch}"] + args + ["#{root}/"],
         output: output, error: output)
       raise Error.new("stock rsync exited #{status.exit_code}: #{output}") unless status.success?
 
@@ -666,12 +796,6 @@ class InteropBatchTest < Minitest::Test
     end
   end
 
-  # A session with a peer that says nothing: enough to build a `Sender` that
-  # refuses before it writes, which is all the refusal spec needs.
-  private def peer_session : Session
-    Session.new(Wire.new(IO::Memory.new), local_version: 31)
-  end
-
   # Writes a batch header by hand, so a spec can state one shape without a
   # transfer: the flags word, the protocol, the compatibility flags and the
   # seed.
@@ -706,6 +830,17 @@ class InteropBatchTest < Minitest::Test
     entries
   end
 
+  # Modification times of every name under a root, the root included, which
+  # `tree` leaves out. A destination nothing wrote to keeps every one.
+  private def stamps(root : String) : Hash(String, Int64)
+    prefix = root.ends_with?("/") ? root : "#{root}/"
+    stamps = {"" => File.info(root, follow_symlinks: false).modification_time.to_unix}
+    Dir.glob("#{prefix}**/*").sort!.each do |path|
+      stamps[path[prefix.size..]] = File.info(path, follow_symlinks: false).modification_time.to_unix
+    end
+    stamps
+  end
+
   private def perms(path : String) : String
     (File.info(path).permissions.value & 0o777).to_s(8)
   end
@@ -738,12 +873,13 @@ class InteropBatchTest < Minitest::Test
   # A push: this side's sender against a stock receiving peer, which is the
   # direction whose recording is this side's own output.
   private def push(options : Options, source : String, dest : String,
-                   protocol : Int32) : Sender
-    argv = ServerArgs.build(options, :sender, sink: "#{dest}/", protocol: protocol)
+                   protocol : Int32, inc : Bool = false) : Sender
+    argv = ServerArgs.build(options, :sender, sink: "#{dest}/", protocol: protocol,
+      inc_recurse: inc)
     child = Transport::Child.new(argv)
     begin
       session = Session.new(Wire.new(child), local_version: protocol,
-        recording: options.recording?)
+        recording: options.recording?, inc_recurse_requested: inc)
       Handshake.client(session)
       sender = Sender.new(session, options, ["#{source}/"])
       perform { sender.run }

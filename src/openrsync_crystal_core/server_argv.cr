@@ -404,6 +404,11 @@ module OpenRsyncCrystalCore
       # timing overrides whichever order they arrive in.
       @delete_when : DeleteMode?
 
+      # The recording a stock push names with `--only-write-batch=X`, which this
+      # side keeps no file for (the literal `X` is what stock sends). Nil when
+      # the command line names none.
+      @only_write_batch : String?
+
       def initialize(@words : Array(String), @arguments : IO? = nil,
                      @protocol : Int32 = Session::SUPPORTED_MAX)
         @sender = false
@@ -439,6 +444,7 @@ module OpenRsyncCrystalCore
         @removal = 0
         @delete_when = nil
         @delete_bare = false
+        @only_write_batch = nil
         @atimes_count = 0
         @open_noatime = false
       end
@@ -453,6 +459,7 @@ module OpenRsyncCrystalCore
         read_secluded_arguments if @protect_args
         expand_secluded_paths if @protect_args
         resolve_paths
+        refuse_batch_on_sender!
 
         Invocation.new(mode: @sender ? :sender : :receiver, options: options,
           paths: @paths, capabilities: @capabilities, seed: seed,
@@ -862,14 +869,12 @@ module OpenRsyncCrystalCore
         # A batch option on a *server's* command line is the recording side's
         # own business, and rsync's server ignores one rather than acting on it
         # ("ignoring --write-batch option sent to server"). `--only-write-batch`
-        # is refused instead: the peer would be asking this side to run a
-        # transfer it must not write, which this port has no way to do without
-        # leaving the sender's data unread.
+        # is the one it acts on: a push's receiving server reads the file list
+        # and the answers, takes no bytes, and changes nothing (see
+        # `refuse_batch_on_sender!` for the sending case).
         if name == "only-write-batch"
-          raise Error.new("refusing --only-write-batch=#{value.inspect}: a " \
-                          "recording peer writes this side's files or it does " \
-                          "not, and a transfer that reads the bytes and drops " \
-                          "them is the recording side's own option")
+          @only_write_batch = value
+          return
         end
         return if name == "write-batch" || name == "read-batch"
 
@@ -1324,6 +1329,17 @@ module OpenRsyncCrystalCore
         !@values["files-from"]?.nil?
       end
 
+      # A sending server that is given `--only-write-batch` cannot do what it is
+      # asked: its batch file is the one the recording side keeps, and this side
+      # opens none. Stock rsync fails the same way, at its first write to the
+      # batch (exit 12, RERR_STREAMIO), so the status is the one a caller sees.
+      private def refuse_batch_on_sender! : Nil
+        return unless @sender && (name = @only_write_batch)
+
+        raise StreamError.new("--only-write-batch=#{name} cannot be honoured by a " \
+                              "sending server: it has no batch file to write")
+      end
+
       # The options the roles run with. A stock client always empties
       # `--files-from` into the connection rather than naming a file this
       # side could read, which is what the flag is checked for.
@@ -1354,6 +1370,7 @@ module OpenRsyncCrystalCore
           backup_suffix: @values["suffix"]?,
           backup_suffix_given: !@values["suffix"]?.nil?,
           dry_run: letter?('n') ? DryRun::Full : DryRun::Disabled,
+          only_write_batch: @only_write_batch,
           numeric_ids: switch?("numeric-ids") ? NumericIds::Full : NumericIds::Off,
           one_file_system: @letters['x'],
           max_delete: max_delete,

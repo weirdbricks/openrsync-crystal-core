@@ -317,17 +317,6 @@ module OpenRsyncCrystalCore
       # directory `.cvsignore` files at 27 too (measured).
       @rules.add_cvs_exclude(@session.protocol, true) if @options.cvs_exclude
       send_rules unless @server
-      # A push that only records has to keep its bytes off the wire, and the
-      # receiving peer is the side that holds them back (stock rsync tells it
-      # with `--only-write-batch`, and its receiver then reads nothing). This
-      # side is one process: it would ask for the file and wait for bytes nobody
-      # sends, so the combination is refused rather than run.
-      unless @options.only_write_batch.nil?
-        raise Error.new("--only-write-batch cannot be used by a sending side " \
-                        "here: the bytes it holds back are the peer's to read, " \
-                        "and a receiving server that read none of them would " \
-                        "leave this side waiting")
-      end
       # `--write-batch` records from here on, which is where rsync's own sender
       # starts: after the filter list, so the recording begins with the file
       # list a replay reads first.
@@ -1889,13 +1878,15 @@ module OpenRsyncCrystalCore
           else
             @session.wire.write_ndx(index, @session.protocol)
           end
-          @session.wire.write_bytes(blocks.ack_bytes)
-
-          # The file is walked through a window rather than read into an image,
-          # so a source at or above 2 GiB goes out like any other. The reader
-          # was opened above and outlives this block, which is why the digest
-          # pass below opens the file a second time.
-          @session.wire.write_bytes(answered_digest(blocks, reader, node.path, appending))
+          # The sum head, the tokens and the digest are the bytes a
+          # `--only-write-batch` run keeps out of the peer's stream: the peer
+          # reads none of them, and they go to the recording alone (stock writes
+          # them to its batch file in place of the socket).
+          if @options.only_write_batch
+            @session.wire.batch_only { send_delta(blocks, reader, node.path, appending) }
+          else
+            send_delta(blocks, reader, node.path, appending)
+          end
         end
       ensure
         reader.close
@@ -1918,6 +1909,18 @@ module OpenRsyncCrystalCore
       left = Math.max(entries - (position + 1), 0_i64)
       incremental = chunks ? !chunks.eof? : false
       @progress.try(&.update(node.entry.size, node.entry.size, true, left, entries, incremental))
+    end
+
+    # The bytes that follow an answer's attributes: the sum head the peer's
+    # blocks were answered with, the token stream that rebuilds the file, and
+    # the digest that closes it. The file is walked through a window rather than
+    # read into an image, so a source at or above 2 GiB goes out like any other.
+    # The reader was opened by #answer and outlives this call, which is why the
+    # digest pass opens the file a second time.
+    private def send_delta(blocks : BlkSet, reader : Chunks::Reader, path : String,
+                           appending : Bool) : Nil
+      @session.wire.write_bytes(blocks.ack_bytes)
+      @session.wire.write_bytes(answered_digest(blocks, reader, path, appending))
     end
 
     # Counts a file this side will not answer, and tells the peer so. A name

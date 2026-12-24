@@ -38,7 +38,8 @@ shell — used by specs to drive a stock `rsync --server`.
   - delete timings, `--remove-source-files`
   - `--fsync`/`--preallocate`/`--open-noatime`, `--max-alloc`, `-i`/log-file
   - inplace/partial/backup/fuzzy/basis-dest
-  - batch files (record ≥30 only), `--secluded-args`, `--mkpath`
+  - batch files (`--write-batch`, `--only-write-batch`, `--read-batch`; record
+    ≥30 only), `--secluded-args`, `--mkpath`
 - **Not implemented:** daemon mode, iconv, `--crtimes`/`-N` (refused, as
   stock rsync on Linux), protocol 34+.
 - **Both peers are treated as hostile:** wire lengths bounded before

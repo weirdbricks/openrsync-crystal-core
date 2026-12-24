@@ -2737,14 +2737,33 @@ whole of it.
   exactly why stock rsync writes a `FILE.sh` replay script beside the batch. This
   shard writes no script (there is no command line here to replay) and does not
   read one.
-- **`--only-write-batch` is a receiving side's option here.** A recording that
-  may not touch the destination is a receiver that reads the bytes and drops them
-  (this port's transfer-only dry run). A *sending* side cannot honour it: stock
-  tells its far end with a dummy `--only-write-batch=X` and that end then reads
-  none of the bytes, which a one-process sender would wait for ever. It is
-  refused where the role is known (`ServerArgs.build`, and `Sender#run` behind
-  it), and a stock client that puts one on this side's server command line is
-  refused by name for the same reason.
+- **`--only-write-batch` keeps a push's file data out of the peer's stream.** A
+  push sends its receiving server `--only-write-batch=X` (the literal `X`: stock
+  sends it that way, and the server never opens the name; it is placed before
+  `--inplace`, after `--delete`). That server asks for the files as it does in a
+  real run, so it sends block sums, but takes no bytes for any of them and changes
+  nothing: its answers carry the index, the flags and the attributes, and that is
+  all it reads (`Receiver#answers_without_bytes?`). This side's sender writes the
+  file list, the indexes, the flags and the phase markers to the socket, and the
+  sum head, the tokens and the digest of each answer to the recording alone
+  (`Wire#batch_only`, which is stock's `f_xfer`). Those bytes are not counted as
+  sent, so the recording's closing totals and the summary's "sent" are what
+  crossed the wire, as stock's are. Stock's `--only-write-batch` recording differs
+  from its `--write-batch` recording only in the checksum seed and those two
+  totals, and so does this port's from its own (both measured at 31). A dry run
+  records nothing (`-n` drops
+  the option from the command line and `Batch::Writer.for` returns nil, as stock
+  creates no file). A pull sends nothing, and its receiver reads the bytes and
+  drops them (this port's transfer-only dry run, `Receiver#initialize`). A
+  *sending* server that is given the option fails with exit 12 (`RERR_STREAMIO`),
+  as stock does at its first write to a batch file it does not have
+  (`ServerArgv#refuse_batch_on_sender!`). Measured with stock 3.5.0: `--delete`
+  prints `deleting` and removes nothing; `-i` and `-v` print what a real run
+  prints; `--remove-source-files` removes no source; `-z` records the compressed
+  tokens; a destination that does not exist is announced as created and is not.
+  With stock on the client and this port as the receiving server, the output, the
+  exit status and the tree match in those cases; a file that cannot be read gets
+  stock's exit 23 and tree from this port's sender.
 - **The file is hostile input.** It is a recorded peer stream: the header is read
   field by field with its own bounds, the protocol has to be one this port speaks
   (`27..33`, refused by name otherwise), the path has to be a regular file, and
@@ -2767,8 +2786,11 @@ Tested against stock rsync 3.5.0 at protocols 30 and 31
 (`spec/interop_batch_spec.cr`): a batch this side's sender writes on a push and
 stock replays, a batch this side's receiver records on a pull and stock replays, a
 batch stock writes and this side replays (both protocols), the round trip through
-this side alone, `--only-write-batch` on a pull, the header and flag decoding, the
-refusals, and the layouts a recorded flag word selects.
+this side alone, `--only-write-batch` on a pull, a push with it in both directions
+(this side's sender to stock's receiver, and stock's sender to this side's
+receiver) at 30 and 31 with and without incremental recursion, with `--delete`,
+with `-z`, and under `-n`, the header and flag decoding, the refusals, and the
+layouts a recorded flag word selects.
 
 ### Stopping a run (`Server#stop`; issue 62)
 

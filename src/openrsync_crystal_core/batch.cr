@@ -156,10 +156,13 @@ module OpenRsyncCrystalCore
       end
 
       # The writer a run with `--write-batch` or `--only-write-batch` needs, or
-      # nil when the caller asked for no recording.
+      # nil when the caller asked for no recording. A dry run records nothing:
+      # stock rsync writes no batch file under `-n`, whichever of the two it is
+      # given (measured at 3.5.0, push and pull).
       def self.for(options : Options, session : Session, sender : Bool) : Writer?
         name = options.batch_file
         return unless name
+        return if options.dry_run.full?
 
         Batch.validate_name!(name)
         # A batch file records the stream and not the methods it was computed

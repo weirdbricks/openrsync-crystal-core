@@ -465,9 +465,10 @@ module OpenRsyncCrystalCore
     write_batch : String? = nil,
 
     # `--only-write-batch=FILE`: the same recording, with nothing written to the
-    # destination. Only a receiving side honours it here, because the bytes it
-    # records still have to cross: a one-process receiver cannot both ask for a
-    # file and not read it, which is how stock spares the bandwidth on a push.
+    # destination. A push sends it to its receiving server as
+    # `--only-write-batch=X`, and that server asks for the files and takes no
+    # bytes, so the sender keeps its file data out of the peer's stream and
+    # writes it to the recording alone. A pull's sending server is never told.
     only_write_batch : String? = nil,
 
     # `--read-batch=FILE`: replay a recording into this side's destination.
@@ -1001,7 +1002,6 @@ module OpenRsyncCrystalCore
       validate!(options, protocol)
       options.validate_id_maps!
       options.refuse_batch_conflicts!
-      validate_batch_role!(options, mode)
 
       # `--files-from=[HOST:]FILE` names the host whose file the peer reads,
       # so the prefix has to be this transfer's far end. Stock rsync compares
@@ -1132,21 +1132,6 @@ module OpenRsyncCrystalCore
 
       raise Error.new("refusing --files-from=#{prefix}:#{source.path}: the host " \
                       "prefix is not the same as the transfer hostname #{remote}")
-    end
-
-    # The one batch combination a command line has to refuse, which needs the
-    # role: a recording that must not reach the destination is a *receiving*
-    # side's to keep, and stock rsync tells its far end with a dummy
-    # `--only-write-batch=X` that the peer never opens. Its receiving server then
-    # reads none of the bytes, which a one-process sender would wait for.
-    private def validate_batch_role!(options : Options, mode : Symbol) : Nil
-      return unless mode == :sender
-      return if options.only_write_batch.nil?
-
-      raise Error.new("--only-write-batch cannot be used by a sending side " \
-                      "here: the bytes it holds back are the peer's to read, " \
-                      "and a receiving server that read none of them would " \
-                      "leave this side waiting")
     end
 
     # `FARGS_RECEIVER` means the remote end is the sender.
@@ -1392,6 +1377,7 @@ module OpenRsyncCrystalCore
     private def append_transfer_flags(args : Array(String), options : Options, receiver : Bool) : Nil
       args << "-c" if options.checksum
       append_delete_excluded(args, options, receiver)
+      append_only_write_batch(args, options, receiver)
       # `--inplace` is the one receiving-side option that travels in both
       # directions. Stock rsync 3.5.0 writes it whichever end it is on (measured
       # with a logging stand-in for ssh: a pull's sender is started as
@@ -1408,6 +1394,21 @@ module OpenRsyncCrystalCore
       args << "--partial" if options.partial && !receiver
       append_partial_dir(args, options) unless receiver
       args << "--delay-updates" if options.delay_updates && !receiver
+    end
+
+    # `--only-write-batch=X` on a push's command line, which is how stock rsync
+    # tells its receiving peer to record the transfer and leave the destination
+    # alone: the peer reads the file list and the answers, and keeps the bytes
+    # back. The name is always the literal `X`, because the peer never opens it
+    # (measured at 3.5.0). A pull sends nothing, since its sending peer reads no
+    # batch option, and a dry run sends nothing, since stock records nothing
+    # under `-n`.
+    private def append_only_write_batch(args : Array(String), options : Options,
+                                        receiver : Bool) : Nil
+      return if receiver || options.dry_run.full?
+      return if options.only_write_batch.nil?
+
+      args << "--only-write-batch=X"
     end
 
     # `--delete-excluded` is the receiving side's to act on, so a pull keeps it

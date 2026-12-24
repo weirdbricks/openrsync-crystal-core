@@ -258,6 +258,14 @@ module OpenRsyncCrystalCore
     # stream a peer replays.
     property batch_sink : IO?
 
+    # Whether what is written now goes to the batch recording alone: the sum
+    # head, the tokens and the file digest of a `--only-write-batch` run, which
+    # stock rsync writes to its batch file (`f_xfer`) instead of the socket.
+    # Set only by #batch_only. Such bytes are neither sent nor counted as sent,
+    # so the closing totals of the recording say what crossed the wire, as
+    # stock's do.
+    @batch_only : Bool
+
     # Where the info and deletion messages the peer sends go as they are read,
     # in the order they come, instead of #peer_messages, for a caller that prints
     # them with its own output (a client sender's `-i` lines). Nil keeps them.
@@ -304,6 +312,7 @@ module OpenRsyncCrystalCore
       @ndx_read = NdxState.new
       @ndx_write = NdxState.new
       @batch_sink = nil
+      @batch_only = false
       @message_sink = nil
       @batch_record = nil
     end
@@ -466,10 +475,33 @@ module OpenRsyncCrystalCore
       channel.close
     end
 
+    # Runs the block with everything it writes going to the batch recording
+    # alone, and nothing to the peer. The mode is restored when the block ends,
+    # whether it returns or raises. It needs a recording to write to.
+    def batch_only(& : -> Nil) : Nil
+      raise Error.new("no batch recording is armed to take the bytes") unless @batch_sink
+
+      previous = @batch_only
+      @batch_only = true
+      begin
+        yield
+      ensure
+        @batch_only = previous
+      end
+    end
+
     # Writes `data` with `tag`. Only data may be written before multiplexing
     # starts, since untagged output has nowhere to carry a tag.
     def write_bytes(data : Bytes, tag : IOTag = IOTag::Data) : Nil
       check_stopped! unless @reporting.get == 1
+
+      # Inside #batch_only the bytes are the recording's and no one else's: they
+      # are not staged, framed, paced or counted, so the peer's stream and its
+      # totals are the ones a stock run's would be.
+      if @batch_only
+        @batch_sink.try(&.write(data))
+        return
+      end
 
       # A recording copies the raw stream, before any framing: that is what a
       # batch file holds, and what its reader expects.

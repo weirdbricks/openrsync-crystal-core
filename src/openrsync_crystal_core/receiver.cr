@@ -354,6 +354,10 @@ module OpenRsyncCrystalCore
       Landed
       Redo
       Failed
+
+      # The answer carried no bytes, which is what a receiving server of a
+      # `--only-write-batch` run is sent: nothing is read or written for it.
+      Untouched
     end
 
     # A refused owner's line, kept until the run's lines are said (see
@@ -507,7 +511,10 @@ module OpenRsyncCrystalCore
       # A recording that is not allowed to touch the destination reads the
       # bytes and throws them away, which is this port's transfer-only dry run:
       # the peer was not told `-n`, so its data has to be consumed for the
-      # stream to stay in step, and nothing on disk changes.
+      # stream to stay in step, and nothing on disk changes. A receiving server
+      # of a push is the exception: its peer keeps the bytes back (see
+      # #answers_without_bytes?), so it reads none, and this run is the same
+      # dry run with that one difference.
       if @options.only_write_batch && @options.dry_run.disabled?
         @options = @options.copy_with(dry_run: DryRun::TransferOnly)
       end
@@ -777,9 +784,8 @@ module OpenRsyncCrystalCore
       # `--write-batch` records what the sending peer writes, from here on: the
       # filter list is behind us, so the recording begins with the file list a
       # replay reads first, which is the same point rsync's own receiver starts
-      # at.
-      @batch = Batch::Writer.for(@options, @session, sender: false)
-      @session.wire.batch_record = @batch.try(&.io)
+      # at (see #start_recording for the server, which keeps none).
+      start_recording
 
       # The peer frames everything it writes from here on, so a fiber can drain
       # it while this side is busy with a file. Started here rather than at the
@@ -1082,6 +1088,16 @@ module OpenRsyncCrystalCore
 
       directory = chunks.directories[parent]?
       !directory.nil? && directory.same?(entry)
+    end
+
+    # Arms the recording a receiving client keeps, if the run has one. A
+    # receiving server keeps none: its `--only-write-batch` names a file its
+    # peer's recording is kept in, and this side never opens it.
+    private def start_recording : Nil
+      return if @server
+
+      @batch = Batch::Writer.for(@options, @session, sender: false)
+      @session.wire.batch_record = @batch.try(&.io)
     end
 
     # Ends the recording a `--write-batch` run keeps. A receiving recorder
@@ -3385,10 +3401,10 @@ module OpenRsyncCrystalCore
         end
         claim_answer(entry, index, requests)
 
-        case receive_file(entry, index)
-        in .landed? then report_success(index, entry)
-        in .redo?   then failed << index
-        in .failed? then nil
+        case answer_landing(entry, index)
+        in .landed?              then report_success(index, entry)
+        in .redo?                then failed << index
+        in .failed?, .untouched? then nil
         end
       end
     end
@@ -3429,6 +3445,25 @@ module OpenRsyncCrystalCore
     # yet, or a report-only request whose attribute values have not arrived.
     private def answers_outstanding?(requests : Requests) : Bool
       requests.outstanding? || awaiting_xattrs?
+    end
+
+    # Whether this run is a receiving server recording with `--only-write-batch`:
+    # the peer's sender writes a file's bytes into its own recording and not
+    # onto the wire, so an answer that asked for a file carries no data after
+    # its flags (see #answer_landing).
+    private def answers_without_bytes? : Bool
+      @server && !@options.only_write_batch.nil?
+    end
+
+    # What one data answer does to its file, once its claim is settled. The
+    # bytes of an answer are received, except in a receiving server of a
+    # `--only-write-batch` run: its sender keeps the sum head, the tokens and the
+    # digest for the recording it writes, so nothing is read, written or
+    # reported here (`Landing::Untouched`).
+    private def answer_landing(entry : FileEntry, index : Int32) : Landing
+      return Landing::Untouched if answers_without_bytes?
+
+      receive_file(entry, index)
     end
 
     # Whether the peer still owes the echo of a request written without a
@@ -3925,10 +3960,10 @@ module OpenRsyncCrystalCore
             "peer answered #{answer} where the redo of #{answer} was asked for")
         end
       end
-      case receive_file(entry, answer)
-      in .landed? then report_success(answer, entry)
-      in .redo?   then failed << answer
-      in .failed? then nil
+      case answer_landing(entry, answer)
+      in .landed?              then report_success(answer, entry)
+      in .redo?                then failed << answer
+      in .failed?, .untouched? then nil
       end
     end
 
