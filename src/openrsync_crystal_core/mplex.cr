@@ -61,6 +61,12 @@ module OpenRsyncCrystalCore
     # Writes `data` as one or more tagged frames, splitting at
     # #MAX_PAYLOAD_SIZE. An empty payload writes nothing, as the reference
     # does.
+    # An empty `MSG_DATA` frame: the keep-alive a quiet side sends, which the
+    # peer reads as nothing and counts as a sign of life.
+    def keepalive(io : IO) : Nil
+      io.write_bytes(header(IOTag::Data, 0), IO::ByteFormat::LittleEndian)
+    end
+
     def write(io : IO, tag : IOTag, data : Bytes) : Nil
       offset = 0
       while offset < data.size

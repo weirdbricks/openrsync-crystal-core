@@ -1274,7 +1274,9 @@ module OpenRsyncCrystalCore
         value = @values["timeout"]?
         return unless value
 
-        number32(value, "--timeout").seconds
+        seconds = number32(value, "--timeout")
+        # 0 is no deadline, as stock reads it; a zero span would time out at once.
+        seconds.zero? ? nil : seconds.seconds
       end
 
       private def number(value : String, label : String) : Int64
