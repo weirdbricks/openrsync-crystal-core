@@ -151,6 +151,9 @@ module OpenRsyncCrystalCore
       @status
     rescue error : RefusedName
       fail(error.message, error.exit_status)
+    rescue error : LocalFileError
+      # A directory the destination needs could not be made or reached (issue 9).
+      fail(error.message, error.exit_status)
     rescue error : Backup::Refused
       # A `--backup-dir` that cannot take the copies: stock's line and status
       # (issue 262).

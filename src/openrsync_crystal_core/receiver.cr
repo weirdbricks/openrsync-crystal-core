@@ -620,6 +620,10 @@ module OpenRsyncCrystalCore
       # prefix tests that keep a write inside it spell that prefix with one
       # slash, so a sink handed over with a trailing one is folded once here.
       @sink = fold_sink(sink)
+      # The destination as it was named, trailing slash and all, which is what
+      # `#resolve_destination` settles from: a server's is the path its peer
+      # sent, and a client's the sink its caller resolved.
+      @dest ||= sink
       @temp_dir = Receiver.work_dir("--temp-dir", @options.temp_dir)
       # `--delay-updates` stages files in `--partial-dir` when the caller named
       # one, and in a `.~tmp~` of each destination's own directory otherwise.
@@ -2794,9 +2798,11 @@ module OpenRsyncCrystalCore
       folded.empty? && !path.empty? ? "/" : folded
     end
 
-    # Resolves the destination the peer's command line named, the way rsync's
-    # `get_local_name()` does once the file list is in hand. Three answers,
-    # all decided by what is at the path and how many entries the list holds:
+    # Resolves the destination the transfer was given, the way rsync's
+    # `get_local_name()` does once the file list is in hand: a server's is the
+    # path its peer named, a client's the sink its caller named, and the same
+    # rules settle both. Three answers, all decided by what is at the path and
+    # how many entries the list holds:
     #
     # * an existing directory is the sink itself, and the names land inside;
     # * a path that has to become a directory — because the list holds more
@@ -2812,17 +2818,7 @@ module OpenRsyncCrystalCore
     # A peer that named a file where the list needs a directory is refused
     # rather than having its entries scattered over a name it called a file.
     private def resolve_destination(list : FileList) : Nil
-      dest = @dest
-      unless dest
-        # A client receiver was handed a sink by its caller, so the only
-        # destination path `--mkpath` may make in this role is that sink: this
-        # side named it, and a pull into a directory nobody made would
-        # otherwise fail at the first write. rsync's own client makes the same
-        # directory from the same option.
-        make_caller_sink(list)
-        return
-      end
-
+      dest = @dest || @sink
       path = dest.empty? ? ServerArgv::DOT : dest
       trailing = path.ends_with?('/')
 
@@ -2877,28 +2873,42 @@ module OpenRsyncCrystalCore
       raise ProtocolError.new("#{path}: the destination is not a directory") if info
 
       if @options.dry_run.disabled?
-        Dir.mkdir(fold_sink(path), mode.to_i)
+        reaching_destination { Dir.mkdir(fold_sink(path), mode.to_i) }
         @root_created = true
       end
       @sink = fold_sink(path)
       report_created(path)
     end
 
-    # A receiving server says `created directory PATH` for the destination it
-    # makes, at every protocol, dry run or not, with the path as the client gave
-    # it and no trailing slash. It is named under `-v` or `-i` (`--info=name`
+    # The destination is made and named as `created directory PATH` by the
+    # receiving side, at every protocol, dry run or not, with the path as it was
+    # given and no trailing slash. A server tells its client; a client prints
+    # it to its itemized output (`-i`), which is where stock's client prints it
+    # (measured with rsync 3.5.0, a pull with `-i` and with `-v`, and a push's
+    # server at 27, 29, 30 and 31). It is named under `-v` or `-i` (`--info=name`
     # too), and not under `-q`, `--out-format` without `%i` or `--log-file`
-    # alone (measured with rsync 3.5.0 at 27, 29, 30 and 31).
+    # alone.
     private def report_created(path : String) : Nil
-      return unless @server && created_lines_asked?
+      return unless created_lines_asked?
 
       tell_peer("created directory #{problem_text(path.rstrip('/'))}")
     end
 
-    # Whether a receiving server names what it creates: `-v`, `--info=name`, or
-    # a log format with `%i`.
+    # Whether the receiving side names what it creates: `-v`, `--info=name`, or
+    # an itemized format with `%i`.
     private def created_lines_asked? : Bool
-      @options.verbose > 0 || @options.info_level("NAME") > 0 || @options.itemizing?
+      @options.verbose > 0 || @options.info_level("NAME") > 0 || itemized_here?
+    end
+
+    # Whether the itemized output this side prints holds `%i`. A server's is the
+    # format its client gave; a client prints its own (`print_items`), whose
+    # format is `--out-format` or the default `%i %n%L` that `-i` means.
+    private def itemized_here? : Bool
+      return @options.itemizing? if @server
+      return false unless @itemize_io
+
+      LogFile::Format.parse(@options.out_format || LogFile::DEFAULT_FORMAT,
+        "--out-format").has?('i')
     end
 
     # `-vv` says at the start of the generator whether the delta transfer is on,
@@ -2946,11 +2956,20 @@ module OpenRsyncCrystalCore
     # root; the ones above it are made as `mkdir -p` makes them.
     private def make_destination(target : String, whole : Bool, mode : UInt32) : Nil
       if whole
-        create_path(target, mode)
+        reaching_destination { create_path(target, mode) }
         @root_created = true
       else
-        Dir.mkdir_p(target)
+        reaching_destination { Dir.mkdir_p(target) }
       end
+    end
+
+    # Runs a step that makes or reaches a directory the destination needs. The
+    # file system's refusal becomes a `LocalFileError`, so the status is rsync's
+    # RERR_FILEIO whichever role made the call.
+    private def reaching_destination(& : -> Nil) : Nil
+      yield
+    rescue error : File::Error
+      raise LocalFileError.new("a local file could not be reached: #{error.message}")
     end
 
     # Makes the directory a caller's destination names and the directories
@@ -3002,32 +3021,10 @@ module OpenRsyncCrystalCore
     # condition as `created directory` (measured with rsync 3.5.0: `-v` or `-i`,
     # a dry run too, nothing for `-a` alone or `--out-format=%n`).
     private def report_made_directories(count : Int32, shown : String) : Nil
-      return unless @server && count > 0 && created_lines_asked?
+      return unless count > 0 && created_lines_asked?
 
       noun = count == 1 ? "directory" : "directories"
       tell_peer("created #{count} #{noun} for #{problem_text(shown)}")
-    end
-
-    # The destination for the client role, where the sink is the one the caller
-    # resolved rather than a path a peer named.
-    #
-    # `--mkpath` makes it. Without the option a sink that is not there is a
-    # destination this run cannot write into, and the refusal is rsync's own:
-    # its client stat-walks the destination it was given and gives up before a
-    # byte crosses ("change_dir#3 … failed", `RERR_FILESELECT`, for a transfer of
-    # one name; `mkdir … failed` for a directory), rather than letting the first
-    # write fail halfway through the tree.
-    private def make_caller_sink(list : FileList) : Nil
-      return if @sink.empty? || @sink == ServerArgv::DOT || File.directory?(@sink)
-
-      unless @options.mkpath
-        raise Error.new("#{@sink}: the destination is not a directory, and " \
-                        "--mkpath was not given")
-      end
-      return unless @options.dry_run.disabled?
-
-      create_path(@sink, root_creation_mode(list))
-      @root_created = true
     end
 
     # The one entry a destination can name, renamed to the name it was given.

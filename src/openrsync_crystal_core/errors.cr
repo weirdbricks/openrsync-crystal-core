@@ -20,6 +20,19 @@ module OpenRsyncCrystalCore
     end
   end
 
+  # Raised when a directory the destination needs cannot be made, or a name the
+  # destination was given cannot be reached: a missing parent, a component that
+  # is not a directory, a directory the file system refuses. The status is
+  # rsync's RERR_FILEIO (11), which `exit_status` names for a caller. It wraps a
+  # `File::Error`, which is an `IO::Error`, and that is why it is an `Error` of
+  # its own: a transport that classifies stream failures would otherwise take it
+  # for the peer going away.
+  class LocalFileError < Error
+    def exit_status : Int32
+      Server::EXIT_FILEIO
+    end
+  end
+
   # Raised when the read side of the wire fails: a stream deadline fired or
   # the stream itself broke. The `cause` is the underlying IO failure, so a
   # caller can tell a deadline it set from a peer that went away.
