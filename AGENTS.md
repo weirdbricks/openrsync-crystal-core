@@ -5165,6 +5165,16 @@ it did when every answer took the second pass.
 
 ## Smaller notes
 
+- **A source stock cannot change into is announced (issue 284).** Without
+  `--relative` the sender changes into the directory a name sits in, so a
+  missing parent (`no/such` names `no`) fails there, and a name with a trailing
+  slash is its own directory (`gone/` names `gone`, `s/sub/nope/` names
+  `s/sub/nope`). `LocalTree.unenterable_source` gives that directory, and the
+  sender writes `rsync: [sender] change_dir "ABS" failed: No such file or
+  directory (2)` on its diagnostics (the wire on a server), counts an I/O error
+  and leaves the name out, exit 23, even under `--ignore-missing-args`
+  (measured with stock 3.5.0). Under `--relative` nothing is changed into.
+
 - **`--no-dirs` skips a listed directory on a push (issue 283).** With
   `--files-from` and no `-r`, a named directory (`dir`, `dir/`, `.`) is left
   out, and a sending client prints "skipping directory NAME" on `info_output`,

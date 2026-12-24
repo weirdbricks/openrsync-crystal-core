@@ -1437,6 +1437,22 @@ module OpenRsyncCrystalCore
       end
     end
 
+    # The directory stock's sender changes into for a source argument that is
+    # not there, as an absolute path, or nil when the argument is there or its
+    # directory is. A name with a trailing slash is its own directory, so
+    # `gone/` and `s/sub/nope/` name those (measured: change_dir, exit 23). Any
+    # other name needs its parent: `no/such` names `no`.
+    def unenterable_source(source : String) : String?
+      slashed = source.ends_with?('/')
+      dir = slashed ? source.rstrip('/') : File.dirname(source)
+      return if dir.empty? || File.directory?(dir)
+      return unless File.info?(slashed ? dir : source, follow_symlinks: false).nil?
+
+      File.expand_path(dir)
+    rescue File::Error
+      nil
+    end
+
     # Splits the command-line arguments into the ones that are there and the
     # ones that are not, in the order they were given. A name counts as missing
     # only when nothing is there at all: a dangling symlink is a name the

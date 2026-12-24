@@ -117,6 +117,38 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # A source stock's sender cannot change into is announced on the diagnostics
+  # stream and counted as an I/O error (exit 23), whether it ends in a slash
+  # (`gone/` is its own directory) or sits in a missing one (`nope/such` names
+  # `nope`). The rest of the list still goes (issue 284).
+  def test_push_announces_a_source_stock_cannot_enter
+    with_trees do |source, dest|
+      options = options().copy_with(recursive: false, ignore_missing_args: true)
+      said = IO::Memory.new
+      child = OpenRsyncCrystalCore::Transport::Child.new(
+        OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: dest))
+      session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(child),
+        local_version: OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL)
+      OpenRsyncCrystalCore::Handshake.client(session)
+      sender = OpenRsyncCrystalCore::Sender.new(session, options,
+        ["#{source}/gone/", "#{source}/nope/such", "#{source}/hello.txt"])
+      sender.diagnostics = said
+      sender.run
+      child.close_write
+      child.stderr.gets_to_end
+      # Stock's receiver exits 23 for the sender's I/O error; the names that
+      # could be entered still went.
+      assert_equal 23, child.wait(30.seconds)
+
+      assert_equal "rsync: [sender] change_dir \"#{File.join(source, "gone")}\" failed: " \
+                   "No such file or directory (2)\n" \
+                   "rsync: [sender] change_dir \"#{File.join(source, "nope")}\" failed: " \
+                   "No such file or directory (2)\n", said.to_s
+      assert_equal 2_i64, sender.errors
+      assert_equal tree(source).select { |name, _| name == "hello.txt" }, tree(dest)
+    end
+  end
+
   def test_pull_takes_only_the_names_an_explicit_list_holds
     with_trees do |source, dest|
       # `--files-from` implies `-R` in rsync's own parser, so that is what a

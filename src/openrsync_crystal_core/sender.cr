@@ -903,7 +903,9 @@ module OpenRsyncCrystalCore
 
       sources = [] of String
       @sources.each do |source|
-        if parent_absent?(source)
+        if dir = LocalTree.unenterable_source(source)
+          report_message(%(rsync: [sender] change_dir "#{dir}" failed: No such file or directory (2)),
+            IOTag::Error)
           @skipped << "#{source}: change_dir failed: No such file or directory"
           @io_failures << source
         else
@@ -911,16 +913,6 @@ module OpenRsyncCrystalCore
         end
       end
       sources
-    end
-
-    # Whether the directory a source name sits in is not there, for a name that
-    # is not there either (a name that exists has a parent that does).
-    private def parent_absent?(source : String) : Bool
-      return false if File.directory?(File.dirname(source.rstrip('/')))
-
-      File.info?(source, follow_symlinks: false).nil?
-    rescue File::Error
-      false
     end
 
     # Hands the peer our rules so it can delete what they exclude, ported from
