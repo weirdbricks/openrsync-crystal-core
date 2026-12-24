@@ -1392,7 +1392,7 @@ module OpenRsyncCrystalCore
           ignore_errors: switch?("ignore-errors"),
           ignore_existing: switch?("ignore-existing"),
           ignore_non_existing: switch?("ignore-non-existing") || switch?("existing"),
-          ignore_times: letter?('I'),
+          ignore_times: letter?('I') || switch?("ignore-times"),
           keep_dirlinks: letter?('K'),
           noimpdirs: switch?("no-implied-dirs"),
           omit_dir_times: letter?('O'),
