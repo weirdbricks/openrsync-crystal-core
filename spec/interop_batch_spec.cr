@@ -545,6 +545,38 @@ class InteropBatchTest < Minitest::Test
     end
   end
 
+  # The leader's name in such an answer is the recording's word. One changed to
+  # a path outside the destination is refused, and nothing is linked to it.
+  def test_a_recorded_link_to_a_name_outside_the_list_is_refused
+    root = File.join(Dir.tempdir, "openrsync-batch-escape-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    begin
+      source = File.join(root, "source")
+      replay = File.join(root, "replayed")
+      batch = File.join(root, "hard")
+      [File.join(source, "aaaa"), File.join(root, "dest"), replay].each { |path| Dir.mkdir_p(path) }
+      File.write(File.join(source, "aaaa", "n"), "n\n")
+      File.link(File.join(source, "aaaa", "n"), File.join(source, "z"))
+      File.write(File.join(root, "sec"), "outside\n")
+      assert Process.run("rsync", ["-aH", "--write-batch=#{batch}", "#{source}/",
+                                   "#{root}/dest/"]).success?
+
+      # The last place that holds the name with its length is the answer's.
+      bytes = File.open(batch, &.getb_to_end)
+      word = "\u0006aaaa/n".to_slice
+      at = (0..bytes.size - word.size).to_a.reverse!.find { |index| bytes[index, word.size] == word }
+      raise "the recording names no leader" unless at
+      "../sec".to_slice.copy_to(bytes + (at + 1))
+      File.write(batch, bytes)
+
+      assert_raises(ProtocolError) { Batch.replay(batch, options, "#{replay}/") }
+      refute File.exists?(File.join(replay, "z"))
+      assert_equal 1, File.info(File.join(root, "sec")).@stat.st_nlink
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
   # A stock archive-mode recording carries `-D`, which in rsync means both
   # devices and specials. Below protocol 31 a fifo or socket carries a
   # historical device field only when specials are enabled, so the replay has

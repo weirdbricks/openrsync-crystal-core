@@ -3508,7 +3508,10 @@ module OpenRsyncCrystalCore
     # settled here and the link is made at the end (#recorded_groups).
     private def recorded_link(entry : FileEntry?, index : Int32, link : String?,
                               requests : Requests?) : Nil
-      return unless link && entry && entry.regular? && @session.batch?
+      # An empty name is stock's word for a link made to an alternate basis
+      # directory's file, which names no member of the group.
+      return if link.nil? || link.empty?
+      return unless entry && entry.regular? && @session.batch?
 
       requests.try(&.answered?(index))
       @replayed << index
@@ -3526,8 +3529,19 @@ module OpenRsyncCrystalCore
     # leader its report named. A chunked election cannot tell which member of a
     # group carries the data when the leader is in a later chunk (it takes the
     # last member it has seen), so the recording's own answers outrank it.
+    #
+    # The leader's name is the recording's word, unlike the names of the list,
+    # which were checked as they were read. One that is no member of a group of
+    # this list is refused: `../x` would link a file outside the destination.
     private def recorded_groups(links : HardLinks) : HardLinks
       return links if @recorded_links.empty?
+
+      @recorded_links.each do |name, leader|
+        next if links.member(leader)
+
+        raise ProtocolError.new("the recording links #{name.inspect} to #{leader.inspect}, " \
+                                "which is not in a hard-link group of its file list")
+      end
 
       replayed = @replayed.compact_map { |index| entry_at(index).try(&.name) }.to_set
       followers = links.followers.reject { |name, _| replayed.includes?(name) }
