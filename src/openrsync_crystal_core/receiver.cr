@@ -163,6 +163,10 @@ module OpenRsyncCrystalCore
     # requests (#consume_answer, #collect_answers); each is good for one.
     @replayed : Set(Int32)
 
+    # The links a replayed recording reported: a regular file it answered with a
+    # report naming its leader (stock's `hf NAME => LEADER` line), by the name.
+    @recorded_links : Hash(String, String)
+
     # The chunks whose directories a replayed recording's ahead answers have
     # already prepared. A stock recording can place a later chunk's file
     # answers before that chunk is walked, and the file needs its parent
@@ -571,6 +575,7 @@ module OpenRsyncCrystalCore
       @wire_io_seen = 0
       @marker_seen = false
       @replayed = Set(Int32).new
+      @recorded_links = {} of String => String
       @prepared_chunks = 0
       @xattr_values_received = 0
       @in_place_backups = Set(String).new
@@ -1583,7 +1588,7 @@ module OpenRsyncCrystalCore
       apply_reported_xattrs(chunks.list)
       # With -H the whole list says which names are one file, including the
       # followers whose leader arrived in an earlier chunk.
-      links = @options.hard_links ? elect_leaders(HardLinks.build(chunks.list)) : nil
+      links = @options.hard_links ? final_links(chunks.list) : nil
       # Nothing is left to redo: a file that failed its digest was asked for
       # again inside the round of the chunk it belongs to (#close_chunk_round),
       # which is the only moment the peer still holds that chunk. The chunk
@@ -1859,10 +1864,11 @@ module OpenRsyncCrystalCore
     end
 
     private def consume_answer(index : Int32, failed : Array(Int32)) : Nil
-      flags = read_answer_flags
+      flags, link = read_answer_flags
       entry = entry_at(index)
       read_xattr_answer(entry, index, flags)
       if reported_only?(flags)
+        recorded_link(entry, index, link, nil)
         @echoes_owed.sub(1_i64)
         return
       end
@@ -3372,7 +3378,7 @@ module OpenRsyncCrystalCore
         end
 
         entry = entry_at(index)
-        flags = read_answer_flags
+        flags, link = read_answer_flags
         # `-X`: the answer carries the values this side's own report asked for,
         # and they have to be in hand before the file's bytes are applied.
         read_xattr_answer(entry, index, flags)
@@ -3383,6 +3389,7 @@ module OpenRsyncCrystalCore
         # without ever answering, so they are counted: the peer can have one
         # report per entry it holds.
         if reported_only?(flags)
+          recorded_link(entry, index, link, requests)
           @xattr_answered << index
           @echoes_owed.sub(1_i64)
           reports += 1
@@ -3494,11 +3501,45 @@ module OpenRsyncCrystalCore
       @list.try(&.entries.size) || 0
     end
 
-    # The change flags an answer carries: a protocol-29 answer has its own
-    # word, and below that the wire says nothing and every answer is a file
-    # this side asked for.
-    private def read_answer_flags : UInt16
-      return ITEM_TRANSFER unless @session.protocol >= 29
+    # A report a replayed recording sends for a regular file with no data, which
+    # names a leader, is the recording's own link: stock's `hf NAME => LEADER`.
+    # It is that file's answer whether the file was asked for (a request in the
+    # window waiting on it) or came ahead of its request, so the request is
+    # settled here and the link is made at the end (#recorded_groups).
+    private def recorded_link(entry : FileEntry?, index : Int32, link : String?,
+                              requests : Requests?) : Nil
+      return unless link && entry && entry.regular? && @session.batch?
+
+      requests.try(&.answered?(index))
+      @replayed << index
+      @recorded_links[entry.name] = link
+    end
+
+    # The groups of a whole chunked list at the end of the run, as a replayed
+    # recording settles them (#recorded_groups).
+    private def final_links(list : FileList) : HardLinks
+      recorded_groups(elect_leaders(HardLinks.build(list)))
+    end
+
+    # The groups a replayed recording settled. A name it sent data for holds its
+    # file, so it is no follower, and a name it reported as a link follows the
+    # leader its report named. A chunked election cannot tell which member of a
+    # group carries the data when the leader is in a later chunk (it takes the
+    # last member it has seen), so the recording's own answers outrank it.
+    private def recorded_groups(links : HardLinks) : HardLinks
+      return links if @recorded_links.empty?
+
+      replayed = @replayed.compact_map { |index| entry_at(index).try(&.name) }.to_set
+      followers = links.followers.reject { |name, _| replayed.includes?(name) }
+      followers.merge!(@recorded_links)
+      HardLinks.new(followers, links.members, links.irregular)
+    end
+
+    # The change flags an answer carries, and the name its XNAME field gives:
+    # a protocol-29 answer has its own word, and below that the wire says
+    # nothing and every answer is a file this side asked for.
+    private def read_answer_flags : {UInt16, String?}
+      return {ITEM_TRANSFER, nil} unless @session.protocol >= 29
 
       read_answer_attrs
     end
@@ -3507,12 +3548,13 @@ module OpenRsyncCrystalCore
     # they can promise: a byte naming the basis the delta came from and a
     # short string naming it. Neither changes what this side does with the
     # answer, but both have to be read or the next index is read out of their
-    # middle.
-    private def read_answer_attrs : UInt16
+    # middle. The short string is kept: a replayed recording names a link's
+    # leader in it (#recorded_link).
+    private def read_answer_attrs : {UInt16, String?}
       flags = @session.wire.read_short
       @session.wire.read_byte unless (flags & ITEM_BASIS_TYPE_FOLLOWS).zero?
-      @session.wire.read_vstring unless (flags & ITEM_XNAME_FOLLOWS).zero?
-      flags
+      xname = (flags & ITEM_XNAME_FOLLOWS).zero? ? nil : String.new(@session.wire.read_vstring)
+      {flags, xname}
     rescue IO::EOFError
       raise ProtocolError.new("peer stopped answering in the middle of an answer")
     end
@@ -3796,7 +3838,7 @@ module OpenRsyncCrystalCore
         end
 
         entry = entry_at(answer)
-        flags = read_answer_flags
+        flags, _link = read_answer_flags
         read_xattr_answer(entry, answer, flags)
         # The change flags a 29 answer carries, and the report-only answers
         # that are not this side's file: a redo asks for data, so anything
