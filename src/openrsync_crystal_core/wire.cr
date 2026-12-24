@@ -174,6 +174,10 @@ module OpenRsyncCrystalCore
     # `TimedRead`; a generic in-memory or synthetic IO simply ignores it.
     getter timeout : Time::Span?
 
+    # When the last write went to the stream, which is what #keep_alive counts
+    # the quiet span from.
+    @last_sent : Time::Instant = Time.instant
+
     # How many payload bytes follow a varint's first byte, selected by that
     # byte's top six bits. Ported from `int_byte_extra[]` in rsync's `io.c`: the
     # leading-one count of the first byte names the width, so 0x00..0x7f is a
@@ -582,6 +586,24 @@ module OpenRsyncCrystalCore
           @io.write(data)
         end
       end
+      @last_sent = Time.instant
+    end
+
+    # Sends an empty data frame when this side has written nothing for half of
+    # #timeout, so a peer that reads with that deadline does not give up on a
+    # long quiet phase of this side's own (a big local checksum scan, say).
+    # rsync's client does the same: its empty `MSG_DATA` frame is what a stock
+    # peer reads as a sign of life. Only a framed stream has such a frame, so
+    # below protocol 30 (raw writes) nothing is sent. Call it from a loop that
+    # does long local work; it is a no-op when no deadline is set.
+    def keep_alive : Nil
+      span = @timeout
+      return if span.nil? || !@multiplex_writes
+      return if Time.instant - @last_sent < span / 2
+
+      guard(writing: true) { Mplex.keepalive(@io) }
+      @last_sent = Time.instant
+      flush
     end
 
     # Pushes anything a buffered stream is holding onto the wire. `Wire` calls

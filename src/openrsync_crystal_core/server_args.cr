@@ -509,6 +509,11 @@ module OpenRsyncCrystalCore
     # about files that really travelled (measured).
     remove_source_files : Int32 = 0,
 
+    # `--timeout=N`: the I/O timeout in seconds, 0 for none. It is sent to the
+    # peer, whose reads of this side wait that long, and a client keeps the peer
+    # alive through its own quiet phases (`Wire#keep_alive`).
+    timeout : Int32 = 0,
+
     # `--modify-window` / `-@`: how many seconds two stamps may differ by and
     # still count as the same file. nil when the caller named none, which is a
     # different thing from naming zero — a named number travels on the peer's
@@ -1519,6 +1524,7 @@ module OpenRsyncCrystalCore
           args << "--max-delete=#{limit > 0 ? limit : -1}"
         end
       end
+      args << "--timeout=#{options.timeout}" if options.timeout > 0
       args << "-W" if options.whole_file
       args << "--backup" if options.backup
       append_backup_names(args, options)

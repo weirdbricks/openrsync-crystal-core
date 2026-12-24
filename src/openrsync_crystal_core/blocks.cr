@@ -347,7 +347,8 @@ module OpenRsyncCrystalCore
                         csum : Int32 = MAX_CSUM,
                         algorithm : Checksum::Algorithm = Checksum::Algorithm::MD4,
                         protocol : Int32 = Session::DEFAULT_PROTOCOL,
-                        seed_first : Bool = false) : BlkSet
+                        seed_first : Bool = false,
+                        quiet : Proc(Nil)? = nil) : BlkSet
       Chunks::Reader.open(path) do |reader|
         # A redo asks for the whole digest, and the whole digest of `xxh64` or
         # `xxh3` is eight bytes: rsync caps the count the same way, with
@@ -363,6 +364,9 @@ module OpenRsyncCrystalCore
         blocks = Array(Blk).new(count)
         buffer = Bytes.new(length)
         BlockCutter.each_block(reader.size, length) do |offset, index, size|
+          # A long scan is quiet on the wire; `quiet` lets the caller keep its
+          # peer alive while it works (see `Wire#keep_alive`).
+          quiet.try &.call
           read = reader.read(offset, buffer[0, size])
           if read < size
             raise BasisShrank.new("#{path}: file ended while its blocks were being built")
