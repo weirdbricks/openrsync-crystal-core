@@ -563,6 +563,11 @@ module OpenRsyncCrystalCore
     # peer sends with `-M--fake-super`.
     fake_super : Bool = false,
 
+    # `--chmod`: the permission edits both ends make to the modes of the list
+    # (`ChmodSpec`). Stock never sends it to the peer, so no word is written for
+    # it; the side that applies it is whichever one builds or reads the list.
+    chmod : ChmodSpec? = nil,
+
     # `--dirs` (`-d`): list a directory the command line names without walking
     # below it. What it contributes is that directory's immediate contents when
     # the argument ends in a slash, and the directory entry alone otherwise,
