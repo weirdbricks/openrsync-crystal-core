@@ -90,7 +90,8 @@ module OpenRsyncCrystalCore
     property progress : Progress?
 
     # Where a client sender's own information lines go: the list it builds at
-    # `-v`, and the directories a run without `-r` skips (`skipping directory`).
+    # `-v`, and the directories a run without `-r` skips (`skipping directory`),
+    # a listed one under `--no-dirs` among them.
     # Nil (the default) writes them nowhere.
     property info_output : IO?
 
@@ -108,11 +109,6 @@ module OpenRsyncCrystalCore
     # rsync names it on stderr, or nil to say nothing. The sender's own
     # command is the caller's: a server hands over its diagnostics stream.
     property diagnostics : IO?
-
-    # Where the lines stock prints as info go, such as "skipping directory
-    # NAME" for a listed directory under `--no-dirs`: stock's stdout, which
-    # the client hands over. Nil (the default) writes them nowhere.
-    property info_output : IO?
 
     # Whether this side is the server half of the connection, which is what
     # rsync's `am_server` decides in two places a sender can tell. Only a
