@@ -315,6 +315,12 @@ module OpenRsyncCrystalCore
     # list in the stream unread.
     checksum_choice : Checksum::Algorithm? = nil,
 
+    # `--checksum-seed=N`, or nil when none was named. Stock forwards it to the
+    # peer as one word whichever way the transfer runs, and the seed the peer
+    # sends back is what both ends then use, so forwarding it is all a client
+    # has to do.
+    checksum_seed : Int32? = nil,
+
     # `--compress-level`, or nil when no number was named. rsync's own value
     # for that absence is `CLVL_NOT_SPECIFIED`, which it never forwards.
     compress_level : Int32? = nil,
@@ -1560,6 +1566,7 @@ module OpenRsyncCrystalCore
       # named compression method skips its own: the peer is told which one to
       # use instead of the two ends trading lists.
       append_checksum(args, options)
+      append_checksum_seed(args, options)
       append_modify_window(args, options, receiver)
 
       # `-z` alone asks the peer to compress and lets the name lists pick the
@@ -1849,6 +1856,14 @@ module OpenRsyncCrystalCore
 
       args << "--checksum-choice"
       args << algorithm.name
+    end
+
+    # `--checksum-seed=N` as one word, the way stock's `server_options()` writes
+    # it. Stock accepts any 32-bit number, and so does the peer's parser.
+    private def append_checksum_seed(args : Array(String), options : Options) : Nil
+      return unless seed = options.checksum_seed
+
+      args << "--checksum-seed=#{seed}"
     end
 
     # `--modify-window`, in the two spellings rsync's own `server_options()`
