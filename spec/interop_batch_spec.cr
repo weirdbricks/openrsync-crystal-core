@@ -646,10 +646,9 @@ class InteropBatchTest < Minitest::Test
     end
   end
 
-  # No batch word travels to a peer: the recording is this side's own, and a
-  # batch word on this side's command line is ignored the way rsync's server
-  # ignores one. A sending side that may not update the destination is refused
-  # where the role is known.
+  # The one batch word that travels is a push's `--only-write-batch=X`, which
+  # tells the receiving server to take no bytes. The recording is this side's
+  # own, so its name never travels, and neither does any other batch word.
   def test_the_remote_command_line_carries_only_write_batch_on_a_push_only
     pushed = ServerArgs.build(options(only_write_batch: "bat"), :sender,
       sink: "dst/", host: "host", protocol: 31)
@@ -664,6 +663,14 @@ class InteropBatchTest < Minitest::Test
     dry = ServerArgs.build(options(only_write_batch: "bat").copy_with(dry_run: DryRun::Full),
       :sender, sink: "dst/", host: "host", protocol: 31)
     refute dry.any?(&.starts_with?("--only-write-batch")), "a dry run sent: #{dry}"
+
+    # Under `-s` the word travels with the protected ones: a stock server does
+    # not honour it on the command line and waits for the bytes held back.
+    secluded = ServerArgs.build(options(only_write_batch: "bat"), :sender,
+      sink: "dst/", host: "host", protocol: 31, protect_args: true)
+    refute secluded.any?(&.starts_with?("--only-write-batch")), "on the command line: #{secluded}"
+    words = ServerArgs.protected_arguments(options(only_write_batch: "bat"), :sender, sink: "dst/")
+    assert_includes words, "--only-write-batch=X"
 
     pushed_write = ServerArgs.build(options(write_batch: "bat"), :sender,
       sink: "dst/", host: "host", protocol: 31)

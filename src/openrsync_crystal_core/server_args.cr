@@ -1085,6 +1085,7 @@ module OpenRsyncCrystalCore
     private def append_tail(args : Array(String), options : Options, receiver : Bool,
                             *, sources : Array(String) = [] of String,
                             sink : String? = nil) : Int32
+      append_only_write_batch(args, options, receiver)
       append_direction_flags(args, options, receiver)
       append_list_flags(args, options, receiver)
       args << DOT
@@ -1377,7 +1378,6 @@ module OpenRsyncCrystalCore
     private def append_transfer_flags(args : Array(String), options : Options, receiver : Bool) : Nil
       args << "-c" if options.checksum
       append_delete_excluded(args, options, receiver)
-      append_only_write_batch(args, options, receiver)
       # `--inplace` is the one receiving-side option that travels in both
       # directions. Stock rsync 3.5.0 writes it whichever end it is on (measured
       # with a logging stand-in for ssh: a pull's sender is started as
@@ -1403,6 +1403,10 @@ module OpenRsyncCrystalCore
     # (measured at 3.5.0). A pull sends nothing, since its sending peer reads no
     # batch option, and a dry run sends nothing, since stock records nothing
     # under `-n`.
+    #
+    # It belongs to the tail `--secluded-args` sends over the connection: a stock
+    # server under `-s` does not honour the word on its command line, and then
+    # waits for the file data this side holds back (measured at 3.5.0, exit 12).
     private def append_only_write_batch(args : Array(String), options : Options,
                                         receiver : Bool) : Nil
       return if receiver || options.dry_run.full?

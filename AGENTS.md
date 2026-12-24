@@ -2739,8 +2739,11 @@ whole of it.
   read one.
 - **`--only-write-batch` keeps a push's file data out of the peer's stream.** A
   push sends its receiving server `--only-write-batch=X` (the literal `X`: stock
-  sends it that way, and the server never opens the name; it is placed before
-  `--inplace`, after `--delete`). That server asks for the files as it does in a
+  sends it that way, and the server never opens the name; under `-s` it
+  travels with the protected words, because a stock server does not honour it on
+  the command line there and waits for the data, exit 12; a stock server under
+  `-s` still creates the new directories, whichever client pushes, and this
+  port's server creates nothing). That server asks for the files as it does in a
   real run, so it sends block sums, but takes no bytes for any of them and changes
   nothing: its answers carry the index, the flags and the attributes, and that is
   all it reads (`Receiver#answers_without_bytes?`). This side's sender writes the
