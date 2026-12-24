@@ -313,6 +313,13 @@ module OpenRsyncCrystalCore
       @received = wire.total_read
     end
 
+    # The line a log file ends a run with, as stock's client writes it at no
+    # `-v`: the bytes moved each way and the total size.
+    def log_closing : String
+      "sent #{TransferStats.grouped(@sent)} bytes  received " \
+      "#{TransferStats.grouped(@received)} bytes  total size #{TransferStats.grouped(@total_size)}"
+    end
+
     # The `--stats` block, as stock rsync 3.5.0 prints it: a blank line, then
     # one line per counter in stock's order and wording, with the counts
     # grouped by commas. A line stock does not print at this protocol is left

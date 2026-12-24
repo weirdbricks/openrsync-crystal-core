@@ -259,7 +259,7 @@ module OpenRsyncCrystalCore
       # A client sender writes its item lines to `--log-file` as a receiver does,
       # and the peer's messages with them.
       @log = @server ? nil : LogFile.for_run(@options.log_file, @options.log_format,
-        @options.dry_run.disabled?)
+        dry: !@options.dry_run.disabled?)
       @plan = [] of Planned
       @plan_index = 0
       @sent = Set(Int32).new
@@ -335,16 +335,18 @@ module OpenRsyncCrystalCore
       @session.wire.start_reader
       @session.wire.message_sink = ->(frame : Mplex::Frame) { report_peer_message(frame) } if @itemize_io || @log
       begin
+        @log.try(&.write("building file list"))
         if @session.inc_recurse?
           run_chunked
         else
           run_single
         end
+        @stats.count_wire(@session.wire)
+        @log.try(&.write(@stats.log_closing))
       ensure
         @session.wire.message_sink = nil
         @log.try(&.close)
       end
-      @stats.count_wire(@session.wire)
       # The recording ends with the totals a replay reads its statistics from,
       # which a client sender never puts on a wire (`handle_stats()` writes them
       # for a server sender alone).

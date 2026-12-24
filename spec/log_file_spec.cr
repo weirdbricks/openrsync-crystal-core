@@ -233,8 +233,9 @@ class LogFileTest < Minitest::Test
     end
   end
 
-  # A dry run writes nothing into the file and does not create one.
-  def test_a_dry_run_writes_no_log_file
+  # A dry run creates its log file and writes no item into it: stock's log of a
+  # dry run holds its opening and closing lines only (measured at push and pull).
+  def test_a_dry_run_writes_no_item_to_its_log_file
     root = File.join(Dir.tempdir, "openrsync-log-#{Random::Secure.hex(6)}")
     source = File.join(root, "source")
     dest = File.join(root, "dest")
@@ -246,7 +247,8 @@ class LogFileTest < Minitest::Test
 
       push(source, dest, ["--server", "-ltrn", "--log-file=#{log}", ".", dest])
 
-      refute File.exists?(log), "a dry run created a log file"
+      assert File.exists?(log), "a dry run made no log file"
+      assert_empty File.read(log), "a dry run wrote an item to its log"
     ensure
       FileUtils.rm_rf(root)
     end

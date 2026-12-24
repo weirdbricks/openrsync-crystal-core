@@ -70,6 +70,10 @@ module OpenRsyncCrystalCore
     # The format its lines are expanded with.
     getter format : Format
 
+    # Whether an item or a removal is written. A dry run writes its opening and
+    # closing lines only, as stock's log does (measured at push and pull).
+    property? items : Bool = true
+
     @file : IO::FileDescriptor
 
     # Opens `path`, appending to it as rsync does (`O_APPEND|O_CREAT`, mode
@@ -93,13 +97,12 @@ module OpenRsyncCrystalCore
     end
 
     # The log a run writes to, as `--log-file` and `--log-file-format` name it:
-    # nil when no file was named or the run writes nothing (`writes` false, a dry
-    # run). The name comes from the peer's command line or the caller's, so a
-    # control byte is refused here, where it would reach the open as something
-    # other than a path.
-    def self.for_run(name : String?, format : String?, writes : Bool) : LogFile?
+    # nil when no file was named. A dry run (`dry`) writes its opening and
+    # closing lines, and no item (see #items?). The name comes from the peer's
+    # command line or the caller's, so a control byte is refused here, where it
+    # would reach the open as something other than a path.
+    def self.for_run(name : String?, format : String?, dry : Bool = false) : LogFile?
       return unless name
-      return unless writes
 
       name.to_slice.each_with_index do |byte, index|
         next unless byte < 0x20 || byte == 0x7f
@@ -109,17 +112,19 @@ module OpenRsyncCrystalCore
                         "#{index}: #{name.inspect}")
       end
 
-      open(name, format)
+      log = open(name, format)
+      log.items = !dry
+      log
     end
 
     # Writes one item's line.
     def item(line : Line) : Nil
-      write(@format.render(line))
+      write(@format.render(line)) if @items
     end
 
     # Writes one removal's line, in the format's words (`Format#render_deletion`).
     def deletion(line : Line) : Nil
-      write(@format.render_deletion(line))
+      write(@format.render_deletion(line)) if @items
     end
 
     # Writes one line with the prefix and rsync's escaping, and flushes: a log

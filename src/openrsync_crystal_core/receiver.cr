@@ -636,15 +636,19 @@ module OpenRsyncCrystalCore
       check_temp_dir! if @temp_dir.try(&.starts_with?('/'))
     end
 
-    # Opens the peer's log file, or nil when none was named. A dry run opens
-    # nothing: no line would be written, and a run that changes nothing on disk
-    # should not leave an empty file behind (rsync does create one, which is the
-    # one thing about this that differs).
+    # Writes one of the lines a client's log file opens or closes with, which a
+    # server never writes.
+    private def log_line(text : String) : Nil
+      @log.try(&.write(text)) unless @server
+    end
+
+    # Opens the peer's log file, or nil when none was named. A dry run opens it
+    # too, and writes its opening and closing lines there, but no item.
     private def build_log : LogFile?
       # The name comes from the peer's command line, and the open itself refuses
       # a symlink, so a peer cannot redirect this run's log over a name it planted
       # (`LogFile.for_run`).
-      LogFile.for_run(@options.log_file, @options.log_format, @options.dry_run.disabled?)
+      LogFile.for_run(@options.log_file, @options.log_format, dry: !@options.dry_run.disabled?)
     end
 
     # The directory temporary files are built in, as this side uses it: an
@@ -769,6 +773,7 @@ module OpenRsyncCrystalCore
         @listing_io = InfoLines.new(@session.wire)
       end
 
+      log_line("receiving file list")
       if @options.list_only
         run_listing(forwarding)
       elsif @session.inc_recurse?
@@ -778,6 +783,7 @@ module OpenRsyncCrystalCore
       end
       announce_delete_limit
       close_batch
+      log_line(@stats.log_closing)
     ensure
       # One reader serves the whole transfer (a compressed stream's
       # decompressor is reset between files), so it is released here rather
