@@ -71,6 +71,7 @@ module OpenRsyncCrystalCore
         user_map: user_map,
         group_map: group_map,
         checksum_length: checksum_length,
+        chmod: chmod,
         xattr_policy: xattr_policy(rules),
         # Only a recorded stream carries the id-0 name form: a live peer that
         # announces the flag is refused, because this side never asked for it.

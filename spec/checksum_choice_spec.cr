@@ -380,6 +380,19 @@ class ChecksumChoiceTest < Minitest::Test
     refute capabilities.includes?('v'), capabilities
   end
 
+  # `--checksum-seed` travels as one word in either direction, and a run that
+  # names none sends none.
+  def test_the_argv_forwards_a_named_checksum_seed
+    options = OpenRsyncCrystalCore::Options.new(recursive: true, checksum_seed: -1)
+    argv = OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sink: "/dest",
+      protocol: 31)
+    assert_includes argv, "--checksum-seed=-1"
+
+    argv = OpenRsyncCrystalCore::ServerArgs.build(OpenRsyncCrystalCore::Options.new(recursive: true),
+      :receiver, sources: ["/src/"], protocol: 31)
+    assert argv.none?(&.starts_with?("--checksum-seed")), argv.inspect
+  end
+
   # A named digest beside compression still asks for the lists, since the
   # compression one has to be traded.
   def test_the_argv_asks_for_the_lists_when_compressing

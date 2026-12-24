@@ -857,8 +857,11 @@ module OpenRsyncCrystalCore
     # Describes the entries of one list or one chunk: the mark `-H` leaves on
     # a name of a hard-link group (the identity itself is the walk's), the stat
     # `--fake-super` reads out of an attribute, the digests `--checksum` puts
-    # in the list, and the two attribute blocks `-X` and `-A` put there.
+    # in the list, the two attribute blocks `-X` and `-A` put there, and the
+    # `--chmod` edit of each mode. Every chunk goes through here before it is
+    # written, whether the list is walked a directory at a time or built whole.
     private def prepare(entries : Array(LocalTree::Node)) : Nil
+      apply_chmod(entries)
       fill_identities(entries)
       fill_fake_super(entries)
       fill_digests(entries)
@@ -923,6 +926,21 @@ module OpenRsyncCrystalCore
       @errors += skipped.size
       @vanished += @vanished_names.size.to_i64
       nodes
+    end
+
+    # `--chmod` on the list this side builds, once per entry, before the list is
+    # written. A missing name is a request for a deletion (mode 0), not a file,
+    # and it is left as it is; a symbolic link keeps the mode it has.
+    private def apply_chmod(nodes : Array(LocalTree::Node)) : Nil
+      chmod = @options.chmod
+      return if chmod.nil?
+
+      nodes.each do |node|
+        entry = node.entry
+        next if entry.missing?
+
+        entry.mode = chmod.tweak(entry.mode, entry.directory?, entry.symlink?)
+      end
     end
 
     # The sources that are there and the ones that are not, in the order they

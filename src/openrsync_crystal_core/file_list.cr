@@ -551,6 +551,10 @@ module OpenRsyncCrystalCore
       # sizes it by anything but the negotiated algorithm reads the next entry
       # out of its tail.
       checksum_length : Int32 = FileEntry::DIGEST_SIZE,
+      # The `--chmod` edits the list's modes take, once: the sending side applies
+      # them where it builds the list and the receiving side where it reads each
+      # mode (`read_mode`), so neither side sends or reads an unedited one.
+      chmod : ChmodSpec? = nil,
       # Whose attribute names the reader may carry, which is `Xattrs::Policy`
       # and the caller's filter rules: `-X` alone refuses a
       # `system.posix_acl_*` name, while a caller that supplied an `x` rule owns
@@ -582,8 +586,28 @@ module OpenRsyncCrystalCore
           preserve_acls: preserve_acls, preserve_atimes: preserve_atimes,
           user_map: user_map, group_map: group_map,
           checksum_length: checksum_length, xattr_policy: xattr_policy,
-          id0_names: id0_names, inline_ids: true)
+          id0_names: id0_names, inline_ids: true, chmod: chmod)
       end
+    end
+
+    # The mode a landed entry carries, read from the wire with `--chmod` applied
+    # once. A repeated mode (`MODE_SAME`) is the previous entry's, which already
+    # has it: applying a spec twice is not the same as once (`+X` reads the mode
+    # it is applied to), so the edit is made where the wire value is read only.
+    # A mode with no file type is a deletion request for a missing name, not a
+    # mode, and is left as it came.
+    private def self.read_mode(wire : Wire, flag : UInt32, previous : FileEntry?,
+                               options : Options) : UInt32
+      return previous.try(&.mode) || 0_u32 if flag?(flag, MODE_SAME)
+
+      mode = wire.read_uint
+      chmod = options.chmod
+      return mode if chmod.nil?
+
+      format = mode & FileEntry::FORMAT_MASK
+      return mode if format.zero?
+
+      chmod.tweak(mode, format == FileEntry::FORMAT_DIR, format == FileEntry::FORMAT_LINK)
     end
 
     # What one direction of a list repeats from the entry before it: the
@@ -1369,7 +1393,7 @@ module OpenRsyncCrystalCore
       entry.size = read_size(wire, options)
       entry.mtime = read_mtime(wire, flag, previous, options)
       entry.mtime_nsec = read_nsec(wire) if options.protocol >= 31 && flag?(flag, MOD_NSEC)
-      entry.mode = flag?(flag, MODE_SAME) ? previous.try(&.mode) || 0_u32 : wire.read_uint
+      entry.mode = read_mode(wire, flag, previous, options)
       check_name_shape!(entry)
       entry.top_level = entry.directory? && flag?(flag, TOP_LEVEL)
       # `NO_CONTENT_DIR` alone is a directory the list names without its

@@ -315,6 +315,17 @@ module OpenRsyncCrystalCore
     # list in the stream unread.
     checksum_choice : Checksum::Algorithm? = nil,
 
+    # `--checksum-seed=N`, or nil when none was named. Stock forwards it to the
+    # peer as one word whichever way the transfer runs, and the seed the peer
+    # sends back is what both ends then use, so forwarding it is all a client
+    # has to do.
+    checksum_seed : Int32? = nil,
+
+    # `-M`/`--remote-option` words, in the order they were given. They go on the
+    # peer's command line exactly as written (each one is shell-quoted as one
+    # word, as stock escapes it), and nothing else reads them here.
+    remote_options : Array(String) = [] of String,
+
     # `--compress-level`, or nil when no number was named. rsync's own value
     # for that absence is `CLVL_NOT_SPECIFIED`, which it never forwards.
     compress_level : Int32? = nil,
@@ -567,6 +578,16 @@ module OpenRsyncCrystalCore
     # `ServerArgs.build` writes no word for it and `ServerArgv` reads the one a
     # peer sends with `-M--fake-super`.
     fake_super : Bool = false,
+
+    # `--chmod`: the permission edits both ends make to the modes of the list
+    # (`ChmodSpec`). Stock never sends it to the peer, so no word is written for
+    # it; the side that applies it is whichever one builds or reads the list.
+    chmod : ChmodSpec? = nil,
+
+    # `--munge-links`: the side that receives symlinks prefixes every target it
+    # writes with `/rsyncd-munged/`, as stock does (measured on a pull). Stock
+    # never sends it to the peer, so no word is written for it.
+    munge_links : Bool = false,
 
     # `--dirs` (`-d`): list a directory the command line names without walking
     # below it. What it contributes is that directory's immediate contents when
@@ -1019,6 +1040,7 @@ module OpenRsyncCrystalCore
       # on the command line or the peer never reads the rest, and the two calls
       # belong together: `protected_arguments` builds the words and
       # `Handshake.client` writes them.
+      args.concat(options.remote_options)
       args << "-s" if protect_args
       paths_from = nil
       unless protect_args
@@ -1569,6 +1591,7 @@ module OpenRsyncCrystalCore
       # named compression method skips its own: the peer is told which one to
       # use instead of the two ends trading lists.
       append_checksum(args, options)
+      append_checksum_seed(args, options)
       append_modify_window(args, options, receiver)
 
       # `-z` alone asks the peer to compress and lets the name lists pick the
@@ -1853,6 +1876,14 @@ module OpenRsyncCrystalCore
 
       args << "--checksum-choice"
       args << algorithm.name
+    end
+
+    # `--checksum-seed=N` as one word, the way stock's `server_options()` writes
+    # it. Stock accepts any 32-bit number, and so does the peer's parser.
+    private def append_checksum_seed(args : Array(String), options : Options) : Nil
+      return unless seed = options.checksum_seed
+
+      args << "--checksum-seed=#{seed}"
     end
 
     # `--modify-window`, in the two spellings rsync's own `server_options()`
