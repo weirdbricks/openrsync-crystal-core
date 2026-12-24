@@ -307,13 +307,14 @@ class SessionTest < Minitest::Test
     peer.close
   end
 
-  # Compression is a protocol-30 feature here, so a peer that settles below 30
-  # is refused instead of silently leaving the requested stream off.
-  def test_a_compression_request_is_refused_when_the_peer_settles_below_30
-    choices = [nil, OpenRsyncCrystalCore::Compression::Zlib] of OpenRsyncCrystalCore::Compression?
-    choices.each do |choice|
+  # Below protocol 30 nothing is negotiated: no flag word and no name list. A
+  # bare `-z` settles on the legacy `zlib` stream, and a named method is the
+  # one the command line gave, which is what a stock peer at 27, 28 and 29
+  # reads too (measured: `--compress-choice=zstd` at 27 is zstd on the wire).
+  def test_a_compression_request_below_protocol_30_settles_without_a_list
+    [{27, nil}, {28, nil}, {29, nil}, {27, OpenRsyncCrystalCore::Compression::Zlibx}].each do |version, choice|
       peer = IO::Memory.new
-      peer.write_bytes(29_i32, IO::ByteFormat::LittleEndian)
+      peer.write_bytes(version, IO::ByteFormat::LittleEndian)
       peer.write_bytes(0x1234_i32, IO::ByteFormat::LittleEndian)
       peer.rewind
 
@@ -321,13 +322,12 @@ class SessionTest < Minitest::Test
         OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, IO::Memory.new)),
         local_version: 31, wants_compression: choice.nil?,
         compression_choice: choice)
-      error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
-        OpenRsyncCrystalCore::Handshake.client(session)
-      end
+      OpenRsyncCrystalCore::Handshake.client(session)
 
-      assert_includes error.message.to_s, "protocol 30"
-      assert_includes error.message.to_s, "29"
-      refute session.compress?
+      assert_equal version, session.protocol
+      assert session.compress?
+      assert_equal choice || OpenRsyncCrystalCore::Compression::Zlib, session.compression
+      assert_equal 0x1234, session.seed
     end
   end
 
@@ -442,22 +442,19 @@ class SessionTest < Minitest::Test
     {peer, session, output}
   end
 
-  def test_compression_below_protocol_30_is_refused_at_construction
-    assert_raises(ArgumentError) do
-      OpenRsyncCrystalCore::Session.new(
-        OpenRsyncCrystalCore::Wire.new(IO::Memory.new),
-        local_version: 27, wants_compression: true)
-    end
-    assert_raises(ArgumentError) do
-      OpenRsyncCrystalCore::Session.new(
-        OpenRsyncCrystalCore::Wire.new(IO::Memory.new),
-        local_version: 27, compression_choice: OpenRsyncCrystalCore::Compression::Zlib)
-    end
-    assert_raises(ArgumentError) do
-      OpenRsyncCrystalCore::Session.new(
-        OpenRsyncCrystalCore::Wire.new(IO::Memory.new),
-        local_version: 29, compression_level_request: 5)
-    end
+  # Below protocol 30 a compression request is built like any other: the method
+  # is settled after the version is known, from the command line.
+  def test_compression_below_protocol_30_is_built_and_settled_later
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new),
+      local_version: 27, wants_compression: true)
+    assert session.wants_compression?
+    refute session.compress?
+
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new),
+      local_version: 29, compression_level_request: 5)
+    assert session.wants_compression?
   end
 
   def test_compatibility_flags_below_protocol_30_are_refused

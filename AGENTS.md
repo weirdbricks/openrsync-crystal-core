@@ -743,7 +743,7 @@ lists, and the block is `src/openrsync_crystal_core/xattrs.cr`.
 - **`-X` adds no capability letter and no compat flag.** `-rtpX` and `-rtp`
   handshake identically against stock rsync 3.5.0; the block is asked for by
   the flag on both command lines and nothing else. `-X` below protocol 30 is
-  refused in `ServerArgs.build`, the way `-z` below 30 is.
+  refused in `ServerArgs.build`.
 - **The request round (stage X2) moves the values the list could not carry.**
   Two messages, both spelled with the byte-reduced integer `Wire#write_varint`
   sends and both ended by a single zero byte, so a step of zero is a terminator
@@ -2846,9 +2846,13 @@ at all. What the server does that the client does not:
   peer a method list to negotiate — a wire change this role gains nothing from,
   since the stream it needs is already named by the flag. Both directions are
   covered: a compressed push (including a delta, where the dictionary is
-  rebuilt from the basis) and a compressed pull. Compression is a protocol-30
-  feature here, so `-z` on a command line that settles below 30 is refused with
-  the version it settled on.
+  rebuilt from the basis) and a compressed pull. Below protocol 30 nothing is
+  negotiated at all: the method is the command line's, so a bare `-z` is the
+  legacy `zlib` stream and a named choice is that method, in both roles
+  (`Handshake.client` settles it through `settle_legacy_compression`, the
+  server through `Server#apply_compression`). Measured against stock rsync 3.5.0
+  at 27, 28 and 29, both directions: `-z`, `--compress-choice` set to zstd,
+  lz4, zlibx and zlib, and `--compress-level` 9 and 0.
 - **The rule list travels the other way.** Only a client sends its own rules.
   A sending server reads the peer's before it builds a list (`Sender` writes
   none in that role), and a receiving server reads them only when its own
@@ -3421,7 +3425,6 @@ for p in 0 1 2 3; do bin/cases srv $p 14 & done; wait   # parts 0-3 of 14
 
 Known, and not to be filed again:
 
-- `-z` below protocol 30 is refused.
 - With `--fake-super` but without `-o`/`-g`, stock writes meaningless ids into
   `user.rsync.%stat`.
 - With `--copy-dest`, stock gives a file that replaces a symlink the link's 0777.

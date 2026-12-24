@@ -52,6 +52,28 @@ class ServerInteropTest < Minitest::Test
     end
   end
 
+  # A stock client's `-z` below protocol 30 is the legacy `zlib` stream, which
+  # this server settles from its command line alone. Both directions at 27, 28
+  # and 29, with an older copy of the nested file at the destination so the
+  # matched data reaches the dictionary on both ends.
+  def test_a_zlib_compressed_push_and_pull_from_a_stock_client_below_30
+    [27, 28, 29].each do |protocol|
+      with_trees do |source, dest, program|
+        seed_changed_nested(dest)
+        run_rsync(push_argv(source, dest, program, ["-z", "--protocol=#{protocol}"]))
+
+        assert_same_tree source, dest
+      end
+
+      with_trees do |source, dest, program|
+        seed_changed_nested(dest)
+        run_rsync(pull_argv(source, dest, program, ["-z", "--protocol=#{protocol}"]))
+
+        assert_same_tree source, dest
+      end
+    end
+  end
+
   # #211: a per-directory rule file this server cannot read is no rules, so the
   # pull still sends everything else. Stock's own sender ends such a run with
   # exit 23 for the file it could not open, and a directory's rule file that
@@ -732,6 +754,14 @@ class ServerInteropTest < Minitest::Test
     stamp = File.info(File.join(source, "hello.txt")).modification_time
     File.utime(stamp, stamp, target)
     target
+  end
+
+  private def seed_changed_nested(dest : String) : Nil
+    target = File.join(dest, "sub", "nested.txt")
+    Dir.mkdir_p(File.dirname(target))
+    File.write(target, NESTED_TEXT.sub("nested line", "changed line"))
+    old = Time.unix(1_600_000_000)
+    File.utime(old, old, target)
   end
 
   private def server_binary : String
