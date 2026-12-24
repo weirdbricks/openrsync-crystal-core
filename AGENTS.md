@@ -5165,6 +5165,15 @@ it did when every answer took the second pass.
 
 ## Smaller notes
 
+- **`-h` is a level of the statistics and the progress line (issue 285).**
+  `HumanLevel` is stock's `human_readable`: `Plain` (`--no-h`, digits), `Grouped`
+  (the default, commas), `Decimal` (`-h`, base 1000) and `Binary` (`-hh`, base
+  1024, and a third `h` changes nothing). `TransferStats#report` and `#summary`
+  take it, and so does `Progress.new`. Byte counts, the rate and the progress
+  column scale under `Decimal` and `Binary`; counts and the speedup keep their
+  commas; the progress counters (`xfr#`, `to-chk=`) are plain at every level.
+  `-i --out-format=%l|%b` ignores the level in stock (measured), so it has none.
+
 - **A source stock cannot change into is announced (issue 284).** Without
   `--relative` the sender changes into the directory a name sits in, so a
   missing parent (`no/such` names `no`) fails there, and a name with a trailing
