@@ -321,6 +321,11 @@ module OpenRsyncCrystalCore
     # has to do.
     checksum_seed : Int32? = nil,
 
+    # `-M`/`--remote-option` words, in the order they were given. They go on the
+    # peer's command line exactly as written (each one is shell-quoted as one
+    # word, as stock escapes it), and nothing else reads them here.
+    remote_options : Array(String) = [] of String,
+
     # `--compress-level`, or nil when no number was named. rsync's own value
     # for that absence is `CLVL_NOT_SPECIFIED`, which it never forwards.
     compress_level : Int32? = nil,
@@ -1017,6 +1022,7 @@ module OpenRsyncCrystalCore
       # on the command line or the peer never reads the rest, and the two calls
       # belong together: `protected_arguments` builds the words and
       # `Handshake.client` writes them.
+      args.concat(options.remote_options)
       args << "-s" if protect_args
       paths_from = nil
       unless protect_args
