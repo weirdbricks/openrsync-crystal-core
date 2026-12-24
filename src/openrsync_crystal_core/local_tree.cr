@@ -29,6 +29,7 @@ module OpenRsyncCrystalCore
       def initialize(@errors : Array(String)? = nil, @failures : Array(String)? = nil,
                      @vanished : Array(String)? = nil, @follow : Follow = Follow.new,
                      @diagnostics : IO? = nil)
+        @said_unsearchable = Set(String).new
       end
 
       # A path the walk met and could not read.
@@ -46,8 +47,52 @@ module OpenRsyncCrystalCore
       def argument(path : String, error : File::Error) : Nil
         return link_failure(path, error, argument: true) if link?(path)
         return unreadable(path, error) unless error.os_error == Errno::ENOENT
+        # A name whose directory can be searched is stock's `link_stat` failure
+        # (an error, not an I/O error); a missing directory is said by the caller.
+        return announce(%(rsync: [sender] link_stat "#{absolute(path)}" failed: #{reason(error)}), io_error: false) if searchable_parent?(path)
 
         @errors.try(&.<<("#{path}: #{error.message}"))
+      end
+
+      # A directory the walk cannot read: stock's `opendir` failure, an I/O error
+      # like #unreadable, said in stock's words.
+      def unreadable_directory(path : String, error : File::Error) : Nil
+        unreadable(path, error)
+        @diagnostics.try(&.puts(LogFile.escaped(%(rsync: [sender] opendir "#{absolute(path)}" failed: #{reason(error)}))))
+      rescue IO::Error
+        # A stream nobody reads is not a reason to stop the transfer.
+      end
+
+      # An entry that cannot be examined in a directory that lists but cannot be
+      # searched (no search bit). Stock cannot read such a directory, so it says
+      # the `opendir` failure once for it, where this walk meets each entry.
+      private def unsearchable(path : String, error : File::Error) : Nil
+        unreadable(path, error)
+        parent = File.dirname(path)
+        return unless @said_unsearchable.add?(parent)
+
+        @diagnostics.try(&.puts(LogFile.escaped(%(rsync: [sender] opendir "#{absolute(parent)}" failed: #{reason(error)}))))
+      rescue IO::Error
+        # A stream nobody reads is not a reason to stop the transfer.
+      end
+
+      # The path as stock prints it in these lines: a relative name is joined to
+      # the working directory.
+      private def absolute(path : String) : String
+        path.starts_with?('/') ? path : File.join(Dir.current, path)
+      end
+
+      # The system's words for an error, with its number, as stock says them.
+      private def reason(error : File::Error) : String
+        os_error = error.os_error
+        os_error ? "#{os_error.message} (#{os_error.value})" : error.message.to_s
+      end
+
+      # Whether the directory a name is in can be entered, which decides whether
+      # a missing name is a `link_stat` failure or a failure to enter its parent.
+      private def searchable_parent?(path : String) : Bool
+        parent = File.dirname(path)
+        File.directory?(parent) && File::Info.executable?(parent)
       end
 
       # A `--files-from` name whose directory is not there, which stock reports
@@ -82,7 +127,7 @@ module OpenRsyncCrystalCore
       def unexaminable(path : String, error : File::Error) : Nil
         # A link whose target is gone is not a vanished name: its own lstat works.
         return link_failure(path, error, argument: false) if link?(path)
-        return unreadable(path, error) unless error.os_error == Errno::ENOENT
+        return unsearchable(path, error) unless error.os_error == Errno::ENOENT
 
         @vanished.try(&.<<("#{path}: #{error.message}"))
       end
@@ -1373,9 +1418,9 @@ module OpenRsyncCrystalCore
                         ancestors : Ancestors, device : Int64?, depth : Int32,
                         max_depth : Int32, problems : Problems? = nil) : Nil
       children = begin
-        Dir.children(path)
+        Dir.children(path).sort!
       rescue error : File::Error
-        problems.try(&.unreadable(path, error))
+        problems.try(&.unreadable_directory(path, error))
         return
       end
 
@@ -2298,9 +2343,9 @@ module OpenRsyncCrystalCore
         dirs = [] of Node
 
         children = begin
-          Dir.children(path)
+          Dir.children(path).sort!
         rescue error : File::Error
-          @problems.unreadable(path, error)
+          @problems.unreadable_directory(path, error)
           return Listing.new(entries, dirs)
         end
 

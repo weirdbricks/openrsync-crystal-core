@@ -514,9 +514,10 @@ connection changes, so it is the one to be careful with.
   untimed `--delete` is the during-run from protocol 30 (`DeleteMode#settled`).
   The directory's own line is compared before its names are removed and printed
   after them, so a removal does not make its time look changed (issue 245). A
-  chunked *pull* still deletes once the whole tree is known; the entries reached
-  and the result are the same, only the moment differs (see "Deliberate
-  divergences"). Under `-H` a pull's removals are judged by the I/O-error bits
+  chunked *pull* below 31 still deletes once the whole tree is known; from 31 it
+  removes each directory's names as its chunk is handled, as a push does (issue
+  286). The entries reached and the result are the same, only the moment differs
+  (see "Deliberate divergences"). Under `-H` a pull's removals are judged by the I/O-error bits
   as the first burst describes them (issue 278).
 - **The name stream comes before the first chunk.** `-i` changes nothing about
   *when* a `--files-from` list is read: a push whose list lives on the far end
@@ -1352,9 +1353,17 @@ a local run, a pull and a push.
 - **Chunked during-runs are racy in stock, and here.** A directory handled
   before the chunk that carries the error arrives is cleaned in both (stock
   deleted `topold` locally and kept it over ssh). Nothing at or after the
-  unreadable directory is deleted. A chunked pull keeps the whole-list scan: at
-  30 it deletes nothing once the bit is known, and at 31 it judges each
-  directory by its own chunk (the bullet after the next one).
+  unreadable directory is deleted. A chunked pull below 31 keeps the whole-list
+  scan: it deletes nothing once the bit is known. From 31 it judges each
+  directory by its own chunk, as a push does (issue 286; the bullet after the
+  next one).
+  The skip line (`IO error encountered -- skipping file deletion`) of a client
+  goes to `Receiver#info_output`, stock's stdout, whatever `-i` says, so the CLI
+  must set `info_output` to its stdout (issue 288). A server still sends it as
+  an info message. The port's pull also looks at the destination while its
+  removals are held back, so an unreadable destination directory gets a
+  `[generator] opendir` line stock never prints (not fixed; the same
+  destination scan as the one for the removals).
 - **`Options#max_delete` is `Int64?`.** nil is no cap, 0 and any negative number
   delete nothing, a positive number is the cap for the whole run (a per-chunk
   run is handed what is left). A peer's `--max-delete=-1` reads as 0; ours spells
@@ -1557,9 +1566,10 @@ a local run, a pull and a push.
   (`FileChunks#io_error_through`, `Receiver#chunk_blocked?`). A directory the
   sender's error comes after is cleaned; the error's own directory and the ones
   after it are kept. This holds for `--delete-during` and `--delete-delay` in
-  both roles (a push decides per chunk, a pull judges each candidate by its own
-  chunk in `Receiver#apply_chunked_deletions`), and the skip line is said once
-  when the run's last chunk is held back. Measured at 31 with a looping `-k`
+  both roles (a push and a pull from 31 decide per chunk in
+  `Receiver#delete_chunk_directory`, issue 286; a pull below 31 decides once the
+  whole list is in), and the skip line is said once when the run's last chunk is
+  held back. Measured at 31 with a looping `-k`
   link, a dangling `-L` link and an unreadable directory, placed before, in and
   after the stale directories. An unreadable file is not in any chunk's word,
   so it is judged as before. At 30 stock's answer depends on the direction (a
@@ -2100,6 +2110,13 @@ by whether the name's directory is there and by the missing-argument option
   stock's does not). With neither, the sender says
   `link_stat "PATH" failed: No such file or directory (2)` and exits 23. A rule
   that excludes the name does not stop the entry; the receiver refuses it (exit 4).
+  The line goes to `Sender#diagnostics` with the path as stock prints it (joined
+  to the working directory when relative), for a name whose directory can be
+  searched (`Problems#argument`, issue 288). An unreadable directory gets
+  `opendir "PATH" failed: REASON` there (`Problems#unreadable_directory`), and a
+  directory that lists but cannot be searched gets it once
+  (`Problems#unsearchable`). A missing or unsearchable parent is not said here:
+  stock says `change_dir` for it, which is a separate line.
 - With `--relative` and a missing directory above the name, stock says
   `file has vanished: "DIR"` (exit 24) for each missing directory, and sends the
   typeless entry under `--delete-missing-args`. An incremental recursive run
@@ -3458,10 +3475,13 @@ entry points, so change the list in both places together.
   (`Receiver#exchange_requests` writes a round's requests while their answers
   are read), and a chunk's requests go out a window at a time
   (`Receiver::WINDOW`) so that only so much of one chunk is ever in flight
-  unanswered. One consequence of the one process remains: a chunked pull's
-  deletions are applied after the last chunk instead of per directory. At 31
-  each removal is judged by the bits of its own directory's chunk, so the result
-  is stock's (issue 233); the moment differs. Under `-H` the judge follows the
+  unanswered. One consequence of the one process remains: a chunked pull below
+  31 applies its deletions after the last chunk instead of per directory. From
+  31 it removes per directory as its chunk is handled (issue 286), each removal
+  judged by the bits of its own directory's chunk, so the result is stock's
+  (issue 233). Below 31 the moment differs, and stock keeps every directory once
+  the bit is in the list, which a later chunk can bring, so the end is the only
+  safe point there. Under `-H` the judge follows the
   first burst (issue 278, "Under `-H` the first burst is read"). The receiving side of a *push* is
   not affected: its peer is a stock client's sender and it deletes per chunk, as
   the reference does. (The other
@@ -3877,9 +3897,10 @@ entry points, so change the list in both places together.
 - **`--delete-during` deletes after the transfer on a pull.** openrsync
   interleaves the scan with the uploader's per-directory state machine. This
   port has no uploader, so on a *pull* the scan runs up front and the deletions
-  land at the end; the entries reached are the same. The receiving side of a
-  *push* does not have this: it decides each directory's removals as its chunk
-  retires (`Receiver#delete_chunk_directory`), removes them then under
+  land at the end; the entries reached are the same. A chunked pull from 31 is
+  the exception (issue 286): it decides each directory as its chunk retires, as a
+  push does. The receiving side of a *push* does not have this: it decides each
+  directory's removals as its chunk retires (`Receiver#delete_chunk_directory`), removes them then under
   `--delete-during`, and holds them to the end of the transfer under
   `--delete-delay`. A single list (`--no-inc-recursive`, and protocols 27 and
   29) is different on a push too: its `--delete-during` names are removed after
@@ -3898,10 +3919,12 @@ entry points, so change the list in both places together.
   then agree by construction. `--delete-excluded` on its own names the same
   untimed timing, so it is settled the same way, and it asks for the scan here as
   well as there, since stock rsync reads that flag as a delete transfer. On a
-  chunked *pull* an unqualified `--delete` deletes once the last chunk is in
-  (`Receiver#run_chunked`), because that is the first moment the whole list is in
-  hand, and nothing a chunk describes is up for deletion, so the entries reached
-  and the tree left behind are the ones an up-front scan would have taken.
+  chunked *pull* below 31 an unqualified `--delete` deletes once the last chunk is
+  in (`Receiver#run_chunked`), because that is the first moment the whole list is
+  in hand, and nothing a chunk describes is up for deletion, so the entries reached
+  and the tree left behind are the ones an up-front scan would have taken. From 31
+  the pull decides per directory as its chunk is handled (issue 286), as a push
+  does.
 
 - **A subdirectory's own line comes before its removals on a push (issue 245).**
   A directory's line is sent with its entry, in the chunk that names the
@@ -4676,8 +4699,10 @@ entry points, so change the list in both places together.
   it, so under `--delete-after` `settled_at_end` scans again and adds the made
   names a rule lets go (`--filter='R *~'` with `-b`, a copy of a changed `a`
   made as `a~` goes at the end, as stock does, at 27, 29, 30 and 31); a
-  chunked pull's whole-list scan under `--delete-delay` and `--delete-during`
-  drops them (`without_copies_made`), since stock's scan comes before the copy.
+  chunked pull below 31, whose whole-list scan under `--delete-delay` and
+  `--delete-during` drops them (`without_copies_made`), since stock's scan comes
+  before the copy. From 31 the scan of a directory comes before its own files are
+  written, so no copy of them is there yet.
   The directories a backup makes (`Backup#make_noted`, `make_directories`) are
   in `made` as well, so the same end scan removes an emptied one, and a
   directory that still holds a name gets stock's "cannot delete non-empty
