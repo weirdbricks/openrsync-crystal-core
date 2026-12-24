@@ -134,12 +134,11 @@ class RulesFixTest < Minitest::Test
     refute_equal 0, io.to_s.bytesize
   end
 
-  def test_compression_is_refused
-    error = assert_raises(Error) do
-      ServerArgs.build(Options.new(compress: true), :sender,
-        sources: ["src"], sink: "dst")
-    end
-    assert_match "compression", error.message.to_s
+  # With no `v` capability named, `-z` is the legacy zlib stream (issue 287).
+  def test_compression_reaches_the_command_line
+    args = ServerArgs.build(Options.new(compress: true), :sender,
+      sources: ["src"], sink: "dst")
+    assert args.any?(&.matches?(/\A-[a-zA-Z]*z/)), args.inspect
   end
 
   def test_a_missing_top_level_source_skips_and_the_rest_still_transfers

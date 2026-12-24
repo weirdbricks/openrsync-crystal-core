@@ -636,9 +636,10 @@ module OpenRsyncCrystalCore
       check_temp_dir! if @temp_dir.try(&.starts_with?('/'))
     end
 
-    # A client prints the peer's info lines as they arrive, in stream order.
+    # A client prints the peer's info lines as they arrive, in stream order. With
+    # no output to print them on they stay in `Wire#peer_messages`.
     private def print_peer_info_as_it_arrives : Nil
-      return if @server
+      return if @server || !(@info_output || @itemize_io)
 
       @session.wire.message_sink = ->(frame : Mplex::Frame) { report_peer_info(frame) }
     end
@@ -2289,7 +2290,7 @@ module OpenRsyncCrystalCore
       # Stock's words for a directory that still holds a name when its removal
       # is tried (a copy this run made under it, say); the run goes on.
       kept = ->(candidate : Delete::Candidate) do
-        report_info("cannot delete non-empty directory: #{problem_text(candidate.name)}")
+        report_kept_directory(problem_text(candidate.name))
         nil
       end
       # A link or a special whose copy cannot be made stays, and the step is said
@@ -2644,7 +2645,7 @@ module OpenRsyncCrystalCore
     # is kept (a rule protects it), the directory stays and is named.
     private def delete_missing_directory(entry : FileEntry, path : String, in_stats : Bool) : Nil
       unless @options.force_delete || deleting? || Dir.empty?(path)
-        report_info("cannot delete non-empty directory: #{entry.name}")
+        report_kept_directory(entry.name)
         return
       end
 
@@ -2652,7 +2653,7 @@ module OpenRsyncCrystalCore
         backup: backup_protect, trouble: delete_trouble, protocol: @session.protocol)
       if kept
         perform_deletions(candidates, in_stats)
-        report_info("cannot delete non-empty directory: #{entry.name}")
+        report_kept_directory(entry.name)
       else
         candidates << Delete::Candidate.new(entry.name, path, true, top: true)
         perform_deletions(candidates, in_stats)
@@ -8396,6 +8397,14 @@ module OpenRsyncCrystalCore
       else
         @info_output.try(&.puts(shown))
       end
+    end
+
+    # Says that a directory which still holds a name stays. It belongs with the
+    # `*deleting` lines, so a client whose caller set only #itemize_io has it
+    # there.
+    private def report_kept_directory(name : String) : Nil
+      line = "cannot delete non-empty directory: #{name}"
+      @server || @info_output ? report_info(line) : tell_peer(line)
     end
 
     # Says what stock says when the removal of the name *name* (at *path*) is

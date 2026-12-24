@@ -340,7 +340,7 @@ module OpenRsyncCrystalCore
       # fiber parked in a framed read would have taken them for a frame header.
       @session.wire.start_reader
       # A client's peer messages are printed as they arrive, in stream order.
-      @session.wire.message_sink = ->(frame : Mplex::Frame) { report_peer_message(frame) } unless @server
+      print_peer_messages_as_they_arrive
       begin
         announce_list
         @log.try(&.write("building file list"))
@@ -1375,6 +1375,14 @@ module OpenRsyncCrystalCore
     private def item_format : LogFile::Format
       @item_format ||= LogFile::Format.parse(
         @options.out_format || LogFile::DEFAULT_FORMAT, "--out-format")
+    end
+
+    # A client prints the peer's messages as they arrive, in stream order. With no
+    # output and no log file to take them they stay in `Wire#peer_messages`.
+    private def print_peer_messages_as_they_arrive : Nil
+      return if @server || !(@info_output || @itemize_io || @log)
+
+      @session.wire.message_sink = ->(frame : Mplex::Frame) { report_peer_message(frame) }
     end
 
     # A message the peer sends while this side sends. An info line is the peer's
