@@ -151,6 +151,7 @@ module OpenRsyncCrystalCore
       def initialize(@path : String, @protocol : Int32, @compat_flags : UInt32,
                      @seed : Int32, @options : Options, @sender : Bool)
         check_path!
+        @totals_written = false
         @io = File.open(@path, "wb", perm: 0o600)
         write_header
       end
@@ -246,23 +247,33 @@ module OpenRsyncCrystalCore
         @io.write(bytes)
       end
 
-      # Appends the closing totals and closes the file. Only a sending side
-      # writes them, because they are its own report: a client sender never puts
-      # them on a wire (`handle_stats()` writes them for `am_server &&
-      # am_sender` only), so a replay would otherwise have no totals at all. A
-      # receiving side recorded the sender's own totals instead, which are
-      # already in the stream.
+      # Appends the closing totals, once. Only a sending side writes them,
+      # because they are its own report: a client sender never puts them on a
+      # wire (`handle_stats()` writes them for `am_server && am_sender` only), so
+      # a replay would otherwise have no totals at all. A receiving side recorded
+      # the sender's own totals instead, which are already in the stream.
+      #
+      # The caller picks the moment, because a replay reads them where a server
+      # sender would have put them: from protocol 31 that is before the last
+      # end-of-phase marker, not after it.
+      def write_totals(wire : Wire, stats : TransferStats) : Nil
+        return if !sender? || @totals_written
+
+        @totals_written = true
+        totals = Wire.new(@io)
+        totals.write_varlong30(wire.total_read, 3, @protocol)
+        totals.write_varlong30(wire.total_write, 3, @protocol)
+        totals.write_varlong30(stats.total_size, 3, @protocol)
+        return if @protocol < 29
+
+        totals.write_varlong30(stats.file_list_build_ms, 3, @protocol)
+        totals.write_varlong30(stats.file_list_xfer_ms, 3, @protocol)
+      end
+
+      # Closes the file, after the totals of a run that had no round to write
+      # them in.
       def close(wire : Wire?, stats : TransferStats?) : Nil
-        if sender? && wire && stats
-          totals = Wire.new(@io)
-          totals.write_varlong30(wire.total_read, 3, @protocol)
-          totals.write_varlong30(wire.total_write, 3, @protocol)
-          totals.write_varlong30(stats.total_size, 3, @protocol)
-          if @protocol >= 29
-            totals.write_varlong30(stats.file_list_build_ms, 3, @protocol)
-            totals.write_varlong30(stats.file_list_xfer_ms, 3, @protocol)
-          end
-        end
+        write_totals(wire, stats) if wire && stats
         @io.flush
       ensure
         @io.close unless @io.closed?

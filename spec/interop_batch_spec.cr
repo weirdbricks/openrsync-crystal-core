@@ -78,6 +78,30 @@ class InteropBatchTest < Minitest::Test
     end
   end
 
+  # Where the totals of a push stand. From protocol 31 a replay reads them
+  # before the last end-of-phase marker. Written after it they are read one byte
+  # off, which still parses for many sizes; a total size with bit 15 set (40,000
+  # here) makes the misread number one byte longer, and the replay waits for a
+  # marker that never comes. This side's reader goes first, because it fails
+  # there where stock hangs.
+  def test_the_totals_of_a_push_batch_stand_where_a_replay_reads_them
+    [30, 31, 32].each do |protocol|
+      with_pair do |source, dest, _reference, root|
+        File.write(File.join(source, "large"), "0123456789abcdef" * 2_500)
+        batch = File.join(root, "large-batch")
+        seeded = seed_of(dest)
+
+        push(options(write_batch: batch), source, dest, protocol)
+
+        replay = File.join(root, "again")
+        seed_sink(replay, seeded)
+        Batch.replay(batch, options, "#{replay}/")
+        assert_equal tree(dest), tree(replay), "at protocol #{protocol}"
+        assert_equal tree(dest), replay_with_stock(batch, seeded), "at protocol #{protocol}"
+      end
+    end
+  end
+
   # The other direction of the same push: a stock client records its push while
   # this side's receiving server takes the bytes-free stream. The destination is
   # left as it was and the server writes no file named by the option.

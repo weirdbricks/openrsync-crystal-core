@@ -345,9 +345,8 @@ module OpenRsyncCrystalCore
         @session.wire.message_sink = nil
         @log.try(&.close)
       end
-      # The recording ends with the totals a replay reads its statistics from,
-      # which a client sender never puts on a wire (`handle_stats()` writes them
-      # for a server sender alone).
+      # The recording is complete. Its totals went in with the round that ends
+      # the transfer (`#close_round`).
       unless @batch.nil?
         @session.wire.batch_sink = nil
         @batch.try(&.close(@session.wire, @stats))
@@ -1307,10 +1306,14 @@ module OpenRsyncCrystalCore
     end
 
     # Answers one end-of-phase marker, and reports the totals when this is the
-    # round the receiving peer reads them after.
+    # round the receiving peer reads them after. A client sender has no peer to
+    # tell, but its batch recording takes them at the same place.
     private def close_round(marker : Int32, stats_at : Int32) : Nil
       answer_marker
-      write_stats if @server && marker == stats_at
+      return unless marker == stats_at
+
+      write_stats if @server
+      @batch.try(&.write_totals(@session.wire, @stats))
     end
 
     # A lone `NDX_DONE`: the answer to a marker that retired a chunk, which the
