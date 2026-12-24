@@ -3428,6 +3428,11 @@ Known, and not to be filed again:
 - With `--fake-super` but without `-o`/`-g`, stock writes meaningless ids into
   `user.rsync.%stat`.
 - With `--copy-dest`, stock gives a file that replaces a symlink the link's 0777.
+- Stock adds the owner's write bit to a read-only file before it removes it, so
+  its `-b --delete` copy, or a file `--max-delete` then keeps, is 0644 where the
+  port leaves 0444 (issue 289).
+- Links that lead back into the tree with `-L`, `-k` or `--copy-unsafe-links`:
+  how deep each side follows the loop before it stops.
 - Reports only, same tree: which name of a hard-linked group is shown as sent;
   a second `.f...p` line for a linked name; `cd+++` against `.d..t` for
   directories under `-R --no-implied-dirs`; no `cd` line for a directory whose
