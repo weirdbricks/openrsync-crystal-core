@@ -1355,6 +1355,13 @@ a local run, a pull and a push.
   unreadable directory is deleted. A chunked pull keeps the whole-list scan: at
   30 it deletes nothing once the bit is known, and at 31 it judges each
   directory by its own chunk (the bullet after the next one).
+  The skip line (`IO error encountered -- skipping file deletion`) of a client
+  goes to `Receiver#info_output`, stock's stdout, whatever `-i` says, so the CLI
+  must set `info_output` to its stdout (issue 288). A server still sends it as
+  an info message. The port's pull also looks at the destination while its
+  removals are held back, so an unreadable destination directory gets a
+  `[generator] opendir` line stock never prints (not fixed; the same
+  destination scan as the one for the removals).
 - **`Options#max_delete` is `Int64?`.** nil is no cap, 0 and any negative number
   delete nothing, a positive number is the cap for the whole run (a per-chunk
   run is handed what is left). A peer's `--max-delete=-1` reads as 0; ours spells
@@ -2100,6 +2107,13 @@ by whether the name's directory is there and by the missing-argument option
   stock's does not). With neither, the sender says
   `link_stat "PATH" failed: No such file or directory (2)` and exits 23. A rule
   that excludes the name does not stop the entry; the receiver refuses it (exit 4).
+  The line goes to `Sender#diagnostics` with the path as stock prints it (joined
+  to the working directory when relative), for a name whose directory can be
+  searched (`Problems#argument`, issue 288). An unreadable directory gets
+  `opendir "PATH" failed: REASON` there (`Problems#unreadable_directory`), and a
+  directory that lists but cannot be searched gets it once
+  (`Problems#unsearchable`). A missing or unsearchable parent is not said here:
+  stock says `change_dir` for it, which is a separate line.
 - With `--relative` and a missing directory above the name, stock says
   `file has vanished: "DIR"` (exit 24) for each missing directory, and sends the
   typeless entry under `--delete-missing-args`. An incremental recursive run

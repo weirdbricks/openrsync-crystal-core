@@ -2192,7 +2192,18 @@ module OpenRsyncCrystalCore
     private def announce_skipped_deletions : Nil
       return if @skip_announced
 
-      tell_peer("IO error encountered -- skipping file deletion")
+      line = "IO error encountered -- skipping file deletion"
+      if @server
+        tell_peer(line)
+      else
+        # Stock prints it on stdout whatever -i says, so it is an info line of a
+        # client (#info_output), not an itemize line.
+        begin
+          @info_output.try(&.puts(LogFile.escaped(line)))
+        rescue IO::Error
+          # A stream nobody reads is not a reason to stop the transfer.
+        end
+      end
       @skip_announced = true
     end
 

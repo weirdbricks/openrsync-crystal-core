@@ -607,6 +607,54 @@ class InteropDeleteSafetyTest < Minitest::Test
     end
   end
 
+  # Our client pulling says the I/O error line the way stock does: on its
+  # stdout, once, whatever -i says (the info stream, not the itemized one). The
+  # run has an unreadable source directory, so stock holds a removal back.
+  def test_our_client_pull_says_the_io_error_line_once_on_stdout
+    return if root?
+
+    [27, 30, 31].each do |protocol|
+      TIMINGS.each do |timing|
+        what = "pull #{timing} at #{protocol}"
+        reference = stock_run(:pull, [timing], protocol, :unreadable, ours: false)
+        with_tree(:unreadable) do |source, dest|
+          info = IO::Memory.new
+          itemized = IO::Memory.new
+          run_client(:pull, source, dest, protocol, delete_mode(timing), peer: :stock,
+            output: itemized, info: info)
+
+          assert_equal skip_count(reference.output), skip_count(info.to_s), what
+          assert_equal 0, skip_count(itemized.to_s), what
+        end
+      end
+    end
+  end
+
+  # Our client pushing says what stock's sender says about what it could not read:
+  # the `opendir` line of an unreadable directory, with its path as stock prints it.
+  def test_our_client_push_says_an_unreadable_directory_in_stock_words
+    return if root?
+
+    [27, 30, 31].each do |protocol|
+      reference = stock_run(:push, ["--delete-during"], protocol, :unreadable, ours: false)
+      with_tree(:unreadable) do |source, dest|
+        diagnostics = IO::Memory.new
+        run_client(:push, source, dest, protocol, OpenRsyncCrystalCore::DeleteMode::None,
+          peer: :stock, diagnostics: diagnostics)
+
+        assert_equal sender_lines(reference.diagnostics), sender_lines(diagnostics.to_s), "push at #{protocol}"
+        assert_equal 1, sender_lines(diagnostics.to_s).size, "push at #{protocol}"
+      end
+    end
+  end
+
+  # The sender's own lines of a run, with each root name taken out.
+  private def sender_lines(diagnostics : String) : Array(String)
+    diagnostics.lines.select(&.starts_with?("rsync: [sender]")).map do |line|
+      line.gsub(/"[^"]*\/(locked)"/, %("ROOT/\\1"))
+    end
+  end
+
   # Our client pulling says what stock says when the cap stops it: the line goes
   # to its diagnostics, the directories to its output (the lines a `-i` run
   # prints), and the tree and the cap's exit agree with stock's.
@@ -1027,7 +1075,7 @@ class InteropDeleteSafetyTest < Minitest::Test
                          protocol : Int32, mode : OpenRsyncCrystalCore::DeleteMode,
                          peer : Symbol, max_delete : Int64? = nil,
                          inc_recurse : Bool = false,
-                         diagnostics : IO? = nil, output : IO? = nil,
+                         diagnostics : IO? = nil, output : IO? = nil, info : IO? = nil,
                          names : Array(String)? = nil, relative : Bool = false,
                          missing_args : Bool = false, force : Bool = false,
                          links : Bool = false, hard_links : Bool = false) : ClientRun
@@ -1061,10 +1109,12 @@ class InteropDeleteSafetyTest < Minitest::Test
         receiver = OpenRsyncCrystalCore::Receiver.new(session, transfer, dest, sources: sources)
         receiver.diagnostics = diagnostics
         receiver.itemize_io = output
+        receiver.info_output = info
         receiver.run
         done.send({receiver.errors, receiver.delete_limit_reached?})
       else
         sender = OpenRsyncCrystalCore::Sender.new(session, transfer, sources)
+        sender.diagnostics = diagnostics
         sender.run
         done.send({sender.errors, false})
       end
