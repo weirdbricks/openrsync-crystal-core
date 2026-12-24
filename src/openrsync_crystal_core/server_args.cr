@@ -579,6 +579,11 @@ module OpenRsyncCrystalCore
     # it; the side that applies it is whichever one builds or reads the list.
     chmod : ChmodSpec? = nil,
 
+    # `--munge-links`: the side that receives symlinks prefixes every target it
+    # writes with `/rsyncd-munged/`, as stock does (measured on a pull). Stock
+    # never sends it to the peer, so no word is written for it.
+    munge_links : Bool = false,
+
     # `--dirs` (`-d`): list a directory the command line names without walking
     # below it. What it contributes is that directory's immediate contents when
     # the argument ends in a slash, and the directory entry alone otherwise,

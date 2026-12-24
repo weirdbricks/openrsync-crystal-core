@@ -4592,6 +4592,7 @@ module OpenRsyncCrystalCore
     # directory in its way, a directory this side may not write to) is one
     # failed entry and the rest carry on, as in rsync.
     private def make_link(entry : FileEntry, target : String) : Nil
+      target = "/rsyncd-munged/#{target}" if @options.munge_links
       path = path_for(entry)
       # An alternate basis directory may hold this very link, which settles it
       # without either side making anything.
