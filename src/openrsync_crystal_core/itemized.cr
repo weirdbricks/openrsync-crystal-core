@@ -167,6 +167,24 @@ module OpenRsyncCrystalCore
       String.build { |io| chars.each { |char| io << char } }
     end
 
+    # Whether any attribute slot says a change, which is what a hard link that
+    # the sink already holds can still say about its own name.
+    def attributes_changed? : Bool
+      checksum? || size? || time? || perms? || owner? || group? || atime? ||
+        acl? || xattr?
+    end
+
+    # Whether a line of this name is written when its format leaves out `%i`
+    # (`--out-format=%n`, `--log-file-format=%n`). Measured with stock 3.5.0: a
+    # directory is named when any of its attributes moved, while any other name
+    # is named only when its data, its link or its hard link changed, so one
+    # whose permissions or time alone moved is not.
+    def named_without_itemize?(mode : UInt32) : Bool
+      return changed?(mode) if mode & FileEntry::FORMAT_MASK == FileEntry::FORMAT_DIR
+
+      @new_file || action != '.'
+    end
+
     # Whether the string says anything beyond "nothing happened": the line is
     # not worth printing otherwise. The type slot is not a change, so it does
     # not count.

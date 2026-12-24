@@ -57,6 +57,13 @@ module OpenRsyncCrystalCore
       value.to_s.rjust(width, '0')
     end
 
+    # Whether a format writes this line. One without `%i` leaves out a name
+    # whose only change is in its attributes (see `Itemized#named_without_itemize?`);
+    # a deletion is always named.
+    def self.named_in?(line : Line, format : Format) : Bool
+      line.deletion || format.has?('i') || line.itemized.named_without_itemize?(line.mode)
+    end
+
     # The name a log file was opened for.
     getter path : String
 

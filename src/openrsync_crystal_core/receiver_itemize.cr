@@ -139,8 +139,8 @@ module OpenRsyncCrystalCore
       io_format = LogFile::Format.parse(@options.out_format || LogFile::DEFAULT_FORMAT, "--out-format")
 
       lines.each do |line|
-        io.try { |sink| sink.puts(LogFile.escaped(io_format.render(line))) }
-        log.try(&.item(line))
+        io.try { |sink| sink.puts(LogFile.escaped(io_format.render(line))) } if LogFile.named_in?(line, io_format)
+        log.try(&.item(line)) if log && LogFile.named_in?(line, log.format)
       end
     end
 
@@ -634,11 +634,13 @@ module OpenRsyncCrystalCore
       # A follower of a hard-link group has no data of its own to move: the
       # name is linked to its leader at the end, which is what `h` says.
       follower = !link_leader(entry, links).nil?
-      # A name the sink already holds as one file with its leader says nothing.
-      return if follower && linked_already?(entry, links)
       moved = entry.regular? && !follower &&
               verdict(entry, stat, path, digest_readable?(entry)).transfer?
       flags = flags_for(entry, stat, moved, path, follower)
+      # A name the sink already holds as one file with its leader says nothing
+      # about the link, but a change to the attributes the two share is still
+      # its own (measured: `hf..tp` for such a follower under `-i`, pull and push).
+      return if linked_already?(entry, links) && !flags.attributes_changed?
       return unless unchanged || flags.changed?(entry.mode)
 
       {flags, follower && links ? links.followers[entry.name]? : nil}

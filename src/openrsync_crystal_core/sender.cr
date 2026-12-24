@@ -1273,9 +1273,10 @@ module OpenRsyncCrystalCore
     private def report_item(node : LocalTree::Node, flags : UInt16) : Nil
       return unless @itemize_io || @log
       entry = node.entry
-      # A symlink's time is reported as `T` (not set) whatever `-t` says, as
-      # stock's sender prints it (measured: `-rlt` and `-a` both give `T`).
-      preserving = @options.preserve_times && !entry.symlink?
+      # A symlink's time is reported as `T` (not set) at protocol 29, where
+      # stock's sender does not set a link's time, and as `t` from 30 on,
+      # with `-t` (measured against stock 3.5.0, push and pull).
+      preserving = @options.preserve_times && (!entry.symlink? || @session.protocol >= 30)
       if @session.protocol < 29
         itemized = Itemized.new(transfer: true, sent: true, unknown: true,
           preserving_times: preserving)
@@ -1291,8 +1292,18 @@ module OpenRsyncCrystalCore
           mtime: entry.mtime, link: link, hard: hard, itemized: itemized, operation: "send")
       end
 
-      @itemize_io.try(&.puts(LogFile.escaped(item_format.render(line))))
-      @log.try(&.item(line))
+      write_item(line)
+    end
+
+    # Writes one item's line to `--out-format`'s sink and to the log file, each
+    # in its own format, and only where that format names the line.
+    private def write_item(line : LogFile::Line) : Nil
+      if LogFile.named_in?(line, item_format)
+        @itemize_io.try(&.puts(LogFile.escaped(item_format.render(line))))
+      end
+      if (log = @log) && LogFile.named_in?(line, log.format)
+        log.item(line)
+      end
     end
 
     # The format the item lines are written in: `--out-format`, or the default.

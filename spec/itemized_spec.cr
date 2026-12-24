@@ -137,6 +137,23 @@ class ItemizedTest < Minitest::Test
     assert_equal ".L..T......", unkept.render(LINK)
   end
 
+  # A format without `%i` names a directory whose attributes moved, and any other
+  # name only when its data, its link or its hard link did (measured with stock).
+  def test_a_format_without_i_names_a_directory_on_any_attribute_but_a_file_on_a_change
+    assert OpenRsyncCrystalCore::Itemized.new(perms: true).named_without_itemize?(DIR)
+    refute OpenRsyncCrystalCore::Itemized.new(perms: true).named_without_itemize?(FILE)
+    refute OpenRsyncCrystalCore::Itemized.new(time: true).named_without_itemize?(LINK)
+    assert OpenRsyncCrystalCore::Itemized.new(local_change: true, checksum: true).named_without_itemize?(LINK)
+    assert OpenRsyncCrystalCore::Itemized.new(new_file: true, local_change: true).named_without_itemize?(LINK)
+    assert OpenRsyncCrystalCore::Itemized.new(transfer: true, time: true).named_without_itemize?(FILE)
+    assert OpenRsyncCrystalCore::Itemized.new(hard_link: true, perms: true).named_without_itemize?(FILE)
+  end
+
+  def test_only_a_linked_follower_keeps_a_line_for_its_attributes
+    refute OpenRsyncCrystalCore::Itemized.new(hard_link: true).attributes_changed?
+    assert OpenRsyncCrystalCore::Itemized.new(hard_link: true, perms: true).attributes_changed?
+  end
+
   def test_a_hard_link_is_its_own_action
     flags = OpenRsyncCrystalCore::Itemized.new(hard_link: true, transfer: true)
 
