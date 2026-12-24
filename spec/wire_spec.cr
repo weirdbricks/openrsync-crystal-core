@@ -43,6 +43,38 @@ class WireTest < Minitest::Test
   GOLDEN = "05000000ffffffffefbeadde05000000ffffff7f" \
            "ffffffff0000008000000000fffffffffbffffffffffffff41"
 
+  # A quiet side sends an empty data frame once half its deadline has passed
+  # with nothing written: the frame stock's client sends, and a stock peer reads
+  # it as a sign of life. Nothing is sent before that, or below protocol 30.
+  def test_keep_alive_sends_an_empty_frame_after_half_the_deadline
+    io = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(io, multiplexed: true)
+    wire.timeout = 200.milliseconds
+
+    wire.keep_alive
+    assert_equal 0, io.bytesize
+
+    sleep 120.milliseconds
+    wire.keep_alive
+    assert_equal "00000007", io.to_slice.hexstring
+    wire.keep_alive
+    assert_equal 4, io.bytesize
+  end
+
+  def test_keep_alive_is_silent_on_a_raw_stream_or_without_a_deadline
+    io = IO::Memory.new
+    raw = OpenRsyncCrystalCore::Wire.new(io)
+    raw.timeout = 10.milliseconds
+    sleep 30.milliseconds
+    raw.keep_alive
+    assert_equal 0, io.bytesize
+
+    framed = OpenRsyncCrystalCore::Wire.new(IO::Memory.new, multiplexed: true)
+    sleep 30.milliseconds
+    framed.keep_alive
+    assert_equal 0, framed.total_write
+  end
+
   def test_numbers_match_openrsync_on_the_wire
     io = IO::Memory.new
     wire = OpenRsyncCrystalCore::Wire.new(io)

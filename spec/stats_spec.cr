@@ -223,6 +223,94 @@ class StatsTest < Minitest::Test
   # Each file starts from zero: its rate is its own bytes over its own time,
   # not a difference against the file before it. Two files therefore produce
   # two independent first lines and two independent last lines.
+  # `-h` and `-hh` as stock 3.5.0 prints them (measured): sizes below 1000
+  # (1024) stay digits, larger ones scale with two decimals, and the rate
+  # scales the same way; the speedup keeps its commas at every level but Plain.
+  def test_the_size_levels_scale_as_stock_does
+    {
+      {999_i64, OpenRsyncCrystalCore::HumanLevel::Decimal}        => "999",
+      {1000_i64, OpenRsyncCrystalCore::HumanLevel::Decimal}       => "1.00K",
+      {1248_i64, OpenRsyncCrystalCore::HumanLevel::Decimal}       => "1.25K",
+      {999999_i64, OpenRsyncCrystalCore::HumanLevel::Decimal}     => "1000.00K",
+      {1234567_i64, OpenRsyncCrystalCore::HumanLevel::Decimal}    => "1.23M",
+      {1073741824_i64, OpenRsyncCrystalCore::HumanLevel::Decimal} => "1.07G",
+      {1000_i64, OpenRsyncCrystalCore::HumanLevel::Binary}        => "1,000",
+      {1024_i64, OpenRsyncCrystalCore::HumanLevel::Binary}        => "1.00K",
+      {1248_i64, OpenRsyncCrystalCore::HumanLevel::Binary}        => "1.22K",
+      {999999_i64, OpenRsyncCrystalCore::HumanLevel::Binary}      => "976.56K",
+      {1234567_i64, OpenRsyncCrystalCore::HumanLevel::Binary}     => "1.18M",
+      {1234567_i64, OpenRsyncCrystalCore::HumanLevel::Grouped}    => "1,234,567",
+      {1234567_i64, OpenRsyncCrystalCore::HumanLevel::Plain}      => "1234567",
+    }.each do |(value, at), expected|
+      assert_equal expected, OpenRsyncCrystalCore::TransferStats.size_text(value, at), "#{value} at #{at}"
+    end
+
+    assert_equal "2.47M", OpenRsyncCrystalCore::TransferStats.rate_text(2469992.0, OpenRsyncCrystalCore::HumanLevel::Decimal)
+    assert_equal "2.36M", OpenRsyncCrystalCore::TransferStats.rate_text(2469992.0, OpenRsyncCrystalCore::HumanLevel::Binary)
+    assert_equal "180.00", OpenRsyncCrystalCore::TransferStats.rate_text(180.0, OpenRsyncCrystalCore::HumanLevel::Decimal)
+    assert_equal "2469992.00", OpenRsyncCrystalCore::TransferStats.rate_text(2469992.0, OpenRsyncCrystalCore::HumanLevel::Plain)
+    assert_equal "2,469,992.00", OpenRsyncCrystalCore::TransferStats.rate_text(2469992.0, OpenRsyncCrystalCore::HumanLevel::Grouped)
+
+    assert_equal "166666.67", OpenRsyncCrystalCore::TransferStats.ratio_text(166666.67, OpenRsyncCrystalCore::HumanLevel::Plain)
+    assert_equal "166,666.67", OpenRsyncCrystalCore::TransferStats.ratio_text(166666.67, OpenRsyncCrystalCore::HumanLevel::Decimal)
+    assert_equal "1,501", OpenRsyncCrystalCore::TransferStats.count_text(1501_i64, OpenRsyncCrystalCore::HumanLevel::Binary)
+    assert_equal "1501", OpenRsyncCrystalCore::TransferStats.count_text(1501_i64, OpenRsyncCrystalCore::HumanLevel::Plain)
+  end
+
+  # The report and the summary take the level; the default is today's output.
+  def test_the_report_and_summary_take_the_level
+    stats = OpenRsyncCrystalCore::TransferStats.new
+    stats.protocol = 31
+    stats.total_files = 1501_i64
+    stats.files_transferred = 1500_i64
+    stats.total_size = 1234567_i64
+    stats.unmatched = 1234567_i64
+    stats.sent = 1234961_i64
+    stats.received = 35_i64
+
+    plain = IO::Memory.new
+    stats.report(plain, OpenRsyncCrystalCore::HumanLevel::Plain)
+    assert plain.to_s.includes?("Number of files: 1501\n")
+    assert plain.to_s.includes?("Total file size: 1234567 bytes\n")
+
+    decimal = IO::Memory.new
+    stats.report(decimal, OpenRsyncCrystalCore::HumanLevel::Decimal)
+    assert decimal.to_s.includes?("Number of files: 1,501\n")
+    assert decimal.to_s.includes?("Total file size: 1.23M bytes\n")
+    assert decimal.to_s.includes?("Total bytes sent: 1.23M\n")
+    assert decimal.to_s.includes?("Total bytes received: 35\n")
+
+    default = IO::Memory.new
+    stats.report(default)
+    assert default.to_s.includes?("Total file size: 1,234,567 bytes\n")
+
+    summary = IO::Memory.new
+    stats.summary(summary, 0.5.seconds, OpenRsyncCrystalCore::HumanLevel::Decimal)
+    assert summary.to_s.includes?("sent 1.23M bytes  received 35 bytes  2.47M bytes/sec\n")
+    assert summary.to_s.includes?("total size is 1.23M  speedup is 1.00\n")
+  end
+
+  # The progress line's bytes-so-far column takes the level, and its file
+  # counters stay plain (stock prints `to-chk=1/1501` at every level).
+  def test_the_progress_line_takes_the_level
+    io = IO::Memory.new
+    clock = FakeClock.new
+    progress = OpenRsyncCrystalCore::Progress.new(io, 0.5.seconds, -> { clock.now }, OpenRsyncCrystalCore::HumanLevel::Decimal)
+
+    progress.update(0_i64, 1234567_i64, false, 3_i64)
+    clock.advance(1.second)
+    progress.update(32768_i64, 1234567_i64, false, 3_i64)
+    assert io.to_s.starts_with?("\r" + "32.77K".rjust(15) + "   2%")
+
+    io = IO::Memory.new
+    clock = FakeClock.new
+    progress = OpenRsyncCrystalCore::Progress.new(io, 0.5.seconds, -> { clock.now }, OpenRsyncCrystalCore::HumanLevel::Decimal)
+    progress.update(0_i64, 2000_i64, false, 2_i64)
+    clock.advance(2.seconds)
+    progress.update(2000_i64, 2000_i64, true, 1_i64, 1501_i64)
+    assert io.to_s.ends_with?("(xfr#1, to-chk=1/1501)\n")
+  end
+
   def test_each_file_gets_its_own_clock_and_byte_counter
     io = IO::Memory.new
     clock = FakeClock.new

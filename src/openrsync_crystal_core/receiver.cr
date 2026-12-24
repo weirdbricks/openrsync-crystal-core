@@ -6455,7 +6455,8 @@ module OpenRsyncCrystalCore
       blocks = BlkSet.build_file(path, @session.block_seed,
         block_size: block_size_param, csum: csum,
         algorithm: checksum_algorithm, protocol: @session.protocol,
-        seed_first: @session.block_seed_first?)
+        seed_first: @session.block_seed_first?,
+        quiet: -> { @session.wire.keep_alive; nil })
       blocks.blksz.zero? ? empty_blocks : blocks
     end
 

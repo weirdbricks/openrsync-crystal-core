@@ -311,13 +311,23 @@ class ServerArgsTest < Minitest::Test
     CommandCase.new(name: "sizes_unset", options: Options.new(max_size: -1, min_size: -1),
       expected: %w[ssh -- example.com rsync --server .]),
 
-    # --bwlimit is converted to KiB/s and only sent from 1024 B/s up.
-    CommandCase.new(name: "bwlimit_below", options: Options.new(bwlimit: 1023),
-      expected: %w[ssh -- example.com rsync --server .]),
+    # --bwlimit is converted to KiB/s, rounded to the nearest with half up as
+    # stock measures it (512 B/s is 1, 1536 B/s is 2, 1 MB/s is 977), and a
+    # limit that is set never reaches the peer as 0, which means no limit.
+    CommandCase.new(name: "bwlimit_half_kib", options: Options.new(bwlimit: 512),
+      expected: %w[ssh -- example.com rsync --server --bwlimit=1 .]),
+    CommandCase.new(name: "bwlimit_below_1k", options: Options.new(bwlimit: 1023),
+      expected: %w[ssh -- example.com rsync --server --bwlimit=1 .]),
     CommandCase.new(name: "bwlimit_1024", options: Options.new(bwlimit: 1024),
       expected: %w[ssh -- example.com rsync --server --bwlimit=1 .]),
-    CommandCase.new(name: "bwlimit_truncates", options: Options.new(bwlimit: 500_000),
+    CommandCase.new(name: "bwlimit_1536_rounds_up", options: Options.new(bwlimit: 1536),
+      expected: %w[ssh -- example.com rsync --server --bwlimit=2 .]),
+    CommandCase.new(name: "bwlimit_1535_rounds_down", options: Options.new(bwlimit: 1535),
+      expected: %w[ssh -- example.com rsync --server --bwlimit=1 .]),
+    CommandCase.new(name: "bwlimit_nearest", options: Options.new(bwlimit: 500_000),
       expected: %w[ssh -- example.com rsync --server --bwlimit=488 .]),
+    CommandCase.new(name: "bwlimit_1mb", options: Options.new(bwlimit: 1_000_000),
+      expected: %w[ssh -- example.com rsync --server --bwlimit=977 .]),
 
     CommandCase.new(name: "block_size", options: Options.new(block_size: 1024),
       expected: %w[ssh -- example.com rsync --server -B1024 .]),

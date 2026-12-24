@@ -509,6 +509,11 @@ module OpenRsyncCrystalCore
     # about files that really travelled (measured).
     remove_source_files : Int32 = 0,
 
+    # `--timeout=N`: the I/O timeout in seconds, 0 for none. It is sent to the
+    # peer, whose reads of this side wait that long, and a client keeps the peer
+    # alive through its own quiet phases (`Wire#keep_alive`).
+    timeout : Int32 = 0,
+
     # `--modify-window` / `-@`: how many seconds two stamps may differ by and
     # still count as the same file. nil when the caller named none, which is a
     # different thing from naming zero — a named number travels on the peer's
@@ -576,6 +581,14 @@ module OpenRsyncCrystalCore
     # `--server -nldtpe…`, a pull for `--server --sender -nldtpe…`), and only
     # when recursion is off.
     dirs : Bool = false,
+
+    # `--no-dirs` as the caller wrote it, which is not the same as `dirs`
+    # left at its default: with `--files-from` and no recursion, a listed
+    # directory is skipped, with "skipping directory NAME" and nothing sent
+    # for it, as stock's sending client does. A sender that serves a pull
+    # (`Sender` with `server: true`) still lists it bare, and stock's receiver
+    # creates it (measured). Only a client that sends reads this.
+    nodirs : Bool = false,
 
     # `--prune-empty-dirs` (`-m`): leave out a directory that ends up with
     # nothing below it. The emptiness is judged after the filter rules, and a
@@ -1519,6 +1532,7 @@ module OpenRsyncCrystalCore
           args << "--max-delete=#{limit > 0 ? limit : -1}"
         end
       end
+      args << "--timeout=#{options.timeout}" if options.timeout > 0
       args << "-W" if options.whole_file
       args << "--backup" if options.backup
       append_backup_names(args, options)
@@ -1628,8 +1642,12 @@ module OpenRsyncCrystalCore
       # this option, mistaking the digit for `-d`; that is an upstream bug,
       # and this port sends what the C meant, not what it does.
       args << "-8" if options.bit8
-      # Whole KiB per second: openrsync divides and truncates.
-      args << "--bwlimit=#{options.bwlimit // 1024}" if options.bwlimit >= 1024
+      # Whole KiB per second, rounded to the nearest (half up) as stock does, and
+      # never 0 for a limit that is set: 0 is "no limit" to the peer.
+      if options.bwlimit > 0
+        kib = options.bwlimit // 1024 + (options.bwlimit % 1024 >= 512 ? 1 : 0)
+        args << "--bwlimit=#{Math.max(kib, 1_i64)}"
+      end
       append_temp_dir(args, options) unless receiver
       args << "-B#{options.block_size}" if options.block_size > 0
       append_receiver_flags(args, options, receiver)

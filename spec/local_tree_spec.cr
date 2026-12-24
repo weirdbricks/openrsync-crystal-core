@@ -1513,6 +1513,34 @@ class LocalTreeTest < Minitest::Test
     assert nodes.first.entry.implied_dir?
   end
 
+  # `--no-dirs` with a list skips a directory the list names, and says so
+  # (issue 283): stock's sending client prints "skipping directory sub" and
+  # sends nothing for it. The parents of a listed file still travel.
+  def test_no_dirs_skips_a_listed_directory_and_names_it
+    skipped = [] of String
+    nodes = LocalTree.from_list(@root, FilesFrom.parse_all("a.txt\nsub\n"), false,
+      nodirs: true, skipped_dirs: skipped)
+
+    assert_equal ["a.txt"], names(nodes)
+    assert_equal ["sub"], skipped
+  end
+
+  def test_no_dirs_keeps_the_parents_of_a_listed_file
+    skipped = [] of String
+    nodes = LocalTree.from_list(@root, FilesFrom.parse_all("sub/b.txt\n"), false,
+      nodirs: true, skipped_dirs: skipped)
+
+    assert_equal ["sub", "sub/b.txt"], names(nodes)
+    assert_empty skipped
+  end
+
+  # Without the switch a listed directory stays a bare entry, as it always has.
+  def test_a_listed_directory_is_bare_without_no_dirs
+    nodes = from_list("sub\n")
+
+    assert_equal ["sub"], names(nodes)
+  end
+
   # One chunk of a walk: the directory whose contents it holds, or nil for the
   # first chunk, which belongs to no directory the list names before it.
   record WalkChunk,
