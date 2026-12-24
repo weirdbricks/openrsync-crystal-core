@@ -5165,6 +5165,13 @@ it did when every answer took the second pass.
 
 ## Smaller notes
 
+- **`--bwlimit` reaches the peer in KiB rounded to the nearest, half up.**
+  Measured on stock 3.5.0: `0.5` and `1.5` (KiB) send 1 and 2, `1.9k` sends 2,
+  `1MB` sends 977, and a value under 512 bytes is refused as "too small (min:
+  512 or 0 for unlimited)". `ServerArgs` follows that rounding (it used to
+  truncate, and dropped anything under 1 KiB), and never sends 0 for a limit
+  that is set. The peer's value is read back through `SizeArg` as KiB.
+
 - **The peer's log channel is bounded in bytes.** Retained non-data frames are
   truncated to `Wire::PEER_MESSAGE_MAX` and the stash keeps under
   `Wire::PEER_MESSAGE_BUDGET` in total, so a peer streaming big `MSG_INFO`
