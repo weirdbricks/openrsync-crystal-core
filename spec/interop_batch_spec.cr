@@ -537,6 +537,72 @@ class InteropBatchTest < Minitest::Test
     end
   end
 
+  # A hard link whose names sit in different directories spans two chunks of a
+  # stock recording, and the data is on the name in the later chunk: the earlier
+  # name is a link to it. A chunked election sees only the earlier chunk when it
+  # elects a leader for that name, so the replay has to take the recording's own
+  # answers, or it loses the name.
+  def test_a_stock_hard_link_across_directories_replays_both_names
+    root = File.join(Dir.tempdir, "openrsync-batch-hard-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    begin
+      source = File.join(root, "source")
+      dest = File.join(root, "dest")
+      replay = File.join(root, "replayed")
+      batch = File.join(root, "hard")
+      Dir.mkdir_p(File.join(source, "a"))
+      Dir.mkdir_p(dest)
+      Dir.mkdir_p(replay)
+      File.write(File.join(source, "a", "n"), "n\n")
+      File.link(File.join(source, "a", "n"), File.join(source, "z"))
+
+      output = IO::Memory.new
+      status = Process.run("rsync", ["-aH", "--write-batch=#{batch}", "#{source}/", "#{dest}/"],
+        output: output, error: output)
+      assert status.success?, "stock rsync exited #{status.exit_code}: #{output}"
+
+      receiver = Batch.replay(batch, options, "#{replay}/")
+      assert_equal 0, receiver.errors, "the replay counted an error: #{receiver.problems}"
+      assert_equal tree(source), tree(replay)
+      assert File.info(File.join(replay, "z")).same_file?(File.info(File.join(replay, "a", "n"))),
+        "z is not a hard link to a/n in the replay"
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  # The leader's name in such an answer is the recording's word. One changed to
+  # a path outside the destination is refused, and nothing is linked to it.
+  def test_a_recorded_link_to_a_name_outside_the_list_is_refused
+    root = File.join(Dir.tempdir, "openrsync-batch-escape-#{Random::Secure.hex(6)}")
+    Dir.mkdir_p(root)
+    begin
+      source = File.join(root, "source")
+      replay = File.join(root, "replayed")
+      batch = File.join(root, "hard")
+      [File.join(source, "aaaa"), File.join(root, "dest"), replay].each { |path| Dir.mkdir_p(path) }
+      File.write(File.join(source, "aaaa", "n"), "n\n")
+      File.link(File.join(source, "aaaa", "n"), File.join(source, "z"))
+      File.write(File.join(root, "sec"), "outside\n")
+      assert Process.run("rsync", ["-aH", "--write-batch=#{batch}", "#{source}/",
+                                   "#{root}/dest/"]).success?
+
+      # The last place that holds the name with its length is the answer's.
+      bytes = File.open(batch, &.getb_to_end)
+      word = "\u0006aaaa/n".to_slice
+      at = (0..bytes.size - word.size).to_a.reverse!.find { |index| bytes[index, word.size] == word }
+      raise "the recording names no leader" unless at
+      "../sec".to_slice.copy_to(bytes + (at + 1))
+      File.write(batch, bytes)
+
+      assert_raises(ProtocolError) { Batch.replay(batch, options, "#{replay}/") }
+      refute File.exists?(File.join(replay, "z"))
+      assert_equal 1, File.info(File.join(root, "sec")).@stat.st_nlink
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
   # A stock archive-mode recording carries `-D`, which in rsync means both
   # devices and specials. Below protocol 31 a fifo or socket carries a
   # historical device field only when specials are enabled, so the replay has
