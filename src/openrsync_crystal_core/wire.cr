@@ -943,16 +943,6 @@ module OpenRsyncCrystalCore
     CONFIRMATION_SIZE       = 4
     LOCAL_CONFIRMATION_SIZE = 4 + 8 + 8
 
-    # Keeps the most recent non-data frames, each truncated to
-    # #PEER_MESSAGE_MAX bytes, dropping the oldest until both the frame count
-    # of #PEER_MESSAGES and the byte budget of #PEER_MESSAGE_BUDGET are
-    # respected, so a chatty peer cannot exhaust memory.
-    #
-    # A success report is not one of those: it is the one message the transfer
-    # acts on, so it is decoded and queued instead of stashed. A length that is
-    # neither of the two the reference sends is refused the way rsync refuses
-    # it, because guessing would mean reading somebody else's bytes as an
-    # index.
     # Hands an info or deletion frame to #message_sink when a sender set one, so
     # a push prints the peer's own messages in stream order. Returns whether it
     # did; anything else is kept by the caller.
@@ -963,6 +953,16 @@ module OpenRsyncCrystalCore
       true
     end
 
+    # Keeps the most recent non-data frames, each truncated to
+    # #PEER_MESSAGE_MAX bytes, dropping the oldest until both the frame count
+    # of #PEER_MESSAGES and the byte budget of #PEER_MESSAGE_BUDGET are
+    # respected, so a chatty peer cannot exhaust memory.
+    #
+    # A success report is not one of those: it is the one message the transfer
+    # acts on, so it is decoded and queued instead of stashed. A length that is
+    # neither of the two the reference sends is refused the way rsync refuses
+    # it, because guessing would mean reading somebody else's bytes as an
+    # index.
     private def record_peer_message(frame : Mplex::Frame) : Nil
       if frame.tag.success?
         confirmation = decode_confirmation(frame.payload)
