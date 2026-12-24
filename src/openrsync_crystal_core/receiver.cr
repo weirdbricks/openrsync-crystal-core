@@ -2843,6 +2843,8 @@ module OpenRsyncCrystalCore
         @sink = fold_sink(path)
       elsif single && !trailing
         name_the_single_entry(list, path, info)
+      elsif info && list.entries.size > 1
+        raise DestinationNotDirectory.new("destination must be a directory when copying more than 1 file")
       else
         make_sink_directory(path, info, root_creation_mode(list))
       end

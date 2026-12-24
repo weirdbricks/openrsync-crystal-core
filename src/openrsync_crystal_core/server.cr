@@ -42,6 +42,7 @@ module OpenRsyncCrystalCore
     EXIT_SYNTAX      =  1 # RERR_SYNTAX: the command line was wrong
     EXIT_PROTOCOL    =  2 # RERR_PROTOCOL: the peer broke the protocol
     EXIT_UNSUPPORTED =  4 # RERR_UNSUPPORTED: a name the peer offered was refused
+    EXIT_FILESELECT  =  3 # RERR_FILESELECT: the file list cannot land where asked
     EXIT_FILEIO      = 11 # RERR_FILEIO: a local file could not be reached
     EXIT_STREAMIO    = 12 # RERR_STREAMIO: the stream itself failed
     EXIT_PARTIAL     = 23 # RERR_PARTIAL: some entries did not transfer
@@ -153,6 +154,8 @@ module OpenRsyncCrystalCore
       fail(error.message, error.exit_status)
     rescue error : LocalFileError
       # A directory the destination needs could not be made or reached (issue 9).
+      fail(error.message, error.exit_status)
+    rescue error : DestinationNotDirectory
       fail(error.message, error.exit_status)
     rescue error : Backup::Refused
       # A `--backup-dir` that cannot take the copies: stock's line and status

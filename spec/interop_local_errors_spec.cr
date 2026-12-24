@@ -22,6 +22,30 @@ class InteropLocalErrorsTest < Minitest::Test
     run_shapes(delay_leader_shapes)
   end
 
+  # More than one entry into an existing file is refused before any data is
+  # asked for, with stock's status 3 (RERR_FILESELECT), and the file is left as
+  # it was. Measured with stock 3.5.0: two files, or a directory, into a plain
+  # file both give `ERROR: destination must be a directory when copying more
+  # than 1 file` and exit 3.
+  def test_several_sources_into_an_existing_file_are_refused_with_status_3
+    root = File.join(Dir.tempdir, "openrsync-plain-dest-#{Random::Secure.hex(5)}")
+    begin
+      put(File.join(root, "source", "a.txt"), "a\n")
+      put(File.join(root, "source", "b.txt"), "b\n")
+      put(File.join(root, "dest"), "old\n")
+
+      error = assert_raises(DestinationNotDirectory) do
+        pull(Options.new, ["#{root}/source/a.txt", "#{root}/source/b.txt"],
+          File.join(root, "dest"), 31, false)
+      end
+
+      assert_equal 3, error.exit_status
+      assert_equal "old\n", File.read(File.join(root, "dest"))
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
   # A failed --compare-dest removal is never confirmed as landed (issue 86).
   def test_a_failed_compare_dest_removal_keeps_the_source
     run_shapes(compare_removal_shapes)

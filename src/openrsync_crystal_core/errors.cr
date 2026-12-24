@@ -33,6 +33,17 @@ module OpenRsyncCrystalCore
     end
   end
 
+  # Raised when more than one entry arrives for a destination that is an
+  # existing file that is not a directory. Stock refuses that before it asks
+  # the peer for any data: `ERROR: destination must be a directory when copying
+  # more than 1 file`, with RERR_FILESELECT (3). It is not a protocol error, the
+  # peer did nothing wrong, so it is an `Error` of its own.
+  class DestinationNotDirectory < Error
+    def exit_status : Int32
+      Server::EXIT_FILESELECT
+    end
+  end
+
   # Raised when the read side of the wire fails: a stream deadline fired or
   # the stream itself broke. The `cause` is the underlying IO failure, so a
   # caller can tell a deadline it set from a peer that went away.
