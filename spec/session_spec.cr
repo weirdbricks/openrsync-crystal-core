@@ -356,15 +356,17 @@ class SessionTest < Minitest::Test
     assert_equal OpenRsyncCrystalCore::Compression::None, settled.compression
   end
 
-  # Compression needs the negotiated strings, and a peer below 3.2 never sends
-  # them: the refusal has to come before any file data is written.
-  def test_a_peer_that_cannot_negotiate_is_refused_before_any_data
-    _peer, session, _output = compression_handshake(nil, nil)
-    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
-      OpenRsyncCrystalCore::Handshake.client(session)
-    end
+  # A peer that does not announce `v` (this port's own server, or an older
+  # rsync) exchanges no name lists, so an unnamed compression settles on the
+  # legacy `zlib` stream the way a stock client's `-z` does, and only the
+  # version is written before the transfer.
+  def test_a_peer_that_announces_no_v_settles_on_legacy_zlib
+    _peer, session, output = compression_handshake(nil, nil)
+    OpenRsyncCrystalCore::Handshake.client(session)
 
-    assert_includes error.message.to_s, "cannot negotiate a compression method"
+    assert_equal OpenRsyncCrystalCore::Compression::Zlib, session.compression
+    assert session.compress?
+    assert_equal 4, output.to_slice.size
   end
 
   # The server role settles its compression off its own command line, with no

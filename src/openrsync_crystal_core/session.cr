@@ -579,7 +579,12 @@ module OpenRsyncCrystalCore
           raise ProtocolError.new("peer announced a negative compatibility flags word #{value}")
         end
         session.negotiate_flags(value.to_u32)
-        refuse_unnegotiable_compression(session)
+        # A peer that does not announce `v` exchanges no name lists, so a
+        # compression nobody named settles on the legacy `zlib` stream, as a
+        # stock client does. A named method travels on the command line instead.
+        if !session.varint_flist_flags? && session.compression_choice.nil?
+          settle_legacy_compression(session)
+        end
         negotiate_strings(session)
       else
         settle_legacy_compression(session)
@@ -609,8 +614,9 @@ module OpenRsyncCrystalCore
     # Below protocol 30 nothing is negotiated: there is no flag word and no name
     # list. The method is the one the command line named, and a bare `-z` is
     # the legacy `zlib` stream, which is what a stock peer at that version reads
-    # when it is given the same flag. The level goes through the same
-    # `CompressionLevel.resolve` a negotiated one does.
+    # when it is given the same flag. From protocol 30 the client comes here too
+    # when the peer does not announce `v` (see `client`). The level goes through
+    # the same `CompressionLevel.resolve` a negotiated one does.
     private def settle_legacy_compression(session : Session) : Nil
       return unless session.wants_compression?
 
@@ -710,24 +716,6 @@ module OpenRsyncCrystalCore
     # order rsync lists its own. lz4 is only offered when the shared library is
     # there to write it, which is the same condition rsync's build applies.
     COMPRESSION_MENU = "zstd lz4 zlibx zlib"
-
-    # Compression only works over the negotiated strings, which the `v`
-    # capability asks for and the peer answers by announcing the byte-reduced
-    # file-list flag word. A peer that does not is an older rsync, which would
-    # fall back to the legacy zlib stream: refuse before a byte of file data is
-    # written rather than compress into a stream it cannot read.
-    private def refuse_unnegotiable_compression(session : Session) : Nil
-      return unless session.wants_compression?
-      # An explicit `--compress-choice` travels to the peer on its command line
-      # and needs no name lists, exactly as rsync's does; only a negotiated
-      # method depends on the `v` capability.
-      return unless session.compression_choice.nil?
-      return if session.varint_flist_flags?
-
-      raise ProtocolError.new(
-        "peer cannot negotiate a compression method; only zstd or zlibx over " \
-        "the negotiated strings of protocol 30 and above is implemented")
-    end
 
     # The checksum and compression names, ported from `negotiate_the_strings()`:
     # each side writes its own list first and then reads the peer's, so neither
