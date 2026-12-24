@@ -254,6 +254,11 @@ module OpenRsyncCrystalCore
     # stream a peer replays.
     property batch_sink : IO?
 
+    # Where the info and deletion messages the peer sends go as they are read,
+    # in the order they come, instead of #peer_messages, for a caller that prints
+    # them with its own output (a client sender's `-i` lines). Nil keeps them.
+    property message_sink : Proc(Mplex::Frame, Nil)?
+
     # The same, for the other direction: the file a batch recording copies what
     # this side *reads* into. A receiving recorder arms this one.
     property batch_record : IO?
@@ -295,6 +300,7 @@ module OpenRsyncCrystalCore
       @ndx_read = NdxState.new
       @ndx_write = NdxState.new
       @batch_sink = nil
+      @message_sink = nil
       @batch_record = nil
     end
 
@@ -947,6 +953,16 @@ module OpenRsyncCrystalCore
     # neither of the two the reference sends is refused the way rsync refuses
     # it, because guessing would mean reading somebody else's bytes as an
     # index.
+    # Hands an info or deletion frame to #message_sink when a sender set one, so
+    # a push prints the peer's own messages in stream order. Returns whether it
+    # did; anything else is kept by the caller.
+    private def hand_to_message_sink(frame : Mplex::Frame) : Bool
+      sink = @message_sink
+      return false unless sink && (frame.tag.info? || frame.tag.deleted?)
+      sink.call(frame)
+      true
+    end
+
     private def record_peer_message(frame : Mplex::Frame) : Nil
       if frame.tag.success?
         confirmation = decode_confirmation(frame.payload)
@@ -974,6 +990,7 @@ module OpenRsyncCrystalCore
       end
 
       note_vanished(frame)
+      return if hand_to_message_sink(frame)
 
       frame = truncated(frame)
       @peer_messages << frame

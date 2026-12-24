@@ -20,9 +20,8 @@ module OpenRsyncCrystalCore
   # Eleven slots, read as `YXcstpoguax`:
   #
   # * `Y` what happened to the item: `>` received, `c` changed locally, `h` a
-  #   hard link, or `.` for nothing but attributes. The `<` that marks an item
-  #   sent rather than received has no producer here: a pushing sender does not
-  #   itemize.
+  #   hard link, or `.` for nothing but attributes. `<` marks an item sent
+  #   rather than received: a push's sender prints the peer's flags that way.
   # * `X` the file type: `f`, `d`, `L`, `D` or `S`.
   # * then one letter per attribute that moved: checksum, size, time, perms,
   #   owner, group, access time, access control lists and extended attributes.
@@ -84,6 +83,13 @@ module OpenRsyncCrystalCore
     # that moved is reported as `T` rather than `t`.
     getter? preserving_times : Bool
 
+    # The item's data goes out from this side (`<`), as a sender's line says;
+    # a receiver's is `>`.
+    getter? sent : Bool
+    # The peer named no change flags for the item (below protocol 29), so every
+    # attribute slot is `?`, as stock prints it.
+    getter? unknown : Bool
+
     def initialize(@new_file : Bool = false, @local_change : Bool = false,
                    @hard_link : Bool = false, @transfer : Bool = false,
                    @checksum : Bool = false, @size : Bool = false,
@@ -91,7 +97,31 @@ module OpenRsyncCrystalCore
                    @owner : Bool = false, @group : Bool = false,
                    @atime : Bool = false,
                    @acl : Bool = false, @xattr : Bool = false,
-                   @preserving_times : Bool = true)
+                   @preserving_times : Bool = true,
+                   @sent : Bool = false, @unknown : Bool = false)
+    end
+
+    # What a peer's change flags say of a name, read back from #wire_flags. A
+    # hard link's flags carry the local-change bit too, so the caller says which
+    # it is from what it knows of the name. `sent` is whether this side is the
+    # one sending the data.
+    def self.from_wire(bits : UInt16, *, hard_link : Bool, sent : Bool,
+                       preserving_times : Bool) : Itemized
+      new(new_file: (bits & 0x2000_u16) != 0,
+        local_change: (bits & 0x4000_u16) != 0 && !hard_link,
+        hard_link: hard_link,
+        transfer: (bits & 0x8000_u16) != 0,
+        checksum: (bits & 0x0002_u16) != 0,
+        size: (bits & 0x0004_u16) != 0,
+        time: (bits & 0x0008_u16) != 0,
+        perms: (bits & 0x0010_u16) != 0,
+        owner: (bits & 0x0020_u16) != 0,
+        group: (bits & 0x0040_u16) != 0,
+        atime: (bits & 0x0001_u16) != 0,
+        acl: (bits & 0x0080_u16) != 0,
+        xattr: (bits & 0x0100_u16) != 0,
+        preserving_times: preserving_times,
+        sent: sent)
     end
 
     # The change flags a generator puts after an index so its sender can print
@@ -119,6 +149,8 @@ module OpenRsyncCrystalCore
 
       if @new_file
         (2...(2 + SLOTS)).each { |index| chars[index] = '+' }
+      elsif @unknown
+        (2...(2 + SLOTS)).each { |index| chars[index] = '?' }
       else
         chars[2] = mark(@checksum, 'c')
         chars[3] = mark(@size, 's')
@@ -153,7 +185,7 @@ module OpenRsyncCrystalCore
       return 'c' if @local_change
       return '.' unless @transfer
 
-      '>'
+      @sent ? '<' : '>'
     end
 
     private def type(mode : UInt32) : Char

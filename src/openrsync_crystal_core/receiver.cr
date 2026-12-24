@@ -641,22 +641,10 @@ module OpenRsyncCrystalCore
     # should not leave an empty file behind (rsync does create one, which is the
     # one thing about this that differs).
     private def build_log : LogFile?
-      name = @options.log_file
-      return unless name
-      return unless @options.dry_run.disabled?
-
-      # The name comes from the peer's command line. A control byte would reach
-      # the open as something other than a path, and the open itself refuses a
-      # symlink, so a peer cannot redirect this run's log over a name it planted.
-      name.to_slice.each_with_index do |byte, index|
-        next unless byte < 0x20 || byte == 0x7f
-
-        code = byte.to_s(16).rjust(2, '0')
-        raise Error.new("--log-file holds a control byte (0x#{code}) at offset " \
-                        "#{index}: #{name.inspect}")
-      end
-
-      LogFile.open(name, @options.log_format)
+      # The name comes from the peer's command line, and the open itself refuses
+      # a symlink, so a peer cannot redirect this run's log over a name it planted
+      # (`LogFile.for_run`).
+      LogFile.for_run(@options.log_file, @options.log_format, @options.dry_run.disabled?)
     end
 
     # The directory temporary files are built in, as this side uses it: an

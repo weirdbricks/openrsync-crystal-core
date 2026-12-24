@@ -1620,7 +1620,7 @@ module OpenRsyncCrystalCore
       # nothing at all, because its peer sends and never reports.
       if (out_format = options.out_format) && !receiver
         if hint = log_format_hint(out_format, verbose)
-          args << "--log-format=#{hint}"
+          args << "--log-format=#{peer_log_hint(options, hint)}"
         end
       end
 
@@ -1755,6 +1755,13 @@ module OpenRsyncCrystalCore
     # output, `%o` when it only wants the operation, and a bare `X` — a format
     # that expands to one letter and says nothing — when it wants neither and
     # the run is quiet. Nil when there is nothing to say at all.
+    # `-ii` asks the receiving peer for the unchanged names as well, which
+    # stock's client says with `%I` after the `%i`.
+    private def peer_log_hint(options : Options, hint : String) : String
+      return hint unless options.itemize_all && hint == "%i"
+      "#{hint}%I"
+    end
+
     private def log_format_hint(format : String, verbose : Int32) : String?
       parsed = LogFile::Format.parse(format, "--out-format")
       return "%i" if parsed.has?('i')

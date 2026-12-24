@@ -503,7 +503,7 @@ module OpenRsyncCrystalCore
 
     # The line an entry earns, or nil when the sink already agrees with it.
     private def earned_line(entry : FileEntry, links : HardLinks?) : LogFile::Line?
-      item = earned_item(entry, links)
+      item = earned_item(entry, links, unchanged_items_asked?)
       return unless item
 
       flags, leader = item

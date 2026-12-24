@@ -161,4 +161,41 @@ class ItemizedTest < Minitest::Test
 
     assert_equal ".D..t......", flags.render(0o020644_u32)
   end
+
+  # A push's sender prints the item the peer's flags describe as sent, and a
+  # flag set the peer did not send at all (below protocol 29) as `?` slots.
+  def test_a_sent_item_is_marked_with_a_less_than
+    flags = OpenRsyncCrystalCore::Itemized.new(new_file: true, transfer: true, sent: true)
+
+    assert_equal "<f+++++++++", flags.render(FILE)
+  end
+
+  def test_an_unknown_item_fills_its_slots_with_question_marks
+    flags = OpenRsyncCrystalCore::Itemized.new(unknown: true, transfer: true, sent: true)
+
+    assert_equal "<f?????????", flags.render(FILE)
+  end
+
+  # The peer's change flags are read back to the same slots they were set in:
+  # a new name, a transfer, a size and time change, and an attribute only.
+  def test_the_peers_flags_decode_to_their_slots
+    bits = 0x2000_u16 | 0x8000_u16 | 0x0004_u16 | 0x0008_u16
+    flags = OpenRsyncCrystalCore::Itemized.from_wire(bits, hard_link: false, sent: true, preserving_times: true)
+
+    assert_equal "<f+++++++++", flags.render(FILE)
+
+    changed = OpenRsyncCrystalCore::Itemized.from_wire(0x0010_u16, hard_link: false, sent: true, preserving_times: true)
+
+    assert_equal ".f...p.....", changed.render(FILE)
+  end
+
+  # A hard link's own local-change bit is not a change of the link, so it does
+  # not turn the item into a local change (`hf`, not `cL`), and a follower is
+  # named `h` whoever sends it (stock: `hf+++++++++ NAME => LEADER`).
+  def test_a_hard_link_follower_ignores_the_local_change_bit
+    bits = 0x2000_u16 | 0x4000_u16
+    flags = OpenRsyncCrystalCore::Itemized.from_wire(bits, hard_link: true, sent: true, preserving_times: true)
+
+    assert_equal "hf+++++++++", flags.render(FILE)
+  end
 end

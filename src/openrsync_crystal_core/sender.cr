@@ -89,6 +89,11 @@ module OpenRsyncCrystalCore
     # Where `--progress` lines go, or nil for no progress reporting.
     property progress : Progress?
 
+    # Where the itemized lines a client sender prints go (`-i`, `--out-format`),
+    # or nil for none. The peer's own info and deletion messages go there too,
+    # in the order they arrive, as stock's client prints them.
+    property itemize_io : IO?
+
     # Where a `--list-only` listing goes, or nil to print nothing. As with the
     # receiving side, this shard has no terminal: the caller hands over the
     # stream the lines go on.
@@ -249,6 +254,12 @@ module OpenRsyncCrystalCore
       end
       @missing = nil
       @removal_diagnostics = [] of String
+      @itemize_io = nil
+      @item_format = nil
+      # A client sender writes its item lines to `--log-file` as a receiver does,
+      # and the peer's messages with them.
+      @log = @server ? nil : LogFile.for_run(@options.log_file, @options.log_format,
+        @options.dry_run.disabled?)
       @plan = [] of Planned
       @plan_index = 0
       @sent = Set(Int32).new
@@ -322,10 +333,16 @@ module OpenRsyncCrystalCore
       # Only now: below protocol 31 the names above arrive raw, and a draining
       # fiber parked in a framed read would have taken them for a frame header.
       @session.wire.start_reader
-      if @session.inc_recurse?
-        run_chunked
-      else
-        run_single
+      @session.wire.message_sink = ->(frame : Mplex::Frame) { report_peer_message(frame) } if @itemize_io || @log
+      begin
+        if @session.inc_recurse?
+          run_chunked
+        else
+          run_single
+        end
+      ensure
+        @session.wire.message_sink = nil
+        @log.try(&.close)
       end
       @stats.count_wire(@session.wire)
       # The recording ends with the totals a replay reads its statistics from,
@@ -1248,6 +1265,65 @@ module OpenRsyncCrystalCore
       @session.wire.write_ndx(Wire::NDX_DONE, @session.protocol)
     end
 
+    # The line one name earns on a client sender, as stock's client prints it:
+    # the change flags the peer sent for the name, read against this side's own
+    # view of the entry. A hard-link follower is one the peer names with local
+    # change and a group of its own, and its leader's name rides as the basis
+    # name. Below protocol 29 no flags travel, so every attribute is `?`.
+    private def report_item(node : LocalTree::Node, flags : UInt16) : Nil
+      return unless @itemize_io || @log
+      entry = node.entry
+      # A symlink's time is reported as `T` (not set) whatever `-t` says, as
+      # stock's sender prints it (measured: `-rlt` and `-a` both give `T`).
+      preserving = @options.preserve_times && !entry.symlink?
+      if @session.protocol < 29
+        itemized = Itemized.new(transfer: true, sent: true, unknown: true,
+          preserving_times: preserving)
+        line = LogFile::Line.new(name: entry.name, mode: entry.mode, length: entry.size,
+          mtime: entry.mtime, link: nil, hard: false, itemized: itemized, operation: "send")
+      else
+        hard = (flags & ITEM_TRANSFER).zero? && (flags & 0x4000_u16) != 0 &&
+               entry.hard_linked? && !entry.directory?
+        itemized = Itemized.from_wire(flags, hard_link: hard, sent: true,
+          preserving_times: preserving)
+        link = hard ? @basis_name : (entry.symlink? ? entry.link : nil)
+        line = LogFile::Line.new(name: entry.name, mode: entry.mode, length: entry.size,
+          mtime: entry.mtime, link: link, hard: hard, itemized: itemized, operation: "send")
+      end
+
+      @itemize_io.try(&.puts(LogFile.escaped(item_format.render(line))))
+      @log.try(&.item(line))
+    end
+
+    # The format the item lines are written in: `--out-format`, or the default.
+    private def item_format : LogFile::Format
+      @item_format ||= LogFile::Format.parse(
+        @options.out_format || LogFile::DEFAULT_FORMAT, "--out-format")
+    end
+
+    # A message the peer sends while this side sends. An info line is the peer's
+    # own text (such as `created directory`), printed as it arrives. A deletion
+    # names a removal the peer made, with a NUL where a directory's name ends, and
+    # is written in this side's format, as stock's client writes it.
+    private def report_peer_message(frame : Mplex::Frame) : Nil
+      text = String.new(frame.payload)
+      if frame.tag.deleted?
+        directory = text.ends_with?('\0')
+        name = directory ? text[0...-1] : text
+        mode = directory ? FileEntry::FORMAT_DIR : FileEntry::FORMAT_FILE
+        line = LogFile::Line.new(name: name, mode: mode, length: 0_i64, mtime: 0_i64,
+          link: nil, hard: false, itemized: Itemized.new, operation: "del.", deletion: true)
+        @itemize_io.try(&.puts(LogFile.escaped(item_format.render_deletion(line))))
+        @log.try(&.deletion(line))
+        return
+      end
+
+      text.each_line(chomp: true) do |line|
+        @itemize_io.try(&.puts(LogFile.escaped(line)))
+        @log.try(&.write(line))
+      end
+    end
+
     # Serves one request from the peer: the index it named, whatever change
     # flags follow it, the values those flags ask for, and the answer all of it
     # earns.
@@ -1278,6 +1354,7 @@ module OpenRsyncCrystalCore
       # which a protocol-29 peer sends with every request). Below 29 nothing says
       # so, and the created line is left out of the report.
       @stats.count_created(node.entry) if @session.protocol >= 29 && (flags & ITEM_IS_NEW) != 0
+      report_item(node, flags)
 
       # A chunked transfer's one index space says how far the receiving side has
       # come, which is what the lookahead is measured against.

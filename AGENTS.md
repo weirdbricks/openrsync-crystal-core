@@ -3269,10 +3269,11 @@ chunked, all four roles; `spec/interop_changing_source_spec.cr`).
   name's, and `-i` lines differ); a `--copy-dest` basis-only follower prints
   `+++` where stock prints `hf          h2 => h0`; a leader that fails is not
   replaced by another member; protocol 27 (stock prints `>f?????????` and no
-  other line for `-H`); what a pushing sender prints (nothing; a stock server's
-  lines reach it only as `Wire#peer_messages`, bounded and unescaped); a
-  receiving server does not send `--max-delete` notices or `-v` name lists at
-  27.
+  other line for `-H`); a receiving server does not send `--max-delete` notices
+  or `-v` name lists at 27. A pushing sender prints the item lines from the
+  peer's change flags from 29, and the peer's own `created` and `*deleting`
+  messages through a sink (`Wire#message_sink`, read in stream order); below 29
+  its item lines are all `?` slots (the CLI refuses `-i` on a push there).
 
 ## Commands
 
@@ -3500,7 +3501,9 @@ entry points, so change the list in both places together.
   policy applied to a stream that understands `read_timeout=` (the reference
   has no deadline); and `Wire` flushes pending writes before it waits for an
   answer, so handing it an `IO::Buffered` cannot deadlock. `peer_messages` is
-  bounded too, since nothing reads it.
+  bounded too; it keeps only the messages no sink takes (a pull or a server has
+  none, and a push with `-i` or `--log-file` routes its info and deletion frames
+  to the sink instead).
 
 - **Ids are named and remapped, never invented.** `Idents` resolves each
   uid/gid a list carries to the name it has here and sends that name; the

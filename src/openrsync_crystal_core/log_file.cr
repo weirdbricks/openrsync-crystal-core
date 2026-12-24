@@ -85,9 +85,34 @@ module OpenRsyncCrystalCore
       @file = IO::FileDescriptor.new(fd)
     end
 
+    # The log a run writes to, as `--log-file` and `--log-file-format` name it:
+    # nil when no file was named or the run writes nothing (`writes` false, a dry
+    # run). The name comes from the peer's command line or the caller's, so a
+    # control byte is refused here, where it would reach the open as something
+    # other than a path.
+    def self.for_run(name : String?, format : String?, writes : Bool) : LogFile?
+      return unless name
+      return unless writes
+
+      name.to_slice.each_with_index do |byte, index|
+        next unless byte < 0x20 || byte == 0x7f
+
+        code = byte.to_s(16).rjust(2, '0')
+        raise Error.new("--log-file holds a control byte (0x#{code}) at offset " \
+                        "#{index}: #{name.inspect}")
+      end
+
+      open(name, format)
+    end
+
     # Writes one item's line.
     def item(line : Line) : Nil
       write(@format.render(line))
+    end
+
+    # Writes one removal's line, in the format's words (`Format#render_deletion`).
+    def deletion(line : Line) : Nil
+      write(@format.render_deletion(line))
     end
 
     # Writes one line with the prefix and rsync's escaping, and flushes: a log
@@ -248,6 +273,15 @@ module OpenRsyncCrystalCore
       # remote command line's reduced `--log-format=` hint is derived from.
       def has?(escape : Char) : Bool
         @pieces.any? { |piece| piece.is_a?(Char) && piece == escape }
+      end
+
+      # The line a removal earns in this format. A format with `%i` says it the
+      # way the format does (`*deleting`, and `%o` is `del.`); one without says
+      # stock's words, `deleting NAME`, with a directory's slash.
+      def render_deletion(line : Line) : String
+        return render(line) if has?('i')
+
+        "deleting #{escape('n', line)}"
       end
 
       # The line one item earns, with every escape filled in.
