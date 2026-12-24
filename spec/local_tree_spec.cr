@@ -299,6 +299,29 @@ class LocalTreeTest < Minitest::Test
     File.chmod(barred, 0o755) if barred
   end
 
+  # What a sender's walk cannot read is said on the diagnostics stream in stock's
+  # words: a named name that is not there while its directory is (`link_stat`),
+  # and a directory that cannot be read (`opendir`), each with its path as stock
+  # prints it, which is absolute.
+  def test_a_missing_name_and_an_unreadable_directory_are_announced_in_stock_words
+    barred = File.join(@root, "barred")
+    Dir.mkdir(barred)
+    File.chmod(barred, 0o000)
+    return if File::Info.readable?(barred) # root reads it all the same
+    diagnostics = IO::Memory.new
+    errors = [] of String
+
+    LocalTree.scan([File.join(@root, "gone"), barred], recursive: true,
+      errors: errors, diagnostics: diagnostics)
+
+    assert_equal 2, errors.size
+    assert_equal [%(rsync: [sender] link_stat "#{@root}/gone" failed: No such file or directory (2)),
+                  %(rsync: [sender] opendir "#{barred}" failed: Permission denied (13))],
+      diagnostics.to_s.lines
+  ensure
+    File.chmod(barred, 0o755) if barred
+  end
+
   # The line reaches a terminal, so a name's control bytes are escaped in it.
   def test_the_line_for_a_link_escapes_the_bytes_of_its_name
     File.symlink("nowhere", File.join(@root, "e\e[31m\xe9\n"))
