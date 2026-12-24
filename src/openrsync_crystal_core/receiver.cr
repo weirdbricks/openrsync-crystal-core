@@ -636,6 +636,34 @@ module OpenRsyncCrystalCore
       check_temp_dir! if @temp_dir.try(&.starts_with?('/'))
     end
 
+    # A client prints the peer's info lines as they arrive, in stream order.
+    private def print_peer_info_as_it_arrives : Nil
+      return if @server
+
+      @session.wire.message_sink = ->(frame : Mplex::Frame) { report_peer_info(frame) }
+    end
+
+    # One info message from the peer a client receives (stock's `MSG_INFO`, such
+    # as a remote sender's `skipping directory`), printed on the caller's output
+    # where it arrives. `-q` leaves no output to take it.
+    private def report_peer_info(frame : Mplex::Frame) : Nil
+      return if @listing_io
+
+      sink = @info_output || @itemize_io
+      String.new(frame.payload).each_line(chomp: true) do |line|
+        sink.try(&.puts(LogFile.escaped(line)))
+      end
+    end
+
+    # The line a client receiver prints at `-v` as it starts a recursive list:
+    # stock's `receiving incremental file list`, or `receiving file list ... done`
+    # where the list is not chunked.
+    private def announce_list : Nil
+      return if @server || !@options.recursive || @options.verbose < 1
+
+      @info_output.try(&.puts(@session.inc_recurse? ? "receiving incremental file list" : "receiving file list ... done"))
+    end
+
     # Writes one of the lines a client's log file opens or closes with, which a
     # server never writes.
     private def log_line(text : String) : Nil
@@ -757,6 +785,7 @@ module OpenRsyncCrystalCore
       # handshake because a sender that is reading a forwarded name list needs
       # that read to itself (`Sender#run`); a receiver only ever writes one.
       @session.wire.start_reader
+      print_peer_info_as_it_arrives
 
       # A pull with --files-from sends the names while the list comes back,
       # so neither side can fill its pipe and block the other. A *server*
@@ -773,6 +802,7 @@ module OpenRsyncCrystalCore
         @listing_io = InfoLines.new(@session.wire)
       end
 
+      announce_list
       log_line("receiving file list")
       if @options.list_only
         run_listing(forwarding)
@@ -789,6 +819,7 @@ module OpenRsyncCrystalCore
       # decompressor is reset between files), so it is released here rather
       # than per file.
       @token_reader.try(&.close)
+      @session.wire.message_sink = nil
       # A run that ends badly still says the refusals it made (close_transfer
       # says them on a good end); a peer that is gone cannot be told.
       begin
@@ -2258,7 +2289,7 @@ module OpenRsyncCrystalCore
       # Stock's words for a directory that still holds a name when its removal
       # is tried (a copy this run made under it, say); the run goes on.
       kept = ->(candidate : Delete::Candidate) do
-        tell_peer("cannot delete non-empty directory: #{problem_text(candidate.name)}")
+        report_info("cannot delete non-empty directory: #{problem_text(candidate.name)}")
         nil
       end
       # A link or a special whose copy cannot be made stays, and the step is said
@@ -2613,7 +2644,7 @@ module OpenRsyncCrystalCore
     # is kept (a rule protects it), the directory stays and is named.
     private def delete_missing_directory(entry : FileEntry, path : String, in_stats : Bool) : Nil
       unless @options.force_delete || deleting? || Dir.empty?(path)
-        tell_peer("cannot delete non-empty directory: #{entry.name}")
+        report_info("cannot delete non-empty directory: #{entry.name}")
         return
       end
 
@@ -2621,7 +2652,7 @@ module OpenRsyncCrystalCore
         backup: backup_protect, trouble: delete_trouble, protocol: @session.protocol)
       if kept
         perform_deletions(candidates, in_stats)
-        tell_peer("cannot delete non-empty directory: #{entry.name}")
+        report_info("cannot delete non-empty directory: #{entry.name}")
       else
         candidates << Delete::Candidate.new(entry.name, path, true, top: true)
         perform_deletions(candidates, in_stats)
@@ -2926,7 +2957,7 @@ module OpenRsyncCrystalCore
     # local transfer or --whole-file` under `-W`). Only `-v` counts, not
     # `--info=name2`.
     private def announce_delta_transfer : Nil
-      return unless @server && @options.verbose > 1
+      return unless @options.verbose > 1
 
       tell_peer(@options.whole_file ? "delta-transmission disabled for local transfer or --whole-file" : "delta-transmission enabled")
     end
@@ -4563,7 +4594,9 @@ module OpenRsyncCrystalCore
     end
 
     private def prepare_links(list : FileList, linked : Set(String)) : Nil
-      return unless @options.dry_run.disabled?
+      # A dry run makes no link, but it still says the link it does not carry
+      # (`skipping non-regular file`, measured with stock at -n).
+      return if !@options.dry_run.disabled? && @options.preserve_links
 
       list.entries.each { |entry| prepare_link(entry, linked) }
     end
@@ -4583,6 +4616,8 @@ module OpenRsyncCrystalCore
         report_info(%(skipping non-regular file "#{problem_text(entry.name)}"))
         return
       end
+      return unless @options.dry_run.disabled?
+
       target = entry.link
       raise ProtocolError.new("#{entry.name}: symlink without a target") unless target
 

@@ -89,6 +89,11 @@ module OpenRsyncCrystalCore
     # Where `--progress` lines go, or nil for no progress reporting.
     property progress : Progress?
 
+    # Where a client sender's own information lines go: the list it builds at
+    # `-v`, and the directories a run without `-r` skips (`skipping directory`).
+    # Nil (the default) writes them nowhere.
+    property info_output : IO?
+
     # Where the itemized lines a client sender prints go (`-i`, `--out-format`),
     # or nil for none. The peer's own info and deletion messages go there too,
     # in the order they arrive, as stock's client prints them.
@@ -333,8 +338,10 @@ module OpenRsyncCrystalCore
       # Only now: below protocol 31 the names above arrive raw, and a draining
       # fiber parked in a framed read would have taken them for a frame header.
       @session.wire.start_reader
-      @session.wire.message_sink = ->(frame : Mplex::Frame) { report_peer_message(frame) } if @itemize_io || @log
+      # A client's peer messages are printed as they arrive, in stream order.
+      @session.wire.message_sink = ->(frame : Mplex::Frame) { report_peer_message(frame) } unless @server
       begin
+        announce_list
         @log.try(&.write("building file list"))
         if @session.inc_recurse?
           run_chunked
@@ -342,6 +349,7 @@ module OpenRsyncCrystalCore
           run_single
         end
         @stats.count_wire(@session.wire)
+        announce_delta_totals
         @log.try(&.write(@stats.log_closing))
       ensure
         @session.wire.message_sink = nil
@@ -355,6 +363,32 @@ module OpenRsyncCrystalCore
         @batch.try(&.close(@session.wire, @stats))
       end
       @token_sink.try(&.close)
+    end
+
+    # The line a client sender prints at `-v` as it starts a recursive list:
+    # stock's `sending incremental file list`, or `building file list ... done`
+    # where the list is not chunked (measured at 29 and 32, push and pull).
+    private def announce_list : Nil
+      return if @server || !@options.recursive || @options.verbose < 1
+
+      @info_output.try(&.puts(@session.inc_recurse? ? "sending incremental file list" : "building file list ... done"))
+    end
+
+    # A source argument that neither recursion nor `-d` walks is named as stock's
+    # client says it, `skipping directory NAME`: `.` for a trailing slash, the
+    # base name otherwise. A link is followed only under `-L`.
+    private def announce_skipped_directories(sources : Array(String)) : Nil
+      return if @server || @options.recursive || @options.lists_dirs?
+
+      io = @info_output
+      return unless io
+
+      sources.each do |source|
+        next unless File.info?(source, follow_symlinks: @options.link_following.enabled?).try(&.directory?)
+
+        name = source.ends_with?('/') ? "." : File.basename(source)
+        io.puts "skipping directory #{LogFile.escaped(name)}"
+      end
     end
 
     # The names of a `--files-from` list that lives on the *far* end of a push,
@@ -868,6 +902,7 @@ module OpenRsyncCrystalCore
         else
           sources, missing = present_sources
           @missing = missing
+          announce_skipped_directories(sources)
           walked = LocalTree.scan(sources, @options.recursive, @rules, follow,
             @options.one_file_system > 0, relative: @options.relative,
             no_implied_dirs: @options.noimpdirs, errors: skipped,
@@ -1248,10 +1283,21 @@ module OpenRsyncCrystalCore
       return unless @server && @options.verbose > 1
       return unless @session.wire.multiplex_writes?
 
-      line = "total: matches=#{@stats.matches}  hash_hits=#{@stats.hash_hits}  " \
-             "false_alarms=#{@stats.false_alarms} data=#{@stats.unmatched}"
-      @session.wire.write_bytes("#{line}\n".to_slice, IOTag::Info)
+      @session.wire.write_bytes("#{delta_totals_line}\n".to_slice, IOTag::Info)
       @session.wire.flush
+    end
+
+    # `-vv` on a client sender: the same totals, on its own output, as stock's
+    # client prints them once the run is over.
+    private def announce_delta_totals : Nil
+      return if @server || @options.verbose < 2
+
+      @info_output.try(&.puts(delta_totals_line))
+    end
+
+    private def delta_totals_line : String
+      "total: matches=#{@stats.matches}  hash_hits=#{@stats.hash_hits}  " \
+      "false_alarms=#{@stats.false_alarms} data=#{@stats.unmatched}"
     end
 
     # Answers one end-of-phase marker, and reports the totals when this is the
@@ -1331,8 +1377,13 @@ module OpenRsyncCrystalCore
         return
       end
 
+      # An info line is the peer's own text, which the caller's own output takes
+      # (`-q` leaves nothing to take it, as stock's quiet client prints nothing).
+      # A listing's lines are the listing this side prints (`listing_io`).
+      return if @listing_io
+
       text.each_line(chomp: true) do |line|
-        @itemize_io.try(&.puts(LogFile.escaped(line)))
+        (@info_output || @itemize_io).try(&.puts(LogFile.escaped(line)))
         @log.try(&.write(line))
       end
     end

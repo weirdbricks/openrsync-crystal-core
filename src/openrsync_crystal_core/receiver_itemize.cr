@@ -115,7 +115,8 @@ module OpenRsyncCrystalCore
     # before `a` and `b`).
     private def emit_said(saids : Array(ItemSaid)) : Nil
       print_items(saids.compact_map(&.line))
-      io = InfoLines.new(@session.wire) if saids.any?(&.name)
+      # A client's names go to its own output, and a server's to its client.
+      io = @server ? InfoLines.new(@session.wire) : @itemize_io if saids.any?(&.name)
       # One name's "is uptodate" or "exists" line, then its name below protocol
       # 29: the lines keep the list's order (a special made new is named between
       # the uptodate lines of its neighbours, as stock does).
@@ -225,7 +226,7 @@ module OpenRsyncCrystalCore
     # for a directory (measured with rsync 3.5.0 at 27 to 31, push and pull, with
     # `--whole-file`, `--no-whole-file`, `--inplace`, `--append`, `-c` and `-I`).
     private def uptodate_text(entry : FileEntry, links : HardLinks?) : String?
-      return unless @server && uptodate_lines_asked?
+      return unless uptodate_lines_asked?
       return if entry.directory?
       # A hard-link follower is uptodate when its leader is: a leader that is
       # sent again is linked again, and stock says that as `=>` (measured with

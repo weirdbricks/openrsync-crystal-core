@@ -683,8 +683,9 @@ class InteropDeleteSafetyTest < Minitest::Test
   end
 
   # Our client pulling says what stock says when the cap stops it: the line goes
-  # to its diagnostics, the directories to its output (the lines a `-i` run
-  # prints), and the tree and the cap's exit agree with stock's.
+  # to its diagnostics, the directories to its output (stock's stdout, which a
+  # client writes without `-i`; they were the `-i` lines until issue 13), and
+  # the tree and the cap's exit agree with stock's.
   def test_our_client_says_what_stock_says_when_max_delete_stops_it
     [31, 30, 29, 27].each do |protocol|
       (TIMINGS + ["--delete"]).each do |timing|
@@ -696,7 +697,7 @@ class InteropDeleteSafetyTest < Minitest::Test
             diagnostics = IO::Memory.new
             output = IO::Memory.new
             outcome = run_client(:pull, source, dest, protocol, delete_mode(timing), peer: :stock,
-              max_delete: limit.to_i64, diagnostics: diagnostics, output: output)
+              max_delete: limit.to_i64, diagnostics: diagnostics, output: output, info: output)
 
             assert_equal reference.dest, tree(dest), what
             assert_equal !limit_lines(reference.diagnostics).empty?, outcome.limit_reached, what
