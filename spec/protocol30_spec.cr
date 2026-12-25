@@ -147,11 +147,12 @@ class Protocol30SessionTest < Minitest::Test
   private def session_for(peer : IO::Memory, output : IO::Memory,
                           local_version : Int32 = 30,
                           wants_compression : Bool = false,
-                          checksum_choice : OpenRsyncCrystalCore::Checksum::Algorithm? = nil) : OpenRsyncCrystalCore::Session
+                          checksum_choice : OpenRsyncCrystalCore::Checksum::Algorithm? = nil,
+                          compression_choice : OpenRsyncCrystalCore::Compression? = nil) : OpenRsyncCrystalCore::Session
     OpenRsyncCrystalCore::Session.new(
       OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, output)),
       local_version: local_version, wants_compression: wants_compression,
-      checksum_choice: checksum_choice)
+      checksum_choice: checksum_choice, compression_choice: compression_choice)
   end
 
   def test_a_protocol_30_client_handshake_learns_the_flags_and_the_seed
@@ -276,6 +277,44 @@ class Protocol30SessionTest < Minitest::Test
       session.compat_flags
     refute session.proper_seed_order?
     refute session.safe_flist?
+  end
+
+  # Below protocol 30 there is no flag word and no name list, but a
+  # method the command line named outright is still the stream both
+  # ends write: the server handshake applies it there too, or a stock
+  # client's named choice would be read as plain tokens (issue 296).
+  def test_a_below_30_server_applies_a_named_compression_choice
+    [27, 29].each do |version|
+      output = IO::Memory.new
+      peer = IO::Memory.new
+      peer.write_bytes(version, IO::ByteFormat::LittleEndian)
+      peer.rewind
+
+      session = session_for(peer, output, local_version: version,
+        compression_choice: OpenRsyncCrystalCore::Compression::Zstd)
+      OpenRsyncCrystalCore::Handshake.server(session, 1, ".")
+
+      assert_equal version, session.protocol
+      assert_equal OpenRsyncCrystalCore::Compression::Zstd, session.compression,
+        "at #{version}: the named choice was not applied"
+      assert session.compress?
+    end
+  end
+
+  # Without a named choice the below-30 server settles nothing in the
+  # handshake; `Server#apply_compression` then reads the bare `-z` off
+  # the command line as the legacy stream.
+  def test_a_below_30_server_without_a_choice_settles_nothing
+    output = IO::Memory.new
+    peer = IO::Memory.new
+    peer.write_bytes(29, IO::ByteFormat::LittleEndian)
+    peer.rewind
+
+    session = session_for(peer, output, local_version: 29)
+    OpenRsyncCrystalCore::Handshake.server(session, 1, ".")
+
+    refute session.compress?
+    assert_equal OpenRsyncCrystalCore::Compression::None, session.compression
   end
 
   def test_a_30_client_meets_a_29_peer_without_flags

@@ -341,8 +341,9 @@ module OpenRsyncCrystalCore
 
     # The compression the argv asked for, as the session's stream, for the
     # runs the handshake settled nothing for: below protocol 30, a client
-    # that did not ask for `v`, and a named `--compress-choice` (which
-    # `Session#compression=` already applied through the choice). A `-z`
+    # that did not ask for `v`, and a named `--compress-choice` the
+    # handshake left plain (a zlib level of zero, stock's off switch,
+    # settles the named method to none there too). A `-z`
     # and a level on their own are the legacy `zlib` method, and
     # `--no-compress` is none; the level rides along as the request
     # `CompressionLevel.resolve` reads, so a zlib level of zero leaves this
@@ -351,9 +352,8 @@ module OpenRsyncCrystalCore
     private def apply_compression(session : Session,
                                   invocation : ServerArgv::Invocation) : Nil
       return if session.compress?
-      return unless invocation.compression_choice.nil?
 
-      method = invocation.compression
+      method = invocation.compression_choice || invocation.compression
       return if method.none?
 
       session.settle_compression(method, invocation.compression_level_request)
