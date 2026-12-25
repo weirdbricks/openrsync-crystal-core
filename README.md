@@ -103,7 +103,8 @@ Reports are pulled, not pushed: hand an `IO` to `Receiver#itemize_io` /
 
 ## Requirements / commands
 
-Crystal ≥ 1.20.0. Tests spawn stock `rsync` (3.x) — must be on `PATH`.
+Crystal ≥ 1.20.0, libzstd and zlib. No OpenSSL: MD5 comes from
+[beryl](https://github.com/amberframework/beryl). Tests spawn stock `rsync` (3.x) — must be on `PATH`.
 
 ```sh
 shards install

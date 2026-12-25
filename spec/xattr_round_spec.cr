@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "digest/md5"
 require "file_utils"
 
 # The attribute round from the receiving side, driven by a peer that is not

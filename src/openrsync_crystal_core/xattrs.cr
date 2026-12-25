@@ -2,7 +2,7 @@
 # port uses are declared here. The `l` forms do not follow a symlink, which is
 # what an entry describes, the `f` forms set and read a name on an open
 # descriptor, which is where a received file's own attributes belong.
-require "digest/md5"
+require "beryl/crypto/compatibility/message_digest_5"
 
 lib LibC
   fun llistxattr(path : Char*, list : Char*, size : SizeT) : SSizeT
@@ -65,7 +65,7 @@ module OpenRsyncCrystalCore
     def self.for_wire(name : String, datum : Bytes) : Xattr
       return value(name, datum) if datum.size <= Xattrs::MAX_INLINE_DATUM
 
-      described(name, datum.size, Digest::MD5.digest(datum))
+      described(name, datum.size, Beryl::Crypto::Compatibility::MD5.digest(datum))
     end
 
     # Whether the value itself arrived, which is the only case this port can
@@ -79,7 +79,7 @@ module OpenRsyncCrystalCore
     # when it did. It is what two descriptions of one value are compared
     # through, and what a receiver checks a copy it already holds against.
     def value_digest : Bytes
-      @digest || Digest::MD5.digest(@datum)
+      @digest || Beryl::Crypto::Compatibility::MD5.digest(@datum)
     end
 
     # Whether this attribute and `other` describe the same name and value,
@@ -1049,7 +1049,7 @@ module OpenRsyncCrystalCore
 
       digest = item.digest
       return unless digest
-      return unless Digest::MD5.digest(value) == digest
+      return unless Beryl::Crypto::Compatibility::MD5.digest(value) == digest
 
       value
     end

@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "digest/md5"
 
 class ChecksumTest < Minitest::Test
   # Captured from openrsync's own `hash.c` over the same buffers: byte i of
@@ -122,6 +123,38 @@ class ChecksumTest < Minitest::Test
 
     assert_raises(OpenRsyncCrystalCore::FinalizedError) { stream.final }
     assert_raises(OpenRsyncCrystalCore::FinalizedError) { stream.update("y".to_slice) }
+  end
+
+  # The test suite of RFC 1321, appendix A.5.
+  MD5_VECTORS = {
+    ""                                                               => "d41d8cd98f00b204e9800998ecf8427e",
+    "a"                                                              => "0cc175b9c0f1b6a831c399e269772661",
+    "abc"                                                            => "900150983cd24fb0d6963f7d28e17f72",
+    "message digest"                                                 => "f96b697d7cb7938d525a2f31aaf161d0",
+    "abcdefghijklmnopqrstuvwxyz"                                     => "c3fcd3d76192e4007dfb496cca67e13b",
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" => "d174ab98d277d9f5a5611c2c9f419d9f",
+    "1234567890" * 8                                                 => "57edf4a22be3c955ac49da2e2107b67a",
+  }
+
+  def test_md5_matches_the_rfc_1321_vectors
+    MD5_VECTORS.each do |text, expected|
+      stream = Checksum.stream(Checksum::Algorithm::MD5)
+      stream.update(text.to_slice)
+      assert_equal expected, stream.final.hexstring, text.inspect
+    end
+  end
+
+  # The core's MD5 is beryl's, and the standard library's is OpenSSL's, so the
+  # two are independent. Every length over two blocks covers each padding case,
+  # and the split feeds the stream a part of a block first.
+  def test_md5_agrees_with_openssl_at_every_length_around_a_block
+    (0..200).each do |size|
+      data = pattern(size)
+      stream = Checksum.stream(Checksum::Algorithm::MD5)
+      stream.update(data[0, size // 3])
+      stream.update(data[size // 3, size - size // 3])
+      assert_equal Digest::MD5.hexdigest(data), stream.final.hexstring, "#{size} bytes"
+    end
   end
 
   def test_an_empty_update_changes_no_digest

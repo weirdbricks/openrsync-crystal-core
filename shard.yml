@@ -14,6 +14,14 @@ crystal: ">= 1.20.0"
 
 license: ISC
 
+dependencies:
+  beryl:
+    github: amberframework/beryl
+    # v0.2.14, pinned by commit because an upstream tag can be moved. Only its
+    # MD5 is required: the standard library's Digest::MD5 wraps OpenSSL, which
+    # this keeps out of every program that uses the core.
+    commit: eb0a5eb6a8451dc29e582e73df839934a12eb53c
+
 development_dependencies:
   ameba:
     github: crystal-ameba/ameba

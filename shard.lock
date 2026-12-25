@@ -4,6 +4,10 @@ shards:
     git: https://github.com/crystal-ameba/ameba.git
     version: 1.7.0
 
+  beryl:
+    git: https://github.com/amberframework/beryl.git
+    version: 0.2.14+git.commit.eb0a5eb6a8451dc29e582e73df839934a12eb53c
+
   minitest:
     git: https://github.com/weirdbricks/minitest.cr.git
     version: 1.8.2+git.commit.07ca8dab675476c7ee5a274d684faa8e7954f434

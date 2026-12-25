@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "digest/md5"
 require "file_utils"
 
 # The negotiated checksum against stock rsync 3.5.0, in both roles.

@@ -13,7 +13,7 @@
 # ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 # OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-require "digest/md5"
+require "beryl/crypto/compatibility/message_digest_5"
 
 module OpenRsyncCrystalCore
   # rsync's checksums, ported from openrsync `hash.c` and rsync's
@@ -244,7 +244,7 @@ module OpenRsyncCrystalCore
 
     # MD5, the digest from protocol 30.
     class MD5Stream < MessageDigest
-      @md5 = Digest::MD5.new
+      @md5 = Beryl::Crypto::Compatibility::MD5.new
 
       protected def digest_name : String
         "md5"
