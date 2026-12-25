@@ -165,16 +165,14 @@ class InteropDaemonTest < Minitest::Test
   private def wait_for_port(port : Int32) : Nil
     deadline = Time.utc + 10.seconds
     loop do
-      begin
-        probe = TCPSocket.new("127.0.0.1", port)
-        probe.read_timeout = 2.seconds
-        probe.gets
-        probe.close
-        return
-      rescue IO::Error
-        raise "stock daemon never listened on #{port}" if Time.utc > deadline
-        sleep 100.milliseconds
-      end
+      probe = TCPSocket.new("127.0.0.1", port)
+      probe.read_timeout = 2.seconds
+      probe.gets
+      probe.close
+      return
+    rescue IO::Error
+      raise "stock daemon never listened on #{port}" if Time.utc > deadline
+      sleep 100.milliseconds
     end
   end
 end

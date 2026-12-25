@@ -20,7 +20,7 @@ class DaemonHandshakeTest < Minitest::Test
   FLAGS_STOCK = 254_u32
 
   def test_a_p30_daemon_exchanges_version_and_checksum_lists
-    with_daemon(server_banner(32), p30_flags(FLAGS_STOCK | compat_v_clear)) do |daemon_io, session, words_seen|
+    with_daemon(server_banner(32), p30_flags(FLAGS_STOCK | compat_v_clear)) do |_, session, words_seen|
       handshake(session, words: daemon_words_for(session))
       assert_equal 32, session.remote_version
       assert_equal 31, session.protocol
@@ -35,7 +35,7 @@ class DaemonHandshakeTest < Minitest::Test
   end
 
   def test_a_p30_daemon_without_v_takes_a_version_byte_and_no_lists
-    with_daemon(server_banner(32), p30_flags(FLAGS_NO_V)) do |daemon_io, session, _|
+    with_daemon(server_banner(32), p30_flags(FLAGS_NO_V)) do |_, session, _|
       handshake(session, words: daemon_words_for(session))
       assert_equal SEED, session.seed
       refute session.varint_flist_flags?
@@ -44,7 +44,7 @@ class DaemonHandshakeTest < Minitest::Test
   end
 
   def test_a_p30_daemon_with_bare_compression_trades_both_lists
-    with_daemon(server_banner(32), p30_flags_z) do |daemon_io, session, _|
+    with_daemon(server_banner(32), p30_flags_z) do |_, session, _|
       session = compressing_session(session)
       handshake(session, words: daemon_words_for(session))
       assert_equal SEED, session.seed
@@ -53,7 +53,7 @@ class DaemonHandshakeTest < Minitest::Test
   end
 
   def test_a_named_checksum_skips_the_version_and_the_list
-    with_daemon(server_banner(32), p30_flags_cc) do |daemon_io, session, _|
+    with_daemon(server_banner(32), p30_flags_cc) do |_, session, _|
       named = OpenRsyncCrystalCore::Session.new(session.wire, local_version: 31,
         checksum_choice: Checksum::Algorithm::MD5)
       handshake(named, words: daemon_words_for(named))
@@ -63,7 +63,7 @@ class DaemonHandshakeTest < Minitest::Test
   end
 
   def test_a_below_30_daemon_takes_line_words_and_answers_with_the_seed
-    with_daemon(server_banner(32), p27_seed) do |daemon_io, session, words_seen|
+    with_daemon(server_banner(32), p27_seed) do |_, session, words_seen|
       session = OpenRsyncCrystalCore::Session.new(session.wire, local_version: 27)
       handshake(session, words: daemon_words_for(session))
       assert_equal 27, session.protocol
@@ -76,7 +76,7 @@ class DaemonHandshakeTest < Minitest::Test
   end
 
   def test_an_unknown_module_is_a_protocol_error_with_the_daemons_text
-    with_daemon(server_banner(32), error_answer("Unknown module 'nope'")) do |daemon_io, session, _|
+    with_daemon(server_banner(32), error_answer("Unknown module 'nope'")) do |_, session, _|
       error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
         handshake(session, module_name: "nope", words: daemon_words_for(session, module_name: "nope"))
       end
@@ -86,7 +86,7 @@ class DaemonHandshakeTest < Minitest::Test
   end
 
   def test_a_malformed_banner_is_refused
-    with_daemon("hello neighbour\n", ->(_io : IO, _seen : IO::Memory) { }) do |daemon_io, session, _|
+    with_daemon("hello neighbour\n", ->(_io : IO, _seen : IO::Memory) { }) do |_, session, _|
       error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
         handshake(session, words: daemon_words_for(session))
       end
@@ -95,7 +95,7 @@ class DaemonHandshakeTest < Minitest::Test
   end
 
   def test_a_malformed_answer_is_refused
-    with_daemon(server_banner(32), ->(io : IO, _seen : IO::Memory) { io.write("maybe later\n".to_slice); io.flush }) do |daemon_io, session, _|
+    with_daemon(server_banner(32), ->(io : IO, _seen : IO::Memory) { io.write("maybe later\n".to_slice); io.flush }) do |_, session, _|
       error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
         handshake(session, words: daemon_words_for(session))
       end
@@ -168,13 +168,11 @@ class DaemonHandshakeTest < Minitest::Test
     session = OpenRsyncCrystalCore::Session.new(wire, local_version: 31)
     words_seen = IO::Memory.new
     daemon = spawn do
-      begin
-        daemon_io.write(banner.to_slice)
-        daemon_io.flush
-        script.call(daemon_io, words_seen)
-      rescue ex
-        words_seen.write("DAEMON ERROR #{ex.class}: #{ex.message}\n".to_slice)
-      end
+      daemon_io.write(banner.to_slice)
+      daemon_io.flush
+      script.call(daemon_io, words_seen)
+    rescue ex
+      words_seen.write("DAEMON ERROR #{ex.class}: #{ex.message}\n".to_slice)
     end
     yield daemon_io, session, words_seen
     daemon_io.close
@@ -229,7 +227,11 @@ class DaemonHandshakeTest < Minitest::Test
     first = io.read_byte
     raise "daemon script: EOF in vstring" unless first
     length = first.to_i32
-    length = ((length & ~0x80) << 8) + io.read_byte.not_nil!.to_i32 if (length & 0x80) != 0
+    if (length & 0x80) != 0
+      second = io.read_byte
+      raise "daemon script: EOF in vstring" unless second
+      length = ((length & ~0x80) << 8) + second.to_i32
+    end
     return "" if length.zero?
 
     buffer = Bytes.new(length)
@@ -272,7 +274,6 @@ class DaemonHandshakeTest < Minitest::Test
   end
 
   private def p30_flags_z : Proc(IO, IO::Memory, Nil)
-    base = p30_flags(FLAGS_STOCK)
     ->(io : IO, seen : IO::Memory) {
       read_line(io)
       read_line(io)
@@ -317,7 +318,7 @@ class DaemonHandshakeTest < Minitest::Test
   end
 
   private def error_answer(text : String) : Proc(IO, IO::Memory, Nil)
-    ->(io : IO, seen : IO::Memory) {
+    ->(io : IO, _seen : IO::Memory) {
       read_line(io)
       read_line(io)
       io.write("@ERROR: #{text}\n".to_slice)
