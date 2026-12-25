@@ -1077,6 +1077,45 @@ module OpenRsyncCrystalCore
       ["rsync"] + words
     end
 
+    # The server words of a daemon-mode exchange: `build`'s argv with the
+    # program word dropped and each remote path prefixed with `module/`.
+    # A daemon parses the words itself, so there is no shell between this
+    # side and the daemon and nothing is quoted: measured against stock
+    # rsync 3.5.0's daemon, a pull of `testmod/file.txt` sends
+    # `--server`, `--sender`, the flag word, `.`, `testmod/file.txt` —
+    # starting at `--server`, unlike the ssh form where the program name
+    # and host precede it. `Handshake.daemon_client` writes the result
+    # NUL-terminated from protocol 30 and LF-terminated below it.
+    #
+    # The prefix is mechanical: an empty path (the transfer root) becomes
+    # `module/` and any other path becomes `module/<path>`. A path that
+    # already starts with the module is prefixed again, as stock's client
+    # would if handed such a name, so callers pass the path *below* the
+    # module, not the daemon spelling.
+    def daemon_words(options : Options, mode : Symbol, *, module_name : String,
+                     sources : Array(String) = [] of String,
+                     sink : String? = nil,
+                     protocol : Int32 = Session::DEFAULT_PROTOCOL,
+                     inc_recurse : Bool = false) : Array(String)
+      prefixed_sources = sources.map { |source| daemon_path(module_name, source) }
+      prefixed_sink = sink.try { |path| daemon_path(module_name, path) }
+      words = build(options, mode, sources: prefixed_sources, sink: prefixed_sink,
+        protocol: protocol, inc_recurse: inc_recurse)
+      # `build` with no host puts the program name first and `--server`
+      # second; the daemon wants neither the program name nor a shell, so
+      # everything from `--server` on is the word list. The program word is
+      # the one `Options#rsync_path` named (or the default), so dropping
+      # exactly one leading word is what the daemon shape is.
+      words[1..]
+    end
+
+    # One path below a daemon module, as the daemon spelling writes it.
+    private def daemon_path(module_name : String, path : String) : String
+      return "#{module_name}/" if path.empty?
+
+      "#{module_name}/#{path}"
+    end
+
     # The part of the command line a `--secluded-args` run sends over the
     # connection instead: everything after the letter cluster.
     #

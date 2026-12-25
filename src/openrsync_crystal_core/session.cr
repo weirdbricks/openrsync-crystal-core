@@ -236,6 +236,15 @@ module OpenRsyncCrystalCore
     # the reader cannot learn.
     getter? recording : Bool = false
 
+    # Whether this session was built for a daemon-mode client handshake
+    # (`Handshake.daemon_client`), which tolerates the inplace-partial flag a
+    # stock daemon announces from the client's `I` letter: see
+    # `Session#supported_flags`. Set only by that handshake, never by a
+    # caller building a session for the ssh-shaped exchange.
+    getter? daemon : Bool = false
+
+    setter daemon
+
     # The checksum list a recording offers: one name, which is the digest the
     # protocol itself dictates. Both ends take the first name they share, so a
     # peer whose menu is longer settles on this one.
@@ -373,6 +382,7 @@ module OpenRsyncCrystalCore
       flags = CompatFlags::SUPPORTED
       flags |= CompatFlags::INCREMENTAL if @inc_recurse_requested
       flags |= CompatFlags::ID0_NAMES if @batch
+      flags |= CompatFlags::INPLACE_PARTIAL_DIR if @daemon
       flags
     end
 
@@ -614,16 +624,7 @@ module OpenRsyncCrystalCore
       end
 
       session.seed = session.wire.read_int
-      session.wire.multiplex_reads = true
-      # From protocol 30 the client frames what it writes as well: the peer's
-      # receiving side turns multiplexed reads on before it reads the filter
-      # list, so a raw write there would be read as a frame header. A client
-      # that has to report per-file success frames its writes at every version,
-      # which the peer's sending side reads because it was told the same thing
-      # (`Session#generator_messages?`).
-      if session.protocol >= 30 || session.generator_messages?
-        session.wire.multiplex_writes = true
-      end
+      finish_client_framing(session)
       # The draining fiber is *not* started here. Who reads what, and when,
       # depends on the role the caller is about to run, and one of those reads
       # is raw: a push whose `--files-from` list lives on the far end reads the
@@ -632,6 +633,211 @@ module OpenRsyncCrystalCore
       # would eat as a frame header. `Sender#run` and `Receiver#run` start the
       # fiber at the point their own framed reads begin, which is after that
       # window; `Server` does the same for its two roles.
+    end
+
+    # The digest names a daemon banner carries, in stock rsync's own order.
+    DAEMON_DIGESTS = "sha512 sha256 sha1 md5 md4"
+
+    # Client side of a daemon-mode connection (`rsync://` / `host::module`),
+    # owning the whole exchange a stock daemon expects before the ssh-shaped
+    # preamble starts. Measured against stock rsync 3.5.0's daemon at
+    # protocols 27, 29, 30, 31 and 32, in both directions:
+    #
+    # 1. The daemon sends `@RSYNCD: <version> <DAEMON_DIGESTS>\n`; this side
+    #    answers its own banner (`@RSYNCD: <local_version>.0 <DAEMON_DIGESTS>\n`)
+    #    and then the module name as one line. The version in the banner is
+    #    what the negotiated version settles on, exactly as the ssh preamble's
+    #    peer version is.
+    # 2. The daemon answers `@RSYNCD: OK\n`, or an `@ERROR:` line, which is a
+    #    `ProtocolError` carrying the daemon's own text (an unknown module is
+    #    the common case).
+    # 3. This side sends the server command as `words`: one word per
+    #    NUL-terminated entry, ended by an empty word — `--server`, the flag
+    #    word, `.`, and each path prefixed with `module/` (`testmod/file.txt`,
+    #    or `testmod/` for the module root). There is no `rsync` program word:
+    #    the daemon parses the words itself. Below protocol 30 the same words
+    #    go out LF-terminated, ended by an empty line, and the daemon's first
+    #    reply is already the checksum seed.
+    # 4. From protocol 30 the daemon sends its compatibility flags as a
+    #    varint. What this side sends next depends on its own session, which
+    #    is the daemon's shape of the ssh exchange and was measured branch by
+    #    branch (see `daemon_p30_client`); then the seed, an int32,
+    #    follows and framing starts exactly as in `client`.
+    #
+    # `words` comes from `ServerArgs.build` with the program/ssh prefix
+    # dropped and each remote path prefixed with the module (see
+    # `ServerArgs.daemon_words`), and `module:` is the module named in the
+    # banner exchange. A caller that hands `words` starting with the program
+    # name, or a module the paths do not name, gets a daemon refusal rather
+    # than a silent fix-up: this method writes what it is given.
+    def daemon_client(session : Session, *, module module_name : String,
+                      words : Array(String)) : Nil
+      session.daemon = true
+      wire = session.wire
+      validate_daemon_word!("module", module_name)
+      remote_version = daemon_banner_version(read_daemon_line(wire))
+      session.negotiate(remote_version)
+      wire.write_bytes("@RSYNCD: #{session.local_version}.0 #{DAEMON_DIGESTS}\n".to_slice)
+      wire.write_bytes("#{module_name}\n".to_slice)
+      wire.flush
+      daemon_answer(read_daemon_line(wire))
+      write_daemon_words(wire, words, session.protocol >= 30)
+      if session.protocol >= 30
+        daemon_p30_client(session)
+      else
+        settle_legacy_compression(session)
+        session.seed = wire.read_int
+      end
+      finish_client_framing(session)
+    end
+
+    # Protocol 30 and above in daemon mode, after the server words: the
+    # daemon's flags varint, this side's version/list exchange, and the seed.
+    #
+    # The exchange was measured against stock rsync 3.5.0's daemon with a
+    # fake client, branch by branch:
+    #
+    # - `--checksum-choice` set: no version byte and no checksum list on
+    #   either side; the seed follows the flags at once, unless compression
+    #   still has a list to trade (next bullet).
+    # - `v` announced (`VARINT_FLIST_FLAGS`): this side writes its checksum
+    #   list as one vstring (no version byte: the banner already carried the
+    #   version, and a stock client's first byte after the flags is that
+    #   vstring's length — measured against the daemon, an extra version
+    #   varint ahead of the list is read as the length and stalls the
+    #   exchange); the daemon answers with its own vstring. With bare
+    #   compression the same pair follows for the compression names. A named
+    #   compression method travels in the words and skips its list on both
+    #   sides.
+    # - No `v`: a lone version varint, then the seed. The daemon sends no
+    #   lists, and a bare `-z` settles on the legacy stream locally.
+    #
+    # Each pair is written before it is read, as in `client`, so neither side
+    # waits on the other's write. The live `ID0_NAMES`/`INPLACE_PARTIAL_DIR`
+    # bits a daemon derives from the client's `I`/`u` letters are handled by
+    # `Session#supported_flags` (the former refused, the latter honoured for
+    # a daemon session only).
+    private def daemon_p30_client(session : Session) : Nil
+      wire = session.wire
+      value = wire.read_varint
+      if value < 0
+        raise ProtocolError.new("peer announced a negative compatibility flags word #{value}")
+      end
+      session.negotiate_flags(value.to_u32)
+      if session.checksum_choice
+        if session.varint_flist_flags? && session.wants_compression? &&
+           session.compression_choice.nil?
+          wire.write_vstring(offered_menu)
+          compressions = offered(wire, "compression")
+          method = pick_compression(compressions)
+          unless method
+            raise ProtocolError.new(
+              "peer offers no compression method this port writes " \
+              "(it offered #{compressions.inspect})")
+          end
+          session.compression = method
+        end
+      elsif session.varint_flist_flags?
+        wire.write_vstring(CHECKSUM_MENU)
+        settle_checksum(session)
+        if session.wants_compression? && session.compression_choice.nil?
+          wire.write_vstring(offered_menu)
+          compressions = offered(wire, "compression")
+          method = pick_compression(compressions)
+          unless method
+            raise ProtocolError.new(
+              "peer offers no compression method this port writes " \
+              "(it offered #{compressions.inspect})")
+          end
+          session.compression = method
+        end
+      else
+        wire.write_varint(session.local_version)
+        settle_legacy_compression(session)
+      end
+      session.seed = wire.read_int
+    end
+
+    # The framing a client handshake ends with, shared by `client` and
+    # `daemon_client`: multiplexed reads from the peer, and multiplexed
+    # writes from protocol 30 (or at any version when this side reports
+    # per-file success). The draining fiber is started later by the role,
+    # for the reason `client` gives.
+    private def finish_client_framing(session : Session) : Nil
+      session.wire.multiplex_reads = true
+      if session.protocol >= 30 || session.generator_messages?
+        session.wire.multiplex_writes = true
+      end
+    end
+
+    # One LF-terminated line from a daemon, bounded so a hostile peer cannot
+    # make this side buffer without limit while looking for the newline. The
+    # longest honest line is the banner, well under a kilobyte.
+    private def read_daemon_line(wire : Wire) : String
+      bytes = IO::Memory.new
+      loop do
+        byte = wire.read_byte
+        break if byte == '\n'.ord.to_u8
+        if bytes.size >= 1024
+          raise ProtocolError.new("daemon line is longer than 1024 bytes")
+        end
+        bytes.write_byte(byte)
+      end
+      String.new(bytes.to_slice)
+    end
+
+    # The protocol version a daemon banner announces: `@RSYNCD: 32.0 ...`.
+    # Anything that is not that shape is refused rather than guessed at,
+    # because the digits are what the whole transfer then settles on.
+    private def daemon_banner_version(line : String) : Int32
+      match = line.match(/\A@RSYNCD: (\d+)\.0(?: .*|)\z/)
+      unless match
+        raise ProtocolError.new("malformed daemon banner: #{line.inspect}")
+      end
+      negotiate_daemon_version = match[1].to_i?
+      unless negotiate_daemon_version
+        raise ProtocolError.new("malformed daemon banner: #{line.inspect}")
+      end
+      negotiate_daemon_version
+    end
+
+    # The daemon's answer to the module line: `@RSYNCD: OK`, or an `@ERROR:`
+    # refusal whose text becomes the protocol error, exactly as a stock
+    # client surfaces it. Anything else is a malformed banner.
+    private def daemon_answer(line : String) : Nil
+      return if line == "@RSYNCD: OK"
+      if line.starts_with?("@ERROR:")
+        raise ProtocolError.new(line[7..].lstrip)
+      end
+      raise ProtocolError.new("malformed daemon answer: #{line.inspect}")
+    end
+
+    # The server words of a daemon exchange: each word terminated, then an
+    # empty word. From protocol 30 the terminator is NUL; below it the daemon
+    # reads LF-terminated lines (measured against stock rsync 3.5.0: NUL
+    # words below 30 are read as one long line and the daemon waits).
+    private def write_daemon_words(wire : Wire, words : Array(String),
+                                   nul_terminated : Bool) : Nil
+      terminator = nul_terminated ? 0_u8 : '\n'.ord.to_u8
+      words.each do |word|
+        validate_daemon_word!("server word", word)
+        wire.write_bytes(word.to_slice)
+        wire.write_byte(terminator)
+      end
+      wire.write_byte(terminator)
+      wire.flush
+    end
+
+    # A module name or server word travels as one daemon line/word, so a
+    # terminator byte or a control byte in it would split or smuggle a
+    # second word. Refused where it is handed over, before a byte is sent.
+    private def validate_daemon_word!(what : String, word : String) : Nil
+      if word.empty?
+        raise Error.new("a daemon #{what} is empty")
+      end
+      if word.each_byte.any? { |byte| byte < 0x20 || byte == 0x7f }
+        raise Error.new("a daemon #{what} holds a control byte: #{word.inspect}")
+      end
     end
 
     # Below protocol 30 nothing is negotiated: there is no flag word and no name
