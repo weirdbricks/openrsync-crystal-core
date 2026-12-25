@@ -52,6 +52,18 @@ jobs:
             crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings "$entry" -o /dev/null
           done
 
+      # The standard library's Digest classes wrap OpenSSL. The core uses its own
+      # digests and beryl's MD5 instead, and one stray require would bring
+      # libcrypto back into every program that uses it.
+      - name: No OpenSSL in the core
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libzstd-dev zlib1g-dev
+          crystal build spec/support/rsync_server.cr -o "$RUNNER_TEMP/rsync_server"
+          needed=$(readelf -d "$RUNNER_TEMP/rsync_server" | grep NEEDED)
+          echo "$needed"
+          if grep -E 'libcrypto|libssl' <<<"$needed"; then exit 1; fi
+
       # Every spec file must be in exactly one shard (see tools/spec_shards.cr).
       - name: Shard coverage
         run: crystal run tools/spec_shards.cr -- check "$SPEC_SHARDS"

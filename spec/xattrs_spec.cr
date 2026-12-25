@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "digest/md5"
 
 # The extended-attribute block `-X` puts at the end of every file-list entry:
 # an index into the sets already sent, or a literal set of name/value pairs.
