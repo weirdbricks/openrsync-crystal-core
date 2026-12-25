@@ -821,12 +821,15 @@ class ServerArgvTest < Minitest::Test
   end
 
   # An explicit method is a name this port can write, or a refusal that says
-  # which name it could not. `auto` asks for the name lists, which this side
-  # never announces, so there is nothing for it to pick from.
+  # which name it could not. `auto` names no method: it clears any choice and
+  # leaves the pick to the `v` name lists (issue 296).
   def test_a_compression_method_this_port_cannot_write_is_refused
+    auto = parse_words("--server -r --new-compress --compress-choice=auto . dest/")
+    assert_nil auto.compression_choice
+    assert_equal OpenRsyncCrystalCore::Compression::None, auto.compression
+
     {
       "--compress-choice=brotli" => "not a compression method",
-      "--compress-choice=auto"   => "does not negotiate",
       "--compress-choice="       => "needs a value",
       "--compress=yes"           => "takes no value",
       "--old-compress=zlib"      => "takes no value",

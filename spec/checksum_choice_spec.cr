@@ -441,11 +441,12 @@ class ChecksumChoiceTest < Minitest::Test
     end
     assert_includes error.message.to_s, "sha1"
 
-    error = assert_raises(OpenRsyncCrystalCore::Error) do
-      OpenRsyncCrystalCore::ServerArgv.parse(
-        %w[--server --sender -logDtpre.iLsfxCIvu --checksum-choice auto . /src])
-    end
-    assert_includes error.message.to_s, "auto"
+    # `auto` names no digest: the choice is cleared and the `v` name lists
+    # pick one instead (issue 296).
+    auto = OpenRsyncCrystalCore::ServerArgv.parse(
+      %w[--server --sender -logDtpre.iLsfxCIvu --checksum-choice md5
+        --checksum-choice auto . /src])
+    assert_nil auto.options.checksum_choice
   end
 
   private def pattern(size : Int32) : Bytes

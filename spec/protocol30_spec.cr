@@ -145,10 +145,13 @@ class Protocol30SessionTest < Minitest::Test
   end
 
   private def session_for(peer : IO::Memory, output : IO::Memory,
-                          local_version : Int32 = 30) : OpenRsyncCrystalCore::Session
+                          local_version : Int32 = 30,
+                          wants_compression : Bool = false,
+                          checksum_choice : OpenRsyncCrystalCore::Checksum::Algorithm? = nil) : OpenRsyncCrystalCore::Session
     OpenRsyncCrystalCore::Session.new(
       OpenRsyncCrystalCore::Wire.new(SpecDuplex.new(peer, output)),
-      local_version: local_version)
+      local_version: local_version, wants_compression: wants_compression,
+      checksum_choice: checksum_choice)
   end
 
   def test_a_protocol_30_client_handshake_learns_the_flags_and_the_seed
@@ -196,20 +199,64 @@ class Protocol30SessionTest < Minitest::Test
 
   # What the client's letters ask for is what the server announces, and no
   # more: the flags this port cannot honour stay off even when the peer named
-  # them, which is how a stock client is told to leave those formats out.
+  # them, which is how a stock client is told to leave those formats out. The
+  # `v` letter is honoured (issue 296), so the name lists follow the flags
+  # word and the peer's own lists are read before the seed.
   def test_a_protocol_30_server_announces_only_the_flags_the_client_asked_for
+    output = IO::Memory.new
+    peer = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(peer)
+    wire.write_int(32)
+    wire.write_vstring("xxh128 md5")
+    wire.write_vstring("zstd zlib")
+    peer.rewind
+
+    session = session_for(peer, output, wants_compression: true)
+    OpenRsyncCrystalCore::Handshake.server(session, 1, ".ifxLCvIu")
+
+    assert_equal 0xbe_u32, session.compat_flags
+    assert session.safe_flist?
+    assert session.proper_seed_order?
+    assert session.varint_flist_flags?
+    assert_equal OpenRsyncCrystalCore::Checksum::Algorithm::XXH128,
+      session.checksum_algorithm
+    assert_equal OpenRsyncCrystalCore::Compression::Zstd, session.compression
+  end
+
+  # Without `v` no list crosses in either direction: the seed follows the
+  # flags word at once, which is what a stock server does.
+  def test_a_protocol_30_server_without_v_exchanges_no_name_lists
     output = IO::Memory.new
     peer = IO::Memory.new
     peer.write_bytes(32, IO::ByteFormat::LittleEndian)
     peer.rewind
 
     session = session_for(peer, output)
-    OpenRsyncCrystalCore::Handshake.server(session, 1, ".ifxLCvIu")
+    OpenRsyncCrystalCore::Handshake.server(session, 1, ".ifxLC")
 
     assert_equal 0x3e_u32, session.compat_flags
-    assert session.safe_flist?
-    assert session.proper_seed_order?
     refute session.varint_flist_flags?
+    assert_equal "1e000000" + "3e" + "01000000", output.to_slice.hexstring
+  end
+
+  # A named checksum choice skips its list on both ends, so the client's
+  # compression list is the first string read (and the first written).
+  def test_a_protocol_30_server_with_a_named_checksum_writes_no_checksum_list
+    output = IO::Memory.new
+    peer = IO::Memory.new
+    wire = OpenRsyncCrystalCore::Wire.new(peer)
+    wire.write_int(32)
+    wire.write_vstring("zstd zlib")
+    peer.rewind
+
+    session = session_for(peer, output, wants_compression: true,
+      checksum_choice: OpenRsyncCrystalCore::Checksum::Algorithm::MD5)
+    OpenRsyncCrystalCore::Handshake.server(session, 1, ".ifxCv")
+
+    assert session.varint_flist_flags?
+    assert_equal OpenRsyncCrystalCore::Checksum::Algorithm::MD5,
+      session.checksum_algorithm
+    assert_equal OpenRsyncCrystalCore::Compression::Zstd, session.compression
   end
 
   # Neither the safe marker nor the seed order was asked for, so neither is

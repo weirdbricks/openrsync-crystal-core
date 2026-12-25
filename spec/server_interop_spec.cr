@@ -75,24 +75,38 @@ class ServerInteropTest < Minitest::Test
   end
 
   # This port's client against this port's server, compressed with no method
-  # named, which is the `-az` a user types. The server never announces `v`, so
-  # the client settles on the legacy `zlib` stream without a name list. A push
-  # and a pull, each over a destination with an older copy of the nested file,
-  # so the matched data runs the zlib dictionary on both ends.
+  # named, which is the `-az` a user types. Since issue 296 the server
+  # announces `v` when the client's capability string asks for it, so the
+  # ends negotiate: the checksum settles on xxh128 (the first name both
+  # menus share) and the compression on zstd where that codec is available,
+  # rather than on the protocol default and the legacy stream. A push and a
+  # pull, each over a destination with an older copy of the nested file, so
+  # the matched data runs the dictionary on both ends.
   def test_our_compressed_push_and_pull_between_our_client_and_server
     with_trees do |source, dest, _program|
       seed_changed_nested(dest)
-      run_our_client(:push, source, dest)
+      session = run_our_client(:push, source, dest)
 
       assert_same_tree source, dest
+      assert_negotiated(session)
     end
 
     with_trees do |source, dest, _program|
       seed_changed_nested(dest)
-      run_our_client(:pull, source, dest)
+      session = run_our_client(:pull, source, dest)
 
       assert_same_tree source, dest
+      assert_negotiated(session)
     end
+  end
+
+  # What the negotiation settled on: xxh128 and zstd, the first name in
+  # rsync's own menus that both ends offered.
+  private def assert_negotiated(session : OpenRsyncCrystalCore::Session) : Nil
+    assert session.varint_flist_flags?, "the server did not announce `v`"
+    assert_equal OpenRsyncCrystalCore::Checksum::Algorithm::XXH128,
+      session.checksum_algorithm
+    assert_equal OpenRsyncCrystalCore::Compression::Zstd, session.compression
   end
 
   # #211: a per-directory rule file this server cannot read is no rules, so the
@@ -586,10 +600,10 @@ class ServerInteropTest < Minitest::Test
     end
   end
 
-  # `-z` in both directions. The client's flag settles on the legacy `zlib`
-  # stream, because this side announces no `v` capability for the compression
-  # name lists to travel over: the method goes with the flag, and both ends
-  # write the same stream without a word about it.
+  # `-z` in both directions against a stock client. The client's `v`
+  # capability asks this side for the name lists (issue 296), so the ends
+  # negotiate the compression method instead of settling on the flag's
+  # legacy stream alone.
   def test_a_zlib_compressed_push_and_pull_reach_the_sink
     [30, 31].each do |protocol|
       with_trees do |source, dest, program|
@@ -834,7 +848,7 @@ class ServerInteropTest < Minitest::Test
   # the command line `-az` gives, driven the way spec/interop_no_send_spec.cr
   # drives its client. A deadline ends a run that wedges, so a regression fails
   # this spec instead of the suite.
-  private def run_our_client(direction : Symbol, source : String, dest : String) : Nil
+  private def run_our_client(direction : Symbol, source : String, dest : String) : OpenRsyncCrystalCore::Session
     protocol = 31
     transfer = OpenRsyncCrystalCore::Options.new(recursive: true, preserve_times: true,
       preserve_perms: true, preserve_links: true, compress: true)
@@ -872,6 +886,7 @@ class ServerInteropTest < Minitest::Test
     child.close_write
     status = child.wait(2.minutes)
     assert_equal 0, status, "our #{direction} exited #{status}"
+    session
   end
 
   # The bytes a `--stats` run says it took from the copy already at the

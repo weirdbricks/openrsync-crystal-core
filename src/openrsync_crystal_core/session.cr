@@ -50,6 +50,20 @@ module OpenRsyncCrystalCore
     # The flag the `i` letter asks the peer to announce.
     INCREMENTAL = INC_RECURSE
 
+    # The letter of a client's `-e` capability string that asks for the
+    # negotiated checksum and compression name strings, and with them the
+    # byte-reduced file-list flag word. A server announces
+    # `VARINT_FLIST_FLAGS` only when the letter asks, because the flag is what
+    # makes the client exchange the lists (measured against stock rsync
+    # 3.5.0's server at protocol 31: with `v` the lists follow the flags
+    # word, before the seed; without it the seed follows at once).
+    NEGOTIATE_LETTER = 'v'
+
+    # Whether a client's `-e` string asked for the name lists.
+    def self.asks_negotiate_names?(capabilities : String) : Bool
+      capabilities.includes?(NEGOTIATE_LETTER)
+    end
+
     # The letter of a client's `-e` capability string that asks for a chunked
     # file list, and the one predicate both halves of this side's answer read.
     # A server derives the session's own request from it (`Session#inc_recurse?`
@@ -178,6 +192,15 @@ module OpenRsyncCrystalCore
     # alone). So this is the one thing besides the protocol version that decides
     # whose writes are framed, and both halves read it from the same field.
     getter? generator_messages : Bool = false
+
+    # Whether this side will exchange the negotiated name strings (`v`), set by
+    # the server role when the client's capability string asked for it (see
+    # `Handshake.server`). A client session never sets it: the client settles
+    # from the peer's flags alone. The field and the flag it announces are the
+    # two halves of one answer, read together in `negotiate_strings`.
+    getter? negotiates_names : Bool = false
+
+    setter negotiates_names
 
     # The strong checksum the caller named with `--checksum-choice`, or nil when
     # the name lists are to pick one. rsync passes an explicit choice to the peer
@@ -497,11 +520,11 @@ module OpenRsyncCrystalCore
     end
 
     # Settles the compression a command line asked for, with nothing
-    # negotiated. The server role reads the request off its own argv instead of
-    # out of a name list, because it never announces the `v` capability those
-    # lists ride on: a peer that passed `-z` has already settled on the legacy
-    # `zlib` stream that flag names, and an explicit `--compress-choice` names
-    # its method to both sides without a list at all. The level goes through the
+    # negotiated. The server role falls back to this when the client did not
+    # ask for `v` (or below protocol 30): a peer that passed `-z` has already
+    # settled on the legacy `zlib` stream that flag names, and an explicit
+    # `--compress-choice` names its method to both sides without a list at
+    # all. The level goes through the
     # same `CompressionLevel.resolve` a negotiated one does, which is what lets
     # a zlib level of zero leave a plain transfer standing on both ends.
     def settle_compression(method : Compression, level : Int32? = nil) : Compression
@@ -655,9 +678,11 @@ module OpenRsyncCrystalCore
       session.negotiate(remote_version)
 
       if session.protocol >= 30
+        session.negotiates_names = CompatFlags.asks_negotiate_names?(capabilities)
         flags = server_flags(session, capabilities)
         session.negotiate_flags(flags)
         session.wire.write_varint(flags.to_i32)
+        negotiate_strings(session)
       end
 
       session.wire.write_int(seed)
@@ -678,9 +703,12 @@ module OpenRsyncCrystalCore
     # own formula over the letters the client sent: the two symlink flags
     # unconditionally, because this port sets a link's own stamp, the safe
     # end-of-file-list marker, the xattr optimization it does not want, and
-    # the checksum seed order it computes. Every other letter names a format
-    # this port would misread, so the matching flag is never announced and
-    # the peer leaves that format alone: no byte-reduced flag word, no id-0
+    # the checksum seed order it computes. `VARINT_FLIST_FLAGS` follows the
+    # `v` letter, because that letter is what asks for the name lists the
+    # flag word travels with (and what turns the file-list flag word itself
+    # into one byte-reduced integer, which both roles already read). Every
+    # other letter names a format this port would misread, so the matching
+    # flag is never announced and the peer leaves that format alone: no id-0
     # names and no inplace-partial handling.
     #
     # `CF_INC_RECURSE` is the one flag whose *two* halves have to agree, and
@@ -697,6 +725,9 @@ module OpenRsyncCrystalCore
       flags |= CompatFlags::SAFE_FLIST if capabilities.includes?('f')
       flags |= CompatFlags::AVOID_XATTR_OPTIM if capabilities.includes?('x')
       flags |= CompatFlags::CHKSUM_SEED_FIX if capabilities.includes?('C')
+      if CompatFlags.asks_negotiate_names?(capabilities) && session.negotiates_names?
+        flags |= CompatFlags::VARINT_FLIST_FLAGS
+      end
       if session.inc_recurse_requested? && CompatFlags.asks_inc_recurse?(capabilities)
         flags |= CompatFlags::INCREMENTAL
       end

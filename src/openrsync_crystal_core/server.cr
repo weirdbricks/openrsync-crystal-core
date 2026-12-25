@@ -179,11 +179,18 @@ module OpenRsyncCrystalCore
 
     # The handshake, and the protocol-30 flags the client's `-e` string asks
     # for. The seed is the client's when it named one, so a transfer with
-    # `--checksum-seed` can be replayed. The compression the command line asked
-    # for is settled here rather than in the handshake, because which stream it
-    # names depends on the method and the level, and because nothing about it
-    # travels: this side announces no `v` capability, so no name list crosses
-    # and the peer has already decided for itself.
+    # `--checksum-seed` can be replayed.
+    #
+    # When the client's `-e` string carries `v`, the handshake also exchanges
+    # the checksum and compression name lists and settles on them, exactly as
+    # a stock server does (issue 296): a bare `-z` then negotiates the best
+    # method both ends offer instead of falling back to the legacy stream,
+    # and an unnamed checksum settles on xxHash rather than the protocol
+    # default. A named `--compress-choice` or `--checksum-choice` skips its
+    # list on both ends, because the name travelled on this command line.
+    # Without `v` — and below protocol 30, where there is no flag word at
+    # all — nothing is negotiated: a bare `-z` is the legacy `zlib` stream
+    # the peer already settled on, applied below from the command line.
     #
     # Incremental recursion is the one capability this side answers rather than
     # asks for, and two halves of one question decide it: the client's `i`
@@ -199,7 +206,11 @@ module OpenRsyncCrystalCore
     # whole list, in either role.
     private def open_session(invocation : ServerArgv::Invocation) : Session
       session = Session.new(Wire.new(@streams), local_version: @protocol,
+        wants_compression: negotiates_compression?(invocation),
+        compression_choice: invocation.compression_choice,
+        compression_level_request: invocation.compression_level_request,
         inc_recurse_requested: announces_inc_recurse?(invocation),
+        checksum_choice: invocation.options.checksum_choice,
         generator_messages: reports_per_file?(invocation))
       @stop_lock.synchronize do
         @session = session
@@ -209,7 +220,6 @@ module OpenRsyncCrystalCore
       Handshake.server(session, invocation.seed || Server.pick_seed,
         invocation.capabilities)
       apply_compression(session, invocation)
-      apply_checksum(session, invocation)
       refuse_fuzzy(session, invocation)
       refuse_atimes(session, invocation)
       refuse_attributes(session, invocation)
@@ -251,18 +261,17 @@ module OpenRsyncCrystalCore
       invocation.sender? && invocation.options.removes_sources?
     end
 
-    # The digest the command line named, as the session's. This side announces
-    # no `v` capability, so no checksum name list crosses the connection and the
-    # peer has already decided for itself: a `--checksum-choice` the client named
-    # is forwarded on this command line for exactly that reason, and it is what
-    # both ends then digest with. No name means the protocol's own default, which
-    # is what a client that named none expects.
-    private def apply_checksum(session : Session,
-                               invocation : ServerArgv::Invocation) : Nil
-      algorithm = invocation.options.checksum_choice
-      return unless algorithm
+    # Whether the session built for this command line should take part in the
+    # compression name list at all. It is the `v` letter again: a client that
+    # asked for the lists and named no method has a name to agree on, and a
+    # named method needs no list. Below protocol 30 there is no `v` word to
+    # read the letter from, and nothing is negotiable.
+    private def negotiates_compression?(invocation : ServerArgv::Invocation) : Bool
+      return false if @protocol < 30
+      return false unless CompatFlags.asks_negotiate_names?(invocation.capabilities)
+      return false unless invocation.compression_choice.nil?
 
-      session.settle_checksum(algorithm)
+      !invocation.compression.none?
     end
 
     # `--fuzzy` is refused below protocol 29, which is stock rsync 3.5.0's own
@@ -330,15 +339,20 @@ module OpenRsyncCrystalCore
                       "(max: #{BlockBuilder.max_block_size_text(session.protocol)})")
     end
 
-    # The compression the argv asked for, as the session's stream. A `-z` and a
-    # level on their own are the legacy `zlib` method, a named choice is that
-    # method, and `--no-compress` is none; the level rides along as the request
-    # `CompressionLevel.resolve` reads, so a zlib level of zero leaves this side
-    # plain exactly as it leaves the peer. Below protocol 30 nothing is
-    # negotiated, so this is the whole settlement: the same argv names the same
-    # stream a stock peer at that version writes.
+    # The compression the argv asked for, as the session's stream, for the
+    # runs the handshake settled nothing for: below protocol 30, a client
+    # that did not ask for `v`, and a named `--compress-choice` (which
+    # `Session#compression=` already applied through the choice). A `-z`
+    # and a level on their own are the legacy `zlib` method, and
+    # `--no-compress` is none; the level rides along as the request
+    # `CompressionLevel.resolve` reads, so a zlib level of zero leaves this
+    # side plain exactly as it leaves the peer. The same argv names the same
+    # stream a stock peer writes.
     private def apply_compression(session : Session,
                                   invocation : ServerArgv::Invocation) : Nil
+      return if session.compress?
+      return unless invocation.compression_choice.nil?
+
       method = invocation.compression
       return if method.none?
 

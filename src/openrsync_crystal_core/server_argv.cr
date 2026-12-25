@@ -287,12 +287,19 @@ module OpenRsyncCrystalCore
       # The read deadline the client asked for, from `--timeout`.
       getter timeout : Time::Span?
 
-      # The compression method the command line asked for. A bare `-z` and a
-      # level on its own are the legacy `zlib` stream rsync's own server reads
-      # them as; a named choice is that method, and nothing at all is `None`.
-      # Nothing here is negotiated: this side announces no `v` capability, so a
-      # peer that compresses has already settled on a method of its own, and
-      # the stream it writes is the one this names.
+      # The compression method the command line named outright
+      # (`--compress-choice`, `--old-compress`, `--new-compress`), or nil when
+      # the command line only asked for compression (`-z`, a level) and left
+      # the method to the name lists. A named method skips both compression
+      # lists, exactly as it does for a client session.
+      getter compression_choice : Compression?
+
+      # The compression method the command line asked for, with a bare `-z`
+      # (or a level on its own) read as the legacy `zlib` stream. This is the
+      # fallback a run without the `v` capability settles on: the peer has
+      # already decided for itself, and that stream is the one it writes.
+      # When `v` was asked for and no choice was named, the handshake
+      # negotiates instead and this value is not used.
       getter compression : Compression
 
       # Whether the command line asked for `--secluded-args`, which is what
@@ -309,6 +316,7 @@ module OpenRsyncCrystalCore
                      @capabilities : String = "", @seed : Int32? = nil,
                      @timeout : Time::Span? = nil,
                      @compression : Compression = Compression::None,
+                     @compression_choice : Compression? = nil,
                      @compression_level_request : Int32? = nil,
                      @protect_args : Bool = false)
       end
@@ -464,6 +472,7 @@ module OpenRsyncCrystalCore
         Invocation.new(mode: @sender ? :sender : :receiver, options: options,
           paths: @paths, capabilities: @capabilities, seed: seed,
           timeout: timeout, compression: compression,
+          compression_choice: @compress_choice,
           compression_level_request: @compress_level, protect_args: @protect_args)
       end
 
@@ -1165,18 +1174,15 @@ module OpenRsyncCrystalCore
       end
 
       # The method a `--compress-choice` named, in rsync's own spelling. A name
-      # this port cannot write is refused rather than replaced, and so is
-      # `auto`: that one asks for the name lists, which this side does not
-      # announce, so there is nothing to pick a name from.
-      private def compression_method(value : String) : Compression
+      # this port cannot write is refused rather than replaced. `auto` names
+      # no method: it asks for the name lists, so it clears any choice named
+      # earlier and leaves the pick to the negotiation.
+      private def compression_method(value : String) : Compression?
         name = value.downcase
+        return if name == "auto"
+
         method = COMPRESSION_METHODS[name]?
         unless method
-          if name == "auto"
-            raise Error.new("refusing --compress-choice=auto: this side does not " \
-                            "negotiate a compression method, so one has to be named")
-          end
-
           raise Error.new("refusing --compress-choice=#{value.inspect}: " \
                           "#{value.inspect} is not a compression method this port " \
                           "writes (#{COMPRESSION_METHODS.keys.join(", ")})")
@@ -1213,20 +1219,17 @@ module OpenRsyncCrystalCore
       # The digest a `--checksum-choice` named, in rsync's own spelling. A name
       # this port has no digest for is refused by name rather than replaced by
       # the protocol default: the client would then verify bytes against a
-      # digest this side never computed. `auto` is refused too, because it means
-      # "let the name lists pick" and this side announces no list to pick from.
+      # digest this side never computed. `auto` names no digest: it asks for
+      # the name lists, so the choice is cleared and the pick is negotiated.
       #
       # rsync also accepts a comma to name the transfer digest and the
       # `--checksum` digest apart (`--cc=xxh64,md5`). This port has one digest
       # for both, so the pair is refused rather than half-honoured.
-      private def checksum_method(value : String) : Checksum::Algorithm
+      private def checksum_method(value : String) : Checksum::Algorithm?
+        return if value.downcase == "auto"
+
         if algorithm = Checksum::Algorithm.parse(value)
           return algorithm
-        end
-
-        if value.downcase == "auto"
-          raise Error.new("refusing --checksum-choice=auto: this side does not " \
-                          "negotiate a digest, so one has to be named")
         end
 
         raise Error.new("refusing --checksum-choice=#{value.inspect}: this port " \

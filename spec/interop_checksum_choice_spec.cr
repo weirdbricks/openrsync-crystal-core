@@ -351,9 +351,10 @@ class InteropChecksumChoiceTest < Minitest::Test
     end
   end
 
-  # A client that names no digest gets the protocol's own: this side announces
-  # no `v` capability, so no name list crosses and both ends keep md5 at 30 and
-  # above.
+  # A client that names no digest negotiates one: the client's `v` capability
+  # asks this side for the name lists (issue 296), and the first shared name
+  # is xxh128, so both ends digest with it rather than with the protocol's
+  # own md5. The run still lands byte for byte.
   def test_a_stock_client_that_names_no_choice_gets_the_protocol_default
     PROTOCOLS.each do |protocol|
       with_trees do |source, dest|

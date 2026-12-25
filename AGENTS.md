@@ -2844,43 +2844,46 @@ at all. What the server does that the client does not:
 
 - **The preamble answers instead of asking.** `Handshake.server` writes this
   side's version, the protocol-30 compatibility flags the client's `-e`
-  letters ask for (only the seven this port honours — incremental recursion
+  letters ask for (only the flags this port honours — incremental recursion
   included, when the letter asks for it and this side's own command line can
-  chunk, see "Incremental recursion in the server role" — and never the varint
-  flag word, id-0 names or inplace-partial), and the seed: the
-  client's `--checksum-seed`, or the clock and the process.
-- **Compression is settled from the argv, and the legacy `zlib` stream is the
-  contract.** `ServerArgv` reads every form a stock client writes — the `z`
-  letter in its flag cluster (and a doubled `-zz`, which rsync spells `zlibx`),
-  `--compress`, `--old-compress`, `--new-compress`,
-  `--compress-choice=<zlib|zlibx|lz4|zstd|none>`, `--no-compress`,
-  `--compress-level=<n>` and a `--skip-compress` list it reads and ignores —
-  and `Server#apply_compression` settles the session from it after the
-  handshake: a bare `-z` (or a level on its own) is the legacy `zlib` method, a
-  named choice is that method, and the level rides along as
-  `compression_level_request` into the same `CompressionLevel.resolve` the
-  client role uses, so a zlib level of zero leaves both ends plain. **Nothing
-  is negotiated and `v` is never announced.** rsync's client only writes the
-  checksum and compression name lists when the server set
-  `CF_VARINT_FLIST_FLAGS`, which is what the `v` capability asks for, so a
-  stock client that passes `-z` skips the lists and settles on `CPRES_ZLIB`:
-  the legacy deflate stream this port already writes in both roles, including
-  the dictionary insert (`TokenWriter#insert_matched`) and the receiver's
-  history rebuild from its basis (`TokenReader#see_token`). Announcing `v`
-  would instead make every entry's file-list flag word a varint and give the
-  peer a method list to negotiate — a wire change this role gains nothing from,
-  since the stream it needs is already named by the flag. Both directions are
-  covered: a compressed push (including a delta, where the dictionary is
-  rebuilt from the basis) and a compressed pull. Below protocol 30 nothing is
-  negotiated at all: the method is the command line's, so a bare `-z` is the
-  legacy `zlib` stream and a named choice is that method, in both roles
-  (`Handshake.client` settles it through `settle_legacy_compression`, the
-  server through `Server#apply_compression`). The same client path serves a
-  peer at 30 and above that does not announce `v` and gets no method named, so
-  this port's client and server settle on the legacy stream there too
-  (`Handshake.client`, covered by `spec/server_interop_spec.cr`). Measured against stock rsync 3.5.0
-  at 27, 28 and 29, both directions: `-z`, `--compress-choice` set to zstd,
-  lz4, zlibx and zlib, and `--compress-level` 9 and 0.
+  chunk, see "Incremental recursion in the server role", and the varint flag
+  word when the `v` letter asks for the name lists, issue 296 — and never
+  id-0 names or inplace-partial), then the name lists when `v` was asked
+  for, then the seed: the client's `--checksum-seed`, or the clock and the
+  process. Measured against stock rsync 3.5.0's server at 31: with `v` the
+  checksum list follows the flags word, the compression list follows it
+  only when the client compresses with no method named, and the seed comes
+  last; a named `--checksum-choice` or `--compress-choice` skips its list
+  on both ends, because the name travelled on the command line.
+- **The name lists are negotiated when the client asks for them, and the
+  argv settles everything else.** `ServerArgv` reads every form a stock
+  client writes — the `z` letter in its flag cluster (and a doubled `-zz`,
+  which rsync spells `zlibx`), `--compress`, `--old-compress`,
+  `--new-compress`, `--compress-choice=<zlib|zlibx|lz4|zstd|none|auto>`,
+  `--no-compress`, `--compress-level=<n>` and a `--skip-compress` list it
+  reads and ignores — and keeps the named choice (`auto` clears one) apart
+  from the bare request. The session is built from both, so the handshake's
+  `negotiate_strings` runs in the server role exactly as it does for a
+  client: each side writes its lists first, then reads the peer's, and both
+  settle on the first shared name (xxh128 between this port's menus, zstd
+  for compression) — a bare `-z` against this port's server now negotiates
+  zstd instead of the legacy stream (issue 296). The level rides along as
+  `compression_level_request` into the same `CompressionLevel.resolve`,
+  so a zlib level of zero leaves both ends plain. Without `v` — and below
+  protocol 30, where there is no flag word — nothing is negotiated:
+  `Server#apply_compression` settles the legacy `zlib` stream the flag
+  names (or the named choice) from the argv, which is the stream in both
+  roles this port already writes, including the dictionary insert
+  (`TokenWriter#insert_matched`) and the receiver's history rebuild from
+  its basis (`TokenReader#see_token`). Both directions are covered: a
+  compressed push (including a delta, where the dictionary is rebuilt from
+  the basis) and a compressed pull. The same client path serves a peer at
+  30 and above that does not announce `v` and gets no method named, so a
+  stock client against an older server settles on the legacy stream there
+  too (`Handshake.client`). Measured against stock rsync 3.5.0 at 27, 28
+  and 29, both directions: `-z`, `--compress-choice` set to zstd, lz4,
+  zlibx and zlib, and `--compress-level` 9 and 0; and at 30 and 31, both
+  directions, with `v` and without it.
 - **The rule list travels the other way.** Only a client sends its own rules.
   A sending server reads the peer's before it builds a list (`Sender` writes
   none in that role), and a receiving server reads them only when its own
@@ -3614,9 +3617,10 @@ entry points, so change the list in both places together.
   mode needs the bytes the matcher found (they are not at the block's own
   position in the source) and why `TokenReader#see_token` exists. The client
   role takes this route to a method when the peer announces `v`. A peer that
-  does not (this port's own server, which never announces it) sends no lists,
-  and the client then settles on the legacy `zlib` stream without one, as the
-  server role does and as a stock client's `-z` does (see "The server role").
+  does not sends no lists, and the client then settles on the legacy `zlib`
+  stream without one, as the server role does when the client's letters ask
+  for no `v` and as a stock client's `-z` does below protocol 30 (see "The
+  server role").
 
 - **Stats and progress are pulled, not pushed.** `TransferStats` and
   `Progress` hold and print the numbers openrsync keeps in `struct sess`, but
@@ -5275,10 +5279,11 @@ it did when every answer took the second pass.
   has a checksum name to trade, or that compresses, puts the `v` capability on
   the peer's command line: `v` opens the checksum and compression name lists,
   and the two
-  ends then agree on a method between them. The server role names no capability
-  and exchanges no list, so a stock client driving it settles on the legacy
-  `zlib` stream the flag alone means (see "The server role") and on the digest
-  its own command line named, or on `xxh128` when it named none.
+  ends then agree on a method between them. The server role answers the `v`
+  letter the same way: it announces `VARINT_FLIST_FLAGS` and exchanges the
+  lists, so a stock client driving it negotiates both names (issue 296); a
+  client that named a method on the command line skips its list there and
+  here (see "The server role").
 
 - **Specials are made on pull, honestly.** Fifos are created with `mkfifo`,
   and device nodes and sockets with `mknod` when the process is root and the
