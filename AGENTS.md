@@ -2869,10 +2869,14 @@ at all. What the server does that the client does not:
   for compression) — a bare `-z` against this port's server now negotiates
   zstd instead of the legacy stream (issue 296). The level rides along as
   `compression_level_request` into the same `CompressionLevel.resolve`,
-  so a zlib level of zero leaves both ends plain. Without `v` — and below
+  so a zlib level of zero leaves a named zlib method plain on both ends
+  (a negotiated zstd reads its level zero as its own default, as stock's
+  does). Without `v` — and below
   protocol 30, where there is no flag word — nothing is negotiated:
   `Server#apply_compression` settles the legacy `zlib` stream the flag
-  names (or the named choice) from the argv, which is the stream in both
+  names (or the named choice) from the argv, and the handshake applies
+  a named choice below 30 too (`apply_explicit_compression`), which is
+  the stream in both
   roles this port already writes, including the dictionary insert
   (`TokenWriter#insert_matched`) and the receiver's history rebuild from
   its basis (`TokenReader#see_token`). Both directions are covered: a

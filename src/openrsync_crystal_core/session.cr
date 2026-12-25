@@ -683,6 +683,12 @@ module OpenRsyncCrystalCore
         session.negotiate_flags(flags)
         session.wire.write_varint(flags.to_i32)
         negotiate_strings(session)
+      else
+        # Below protocol 30 there is no flag word and no name list, but a
+        # method the command line named outright still has to be applied:
+        # `apply_explicit_compression` is a no-op without a choice, and
+        # `Server#apply_compression` settles the bare `-z` after us.
+        apply_explicit_compression(session)
       end
 
       session.wire.write_int(seed)
@@ -796,6 +802,7 @@ module OpenRsyncCrystalCore
 
     # Applies a named compression method before any name list is read or
     # written, since the peer's command line already named it to both ends.
+    # The server calls it below protocol 30 too, where no list follows.
     private def apply_explicit_compression(session : Session) : Nil
       if choice = session.compression_choice
         session.compression = choice
