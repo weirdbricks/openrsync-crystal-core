@@ -144,6 +144,8 @@ class CompressRunTest < Minitest::Test
   end
 
   def test_a_257_token_zstd_run_round_trips
+    skip "libzstd is not installed" unless OpenRsyncCrystalCore::Zstd.available?
+
     io = IO::Memory.new
     encoder = OpenRsyncCrystalCore::ZstdEncoder.new(OpenRsyncCrystalCore::Wire.new(io))
     writer = OpenRsyncCrystalCore::ZstdTokenWriter.new(encoder)

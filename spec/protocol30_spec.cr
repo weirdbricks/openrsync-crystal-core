@@ -144,6 +144,21 @@ class Protocol30SessionTest < Minitest::Test
     io
   end
 
+  private def expected_compression(peer_menu : String) : OpenRsyncCrystalCore::Compression
+    names = ["zstd", "lz4", "zlibx", "zlib"].reject do |name|
+      (name == "zstd" && !OpenRsyncCrystalCore::Zstd.available?) ||
+        (name == "lz4" && !OpenRsyncCrystalCore::Lz4.available?)
+    end
+    name = names.find { |candidate| peer_menu.split.includes?(candidate) }
+    case name
+    when "zstd"  then OpenRsyncCrystalCore::Compression::Zstd
+    when "lz4"   then OpenRsyncCrystalCore::Compression::Lz4
+    when "zlibx" then OpenRsyncCrystalCore::Compression::Zlibx
+    when "zlib"  then OpenRsyncCrystalCore::Compression::Zlib
+    else              raise "no shared compression method"
+    end
+  end
+
   private def session_for(peer : IO::Memory, output : IO::Memory,
                           local_version : Int32 = 30,
                           wants_compression : Bool = false,
@@ -209,7 +224,7 @@ class Protocol30SessionTest < Minitest::Test
     wire = OpenRsyncCrystalCore::Wire.new(peer)
     wire.write_int(32)
     wire.write_vstring("xxh128 md5")
-    wire.write_vstring("zstd zlib")
+    wire.write_vstring("zstd lz4 zlibx zlib")
     peer.rewind
 
     session = session_for(peer, output, wants_compression: true)
@@ -221,7 +236,7 @@ class Protocol30SessionTest < Minitest::Test
     assert session.varint_flist_flags?
     assert_equal OpenRsyncCrystalCore::Checksum::Algorithm::XXH128,
       session.checksum_algorithm
-    assert_equal OpenRsyncCrystalCore::Compression::Zstd, session.compression
+    assert_equal expected_compression("zstd lz4 zlibx zlib"), session.compression
   end
 
   # Without `v` no list crosses in either direction: the seed follows the
@@ -247,7 +262,7 @@ class Protocol30SessionTest < Minitest::Test
     peer = IO::Memory.new
     wire = OpenRsyncCrystalCore::Wire.new(peer)
     wire.write_int(32)
-    wire.write_vstring("zstd zlib")
+    wire.write_vstring("zstd lz4 zlibx zlib")
     peer.rewind
 
     session = session_for(peer, output, wants_compression: true,
@@ -257,7 +272,7 @@ class Protocol30SessionTest < Minitest::Test
     assert session.varint_flist_flags?
     assert_equal OpenRsyncCrystalCore::Checksum::Algorithm::MD5,
       session.checksum_algorithm
-    assert_equal OpenRsyncCrystalCore::Compression::Zstd, session.compression
+    assert_equal expected_compression("zstd lz4 zlibx zlib"), session.compression
   end
 
   # Neither the safe marker nor the seed order was asked for, so neither is

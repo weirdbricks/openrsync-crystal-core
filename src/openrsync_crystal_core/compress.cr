@@ -1,5 +1,8 @@
 require "compress/zlib"
 require "lib_z"
+{% if flag?(:with_flint) %}
+  require "flint"
+{% end %}
 
 # The stdlib's zlib binding leaves out the two calls this port needs to reuse
 # one decompressor for every file of a transfer: `inflateReset` and the sync
@@ -7,54 +10,6 @@ require "lib_z"
 # stream state still comes from the stdlib's own binding.
 lib LibZ
   fun inflateReset(stream : ZStream*) : Error
-end
-
-# The zstd calls rsync's `token.c` makes through libzstd. Only the streaming
-# entries are needed: the framing (flag bytes, `END_FLAG`) is rsync's, not
-# zstd's, and a frame is never ended by this port because rsync keeps one frame
-# open across every file of a transfer.
-@[Link("zstd")]
-lib LibZstd
-  type CCtx = Void*
-  type DCtx = Void*
-
-  # `ZSTD_c_compressionLevel`, from zstd.h's `ZSTD_cParameter`.
-  C_COMPRESSION_LEVEL = 100
-
-  struct InBuffer
-    src : UInt8*
-    size : LibC::SizeT
-    pos : LibC::SizeT
-  end
-
-  struct OutBuffer
-    dst : UInt8*
-    size : LibC::SizeT
-    pos : LibC::SizeT
-  end
-
-  enum EndDirective
-    Continue = 0
-    Flush    = 1
-    End      = 2
-  end
-
-  fun ZSTD_createCCtx : CCtx
-  fun ZSTD_freeCCtx(cctx : CCtx) : LibC::SizeT
-  fun ZSTD_createDCtx : DCtx
-  fun ZSTD_freeDCtx(dctx : DCtx) : LibC::SizeT
-  fun ZSTD_CCtx_setParameter(cctx : CCtx, param : Int32, value : Int32) : LibC::SizeT
-  fun ZSTD_compressStream2(cctx : CCtx, output : OutBuffer*, input : InBuffer*,
-                           end_op : EndDirective) : LibC::SizeT
-  fun ZSTD_decompressStream(dctx : DCtx, output : OutBuffer*, input : InBuffer*) : LibC::SizeT
-  fun ZSTD_DStreamOutSize : LibC::SizeT
-
-  # The level range zstd accepts, which a requested level is clamped into.
-  fun ZSTD_minCLevel : Int32
-  fun ZSTD_maxCLevel : Int32
-
-  fun ZSTD_isError(code : LibC::SizeT) : UInt32
-  fun ZSTD_getErrorName(code : LibC::SizeT) : LibC::Char*
 end
 
 module OpenRsyncCrystalCore
@@ -135,104 +90,172 @@ module OpenRsyncCrystalCore
     end
   end
 
-  # The liblz4 calls the `lz4` method needs, resolved when the library is first
-  # asked for.
-  #
-  # rsync keeps lz4 behind a build-time check; this port makes the same check
-  # when a transfer asks for the method, so a host without the shared library
-  # still builds and still speaks the other methods. The soname rsync's own
-  # builds link against is looked up directly, which also covers a host that
-  # installed only the runtime package and has no development symlink.
+  # The LZ4 calls the `lz4` method needs. The default build probes liblz4 at
+  # run time the way rsync's own build-time check does, so a host without the
+  # shared library still builds and still offers the other methods. A build
+  # compiled with `-Dwith_flint` uses Flint instead, a pure-Crystal LZ4 block
+  # codec with no shared library underneath; that path is optional because a
+  # host that does not ask for it must not need the shard installed.
   module Lz4
     extend self
 
-    # The shared library rsync's builds carry the method with.
-    LIBRARY = "liblz4.so.1"
+    # One per writer or reader: Flint's encoder carries a reusable hash table,
+    # so two transfers running at once must not share one. The liblz4 path has
+    # no state and this delegates to the process-wide entry points.
+    class Codec
+      {% if flag?(:with_flint) %}
+        def initialize
+          @encoder = Flint::Block::Encoder.new
+          @decoder = Flint::Block::Decoder.new
+        end
 
-    # `LZ4_compress_default` and `LZ4_decompress_safe` are both
-    # `int f(const char *src, char *dst, int srcSize, int dstCapacity)`: the
-    # bytes written, or a negative number for an error or for output that did
-    # not fit. `LZ4_compressBound` is the largest output a source size needs.
-    alias Compress = (UInt8*, UInt8*, Int32, Int32) -> Int32
-    alias Decompress = (UInt8*, UInt8*, Int32, Int32) -> Int32
-    alias Bound = (Int32) -> Int32
+        # The largest raw block `size` bytes of source can take.
+        def compress_bound(size : Int32) : Int32
+          Flint.raw_compress_bound(size)
+        end
 
-    @@compress : Compress?
-    @@decompress : Decompress?
-    @@bound : Bound?
-    @@loaded : Bool = false
+        # Compresses `source` into `target`, or nil when the output does not
+        # fit. Flint bounds the write by the raw block bound, which the caller
+        # sizes `target` for.
+        def compress(source : Bytes, target : Bytes) : Int32?
+          produced = @encoder.compress_into(source, target.to_unsafe, 0)
+          produced <= target.size ? produced : nil
+        end
 
-    # Whether the library is here, loading it the first time it is asked for.
-    # The negotiation only offers the method when it is.
-    def available? : Bool
-      load
-      !@@compress.nil?
+        # Decompresses one raw block into `target`, refusing a frame that would
+        # write past it or does not parse.
+        def decompress(source : Bytes, target : Bytes) : Int32
+          @decoder.decompress_into(source, target)
+        rescue e : Flint::Error
+          raise ProtocolError.new("an lz4 frame of #{source.size} bytes did not decompress: #{e.message}")
+        end
+      {% else %}
+        def compress_bound(size : Int32) : Int32
+          Lz4.compress_bound(size)
+        end
+
+        def compress(source : Bytes, target : Bytes) : Int32?
+          Lz4.compress(source, target)
+        end
+
+        def decompress(source : Bytes, target : Bytes) : Int32
+          Lz4.decompress(source, target)
+        end
+      {% end %}
     end
 
-    # The largest compressed output `size` bytes of source can take.
-    def compress_bound(size : Int32) : Int32
-      load
-      bound = @@bound
-      if bound.nil?
-        raise Error.new("the lz4 method needs liblz4, which could not be loaded")
+    {% if flag?(:with_flint) %}
+      @@codec : Codec?
+
+      def available? : Bool
+        true
       end
 
-      bound.call(size)
-    end
-
-    # Compresses `source` into `target`, or nil when the output does not fit.
-    def compress(source : Bytes, target : Bytes) : Int32?
-      load
-      entry = @@compress
-      if entry.nil?
-        raise Error.new("the lz4 method needs liblz4, which could not be loaded")
+      def compress_bound(size : Int32) : Int32
+        Flint.raw_compress_bound(size)
       end
 
-      produced = entry.call(source.to_unsafe, target.to_unsafe,
-        source.size.to_i32, target.size.to_i32)
-      produced.negative? ? nil : produced
-    end
-
-    # Decompresses one frame into `target`. A frame a peer wrote cannot be
-    # trusted to expand into what it claims: `LZ4_decompress_safe` bounds the
-    # write by `target` and reports a frame that wants more, which is then
-    # refused rather than written past.
-    def decompress(source : Bytes, target : Bytes) : Int32
-      load
-      entry = @@decompress
-      if entry.nil?
-        raise ProtocolError.new("the lz4 method needs liblz4, which could not be loaded")
+      def compress(source : Bytes, target : Bytes) : Int32?
+        (@@codec ||= Codec.new).compress(source, target)
       end
 
-      produced = entry.call(source.to_unsafe, target.to_unsafe,
-        source.size.to_i32, target.size.to_i32)
-      if produced.negative?
-        raise ProtocolError.new("an lz4 frame of #{source.size} bytes did not decompress")
+      def decompress(source : Bytes, target : Bytes) : Int32
+        (@@codec ||= Codec.new).decompress(source, target)
+      end
+    {% else %}
+      # The shared library rsync's builds carry the method with.
+      LIBRARY = "liblz4.so.1"
+
+      # `LZ4_compress_default` and `LZ4_decompress_safe` are both
+      # `int f(const char *src, char *dst, int srcSize, int dstCapacity)`: the
+      # bytes written, or a negative number for an error or for output that did
+      # not fit. `LZ4_compressBound` is the largest output a source size needs.
+      alias Compress = (UInt8*, UInt8*, Int32, Int32) -> Int32
+      alias Decompress = (UInt8*, UInt8*, Int32, Int32) -> Int32
+      alias Bound = (Int32) -> Int32
+
+      @@compress : Compress?
+      @@decompress : Decompress?
+      @@bound : Bound?
+      @@loaded : Bool = false
+
+      # Whether the library is here, loading it the first time it is asked for.
+      # The negotiation only offers the method when it is.
+      def available? : Bool
+        load
+        !@@compress.nil?
       end
 
-      produced
-    end
+      # The largest compressed output `size` bytes of source can take.
+      def compress_bound(size : Int32) : Int32
+        load
+        bound = @@bound
+        if bound.nil?
+          raise Error.new("the lz4 method needs liblz4, which could not be loaded")
+        end
 
-    # Resolves the three entry points once. A library that is not there leaves
-    # all three nil, and every caller reports that rather than guessing.
-    private def load : Nil
-      return if @@loaded
+        bound.call(size)
+      end
 
-      @@loaded = true
-      handle = LibC.dlopen(LIBRARY, LibC::RTLD_NOW)
-      return if handle.null?
+      # Compresses `source` into `target`, or nil when the output does not fit.
+      def compress(source : Bytes, target : Bytes) : Int32?
+        load
+        entry = @@compress
+        if entry.nil?
+          raise Error.new("the lz4 method needs liblz4, which could not be loaded")
+        end
 
-      null = Pointer(Void).null
-      if address = LibC.dlsym(handle, "LZ4_compress_default")
-        @@compress = Compress.new(address, null)
+        produced = entry.call(source.to_unsafe, target.to_unsafe,
+          source.size.to_i32, target.size.to_i32)
+        produced.negative? ? nil : produced
       end
-      if address = LibC.dlsym(handle, "LZ4_decompress_safe")
-        @@decompress = Decompress.new(address, null)
+
+      # Decompresses one frame into `target`. A frame a peer wrote cannot be
+      # trusted to expand into what it claims: `LZ4_decompress_safe` bounds the
+      # write by `target` and reports a frame that wants more, which is then
+      # refused rather than written past.
+      def decompress(source : Bytes, target : Bytes) : Int32
+        load
+        entry = @@decompress
+        if entry.nil?
+          raise ProtocolError.new("the lz4 method needs liblz4, which could not be loaded")
+        end
+
+        produced = entry.call(source.to_unsafe, target.to_unsafe,
+          source.size.to_i32, target.size.to_i32)
+        if produced.negative?
+          raise ProtocolError.new("an lz4 frame of #{source.size} bytes did not decompress")
+        end
+
+        produced
       end
-      if address = LibC.dlsym(handle, "LZ4_compressBound")
-        @@bound = Bound.new(address, null)
+
+      # Resolves the three entry points once. A library that is not there leaves
+      # all three nil, and every caller reports that rather than guessing.
+      private def load : Nil
+        return if @@loaded
+
+        @@loaded = true
+        # A build that defines `lib_lz4_absent` never looks for the library,
+        # which is how the optional path is exercised on a host that has it.
+        {% if flag?(:lib_lz4_absent) %}
+          return
+        {% end %}
+        handle = LibC.dlopen(LIBRARY, LibC::RTLD_NOW)
+        return if handle.null?
+
+        null = Pointer(Void).null
+        if address = LibC.dlsym(handle, "LZ4_compress_default")
+          @@compress = Compress.new(address, null)
+        end
+        if address = LibC.dlsym(handle, "LZ4_decompress_safe")
+          @@decompress = Decompress.new(address, null)
+        end
+        if address = LibC.dlsym(handle, "LZ4_compressBound")
+          @@bound = Bound.new(address, null)
+        end
       end
-    end
+    {% end %}
   end
 
   # What a requested `--compress-level` means, ported from rsync's
@@ -272,7 +295,7 @@ module OpenRsyncCrystalCore
         return Compressed::ZSTD_DEFAULT_LEVEL if level.nil? || level == NOT_SPECIFIED ||
                                                  level.zero?
 
-        level.clamp(LibZstd.ZSTD_minCLevel, LibZstd.ZSTD_maxCLevel)
+        level.clamp(Zstd.min_clevel, Zstd.max_clevel)
       when .lz4?
         # LZ4 has a single level, and rsync's `off_level` for it is "not
         # specified", so no number can turn the method off.
@@ -648,26 +671,26 @@ module OpenRsyncCrystalCore
   class ZstdEncoder
     getter wire : Wire
 
-    @cctx : LibZstd::CCtx
+    @cctx : Pointer(Void)
     @framed : Bytes
-    @out : LibZstd::OutBuffer
-    @in : LibZstd::InBuffer
+    @out : Zstd::OutBuffer
+    @in : Zstd::InBuffer
     @closed : Bool
 
     def initialize(@wire : Wire, level : Int32 = Compressed::ZSTD_DEFAULT_LEVEL)
-      @cctx = LibZstd.ZSTD_createCCtx
+      @cctx = Zstd.create_cctx
       raise Error.new("zstd compressor could not be created") if @cctx.null?
 
       @framed = Bytes.new(Compressed::MAX_DATA_COUNT)
-      @out = LibZstd::OutBuffer.new
+      @out = Zstd::OutBuffer.new
       @out.dst = @framed.to_unsafe
       @out.size = 0_u64
       @out.pos = 0_u64
-      @in = LibZstd::InBuffer.new
+      @in = Zstd::InBuffer.new
       @in.src = Pointer(UInt8).null
       @in.size = 0_u64
       @in.pos = 0_u64
-      check(LibZstd.ZSTD_CCtx_setParameter(@cctx, LibZstd::C_COMPRESSION_LEVEL, level))
+      check(Zstd.set_parameter(@cctx, Zstd::C_COMPRESSION_LEVEL, level))
       @closed = false
     end
 
@@ -682,8 +705,8 @@ module OpenRsyncCrystalCore
       @in.pos = 0_u64
       while @in.pos < @in.size
         fresh_output if @out.size.zero?
-        check(LibZstd.ZSTD_compressStream2(@cctx, pointerof(@out), pointerof(@in),
-          LibZstd::EndDirective::Continue))
+        check(Zstd.compress_stream2(@cctx, pointerof(@out), pointerof(@in),
+          Zstd::EndDirective::Continue))
         emit_full_frame
       end
     end
@@ -697,8 +720,8 @@ module OpenRsyncCrystalCore
         @in.src = Pointer(UInt8).null
         @in.size = 0_u64
         @in.pos = 0_u64
-        rest = LibZstd.ZSTD_compressStream2(@cctx, pointerof(@out), pointerof(@in),
-          LibZstd::EndDirective::Flush)
+        rest = Zstd.compress_stream2(@cctx, pointerof(@out), pointerof(@in),
+          Zstd::EndDirective::Flush)
         check(rest)
         if @out.pos > 0
           Compressed.write_frame(@wire, @framed[0, @out.pos.to_i32])
@@ -714,7 +737,7 @@ module OpenRsyncCrystalCore
       return if @closed
 
       @closed = true
-      LibZstd.ZSTD_freeCCtx(@cctx)
+      Zstd.free_cctx(@cctx)
     end
 
     private def fresh_output : Nil
@@ -731,8 +754,8 @@ module OpenRsyncCrystalCore
     end
 
     private def check(code : LibC::SizeT) : Nil
-      return if LibZstd.ZSTD_isError(code).zero?
-      raise Error.new("zstd compressor failed: #{String.new(LibZstd.ZSTD_getErrorName(code))}")
+      return unless Zstd.error?(code)
+      raise Error.new("zstd compressor failed: #{Zstd.error_name(code)}")
     end
   end
 
@@ -770,7 +793,8 @@ module OpenRsyncCrystalCore
   class Lz4TokenWriter < RunTokenWriter
     def initialize(@wire : Wire)
       super()
-      @framed = Bytes.new(Math.max(Lz4.compress_bound(Compressed::MAX_DATA_COUNT),
+      @codec = Lz4::Codec.new
+      @framed = Bytes.new(Math.max(@codec.compress_bound(Compressed::MAX_DATA_COUNT),
         Compressed::MAX_DATA_COUNT + 2))
     end
 
@@ -783,7 +807,7 @@ module OpenRsyncCrystalCore
       while offset < bytes.size
         chunk = bytes[offset, Math.min(Compressed::MAX_DATA_COUNT, bytes.size - offset)]
         loop do
-          produced = Lz4.compress(chunk, @framed)
+          produced = @codec.compress(chunk, @framed)
           if produced && produced <= Compressed::MAX_DATA_COUNT
             Compressed.write_frame(@wire, @framed[0, produced])
             offset += chunk.size
@@ -856,21 +880,21 @@ module OpenRsyncCrystalCore
     # The decompressed bytes one `decode` call produced, from the start.
     getter output : Bytes
 
-    @dctx : LibZstd::DCtx
-    @in : LibZstd::InBuffer
-    @out : LibZstd::OutBuffer
+    @dctx : Pointer(Void)
+    @in : Zstd::InBuffer
+    @out : Zstd::OutBuffer
     @closed : Bool
 
     def initialize
-      @dctx = LibZstd.ZSTD_createDCtx
+      @dctx = Zstd.create_dctx
       raise Error.new("zstd decompressor could not be created") if @dctx.null?
 
-      @output = Bytes.new((LibZstd.ZSTD_DStreamOutSize * 2).to_i32)
-      @in = LibZstd::InBuffer.new
+      @output = Bytes.new((Zstd.dstream_out_size * 2).to_i32)
+      @in = Zstd::InBuffer.new
       @in.src = Pointer(UInt8).null
       @in.size = 0_u64
       @in.pos = 0_u64
-      @out = LibZstd::OutBuffer.new
+      @out = Zstd::OutBuffer.new
       @out.dst = @output.to_unsafe
       @out.size = @output.size.to_u64
       @out.pos = 0_u64
@@ -889,7 +913,7 @@ module OpenRsyncCrystalCore
       @out.dst = @output.to_unsafe
       @out.size = @output.size.to_u64
       @out.pos = 0_u64
-      code = LibZstd.ZSTD_decompressStream(@dctx, pointerof(@out), pointerof(@in))
+      code = Zstd.decompress_stream(@dctx, pointerof(@out), pointerof(@in))
       check(code)
       @out.pos.to_i32
     end
@@ -904,12 +928,12 @@ module OpenRsyncCrystalCore
       return if @closed
 
       @closed = true
-      LibZstd.ZSTD_freeDCtx(@dctx)
+      Zstd.free_dctx(@dctx)
     end
 
     private def check(code : LibC::SizeT) : Nil
-      return if LibZstd.ZSTD_isError(code).zero?
-      raise ProtocolError.new("zstd decompressor failed: #{String.new(LibZstd.ZSTD_getErrorName(code))}")
+      return unless Zstd.error?(code)
+      raise ProtocolError.new("zstd decompressor failed: #{Zstd.error_name(code)}")
     end
   end
 
@@ -958,6 +982,7 @@ module OpenRsyncCrystalCore
     # it, and owned here when a spec builds its own.
     @zstd : ZstdDecoder?
     @owns_zstd : Bool
+    @lz4 : Lz4::Codec?
 
     # The version both sides settled on, which the legacy stream needs: below
     # protocol 31 the sender repeats the first chunk of a long token in its
@@ -976,6 +1001,7 @@ module OpenRsyncCrystalCore
       @reset_done = false
       @owns_zstd = @encoding.zstd? && @zstd.nil?
       @zstd = ZstdDecoder.new if @owns_zstd
+      @lz4 = nil
     end
 
     private def output_buffer : Bytes
@@ -1163,6 +1189,7 @@ module OpenRsyncCrystalCore
     # independent LZ4 block, so there is no flush to complete and no state to
     # keep between files beyond the token run.
     private def read_lz4 : TokenItem
+      codec = lz4_codec
       loop do
         case @state
         when .init?
@@ -1178,7 +1205,7 @@ module OpenRsyncCrystalCore
               raise ProtocolError.new("lz4 frame of #{length} bytes")
             end
 
-            produced = Lz4.decompress(@wire.read_bytes(length), output_buffer)
+            produced = codec.decompress(@wire.read_bytes(length), output_buffer)
             return TokenItem.literal(output_buffer[0, produced]) if produced > 0
 
             next
@@ -1196,6 +1223,11 @@ module OpenRsyncCrystalCore
           raise ProtocolError.new("lz4 reader in an unexpected state")
         end
       end
+    end
+
+    # The lz4 block decoder, created once for this reader.
+    private def lz4_codec : Lz4::Codec
+      @lz4 ||= Lz4::Codec.new
     end
 
     # The zstd stream's decompressor, which a transfer shares across files.

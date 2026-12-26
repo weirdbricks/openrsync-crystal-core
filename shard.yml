@@ -23,6 +23,12 @@ dependencies:
     commit: eb0a5eb6a8451dc29e582e73df839934a12eb53c
 
 development_dependencies:
+  # The optional native LZ4 backend, used only when the build asks for it with
+  # `-Dwith_flint`. Kept a development dependency so consumers that do not ask
+  # for it are not made to install it; the default build still probes liblz4.
+  flint:
+    github: paddor/flint.cr
+    commit: d887b2a49ca15e64ddc189d07e0fd95cb7a2ff5b
   ameba:
     github: crystal-ameba/ameba
     version: "1.7.0"

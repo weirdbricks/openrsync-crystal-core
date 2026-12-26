@@ -200,10 +200,10 @@ class SessionTest < Minitest::Test
   # client that asked for compression sends its own before reading the peer's.
   # What travels is a short string per list, most preferred name first.
   def test_a_compressing_client_negotiates_the_name_lists
-    peer, session, output = compression_handshake("xxh128 md5 md4", "zstd zlibx zlib")
+    peer, session, output = compression_handshake("xxh128 md5 md4", "zstd lz4 zlibx zlib")
     OpenRsyncCrystalCore::Handshake.client(session)
 
-    assert_equal OpenRsyncCrystalCore::Compression::Zstd, session.compression
+    assert_equal expected_compression("zstd lz4 zlibx zlib"), session.compression
     assert session.wants_compression?
     assert session.varint_flist_flags?
     assert_equal 0x1234, session.seed
@@ -212,7 +212,7 @@ class SessionTest < Minitest::Test
     # has been written yet.
     bytes = output.to_slice
     assert_equal 31, IO::ByteFormat::LittleEndian.decode(Int32, bytes[0, 4])
-    menu = OpenRsyncCrystalCore::Lz4.available? ? "zstd lz4 zlibx zlib" : "zstd zlibx zlib"
+    menu = available_compression_menu
     checksums = "xxh128 xxh3 xxh64 md5 md4"
     assert_equal checksums.bytesize, bytes[4]
     assert_equal checksums, String.new(bytes[5, checksums.bytesize])
@@ -413,6 +413,28 @@ class SessionTest < Minitest::Test
 
   # A session over a pipe that is going nowhere, settled the way the server
   # role settles one from its argv.
+  private def available_compression_names : Array(String)
+    ["zstd", "lz4", "zlibx", "zlib"].reject do |name|
+      (name == "zstd" && !OpenRsyncCrystalCore::Zstd.available?) ||
+        (name == "lz4" && !OpenRsyncCrystalCore::Lz4.available?)
+    end
+  end
+
+  private def available_compression_menu : String
+    available_compression_names.join(' ')
+  end
+
+  private def expected_compression(peer_menu : String) : OpenRsyncCrystalCore::Compression
+    name = available_compression_names.find { |candidate| peer_menu.split.includes?(candidate) }
+    case name
+    when "zstd"  then OpenRsyncCrystalCore::Compression::Zstd
+    when "lz4"   then OpenRsyncCrystalCore::Compression::Lz4
+    when "zlibx" then OpenRsyncCrystalCore::Compression::Zlibx
+    when "zlib"  then OpenRsyncCrystalCore::Compression::Zlib
+    else              raise "no shared compression method"
+    end
+  end
+
   private def settled_session(method : OpenRsyncCrystalCore::Compression,
                               level : Int32?) : OpenRsyncCrystalCore::Session
     session = OpenRsyncCrystalCore::Session.new(

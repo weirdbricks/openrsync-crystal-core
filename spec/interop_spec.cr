@@ -1652,9 +1652,9 @@ class InteropTest < Minitest::Test
   # A named method below protocol 30 is the one the command line gave, as it is
   # above: stock rsync at 27 and 29 writes what `--compress-choice` names.
   def test_an_explicit_compression_choice_reaches_stock_rsync_below_30
-    methods = [OpenRsyncCrystalCore::Compression::Zstd,
-               OpenRsyncCrystalCore::Compression::Zlibx,
+    methods = [OpenRsyncCrystalCore::Compression::Zlibx,
                OpenRsyncCrystalCore::Compression::Zlib]
+    methods << OpenRsyncCrystalCore::Compression::Zstd if OpenRsyncCrystalCore::Zstd.available?
     methods << OpenRsyncCrystalCore::Compression::Lz4 if OpenRsyncCrystalCore::Lz4.available?
     methods.each do |method|
       with_trees do |source, dest|
@@ -1711,6 +1711,8 @@ class InteropTest < Minitest::Test
   end
 
   def test_a_zstd_choice_push_reaches_stock_rsync_without_negotiating
+    skip "libzstd is not installed" unless OpenRsyncCrystalCore::Zstd.available?
+
     with_trees do |source, dest|
       push_tree(options(compress: true, compress_choice: OpenRsyncCrystalCore::Compression::Zstd),
         source, dest, protocol: 31)
@@ -1720,6 +1722,8 @@ class InteropTest < Minitest::Test
   end
 
   def test_a_zstd_choice_pull_reaches_stock_rsync_without_negotiating
+    skip "libzstd is not installed" unless OpenRsyncCrystalCore::Zstd.available?
+
     with_trees do |source, dest|
       pull_tree(options(compress: true, compress_choice: OpenRsyncCrystalCore::Compression::Zstd),
         source, dest, protocol: 31)
@@ -1771,7 +1775,7 @@ class InteropTest < Minitest::Test
   # lz4 is only in this build when the shared library is, which is the same
   # condition the negotiation uses to offer it.
   def test_an_lz4_choice_push_reaches_stock_rsync
-    skip "liblz4 is not installed" unless OpenRsyncCrystalCore::Lz4.available?
+    skip "lz4 codec is not available" unless OpenRsyncCrystalCore::Lz4.available?
 
     with_trees do |source, dest|
       push_tree(options(compress: true, compress_choice: OpenRsyncCrystalCore::Compression::Lz4),
@@ -1782,7 +1786,7 @@ class InteropTest < Minitest::Test
   end
 
   def test_an_lz4_choice_pull_reaches_stock_rsync
-    skip "liblz4 is not installed" unless OpenRsyncCrystalCore::Lz4.available?
+    skip "lz4 codec is not available" unless OpenRsyncCrystalCore::Lz4.available?
 
     with_trees do |source, dest|
       pull_tree(options(compress: true, compress_choice: OpenRsyncCrystalCore::Compression::Lz4),
@@ -1807,6 +1811,8 @@ class InteropTest < Minitest::Test
   end
 
   def test_a_zstd_level_is_honoured_in_both_directions
+    skip "libzstd is not installed" unless OpenRsyncCrystalCore::Zstd.available?
+
     [1, 12].each do |level|
       with_trees do |source, dest|
         pull_tree(options(compress: true,

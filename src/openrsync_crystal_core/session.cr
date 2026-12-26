@@ -956,8 +956,9 @@ module OpenRsyncCrystalCore
     CHECKSUM_MENU = "xxh128 xxh3 xxh64 md5 md4"
 
     # The compression names this side offers, most preferred first, in the
-    # order rsync lists its own. lz4 is only offered when the shared library is
-    # there to write it, which is the same condition rsync's build applies.
+    # order rsync lists its own. zstd and lz4 are left out of the offered list
+    # when their codec cannot be written, which is the same condition rsync's
+    # build applies.
     COMPRESSION_MENU = "zstd lz4 zlibx zlib"
 
     # The checksum and compression names, ported from `negotiate_the_strings()`:
@@ -1071,12 +1072,17 @@ module OpenRsyncCrystalCore
       nil
     end
 
-    # The menu as this build can honour it: lz4 is left out when its shared
-    # library is not installed, which is rsync's own `SUPPORT_LZ4` condition.
+    # The menu as this build can honour it: zstd and lz4 are left out when
+    # their codec is unavailable, which is rsync's own build-time condition
+    # moved to where it can be checked.
     private def offered_menu : String
-      return COMPRESSION_MENU if Lz4.available?
-
-      COMPRESSION_MENU.split(/\s+/).reject { |name| name == "lz4" }.join(' ')
+      COMPRESSION_MENU.split(/\s+/).reject do |name|
+        case name
+        when "zstd" then !Zstd.available?
+        when "lz4"  then !Lz4.available?
+        else             false
+        end
+      end.join(' ')
     end
 
     # The peer's list of names, as text. A list longer than the format carries

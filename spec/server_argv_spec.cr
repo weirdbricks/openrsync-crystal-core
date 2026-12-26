@@ -756,14 +756,13 @@ class ServerArgvTest < Minitest::Test
   # method as a word of its own, and the level beside either. None of it is
   # negotiated, so the method here is the stream the peer is writing.
   def test_the_compression_a_stock_client_asks_for_is_read
-    {
+    cases = {
       # `rsync -z`: the flag alone, which is the legacy zlib stream.
       "-logDtprze.iLsfxCIvu" => OpenRsyncCrystalCore::Compression::Zlib,
       # `rsync --old-compress` spells both: the flag and the name.
       "-logDtprze.iLsfxCIvu --old-compress" => OpenRsyncCrystalCore::Compression::Zlib,
       # `rsync --new-compress` and `--compress-choice=zlibx` write one word.
       "-logDtpre.iLsfxCIvu --new-compress"         => OpenRsyncCrystalCore::Compression::Zlibx,
-      "-logDtpre.iLsfxCIvu --compress-choice=zstd" => OpenRsyncCrystalCore::Compression::Zstd,
       "-logDtpre.iLsfxCIvu --compress-choice=none" => OpenRsyncCrystalCore::Compression::None,
       # `--compress` is the long spelling of `-z`.
       "-logDtpre.iLsfxCIvu --compress" => OpenRsyncCrystalCore::Compression::Zlib,
@@ -775,7 +774,11 @@ class ServerArgvTest < Minitest::Test
       # `--no-compress` clears the flag, and a later `-z` turns it back on.
       "-logDtpre.iLsfxCIvu --no-compress"    => OpenRsyncCrystalCore::Compression::None,
       "-logDtpre.iLsfxCIvu --no-compress -z" => OpenRsyncCrystalCore::Compression::Zlib,
-    }.each do |words, expected|
+    }
+    if OpenRsyncCrystalCore::Zstd.available?
+      cases["-logDtpre.iLsfxCIvu --compress-choice=zstd"] = OpenRsyncCrystalCore::Compression::Zstd
+    end
+    cases.each do |words, expected|
       invocation = parse_words("--server #{words} . dest/")
 
       assert_equal expected, invocation.compression, "for #{words}"
@@ -873,9 +876,9 @@ class ServerArgvTest < Minitest::Test
     end
   end
 
-  # lz4 is the one method whose library is loaded at run time, so the name is
-  # only writable where the library is: the same condition rsync's own build
-  # applies, moved to where it can be checked.
+  # zstd and lz4 are the methods whose libraries are loaded at run time, so
+  # each name is only writable where its library is: the same condition
+  # rsync's own build applies, moved to where it can be checked.
   def test_the_lz4_choice_follows_the_library_it_needs
     if OpenRsyncCrystalCore::Lz4.available?
       invocation = parse_words("--server -r --compress-choice=lz4 . dest/")
@@ -886,6 +889,19 @@ class ServerArgvTest < Minitest::Test
         parse_words("--server -r --compress-choice=lz4 . dest/")
       end
       assert_includes error.message.to_s, "liblz4"
+    end
+  end
+
+  def test_the_zstd_choice_follows_the_library_it_needs
+    if OpenRsyncCrystalCore::Zstd.available?
+      invocation = parse_words("--server -r --compress-choice=zstd . dest/")
+
+      assert_equal OpenRsyncCrystalCore::Compression::Zstd, invocation.compression
+    else
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        parse_words("--server -r --compress-choice=zstd . dest/")
+      end
+      assert_includes error.message.to_s, "libzstd"
     end
   end
 

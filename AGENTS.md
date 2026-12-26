@@ -2866,8 +2866,9 @@ at all. What the server does that the client does not:
   `negotiate_strings` runs in the server role exactly as it does for a
   client: each side writes its lists first, then reads the peer's, and both
   settle on the first shared name (xxh128 between this port's menus, zstd
-  for compression) — a bare `-z` against this port's server now negotiates
-  zstd instead of the legacy stream (issue 296). The level rides along as
+  for compression when `libzstd` can be loaded, else the next available codec)
+  — a bare `-z` against this port's server now negotiates the first codec both
+  ends can write instead of the legacy stream (issue 296). The level rides along as
   `compression_level_request` into the same `CompressionLevel.resolve`,
   so a zlib level of zero leaves a named zlib method plain on both ends
   (a negotiated zstd reads its level zero as its own default, as stock's
@@ -3357,7 +3358,8 @@ share goes in `spec/support/`.
 
 `.github/workflows/ci.yml` runs on every push to `main` and on pull requests,
 against a stock rsync built from a pinned release. Its `quick` job runs the
-format, ameba, the warnings build and the shard check. Its `specs` matrix runs
+format, ameba, the warnings build, the native LZ4 build and specs, the check
+that no codec library is mandatory, and the shard check. Its `specs` matrix runs
 the suite in 5 shards, and `specs-ok` is the one check to require: it fails
 unless `quick` and every shard succeeded. When the reference version moves,
 change the version and checksum there. When the shard count changes, change
@@ -3504,7 +3506,7 @@ in both modes, with every remaining difference explained.
 `crystal tool format --check src spec tools` that reports no drift, ameba over the
 whole repo, and a warning-free `crystal build --no-codegen` of
 `src/openrsync_crystal_core.cr`, `spec/all_spec.cr` and the programs in
-`tools/`. No exclusions, no
+`tools/`, plus the native LZ4 build compiled with `-Dwith_flint`. No exclusions, no
 inline `# ameba:disable`, deprecations included. The hook is bash; Crystal is
 used for everything else. CI's `quick` job runs the same checks over the same
 entry points, so change the list in both places together.
@@ -3595,12 +3597,16 @@ entry points, so change the list in both places together.
 - **Compression is zstd, lz4, zlibx or the legacy zlib, and rides on the name
   lists.** `-z` offers `zstd lz4 zlibx zlib` over the protocol-30 strings that
   the `v` capability opens, and the pick is the first of those the peer also
-  offered (src/openrsync_crystal_core/compress.cr). `lz4` is left out of the
-  list when `liblz4.so.1` cannot be loaded, which is rsync's own build-time
-  condition moved to run time. A `--compress-choice` is different: it travels
+  offered (src/openrsync_crystal_core/compress.cr). `zstd` is left out when
+  `libzstd` cannot be loaded, and `lz4` when neither its optional Flint build
+  (`-Dwith_flint`, a development dependency here) nor `liblz4.so.1` is
+  available; that is rsync's own build-time condition moved to run time, so a
+  host without either shared library still builds and offers `zlibx`/`zlib`.
+  A `--compress-choice` is different: it travels
   on the peer's command line (`--new-compress`, `--old-compress`,
   `--compress-choice=lz4|zstd`) and both sides then skip the compression lists,
-  which is rsync's own rule. `--compress-level` follows rsync's
+  which is rsync's own rule; the server role refuses a named method whose
+  library is absent. `--compress-level` follows rsync's
   `init_compression_level()` to the letter, including a zlib level of zero
   turning compression off on both ends (which is why the level is resolved when
   the method is settled on, not when the option is parsed); `--skip-compress`
@@ -3609,10 +3615,12 @@ entry points, so change the list in both places together.
   (`FileList::Options#varint_flags`), and a flag word is then one varint with no
   marker bit. The codecs are raw bindings: `lib LibZ` for both deflate methods,
   sync-flushed per literal run with the four marker bytes trimmed from the wire
-  and supplied by the receiving side; `lib LibZstd` for zstd, where nothing is
-  trimmed and one frame spans the whole transfer (so the session owns the
-  encoder and decoder, not the per-file writer and reader); and a `dlopen` of
-  `liblz4.so.1` for lz4, whose frames are independent blocks. The legacy `zlib`
+  and supplied by the receiving side; a runtime `dlopen` of `libzstd.so.1` in
+  `Zstd` for zstd, where nothing is trimmed and one frame spans the whole
+  transfer (so the session owns the encoder and decoder, not the per-file
+  writer and reader); and for lz4, whose frames are independent blocks, either
+  the optional pure-Crystal Flint backend or a `dlopen` of
+  `liblz4.so.1`. The legacy `zlib`
   stream is the one method whose matched data also enters the compressor's
   dictionary: rsync does that with its bundled zlib's `Z_INSERT_ONLY`, and this
   port does what rsync does against a system zlib, flushing the insert and

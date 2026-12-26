@@ -103,7 +103,12 @@ Reports are pulled, not pushed: hand an `IO` to `Receiver#itemize_io` /
 
 ## Requirements / commands
 
-Crystal ≥ 1.20.0, libzstd and zlib. No OpenSSL: MD5 comes from
+Crystal ≥ 1.20.0 and zlib. `zstd` needs `libzstd` at run time and `lz4` uses
+`liblz4`; both shared libraries are optional and left out of the offered
+methods when absent. A build compiled with `-Dwith_flint` (after adding
+[flint](https://github.com/paddor/flint.cr) to the program's dependencies, or
+in this repository where it is a development dependency) instead uses Flint's
+pure-Crystal LZ4 blocks and needs no `liblz4`. No OpenSSL: MD5 comes from
 [beryl](https://github.com/amberframework/beryl). Tests spawn stock `rsync` (3.x) — must be on `PATH`.
 
 ```sh
@@ -121,7 +126,8 @@ fails until a new file is required. See "Spec shards" in `AGENTS.md`.
 ## Attribution
 
 ISC, inherited from openrsync; see `LICENSE` and `NOTICE`. Every ported
-file keeps its upstream copyright header.
+file keeps its upstream copyright header. The optional native LZ4 build uses
+[Flint](https://github.com/paddor/flint.cr), MIT.
 
 [openrsync]: https://github.com/kristapsdz/openrsync
 [core]: https://github.com/weirdbricks/openrsync-crystal-core

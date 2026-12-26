@@ -189,6 +189,10 @@ end
 class ZstdCompressTest < Minitest::Test
   alias Item = String | Int32 | Symbol
 
+  def setup
+    skip "libzstd is not installed" unless OpenRsyncCrystalCore::Zstd.available?
+  end
+
   # One encoder for the whole test transfer, the way a session owns one, and a
   # writer per file that only carries the run bookkeeping.
   private def encode(&) : IO::Memory
@@ -351,7 +355,7 @@ class CompressionLevelTest < Minitest::Test
   end
 
   def test_a_zstd_level_is_clamped_into_the_library_range
-    assert_equal LibZstd.ZSTD_maxCLevel,
+    assert_equal OpenRsyncCrystalCore::Zstd.max_clevel,
       resolve(OpenRsyncCrystalCore::Compression::Zstd, 100_000)
     assert_equal 19, resolve(OpenRsyncCrystalCore::Compression::Zstd, 19)
   end
@@ -379,7 +383,7 @@ class CompressionLevelTest < Minitest::Test
   def test_a_negative_zstd_level_is_inside_its_range
     assert_equal(-5, resolve(OpenRsyncCrystalCore::Compression::Zstd, -5))
     assert_equal(-1, resolve(OpenRsyncCrystalCore::Compression::Zstd, -1))
-    assert_equal LibZstd.ZSTD_minCLevel,
+    assert_equal OpenRsyncCrystalCore::Zstd.min_clevel,
       resolve(OpenRsyncCrystalCore::Compression::Zstd, -200_000)
   end
 end
@@ -482,6 +486,8 @@ class PlainTokenTest < Minitest::Test
   end
 
   def test_a_zstd_decoder_closes_twice
+    skip "libzstd is not installed" unless OpenRsyncCrystalCore::Zstd.available?
+
     decoder = OpenRsyncCrystalCore::ZstdDecoder.new
     decoder.close
     decoder.close
@@ -496,7 +502,7 @@ class Lz4CompressTest < Minitest::Test
   alias Item = String | Int32 | Symbol
 
   def setup
-    skip "liblz4 is not installed" unless OpenRsyncCrystalCore::Lz4.available?
+    skip "lz4 codec is not available" unless OpenRsyncCrystalCore::Lz4.available?
   end
 
   private def encode(&) : IO::Memory

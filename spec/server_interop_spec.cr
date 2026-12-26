@@ -100,13 +100,20 @@ class ServerInteropTest < Minitest::Test
     end
   end
 
-  # What the negotiation settled on: xxh128 and zstd, the first name in
-  # rsync's own menus that both ends offered.
+  # What the negotiation settled on: xxh128 and the first compression name in
+  # rsync's own menu that this build can write and both ends offered.
   private def assert_negotiated(session : OpenRsyncCrystalCore::Session) : Nil
     assert session.varint_flist_flags?, "the server did not announce `v`"
     assert_equal OpenRsyncCrystalCore::Checksum::Algorithm::XXH128,
       session.checksum_algorithm
-    assert_equal OpenRsyncCrystalCore::Compression::Zstd, session.compression
+    expected = if OpenRsyncCrystalCore::Zstd.available?
+                 OpenRsyncCrystalCore::Compression::Zstd
+               elsif OpenRsyncCrystalCore::Lz4.available?
+                 OpenRsyncCrystalCore::Compression::Lz4
+               else
+                 OpenRsyncCrystalCore::Compression::Zlibx
+               end
+    assert_equal expected, session.compression
   end
 
   # #211: a per-directory rule file this server cannot read is no rules, so the
@@ -627,7 +634,9 @@ class ServerInteropTest < Minitest::Test
   # An explicit method needs no negotiation either: rsync puts the name on this
   # side's command line, so both ends write the stream it names.
   def test_an_explicit_compression_choice_reaches_the_sink_in_both_directions
-    ["zstd", "zlibx"].each do |method|
+    methods = ["zlibx"]
+    methods.unshift("zstd") if OpenRsyncCrystalCore::Zstd.available?
+    methods.each do |method|
       [30, 31].each do |protocol|
         word = "--compress-choice=#{method}"
 
@@ -648,9 +657,9 @@ class ServerInteropTest < Minitest::Test
     end
   end
 
-  # lz4 is the one method whose library is loaded at run time, so it is only
-  # writable where the library is; without it the name is refused with the
-  # library it needs, which is rsync's own build-time condition.
+  # zstd and lz4 are the methods whose codecs are loaded at run time, so each
+  # is only writable where its codec is; without it the name is refused with
+  # the library it needs, which is rsync's own build-time condition.
   def test_the_lz4_choice_reaches_the_sink_where_the_library_is
     unless OpenRsyncCrystalCore::Lz4.available?
       error = assert_raises(OpenRsyncCrystalCore::Error) do

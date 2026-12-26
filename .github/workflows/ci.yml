@@ -54,15 +54,23 @@ jobs:
 
       # The standard library's Digest classes wrap OpenSSL. The core uses its own
       # digests and beryl's MD5 instead, and one stray require would bring
-      # libcrypto back into every program that uses it.
-      - name: No OpenSSL in the core
+      # libcrypto back into every program that uses it. The optional codecs are
+      # loaded at run time, so neither libzstd nor liblz4 may be a NEEDED entry.
+      - name: No OpenSSL or mandatory codec libraries in the core
         run: |
           sudo apt-get update
-          sudo apt-get install -y libzstd-dev zlib1g-dev
+          sudo apt-get install -y zlib1g-dev
           crystal build spec/support/rsync_server.cr -o "$RUNNER_TEMP/rsync_server"
           needed=$(readelf -d "$RUNNER_TEMP/rsync_server" | grep NEEDED)
           echo "$needed"
-          if grep -E 'libcrypto|libssl' <<<"$needed"; then exit 1; fi
+          if grep -E 'libcrypto|libssl|libzstd|liblz4' <<<"$needed"; then exit 1; fi
+
+      # The optional native LZ4 backend is only compiled when the build asks for
+      # it, so it gets a build of its own here and its specs run on it.
+      - name: Native LZ4
+        run: |
+          crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings -Dwith_flint src/openrsync_crystal_core.cr -o /dev/null
+          crystal run -Dwith_flint spec/compress_spec.cr
 
       # Every spec file must be in exactly one shard (see tools/spec_shards.cr).
       - name: Shard coverage
