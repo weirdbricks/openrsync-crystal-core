@@ -52,13 +52,16 @@ module OpenRsyncCrystalCore
       status = follow ? LibC.stat(path, pointerof(stat)) : LibC.lstat(path, pointerof(stat))
       raise File::Error.from_errno("Cannot stat", file: path) unless status.zero?
 
+      mtime = mtime_of(stat)
+      atime = atime_of(stat)
+
       Info.new(
         type(stat.st_mode),
         stat.st_mode.to_u32! & 0o7777_u32,
         stat.st_size.to_i64,
-        stat.st_mtim.tv_sec,
-        stat.st_mtim.tv_nsec.to_u32!,
-        stat.st_atim.tv_sec,
+        mtime.tv_sec,
+        mtime.tv_nsec.to_u32!,
+        atime.tv_sec,
         stat.st_uid.to_u32!,
         stat.st_gid.to_u32!,
         stat.st_dev.to_i64,
@@ -68,6 +71,23 @@ module OpenRsyncCrystalCore
         # takes it apart from (the receiver's `mknod` puts it back the same way).
         stat.st_rdev.to_u32!.to_i32!,
       )
+    end
+
+    # The two stamps, which macOS's `struct stat` names differently.
+    def mtime_of(stat : LibC::Stat) : LibC::Timespec
+      {% if flag?(:darwin) %}
+        stat.st_mtimespec
+      {% else %}
+        stat.st_mtim
+      {% end %}
+    end
+
+    def atime_of(stat : LibC::Stat) : LibC::Timespec
+      {% if flag?(:darwin) %}
+        stat.st_atimespec
+      {% else %}
+        stat.st_atim
+      {% end %}
     end
 
     # The same, or nil for a name that is not there or cannot be examined.

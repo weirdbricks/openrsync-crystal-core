@@ -66,7 +66,7 @@ module OpenRsyncCrystalCore
       status = follow ? LibC.stat(path, pointerof(stat)) : LibC.lstat(path, pointerof(stat))
       raise File::Error.new("Cannot stat (errno #{Errno.value})", file: path) unless status.zero?
 
-      stat.st_atim.tv_sec
+      FileStat.atime_of(stat).tv_sec
     end
   end
 end

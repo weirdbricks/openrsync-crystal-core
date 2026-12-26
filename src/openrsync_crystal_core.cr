@@ -1,3 +1,4 @@
+require "./openrsync_crystal_core/darwin"
 require "./openrsync_crystal_core/errors"
 require "./openrsync_crystal_core/io_tag"
 require "./openrsync_crystal_core/xxhash"

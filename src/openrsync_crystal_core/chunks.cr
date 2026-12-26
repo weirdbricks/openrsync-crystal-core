@@ -3,7 +3,9 @@ lib LibC
   # `O_NOATIME`: open the file without moving its access time. Only the file's
   # owner (or a process with `CAP_FOWNER`) may set it, so the open has to be
   # retried without it — see `Chunks.open_descriptor`.
-  NOATIME = 0x40000
+  # macOS has no such flag (0x40000 is not it), so the option asks for nothing
+  # there.
+  NOATIME = {% if flag?(:darwin) %} 0 {% else %} 0x40000 {% end %}
 end
 
 module OpenRsyncCrystalCore

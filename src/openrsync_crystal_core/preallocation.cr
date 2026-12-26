@@ -1,11 +1,15 @@
 # Crystal binds none of `fallocate(2)`, so the one call this port makes is
 # declared here.
-lib LibC
-  # `fallocate(fd, mode, offset, len)`. `mode` is `FALLOC_FL_*`; a filesystem
-  # that does not support the call or the mode refuses it with `EOPNOTSUPP`,
-  # `ENOSYS` or `EINVAL`, which is what the caller below expects.
-  fun fallocate(fd : Int, mode : Int, offset : Int64, length : Int64) : Int
-end
+# macOS has no `fallocate(2)`; a reservation there is refused like one a Linux
+# filesystem does not support, and the file is written without it.
+{% unless flag?(:darwin) %}
+  lib LibC
+    # `fallocate(fd, mode, offset, len)`. `mode` is `FALLOC_FL_*`; a filesystem
+    # that does not support the call or the mode refuses it with `EOPNOTSUPP`,
+    # `ENOSYS` or `EINVAL`, which is what the caller below expects.
+    fun fallocate(fd : Int, mode : Int, offset : Int64, length : Int64) : Int
+  end
+{% end %}
 
 module OpenRsyncCrystalCore
   # `--preallocate`: reserves space for a file the receiving side is about to
@@ -69,7 +73,13 @@ module OpenRsyncCrystalCore
       length = reservation_length(size)
       return false if length <= 0
 
-      allocate = fallocate || ->(target : Int32, mode : Int32, offset : Int64, span : Int64) { LibC.fallocate(target, mode, offset, span) }
+      allocate = fallocate || ->(target : Int32, mode : Int32, offset : Int64, span : Int64) {
+        {% if flag?(:darwin) %}
+          -1
+        {% else %}
+          LibC.fallocate(target, mode, offset, span)
+        {% end %}
+      }
       trim = ftruncate || ->(target : Int32, target_length : Int64) {
         LibC.ftruncate(target, target_length)
       }

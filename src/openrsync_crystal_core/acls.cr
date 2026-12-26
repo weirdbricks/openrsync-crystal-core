@@ -353,7 +353,7 @@ module OpenRsyncCrystalCore
     # and the rename into place keeps what it carries.
     def apply_fd(fd : Int32, acl : Acl, mode : UInt32) : Bool
       bytes = blob(acl, mode, false)
-      LibC.fsetxattr(fd, ACCESS_NAME, bytes.to_unsafe.as(Void*),
+      XattrCalls.fsetxattr(fd, ACCESS_NAME, bytes.to_unsafe.as(Void*),
         bytes.size.to_u64, 0).zero?
     end
 
@@ -362,7 +362,7 @@ module OpenRsyncCrystalCore
     # shown the path is below the sink.
     def apply_path(path : String, acl : Acl, mode : UInt32) : Bool
       bytes = blob(acl, mode, false)
-      LibC.lsetxattr(path, ACCESS_NAME, bytes.to_unsafe.as(Void*),
+      XattrCalls.lsetxattr(path, ACCESS_NAME, bytes.to_unsafe.as(Void*),
         bytes.size.to_u64, 0).zero?
     end
 
@@ -374,7 +374,7 @@ module OpenRsyncCrystalCore
       return remove_default(path) if acl.empty?
 
       bytes = blob(acl, mode, true)
-      LibC.lsetxattr(path, DEFAULT_NAME, bytes.to_unsafe.as(Void*),
+      XattrCalls.lsetxattr(path, DEFAULT_NAME, bytes.to_unsafe.as(Void*),
         bytes.size.to_u64, 0).zero?
     end
 
@@ -385,7 +385,7 @@ module OpenRsyncCrystalCore
     # half-way is an error, and that is refused by the decoding above.
     def fetch_path(path : String, default : Bool = false) : Acl?
       name = default ? DEFAULT_NAME : ACCESS_NAME
-      size = LibC.lgetxattr(path, name, nil, 0)
+      size = XattrCalls.lgetxattr(path, name, nil, 0)
       if size.negative?
         return if no_acl?
 
@@ -393,7 +393,7 @@ module OpenRsyncCrystalCore
       end
 
       value = Bytes.new(size)
-      read = LibC.lgetxattr(path, name, value.to_unsafe.as(Void*), size.to_u64)
+      read = XattrCalls.lgetxattr(path, name, value.to_unsafe.as(Void*), size.to_u64)
       if read.negative?
         return if no_acl?
 
@@ -448,11 +448,22 @@ module OpenRsyncCrystalCore
 
     # The same question for an errno a caller already has.
     def no_acl?(error : Errno) : Bool
-      error == Errno::ENODATA || error == Errno::EOPNOTSUPP || error == Errno::EPERM
+      error == Errno::ENODATA || error == Errno::EOPNOTSUPP || error == Errno::EPERM ||
+        darwin_no_attribute?(error)
+    end
+
+    # macOS answers a missing attribute with `ENOATTR` (93) and an unsupported
+    # file system with `ENOTSUP` (45), neither of which its `Errno` names.
+    private def darwin_no_attribute?(error : Errno) : Bool
+      {% if flag?(:darwin) %}
+        error.value.in?(93, 45)
+      {% else %}
+        false
+      {% end %}
     end
 
     private def remove_default(path : String) : Bool
-      return true if LibC.lremovexattr(path, DEFAULT_NAME).zero?
+      return true if XattrCalls.lremovexattr(path, DEFAULT_NAME).zero?
 
       no_acl?
     end
@@ -591,7 +602,7 @@ module OpenRsyncCrystalCore
     # kernel's own names.
     def read_stored(path : String, default : Bool = false) : Acl?
       name = stored_name(default)
-      size = LibC.lgetxattr(path, name, nil, 0)
+      size = XattrCalls.lgetxattr(path, name, nil, 0)
       return if size.negative? && no_acl?
       return if size.negative?
       if size > MAX_STORED
@@ -600,7 +611,7 @@ module OpenRsyncCrystalCore
       end
 
       value = Bytes.new(size)
-      read = LibC.lgetxattr(path, name, value.to_unsafe.as(Void*), size.to_u64)
+      read = XattrCalls.lgetxattr(path, name, value.to_unsafe.as(Void*), size.to_u64)
       return if read.negative? && no_acl?
       if read.negative?
         raise File::Error.new("Cannot read #{name} (errno #{Errno.value})", file: path)
@@ -614,7 +625,7 @@ module OpenRsyncCrystalCore
     # `--inplace`, which is the one case where a stored blob is already there.
     def read_stored_fd(fd : Int32, default : Bool = false) : Acl?
       name = stored_name(default)
-      size = LibC.fgetxattr(fd, name, nil, 0)
+      size = XattrCalls.fgetxattr(fd, name, nil, 0)
       return if size.negative? && no_acl?
       return if size.negative?
       if size > MAX_STORED
@@ -623,7 +634,7 @@ module OpenRsyncCrystalCore
       end
 
       value = Bytes.new(size)
-      read = LibC.fgetxattr(fd, name, value.to_unsafe.as(Void*), size.to_u64)
+      read = XattrCalls.fgetxattr(fd, name, value.to_unsafe.as(Void*), size.to_u64)
       return if read.negative? && no_acl?
       if read.negative?
         raise Error.new("descriptor #{fd}: cannot read #{name} (errno #{Errno.value})")
@@ -678,13 +689,13 @@ module OpenRsyncCrystalCore
       return true if stored_same?(read_stored(path, default), acl, mode, default)
 
       if default && acl.user_obj.nil?
-        return true if LibC.lremovexattr(path, DEFAULT_STORE).zero?
+        return true if XattrCalls.lremovexattr(path, DEFAULT_STORE).zero?
 
         return no_acl?
       end
 
       bytes = stored_bytes(acl, mode, default)
-      LibC.lsetxattr(path, stored_name(default), bytes.to_unsafe.as(Void*),
+      XattrCalls.lsetxattr(path, stored_name(default), bytes.to_unsafe.as(Void*),
         bytes.size.to_u64, 0).zero?
     end
 
@@ -696,7 +707,7 @@ module OpenRsyncCrystalCore
       return false if default && acl.user_obj.nil?
 
       bytes = stored_bytes(acl, mode, default)
-      LibC.fsetxattr(fd, stored_name(default), bytes.to_unsafe.as(Void*),
+      XattrCalls.fsetxattr(fd, stored_name(default), bytes.to_unsafe.as(Void*),
         bytes.size.to_u64, 0).zero?
     end
 

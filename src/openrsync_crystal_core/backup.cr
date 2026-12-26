@@ -583,7 +583,7 @@ module OpenRsyncCrystalCore
     private def copy_special(from : String, to : String, info : File::Info) : Nil
       held = FileStat.of(from)
       format = special_format(from, info)
-      device = LibC::DevT.new(held.rdev.unsafe_as(UInt32))
+      device = LibC::DevT.new!(held.rdev.unsafe_as(UInt32))
       dir = File.dirname(to)
       tries = 0
       loop do

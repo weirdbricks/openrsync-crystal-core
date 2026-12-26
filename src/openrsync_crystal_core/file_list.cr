@@ -2168,7 +2168,11 @@ module OpenRsyncCrystalCore
 
     # The major half of a device number, as `major()` reads it.
     protected def self.rdev_major(rdev : Int32) : Int32
-      (rdev >> 8) & MAX_RDEV_MAJOR
+      {% if flag?(:darwin) %}
+        (rdev >> 24) & 0xFF
+      {% else %}
+        (rdev >> 8) & MAX_RDEV_MAJOR
+      {% end %}
     end
 
     # A special file has no device number the peer can use, so rsync reports a
@@ -2176,14 +2180,28 @@ module OpenRsyncCrystalCore
     protected def self.rdev_minor(entry : FileEntry) : Int32
       return 0 if entry.fifo? || entry.socket?
 
-      (entry.rdev & 0xFF) | ((entry.rdev >> 12) & ~0xFF)
+      low_half(entry.rdev)
+    end
+
+    private def self.low_half(rdev : Int32) : Int32
+      {% if flag?(:darwin) %}
+        rdev & 0xFFFFFF
+      {% else %}
+        (rdev & 0xFF) | ((rdev >> 12) & ~0xFF)
+      {% end %}
     end
 
     # The number the two halves name, as `makedev()` builds it. Public because
     # the fake-super encoding keeps a device apart in two halves that have to
     # be put back together the same way.
     def self.makedev(major : Int32, minor : Int32) : Int32
-      ((major & MAX_RDEV_MAJOR) << 8) | (minor & 0xFF) | ((minor & ~0xFF) << 12)
+      # The wire carries the halves; the number itself is the host's own
+      # `dev_t`, which macOS splits 8/24 rather than Linux's 12/20.
+      {% if flag?(:darwin) %}
+        (major << 24) | (minor & 0xFFFFFF)
+      {% else %}
+        ((major & MAX_RDEV_MAJOR) << 8) | (minor & 0xFF) | ((minor & ~0xFF) << 12)
+      {% end %}
     end
 
     # Both halves of a device number, for a caller that holds the number rather
@@ -2191,7 +2209,7 @@ module OpenRsyncCrystalCore
     # the wire's view, which zeroes a special's minor; this one splits whatever
     # number it is given, which is what the fake-super attribute records.
     def self.rdev_halves(rdev : Int32) : {Int32, Int32}
-      {rdev_major(rdev), (rdev & 0xFF) | ((rdev >> 12) & ~0xFF)}
+      {rdev_major(rdev), low_half(rdev)}
     end
 
     protected def self.write_link(wire : Wire, entry : FileEntry, options : Options) : Nil

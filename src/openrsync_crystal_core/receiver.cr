@@ -26,8 +26,9 @@ module OpenRsyncCrystalCore
     # `utimensat`'s "do not touch this one" sub-second marker, which the C
     # library spells `UTIME_OMIT` and Crystal's bindings do not declare. The
     # value is the `stat` ABI's: `(1 << 30) - 2`, next to `UTIME_NOW`'s
-    # `(1 << 30) - 1`.
-    UTIME_OMIT = 0x3ffffffe_i64
+    # `(1 << 30) - 1`. macOS spells them -2 and -1 (`sys/stat.h`); the Linux
+    # number there would be an out-of-range nanosecond count.
+    UTIME_OMIT = {% if flag?(:darwin) %} -2_i64 {% else %} 0x3ffffffe_i64 {% end %}
 
     # Longest literal run a single token may name. A sender reads a file in
     # chunks of this size, so it never writes a longer one; a bigger token is
@@ -5254,7 +5255,7 @@ module OpenRsyncCrystalCore
       end
 
       kind = LibC::ModeT.new(entry.mode & FileEntry::FORMAT_MASK)
-      device = LibC::DevT.new(entry.rdev.unsafe_as(UInt32))
+      device = LibC::DevT.new!(entry.rdev.unsafe_as(UInt32))
       raise File::Error.from_errno("mknod", file: path) unless LibC.mknod(path, kind | special_mode(entry).to_u, device).zero?
     end
 

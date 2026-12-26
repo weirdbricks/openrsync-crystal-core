@@ -4,15 +4,94 @@
 # descriptor, which is where a received file's own attributes belong.
 require "beryl/crypto/compatibility/message_digest_5"
 
-lib LibC
-  fun llistxattr(path : Char*, list : Char*, size : SizeT) : SSizeT
-  fun lgetxattr(path : Char*, name : Char*, value : Void*, size : SizeT) : SSizeT
-  fun lsetxattr(path : Char*, name : Char*, value : Void*, size : SizeT, flags : Int) : Int
-  fun lremovexattr(path : Char*, name : Char*) : Int
-  fun fsetxattr(fd : Int, name : Char*, value : Void*, size : SizeT, flags : Int) : Int
-  fun fgetxattr(fd : Int, name : Char*, value : Void*, size : SizeT) : SSizeT
-  fun flistxattr(fd : Int, list : Char*, size : SizeT) : SSizeT
-  fun fremovexattr(fd : Int, name : Char*) : Int
+{% unless flag?(:darwin) %}
+  lib LibC
+    fun llistxattr(path : Char*, list : Char*, size : SizeT) : SSizeT
+    fun lgetxattr(path : Char*, name : Char*, value : Void*, size : SizeT) : SSizeT
+    fun lsetxattr(path : Char*, name : Char*, value : Void*, size : SizeT, flags : Int) : Int
+    fun lremovexattr(path : Char*, name : Char*) : Int
+    fun fsetxattr(fd : Int, name : Char*, value : Void*, size : SizeT, flags : Int) : Int
+    fun fgetxattr(fd : Int, name : Char*, value : Void*, size : SizeT) : SSizeT
+    fun flistxattr(fd : Int, list : Char*, size : SizeT) : SSizeT
+    fun fremovexattr(fd : Int, name : Char*) : Int
+  end
+{% end %}
+
+module OpenRsyncCrystalCore
+  # The Linux shape of the extended-attribute calls on every system. On macOS
+  # the namespaces differ too (no `user.`/`system.` prefixes are enforced, and
+  # POSIX ACLs are not attributes), which these calls do not translate.
+  # :nodoc:
+  module XattrCalls
+    extend self
+
+    # `XATTR_NOFOLLOW`
+    NOFOLLOW = 1
+
+    def llistxattr(path, list, size)
+      {% if flag?(:darwin) %}
+        LibC.listxattr(path, list, size, NOFOLLOW)
+      {% else %}
+        LibC.llistxattr(path, list, size)
+      {% end %}
+    end
+
+    def lgetxattr(path, name, value, size)
+      {% if flag?(:darwin) %}
+        LibC.getxattr(path, name, value, size, 0, NOFOLLOW)
+      {% else %}
+        LibC.lgetxattr(path, name, value, size)
+      {% end %}
+    end
+
+    def lsetxattr(path, name, value, size, flags)
+      {% if flag?(:darwin) %}
+        LibC.setxattr(path, name, value, size, 0, flags | NOFOLLOW)
+      {% else %}
+        LibC.lsetxattr(path, name, value, size, flags)
+      {% end %}
+    end
+
+    def lremovexattr(path, name)
+      {% if flag?(:darwin) %}
+        LibC.removexattr(path, name, NOFOLLOW)
+      {% else %}
+        LibC.lremovexattr(path, name)
+      {% end %}
+    end
+
+    def flistxattr(fd, list, size)
+      {% if flag?(:darwin) %}
+        LibC.darwin_flistxattr(fd, list, size, 0)
+      {% else %}
+        LibC.flistxattr(fd, list, size)
+      {% end %}
+    end
+
+    def fgetxattr(fd, name, value, size)
+      {% if flag?(:darwin) %}
+        LibC.darwin_fgetxattr(fd, name, value, size, 0, 0)
+      {% else %}
+        LibC.fgetxattr(fd, name, value, size)
+      {% end %}
+    end
+
+    def fsetxattr(fd, name, value, size, flags)
+      {% if flag?(:darwin) %}
+        LibC.darwin_fsetxattr(fd, name, value, size, 0, flags)
+      {% else %}
+        LibC.fsetxattr(fd, name, value, size, flags)
+      {% end %}
+    end
+
+    def fremovexattr(fd, name)
+      {% if flag?(:darwin) %}
+        LibC.darwin_fremovexattr(fd, name, 0)
+      {% else %}
+        LibC.fremovexattr(fd, name)
+      {% end %}
+    end
+  end
 end
 
 module OpenRsyncCrystalCore
@@ -418,14 +497,14 @@ module OpenRsyncCrystalCore
       value = text.to_slice
       return true if value_at(path, STAT_NAME) == value
 
-      LibC.lsetxattr(path, STAT_NAME, value.to_unsafe.as(Void*), value.size.to_u64, 0).zero?
+      XattrCalls.lsetxattr(path, STAT_NAME, value.to_unsafe.as(Void*), value.size.to_u64, 0).zero?
     end
 
     # Removes one path's stored stat, if it has one. An entry whose stat landed
     # as the sender described it has nothing left to keep, and a value that
     # only repeats the file's own metadata would be a second truth.
     def clear_stat(path : String) : Nil
-      LibC.lremovexattr(path, STAT_NAME)
+      XattrCalls.lremovexattr(path, STAT_NAME)
     end
 
     # Longest link target this port recovers from a placeholder. A target is a
@@ -983,24 +1062,24 @@ module OpenRsyncCrystalCore
     end
 
     private def names(path : String) : Array(String)
-      size = LibC.llistxattr(path, nil, 0)
+      size = XattrCalls.llistxattr(path, nil, 0)
       # A file system with no attribute support, or a name that vanished,
       # carries nothing: the walk has already counted a file it could not read.
       return [] of String if size <= 0
 
       buffer = Bytes.new(size)
-      read = LibC.llistxattr(path, buffer.to_unsafe.as(LibC::Char*), size.to_u64)
+      read = XattrCalls.llistxattr(path, buffer.to_unsafe.as(LibC::Char*), size.to_u64)
       return [] of String if read <= 0
 
       split_names(buffer[0, read])
     end
 
     private def fd_names(fd : Int32) : Array(String)
-      size = LibC.flistxattr(fd, nil, 0)
+      size = XattrCalls.flistxattr(fd, nil, 0)
       return [] of String if size <= 0
 
       buffer = Bytes.new(size)
-      read = LibC.flistxattr(fd, buffer.to_unsafe.as(LibC::Char*), size.to_u64)
+      read = XattrCalls.flistxattr(fd, buffer.to_unsafe.as(LibC::Char*), size.to_u64)
       return [] of String if read <= 0
 
       split_names(buffer[0, read])
@@ -1027,11 +1106,11 @@ module OpenRsyncCrystalCore
     # the cap is what keeps a sender from describing a set its peer's reader
     # would refuse.
     def value_at(path : String, name : String) : Bytes?
-      size = LibC.lgetxattr(path, name, nil, 0)
+      size = XattrCalls.lgetxattr(path, name, nil, 0)
       return if size.negative? || size > MAX_DATUM
 
       value = Bytes.new(size)
-      read = LibC.lgetxattr(path, name, value.to_unsafe.as(Void*), size.to_u64)
+      read = XattrCalls.lgetxattr(path, name, value.to_unsafe.as(Void*), size.to_u64)
       return if read.negative?
 
       value[0, read]
@@ -1055,11 +1134,11 @@ module OpenRsyncCrystalCore
     end
 
     private def set_fd(fd : Int32, name : String, value : Bytes) : Bool
-      LibC.fsetxattr(fd, name, value.to_unsafe.as(Void*), value.size.to_u64, 0).zero?
+      XattrCalls.fsetxattr(fd, name, value.to_unsafe.as(Void*), value.size.to_u64, 0).zero?
     end
 
     private def set_path(path : String, name : String, value : Bytes) : Bool
-      LibC.lsetxattr(path, name, value.to_unsafe.as(Void*), value.size.to_u64, 0).zero?
+      XattrCalls.lsetxattr(path, name, value.to_unsafe.as(Void*), value.size.to_u64, 0).zero?
     end
 
     # The destination's names the sender did not send, removed one by one.
@@ -1069,7 +1148,7 @@ module OpenRsyncCrystalCore
         next if sent.includes?(name)
         next unless policy.removable?(name)
 
-        failures += 1 unless LibC.lremovexattr(path, name).zero?
+        failures += 1 unless XattrCalls.lremovexattr(path, name).zero?
       end
       failures
     end
@@ -1082,7 +1161,7 @@ module OpenRsyncCrystalCore
         next if sent.includes?(name)
         next unless policy.removable?(name)
 
-        failures += 1 unless LibC.fremovexattr(fd, name).zero?
+        failures += 1 unless XattrCalls.fremovexattr(fd, name).zero?
       end
       failures
     end
