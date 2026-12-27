@@ -345,7 +345,6 @@ module OpenRsyncCrystalCore
           end
 
           compat = 0_u32
-          seed = 0
           begin
             if protocol >= 30
               value = wire.read_varint

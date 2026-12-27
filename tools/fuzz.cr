@@ -247,7 +247,7 @@ def options(r : Rnd) : Array(String)
   else
     table += [{"--inc-recursive", 0.4}]
   end
-  table.each { |(f, p)| o << f if r.p(p) }
+  table.each { |(flag, probability)| o << flag if r.p(probability) }
   o << r.pick(["--delete", "--delete", "--delete-before", "--delete-during", "--delete-after", "--delete-delay", "--delete-excluded"]) if r.p(0.5)
   o << "--max-delete=#{r.int(0, 4)}" if r.p(0.05)
   if r.p(0.15)

@@ -800,7 +800,7 @@ class LocalTreeTest < Minitest::Test
         chunk_names(chunks.first)
       refute chunks.first.entries.first.entry.implied_dir?
       assert_equal %w[other sub sub/deep],
-        chunks[1..].compact_map { |chunk| chunk.parent.try(&.entry.name) }.sort!
+        chunks[1..].compact_map(&.parent.try(&.entry.name)).sort!
     end
   end
 

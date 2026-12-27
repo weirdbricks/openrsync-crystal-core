@@ -17,7 +17,7 @@ license: ISC
 dependencies:
   zstd:
     github: weirdbricks/zstd.cr
-    tag: v0.1.2
+    tag: v0.2.0
   beryl:
     github: amberframework/beryl
     # v0.2.14, pinned by commit because an upstream tag can be moved. Only its
@@ -34,7 +34,7 @@ development_dependencies:
     commit: d887b2a49ca15e64ddc189d07e0fd95cb7a2ff5b
   ameba:
     github: crystal-ameba/ameba
-    version: "1.7.0"
+    version: "1.7.1"
   minitest:
     github: weirdbricks/minitest.cr
     tag: v1.8.2-weirdbricks.1

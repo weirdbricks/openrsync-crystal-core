@@ -138,7 +138,7 @@ module OpenRsyncCrystalCore
         {@new_file, 0x2000_u16}, {@local_change || @hard_link, 0x4000_u16},
         {@transfer, 0x8000_u16},
       }
-      bits.sum(0_u16) { |(on, bit)| on ? bit : 0_u16 }
+      bits.sum(0_u16) { |(enabled, bit)| enabled ? bit : 0_u16 }
     end
 
     # The eleven characters, for an item of `mode`.

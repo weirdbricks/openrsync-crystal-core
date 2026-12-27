@@ -241,8 +241,8 @@ class StatsTest < Minitest::Test
       {1234567_i64, OpenRsyncCrystalCore::HumanLevel::Binary}     => "1.18M",
       {1234567_i64, OpenRsyncCrystalCore::HumanLevel::Grouped}    => "1,234,567",
       {1234567_i64, OpenRsyncCrystalCore::HumanLevel::Plain}      => "1234567",
-    }.each do |(value, at), expected|
-      assert_equal expected, OpenRsyncCrystalCore::TransferStats.size_text(value, at), "#{value} at #{at}"
+    }.each do |(value, level), expected|
+      assert_equal expected, OpenRsyncCrystalCore::TransferStats.size_text(value, level), "#{value} at #{level}"
     end
 
     assert_equal "2.47M", OpenRsyncCrystalCore::TransferStats.rate_text(2469992.0, OpenRsyncCrystalCore::HumanLevel::Decimal)
