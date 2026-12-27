@@ -18,5 +18,5 @@ shards:
 
   zstd:
     git: https://github.com/weirdbricks/zstd.cr.git
-    version: 0.1.1+git.commit.1b7057b383e103072a6a83c4058bfa0833d22462
+    version: 0.1.2+git.commit.fdef50f766efc3f0f308767d2f82fd21720afd68
 
