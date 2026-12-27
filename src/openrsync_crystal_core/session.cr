@@ -1072,15 +1072,15 @@ module OpenRsyncCrystalCore
       nil
     end
 
-    # The menu as this build can honour it: zstd and lz4 are left out when
-    # their codec is unavailable, which is rsync's own build-time condition
-    # moved to where it can be checked.
+    # The menu as this build can honour it: lz4 is left out when its codec
+    # is unavailable, which is rsync's own build-time condition moved to
+    # where it can be checked. zstd is always offered: its codec is the
+    # pure-Crystal `zstd` shard.
     private def offered_menu : String
       COMPRESSION_MENU.split(/\s+/).reject do |name|
         case name
-        when "zstd" then !Zstd.available?
-        when "lz4"  then !Lz4.available?
-        else             false
+        when "lz4" then !Lz4.available?
+        else            false
         end
       end.join(' ')
     end

@@ -106,14 +106,7 @@ class ServerInteropTest < Minitest::Test
     assert session.varint_flist_flags?, "the server did not announce `v`"
     assert_equal OpenRsyncCrystalCore::Checksum::Algorithm::XXH128,
       session.checksum_algorithm
-    expected = if OpenRsyncCrystalCore::Zstd.available?
-                 OpenRsyncCrystalCore::Compression::Zstd
-               elsif OpenRsyncCrystalCore::Lz4.available?
-                 OpenRsyncCrystalCore::Compression::Lz4
-               else
-                 OpenRsyncCrystalCore::Compression::Zlibx
-               end
-    assert_equal expected, session.compression
+    assert_equal OpenRsyncCrystalCore::Compression::Zstd, session.compression
   end
 
   # #211: a per-directory rule file this server cannot read is no rules, so the
@@ -635,7 +628,7 @@ class ServerInteropTest < Minitest::Test
   # side's command line, so both ends write the stream it names.
   def test_an_explicit_compression_choice_reaches_the_sink_in_both_directions
     methods = ["zlibx"]
-    methods.unshift("zstd") if OpenRsyncCrystalCore::Zstd.available?
+    methods.unshift("zstd")
     methods.each do |method|
       [30, 31].each do |protocol|
         word = "--compress-choice=#{method}"

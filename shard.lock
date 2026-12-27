@@ -16,3 +16,7 @@ shards:
     git: https://github.com/weirdbricks/minitest.cr.git
     version: 1.8.2+git.commit.07ca8dab675476c7ee5a274d684faa8e7954f434
 
+  zstd:
+    git: https://github.com/weirdbricks/zstd.cr.git
+    version: 0.1.1+git.commit.1b7057b383e103072a6a83c4058bfa0833d22462
+

@@ -1,5 +1,6 @@
 require "compress/zlib"
 require "lib_z"
+require "zstd"
 {% if flag?(:with_flint) %}
   require "flint"
 {% end %}
@@ -659,103 +660,104 @@ module OpenRsyncCrystalCore
     end
   end
 
-  # The zstd compressor behind a `zstd` transfer, ported from
-  # `send_zstd_token()`'s `ZSTD_compressStream2` loops.
+  # The zstd compressor behind a `zstd` transfer.
   #
-  # It lives for the whole transfer, not one file: rsync never resets its
-  # `ZSTD_CCtx` between files (only the zlib path calls `deflateReset`), so one
-  # frame stays open across every file and a fresh context would start a frame
-  # the peer's decompressor is not expecting. Literal runs are fed with
-  # `ZSTD_e_continue` and closed with `ZSTD_e_flush`, which is the signal that
-  # lets the receiver finish the file; nothing is trimmed, unlike `zlibx`.
+  # It lives for the whole transfer, not one file: one `::Zstd::StreamingEncoder`
+  # frame stays open across every file (feed with `Continue`, flush per file,
+  # never `finish` -- rsync never sends `ZSTD_e_end`, so no final block or
+  # checksum ever travels). Compressed output is framed in chunks of at most
+  # `Compressed::MAX_DATA_COUNT` bytes; a partial frame stays buffered in
+  # `@framed` across `feed` calls until it fills or `flush` emits it.
   class ZstdEncoder
     getter wire : Wire
 
-    @cctx : Pointer(Void)
+    @encoder : ::Zstd::StreamingEncoder
     @framed : Bytes
-    @out : Zstd::OutBuffer
-    @in : Zstd::InBuffer
+    @framed_pos : Int32
     @closed : Bool
 
     def initialize(@wire : Wire, level : Int32 = Compressed::ZSTD_DEFAULT_LEVEL)
-      @cctx = Zstd.create_cctx
-      raise Error.new("zstd compressor could not be created") if @cctx.null?
-
+      @encoder = self.class.make_encoder(level)
       @framed = Bytes.new(Compressed::MAX_DATA_COUNT)
-      @out = Zstd::OutBuffer.new
-      @out.dst = @framed.to_unsafe
-      @out.size = 0_u64
-      @out.pos = 0_u64
-      @in = Zstd::InBuffer.new
-      @in.src = Pointer(UInt8).null
-      @in.size = 0_u64
-      @in.pos = 0_u64
-      check(Zstd.set_parameter(@cctx, Zstd::C_COMPRESSION_LEVEL, level))
+      @framed_pos = 0
       @closed = false
     end
 
+    def self.make_encoder(level : Int32) : ::Zstd::StreamingEncoder
+      ::Zstd::StreamingEncoder.new(level: level, checksum: false)
+    rescue ex : ::Zstd::Error | ArgumentError
+      raise Error.new("zstd compressor failed: #{ex.message}")
+    end
+
     # Compresses one literal chunk, emitting every frame that fills up. Output
-    # that does not fill a frame stays in the context for the next call, the
-    # way rsync keeps its own output buffer between calls.
+    # that does not fill a frame stays buffered for the next call, the way
+    # rsync keeps its own output buffer between calls.
     def feed(bytes : Bytes) : Nil
       return if bytes.empty?
+      raise Error.new("zstd compressor is closed") if @closed
 
-      @in.src = bytes.to_unsafe
-      @in.size = bytes.size.to_u64
-      @in.pos = 0_u64
-      while @in.pos < @in.size
-        fresh_output if @out.size.zero?
-        check(Zstd.compress_stream2(@cctx, pointerof(@out), pointerof(@in),
-          Zstd::EndDirective::Continue))
-        emit_full_frame
-      end
-    end
-
-    # Ends the current literal run: flushes the context's state and sends
-    # whatever it produced, then keeps going while the context still has output
-    # owed to the peer.
-    def flush : Nil
-      loop do
-        fresh_output if @out.size.zero?
-        @in.src = Pointer(UInt8).null
-        @in.size = 0_u64
-        @in.pos = 0_u64
-        rest = Zstd.compress_stream2(@cctx, pointerof(@out), pointerof(@in),
-          Zstd::EndDirective::Flush)
-        check(rest)
-        if @out.pos > 0
-          Compressed.write_frame(@wire, @framed[0, @out.pos.to_i32])
-          @out.size = 0_u64
+      rest = bytes
+      until rest.empty?
+        begin
+          result = @encoder.feed(rest, @framed[@framed_pos, @framed.size - @framed_pos])
+        rescue ex : ::Zstd::Error | ArgumentError
+          raise Error.new("zstd compressor failed: #{ex.message}")
         end
-        break if rest.zero?
-
-        @out.size = 0_u64
+        @framed_pos += result.output_written
+        rest = rest[result.input_consumed, rest.size - result.input_consumed] if result.input_consumed > 0
+        emit_full_frame
+        if result.input_consumed.zero? && result.output_written.zero? && !rest.empty?
+          raise Error.new("zstd compressor stalled")
+        end
+        break if result.need_more_input?
       end
+      nil
     end
 
+    # Ends the current literal run: flushes the encoder (a non-final block,
+    # never a final one) and sends whatever it produced, looping until the
+    # flush is fully drained (`flush_complete?`).
+    def flush : Nil
+      raise Error.new("zstd compressor is closed") if @closed
+
+      loop do
+        begin
+          result = @encoder.flush(@framed[@framed_pos, @framed.size - @framed_pos])
+        rescue ex : ::Zstd::Error | ArgumentError
+          raise Error.new("zstd compressor failed: #{ex.message}")
+        end
+        @framed_pos += result.output_written
+        emit_full_frame
+        break if result.flush_complete?
+        raise Error.new("zstd compressor stalled") if result.output_written.zero? && @framed_pos.zero?
+      end
+      if @framed_pos > 0
+        Compressed.write_frame(@wire, @framed[0, @framed_pos])
+        @framed_pos = 0
+      end
+      nil
+    end
+
+    # Drops the encoder without finalizing it: no final block, no checksum,
+    # and any buffered input or undrained output is discarded (`abandon`).
+    # Idempotent.
     def close : Nil
       return if @closed
 
       @closed = true
-      Zstd.free_cctx(@cctx)
-    end
-
-    private def fresh_output : Nil
-      @out.dst = @framed.to_unsafe
-      @out.size = Compressed::MAX_DATA_COUNT.to_u64
-      @out.pos = 0_u64
+      begin
+        @encoder.abandon
+      rescue ::Zstd::Error
+        nil
+      end
+      nil
     end
 
     private def emit_full_frame : Nil
-      return unless @out.pos == @out.size
+      return unless @framed_pos == @framed.size
 
-      Compressed.write_frame(@wire, @framed[0, @out.pos.to_i32])
-      @out.size = 0_u64
-    end
-
-    private def check(code : LibC::SizeT) : Nil
-      return unless Zstd.error?(code)
-      raise Error.new("zstd compressor failed: #{Zstd.error_name(code)}")
+      Compressed.write_frame(@wire, @framed)
+      @framed_pos = 0
     end
   end
 
@@ -876,64 +878,72 @@ module OpenRsyncCrystalCore
   # `recv_zstd_token()`. Its output buffer is twice zstd's recommended stream
   # size, which is what tells rsync (and this port) whether a frame was fully
   # consumed by one call: input drained and output short of full.
+  #
+  # One `::Zstd::StreamingDecoder` is shared across every file of a transfer:
+  # the sender's frame stays open, so `start` only hands over the next wire
+  # frame's payload and the decoder's state carries on. `decode` makes exactly
+  # one decompression call into `@output`; callers drain pending output by
+  # calling it again (with no input left, it offers empty input).
   class ZstdDecoder
     # The decompressed bytes one `decode` call produced, from the start.
     getter output : Bytes
 
-    @dctx : Pointer(Void)
-    @in : Zstd::InBuffer
-    @out : Zstd::OutBuffer
+    @decoder : ::Zstd::StreamingDecoder
+    @input : Bytes
+    @input_pos : Int32
     @closed : Bool
 
     def initialize
-      @dctx = Zstd.create_dctx
-      raise Error.new("zstd decompressor could not be created") if @dctx.null?
-
-      @output = Bytes.new((Zstd.dstream_out_size * 2).to_i32)
-      @in = Zstd::InBuffer.new
-      @in.src = Pointer(UInt8).null
-      @in.size = 0_u64
-      @in.pos = 0_u64
-      @out = Zstd::OutBuffer.new
-      @out.dst = @output.to_unsafe
-      @out.size = @output.size.to_u64
-      @out.pos = 0_u64
+      @decoder = ::Zstd::StreamingDecoder.new(verify_checksum: true)
+      @output = Bytes.new(Zstd.dstream_out_size * 2)
+      @input = Bytes.empty
+      @input_pos = 0
       @closed = false
     end
 
-    # Hands the decoder one frame of compressed payload.
+    # Hands the decoder one wire frame's compressed payload. The frame's
+    # position resets; the decoder itself does not.
     def start(frame : Bytes) : Nil
-      @in.src = frame.to_unsafe
-      @in.size = frame.size.to_u64
-      @in.pos = 0_u64
+      @input = frame
+      @input_pos = 0
+      nil
     end
 
     # One decompression call, returning how many bytes it wrote to `output`.
+    # Input the decoder did not take stays buffered here for the next call,
+    # and pending output drains across repeated calls with empty input.
     def decode : Int32
-      @out.dst = @output.to_unsafe
-      @out.size = @output.size.to_u64
-      @out.pos = 0_u64
-      code = Zstd.decompress_stream(@dctx, pointerof(@out), pointerof(@in))
-      check(code)
-      @out.pos.to_i32
+      raise ProtocolError.new("zstd decompressor is closed") if @closed
+
+      begin
+        result = if @input_pos < @input.size
+                   @decoder.feed(@input[@input_pos, @input.size - @input_pos], @output)
+                 else
+                   @decoder.next_output(@output)
+                 end
+      rescue ex : ::Zstd::Error | ArgumentError
+        raise ProtocolError.new("zstd decompressor failed: #{ex.message}")
+      end
+      @input_pos += result.input_consumed
+      result.output_produced
     end
 
-    # Whether the call drained its input without filling the output, which is
-    # where rsync goes back to reading flag bytes.
+    # Whether the call drained its input without filling the output (and no
+    # decoded output remains pending), which is where rsync goes back to
+    # reading flag bytes.
     def drained?(produced : Int32) : Bool
-      @in.pos == @in.size && produced < @output.size
+      @input_pos == @input.size && produced < @output.size &&
+        @decoder.pending_output_size.zero?
     end
 
+    # Releases the decoder. Idempotent; an open frame is simply dropped, so
+    # a caller that has not drained it through `decode` loses the tail --
+    # exactly what freeing the old context did.
     def close : Nil
       return if @closed
 
       @closed = true
-      Zstd.free_dctx(@dctx)
-    end
-
-    private def check(code : LibC::SizeT) : Nil
-      return unless Zstd.error?(code)
-      raise ProtocolError.new("zstd decompressor failed: #{Zstd.error_name(code)}")
+      nil
     end
   end
 

@@ -1188,17 +1188,14 @@ module OpenRsyncCrystalCore
                           "writes (#{COMPRESSION_METHODS.keys.join(", ")})")
         end
 
-        # zstd and lz4 are the methods whose libraries are loaded at run time,
-        # so a host without one has no way to write the stream the name asks
-        # for. That is rsync's own build-time condition, moved to where it can
-        # be checked.
+        # lz4 is a method whose library is loaded at run time, so a host
+        # without one has no way to write the stream the name asks for. That
+        # is rsync's own build-time condition, moved to where it can be
+        # checked. (zstd needs no such check: its codec is the pure-Crystal
+        # `zstd` shard, always available.)
         if method.lz4? && !Lz4.available?
           raise Error.new("refusing --compress-choice=#{value.inspect}: the lz4 " \
                           "method needs liblz4, which could not be loaded")
-        end
-        if method.zstd? && !Zstd.available?
-          raise Error.new("refusing --compress-choice=#{value.inspect}: the zstd " \
-                          "method needs libzstd, which could not be loaded")
         end
 
         method

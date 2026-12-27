@@ -775,9 +775,7 @@ class ServerArgvTest < Minitest::Test
       "-logDtpre.iLsfxCIvu --no-compress"    => OpenRsyncCrystalCore::Compression::None,
       "-logDtpre.iLsfxCIvu --no-compress -z" => OpenRsyncCrystalCore::Compression::Zlib,
     }
-    if OpenRsyncCrystalCore::Zstd.available?
-      cases["-logDtpre.iLsfxCIvu --compress-choice=zstd"] = OpenRsyncCrystalCore::Compression::Zstd
-    end
+    cases["-logDtpre.iLsfxCIvu --compress-choice=zstd"] = OpenRsyncCrystalCore::Compression::Zstd
     cases.each do |words, expected|
       invocation = parse_words("--server #{words} . dest/")
 
@@ -892,17 +890,12 @@ class ServerArgvTest < Minitest::Test
     end
   end
 
-  def test_the_zstd_choice_follows_the_library_it_needs
-    if OpenRsyncCrystalCore::Zstd.available?
-      invocation = parse_words("--server -r --compress-choice=zstd . dest/")
+  # zstd's codec is the pure-Crystal `zstd` shard, so the choice is always
+  # writable and never refused for a missing library.
+  def test_the_zstd_choice_is_always_writable
+    invocation = parse_words("--server -r --compress-choice=zstd . dest/")
 
-      assert_equal OpenRsyncCrystalCore::Compression::Zstd, invocation.compression
-    else
-      error = assert_raises(OpenRsyncCrystalCore::Error) do
-        parse_words("--server -r --compress-choice=zstd . dest/")
-      end
-      assert_includes error.message.to_s, "libzstd"
-    end
+    assert_equal OpenRsyncCrystalCore::Compression::Zstd, invocation.compression
   end
 
   def test_a_delete_timing_keeps_its_timing

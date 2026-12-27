@@ -189,10 +189,6 @@ end
 class ZstdCompressTest < Minitest::Test
   alias Item = String | Int32 | Symbol
 
-  def setup
-    skip "libzstd is not installed" unless OpenRsyncCrystalCore::Zstd.available?
-  end
-
   # One encoder for the whole test transfer, the way a session owns one, and a
   # writer per file that only carries the run bookkeeping.
   private def encode(&) : IO::Memory
@@ -486,8 +482,6 @@ class PlainTokenTest < Minitest::Test
   end
 
   def test_a_zstd_decoder_closes_twice
-    skip "libzstd is not installed" unless OpenRsyncCrystalCore::Zstd.available?
-
     decoder = OpenRsyncCrystalCore::ZstdDecoder.new
     decoder.close
     decoder.close

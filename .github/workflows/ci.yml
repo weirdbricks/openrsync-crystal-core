@@ -54,8 +54,9 @@ jobs:
 
       # The standard library's Digest classes wrap OpenSSL. The core uses its own
       # digests and beryl's MD5 instead, and one stray require would bring
-      # libcrypto back into every program that uses it. The optional codecs are
-      # loaded at run time, so neither libzstd nor liblz4 may be a NEEDED entry.
+      # libcrypto back into every program that uses it. zstd is pure Crystal
+      # and lz4 is loaded at run time, so neither libzstd nor liblz4 may be a
+      # NEEDED entry.
       - name: No OpenSSL or mandatory codec libraries in the core
         run: |
           sudo apt-get update
@@ -94,7 +95,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y acl attr libacl1-dev libattr1-dev liblz4-dev \
-            libssl-dev libxxhash-dev libzstd-dev zlib1g-dev
+            libssl-dev libxxhash-dev zlib1g-dev
 
       - name: Cache stock rsync
         id: rsync

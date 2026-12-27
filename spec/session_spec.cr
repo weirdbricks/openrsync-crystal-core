@@ -415,8 +415,7 @@ class SessionTest < Minitest::Test
   # role settles one from its argv.
   private def available_compression_names : Array(String)
     ["zstd", "lz4", "zlibx", "zlib"].reject do |name|
-      (name == "zstd" && !OpenRsyncCrystalCore::Zstd.available?) ||
-        (name == "lz4" && !OpenRsyncCrystalCore::Lz4.available?)
+      name == "lz4" && !OpenRsyncCrystalCore::Lz4.available?
     end
   end
 

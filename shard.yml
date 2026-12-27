@@ -15,6 +15,9 @@ crystal: ">= 1.20.0"
 license: ISC
 
 dependencies:
+  zstd:
+    github: weirdbricks/zstd.cr
+    tag: v0.1.1
   beryl:
     github: amberframework/beryl
     # v0.2.14, pinned by commit because an upstream tag can be moved. Only its

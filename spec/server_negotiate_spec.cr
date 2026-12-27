@@ -30,13 +30,7 @@ class ServerNegotiateTest < Minitest::Test
   # sits with the first available codec's named total and clearly apart
   # from the legacy zlib choice's, in both directions (issue 296).
   def test_a_bare_z_negotiates_the_first_available_codec_in_both_directions
-    method = if OpenRsyncCrystalCore::Zstd.available?
-               "zstd"
-             elsif OpenRsyncCrystalCore::Lz4.available?
-               "lz4"
-             else
-               "zlibx"
-             end
+    method = "zstd"
     bare = push_total(%w[-a -z --protocol=31])
     method_total = push_total(["-a", "--compress-choice=#{method}", "--protocol=31"])
     zlib = push_total(%w[-a --compress-choice=zlib --protocol=31])
@@ -103,10 +97,8 @@ class ServerNegotiateTest < Minitest::Test
 
     bare = push_total(%w[-a -z --protocol=31])
     level0 = push_total(%w[-a -z --compress-level=0 --protocol=31])
-    if OpenRsyncCrystalCore::Zstd.available? || OpenRsyncCrystalCore::Lz4.available?
-      assert (bare - level0).abs < CLEARLY_APART,
-        "push: -z with level 0 (#{level0}) did not negotiate as bare -z (#{bare})"
-    end
+    assert (bare - level0).abs < CLEARLY_APART,
+      "push: -z with level 0 (#{level0}) did not negotiate as bare -z (#{bare})"
   end
 
   # No checksum named: the client's `v` asks this server for its list and
@@ -146,8 +138,6 @@ class ServerNegotiateTest < Minitest::Test
   # there and read plain bytes as compressed tokens).
   def test_each_named_compression_choice_lands_in_both_directions
     %w[zlib zlibx zstd lz4].each do |choice|
-      skip "zstd library absent" if choice == "zstd" &&
-                                    !OpenRsyncCrystalCore::Zstd.available?
       skip "lz4 codec absent" if choice == "lz4" &&
                                  !OpenRsyncCrystalCore::Lz4.available?
 
