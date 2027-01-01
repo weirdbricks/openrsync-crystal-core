@@ -105,8 +105,13 @@ Reports are pulled, not pushed: hand an `IO` to `Receiver#itemize_io` /
 
 Crystal ≥ 1.20.0 and zlib. `zstd` is provided by the pure-Crystal
 [zstd.cr](https://github.com/weirdbricks/zstd.cr) shard (no `libzstd` needed)
-and is always offered; `lz4` uses `liblz4`, which is optional and left out of
-the offered methods when absent. A build compiled with `-Dwith_flint` (after adding
+and is always offered. The xxhash digests are pure-Crystal (`XXHash`), and a
+default build never `dlopen`s a native codec library, so a peer's name list
+cannot make this side load native code: `lz4` is left out of the offered
+methods unless the build asks for native acceleration. A build compiled with
+`-Dallow_native_dlopen` restores the run-time probes of `liblz4.so.1` and
+`libxxhash.so.0`, left out when absent the way rsync's build-time checks
+behave. A build compiled with `-Dwith_flint` (after adding
 [flint](https://github.com/paddor/flint.cr) to the program's dependencies, or
 in this repository where it is a development dependency) instead uses Flint's
 pure-Crystal LZ4 blocks and needs no `liblz4`. No OpenSSL: MD5 comes from

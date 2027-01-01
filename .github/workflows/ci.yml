@@ -55,8 +55,8 @@ jobs:
       # The standard library's Digest classes wrap OpenSSL. The core uses its own
       # digests and beryl's MD5 instead, and one stray require would bring
       # libcrypto back into every program that uses it. zstd is pure Crystal
-      # and lz4 is loaded at run time, so neither libzstd nor liblz4 may be a
-      # NEEDED entry.
+      # and a default build never dlopens a native codec (review finding CP-4),
+      # so neither libzstd nor liblz4 may be a NEEDED entry.
       - name: No OpenSSL or mandatory codec libraries in the core
         run: |
           sudo apt-get update
@@ -72,6 +72,16 @@ jobs:
         run: |
           crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings -Dwith_flint src/openrsync_crystal_core.cr -o /dev/null
           crystal run -Dwith_flint spec/compress_spec.cr
+
+      # Native codecs are opt-in (review finding CP-4): the default build never
+      # dlopens them. This build asks for them on a host with both libraries,
+      # so the kept native path stays covered.
+      - name: Native dlopen opt-in
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y liblz4-dev libxxhash-dev
+          crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings -Dallow_native_dlopen src/openrsync_crystal_core.cr -o /dev/null
+          crystal run -Dallow_native_dlopen spec/libxxhash_spec.cr spec/compress_spec.cr
 
       # Every spec file must be in exactly one shard (see tools/spec_shards.cr).
       - name: Shard coverage

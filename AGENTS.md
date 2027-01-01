@@ -165,7 +165,11 @@ What 30 changes, in the order a transfer meets it:
   file-list field, the block sums, the redo request and the sender's whole-file
   digest all follow — a wrong-width digest from a peer is refused rather than
   padded. `xxh64` and `xxh3`/`xxh128` are `XXHash` in this repo, written from
-  the algorithm spec. Two seeds, and they are not
+  the algorithm spec, and a default build runs only those pure-Crystal states:
+  the optional `LibXxhash` binding `dlopen`s `libxxhash.so.0` only in a build
+  compiled with `-Dallow_native_dlopen` (review finding CP-4: peer input must
+  not drive loading native code, so the probe is opt-in, and the digests are
+  the same bytes either way). Two seeds, and they are not
   the same: `Session#checksum_seed` is non-nil only for the protocol-implied
   pre-30 MD4, and at 30 with `CF_CHKSUM_SEED_FIX` a file's digest is seedless,
   while block checksums always keep the seed and hash it *first* at 30 and last
@@ -3506,7 +3510,8 @@ in both modes, with every remaining difference explained.
 `crystal tool format --check src spec tools` that reports no drift, ameba over the
 whole repo, and a warning-free `crystal build --no-codegen` of
 `src/openrsync_crystal_core.cr`, `spec/all_spec.cr` and the programs in
-`tools/`, plus the native LZ4 build compiled with `-Dwith_flint`. No exclusions, no
+`tools/`, plus the native LZ4 build compiled with `-Dwith_flint` and the
+native dlopen opt-in build compiled with `-Dallow_native_dlopen`. No exclusions, no
 inline `# ameba:disable`, deprecations included. The hook is bash; Crystal is
 used for everything else. CI's `quick` job runs the same checks over the same
 entry points, so change the list in both places together.
@@ -3599,10 +3604,14 @@ entry points, so change the list in both places together.
   the `v` capability opens, and the pick is the first of those the peer also
   offered (src/openrsync_crystal_core/compress.cr). `zstd` is always offered:
   its codec is the pure-Crystal `zstd` shard, with no shared library to load.
-  `lz4` is left out when neither its optional Flint build
-  (`-Dwith_flint`, a development dependency here) nor `liblz4.so.1` is
-  available; that is rsync's own build-time condition moved to run time, so a
-  host without either shared library still builds and offers `zlibx`/`zlib`.
+  `lz4` is offered only by the pure-Crystal Flint build (`-Dwith_flint`, a
+  development dependency here): the default build never `dlopen`s a native
+  codec, so a peer's name list cannot make this side load `liblz4.so.1` and
+  decompress its bytes in native code (review finding CP-4). A build that
+  wants the native library compiles with `-Dallow_native_dlopen`, which
+  restores the run-time probe of `liblz4.so.1` rsync's own build-time check
+  applies, so such a host without the library still builds and offers
+  `zlibx`/`zlib`.
   A `--compress-choice` is different: it travels
   on the peer's command line (`--new-compress`, `--old-compress`,
   `--compress-choice=lz4|zstd`) and both sides then skip the compression lists,
@@ -3619,9 +3628,9 @@ entry points, so change the list in both places together.
   and supplied by the receiving side; the pure-Crystal `zstd` shard's
   streaming encoder/decoder for zstd, where nothing is trimmed and one frame
   spans the whole transfer (so the session owns the encoder and decoder, not
-  the per-file writer and reader); and for lz4, whose frames are independent blocks, either
-  the optional pure-Crystal Flint backend or a `dlopen` of
-  `liblz4.so.1`. The legacy `zlib`
+  the per-file writer and reader); and for lz4, whose frames are independent
+  blocks, the pure-Crystal Flint backend, or a `dlopen` of `liblz4.so.1` in a
+  build compiled with `-Dallow_native_dlopen`. The legacy `zlib`
   stream is the one method whose matched data also enters the compressor's
   dictionary: rsync does that with its bundled zlib's `Z_INSERT_ONLY`, and this
   port does what rsync does against a system zlib, flushing the insert and

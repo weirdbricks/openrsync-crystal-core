@@ -3,13 +3,16 @@ module OpenRsyncCrystalCore
   # the library is first asked for.
   #
   # rsync links Cyan4973's xxHash library for `xxh64`, `xxh3` and `xxh128`;
-  # this port keeps pure-Crystal digests (`XXHash`) as the fallback and takes
-  # the shared library where a host has it, the way `Lz4` in `compress.cr`
-  # takes liblz4 for the `lz4` method. A host without the library still builds
-  # and still speaks every digest, at the pure-Crystal speed. The sonames
-  # rsync's own builds link against are looked up in turn, which also covers
-  # a host that installed only the runtime package and has no development
-  # symlink.
+  # this port keeps the pure-Crystal digests (`XXHash`) as the only backend a
+  # default build runs, because loading a shared library on peer input is not
+  # something the threat model carries. A build that wants the native speed
+  # compiles with `-Dallow_native_dlopen`, which restores the run-time probe of
+  # the library the way `Lz4` in `compress.cr` takes liblz4; a host without the
+  # library still builds and still speaks every digest, at the pure-Crystal
+  # speed. The lookup takes the sonames rsync's own builds link against, which
+  # also covers a host that installed only the runtime package and has no
+  # development symlink; the unversioned `libxxhash.so` candidate is not
+  # among them, since a runtime package does not need it.
   #
   # The streaming entries are the ones that matter: one stream carries a
   # whole file, hashed in whatever pieces the transfer reads it in. Their
@@ -19,9 +22,9 @@ module OpenRsyncCrystalCore
   module LibXxhash
     extend self
 
-    # The shared libraries rsync's builds carry the digests with, most
-    # specific first.
-    LIBRARIES = ["libxxhash.so.0", "libxxhash.so"]
+    # The shared library rsync's builds carry the digests with: the soname its
+    # own binaries link against, which is also what a runtime package installs.
+    LIBRARIES = ["libxxhash.so.0"]
 
     # `XXH128_hash_t`, the 128-bit digest both XXH3-128 forms return: low
     # half first, as the library lays it out.
@@ -304,10 +307,12 @@ module OpenRsyncCrystalCore
       return if @@loaded
 
       @@loaded = true
-      # A build that defines `lib_xxhash_absent` never looks for the library,
-      # which is how the pure-Crystal fallback is exercised on a host that
-      # has it installed.
-      {% if flag?(:lib_xxhash_absent) %}
+      # The whole of the native-codecs gate: a build that does not define
+      # `allow_native_dlopen` never looks for the library, so no peer input can
+      # drive a `dlopen` of native code. `lib_xxhash_absent` does the same on a
+      # build that does ask, which is how the pure-Crystal fallback is
+      # exercised on a host that has it installed.
+      {% if flag?(:lib_xxhash_absent) || !flag?(:allow_native_dlopen) %}
         return
       {% end %}
       handle = Pointer(Void).null

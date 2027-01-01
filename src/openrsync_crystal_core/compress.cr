@@ -91,12 +91,16 @@ module OpenRsyncCrystalCore
     end
   end
 
-  # The LZ4 calls the `lz4` method needs. The default build probes liblz4 at
-  # run time the way rsync's own build-time check does, so a host without the
-  # shared library still builds and still offers the other methods. A build
-  # compiled with `-Dwith_flint` uses Flint instead, a pure-Crystal LZ4 block
-  # codec with no shared library underneath; that path is optional because a
-  # host that does not ask for it must not need the shard installed.
+  # The LZ4 calls the `lz4` method needs. Native acceleration is opt-in: the
+  # default build never loads liblz4, so a peer's name list cannot make this
+  # side `dlopen` a shared library and decompress its bytes in native code.
+  # A build that wants it compiles with `-Dallow_native_dlopen`, which
+  # restores the run-time probe of liblz4 the way rsync's own build-time check
+  # does, so a host without the shared library still builds and still offers
+  # the other methods. A build compiled with `-Dwith_flint` uses Flint
+  # instead, a pure-Crystal LZ4 block codec with no shared library underneath;
+  # that path is optional because a host that does not ask for it must not
+  # need the shard installed.
   module Lz4
     extend self
 
@@ -237,9 +241,12 @@ module OpenRsyncCrystalCore
         return if @@loaded
 
         @@loaded = true
-        # A build that defines `lib_lz4_absent` never looks for the library,
-        # which is how the optional path is exercised on a host that has it.
-        {% if flag?(:lib_lz4_absent) %}
+        # The whole of the native-codecs gate: a build that does not define
+        # `allow_native_dlopen` never looks for the library, so no peer input
+        # can drive a `dlopen` of native code. `lib_lz4_absent` does the same
+        # on a build that does ask, which is how the absent path is exercised
+        # on a host that has it.
+        {% if flag?(:lib_lz4_absent) || !flag?(:allow_native_dlopen) %}
           return
         {% end %}
         handle = LibC.dlopen(LIBRARY, LibC::RTLD_NOW)
