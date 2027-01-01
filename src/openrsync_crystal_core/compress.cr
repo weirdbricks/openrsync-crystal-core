@@ -671,20 +671,28 @@ module OpenRsyncCrystalCore
   class ZstdEncoder
     getter wire : Wire
 
+    # The number of zstd compression workers this encoder was built with.
+    getter workers : Int32
+
     @encoder : ::Zstd::StreamingEncoder
     @framed : Bytes
     @framed_pos : Int32
     @closed : Bool
 
-    def initialize(@wire : Wire, level : Int32 = Compressed::ZSTD_DEFAULT_LEVEL)
-      @encoder = self.class.make_encoder(level)
+    def initialize(@wire : Wire, level : Int32 = Compressed::ZSTD_DEFAULT_LEVEL,
+                   @workers : Int32 = 1)
+      @encoder = self.class.make_encoder(level, @workers)
       @framed = Bytes.new(Compressed::MAX_DATA_COUNT)
       @framed_pos = 0
       @closed = false
     end
 
-    def self.make_encoder(level : Int32) : ::Zstd::StreamingEncoder
-      ::Zstd::StreamingEncoder.new(level: level, checksum: false)
+    def self.make_encoder(level : Int32, workers : Int32 = 1) : ::Zstd::StreamingEncoder
+      if workers < 1
+        raise Error.new("zstd compressor failed: invalid worker count #{workers}: must be >= 1")
+      end
+
+      ::Zstd::StreamingEncoder.new(level: level, checksum: false, workers: workers)
     rescue ex : ::Zstd::Error | ArgumentError
       raise Error.new("zstd compressor failed: #{ex.message}")
     end

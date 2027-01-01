@@ -312,6 +312,40 @@ class ZstdCompressTest < Minitest::Test
     assert_equal "8000", io.to_slice.hexstring
     assert_equal [0, :end], decode(io)
   end
+
+  def test_the_zstd_encoder_defaults_to_one_worker
+    encoder = OpenRsyncCrystalCore::ZstdEncoder.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new))
+    assert_equal 1, encoder.workers
+    encoder.close
+  end
+
+  def test_multiple_zstd_workers_are_accepted_and_round_trip
+    text = ("parallel zstd " * 50_000)
+    io = IO::Memory.new
+    encoder = OpenRsyncCrystalCore::ZstdEncoder.new(
+      OpenRsyncCrystalCore::Wire.new(io), workers: 4)
+    assert_equal 4, encoder.workers
+    writer = OpenRsyncCrystalCore::ZstdTokenWriter.new(encoder)
+    begin
+      writer.literal(text.to_slice)
+      writer.end_file
+    ensure
+      encoder.close
+    end
+
+    assert_equal [text, :end], decode(io)
+  end
+
+  def test_zero_or_negative_zstd_workers_are_rejected
+    assert_raises(OpenRsyncCrystalCore::Error) do
+      OpenRsyncCrystalCore::ZstdEncoder.new(
+        OpenRsyncCrystalCore::Wire.new(IO::Memory.new), workers: 0)
+    end
+    assert_raises(OpenRsyncCrystalCore::Error) do
+      OpenRsyncCrystalCore::ZstdEncoder.make_encoder(3, -1)
+    end
+  end
 end
 
 # What `--compress-level` means for each method, ported from rsync's

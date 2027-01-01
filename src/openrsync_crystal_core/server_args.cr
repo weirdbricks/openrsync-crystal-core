@@ -330,6 +330,12 @@ module OpenRsyncCrystalCore
     # for that absence is `CLVL_NOT_SPECIFIED`, which it never forwards.
     compress_level : Int32? = nil,
 
+    # The number of zstd compression workers the local compressor uses. This is
+    # a local knob and never travels on the wire or on a peer's command line;
+    # the default of one keeps the output byte-identical to the single-threaded
+    # stream.
+    compress_workers : Int32 = 1,
+
     # `--skip-compress`, the suffix list rsync hands the sending side. Only a
     # peer that sends can use it, so the builder emits it for a pull.
     skip_compress : String? = nil,
@@ -661,6 +667,32 @@ module OpenRsyncCrystalCore
     specials : Bool = false,
     update : Bool = false,
     whole_file : Bool = false do
+    # The zstd worker count under the names the session and the codec use.
+    def compression_workers : Int32
+      compress_workers
+    end
+
+    def workers : Int32
+      compress_workers
+    end
+
+    def self.new(*, workers : Int32, **rest)
+      new(**rest, compress_workers: workers)
+    end
+
+    def self.new(*, compression_workers : Int32, **rest)
+      new(**rest, compress_workers: compression_workers)
+    end
+
+    # Refuses a worker count the zstd encoder cannot take. Kept beside the
+    # option so both command-line parsers and the server role refuse it before
+    # a transfer starts.
+    def validate_compression_workers! : Nil
+      return if compress_workers >= 1
+
+      raise Error.new("compression workers must be 1 or more, got #{compress_workers}")
+    end
+
     # Whether compression was asked for in any of the forms rsync accepts: the
     # flag, a method by name, or only a level, which turns compression on by
     # itself. An explicit `--compress-choice=none` wins over the flag and the
@@ -1772,6 +1804,7 @@ module OpenRsyncCrystalCore
       # value would put a nonsense `-N` on the remote command line. Checked
       # here so no caller reaches argv with an out-of-range field.
       validate_ipf!(options)
+      options.validate_compression_workers!
 
       options.refuse_inplace_conflicts!
     end

@@ -51,6 +51,7 @@ module OpenRsyncCrystalCore
       # place for a temporary copy contradicts it.
       refuse_inplace_conflicts!
       refuse_batch_conflicts!
+      validate_compression_workers!
 
       FileList::Options.new(
         preserve_uids: preserve_uids?,

@@ -209,6 +209,7 @@ module OpenRsyncCrystalCore
         wants_compression: negotiates_compression?(invocation),
         compression_choice: invocation.compression_choice,
         compression_level_request: invocation.compression_level_request,
+        compression_workers: invocation.options.compression_workers,
         inc_recurse_requested: announces_inc_recurse?(invocation),
         checksum_choice: invocation.options.checksum_choice,
         generator_messages: reports_per_file?(invocation))

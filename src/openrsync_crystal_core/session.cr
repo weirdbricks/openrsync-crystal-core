@@ -168,6 +168,18 @@ module OpenRsyncCrystalCore
     # session always has one; a plain one never reads it.
     getter compression_level : Int32 = Compressed::DEFAULT_LEVEL
 
+    # The number of zstd compression workers the local compressor uses, one by
+    # default so the output stays byte-identical to the single-threaded stream.
+    getter compression_workers : Int32 = 1
+
+    def compress_workers : Int32
+      @compression_workers
+    end
+
+    def workers : Int32
+      @compression_workers
+    end
+
     # Whether this side asked for compression, which decides whether a
     # compression list travels in the handshake at all.
     getter? wants_compression : Bool = false
@@ -259,11 +271,21 @@ module OpenRsyncCrystalCore
                    wants_compression : Bool = false,
                    @compression_choice : Compression? = nil,
                    @compression_level_request : Int32? = nil,
+                   @compression_workers : Int32 = 1,
+                   compress_workers : Int32? = nil,
+                   workers : Int32? = nil,
                    @inc_recurse_requested : Bool = false,
                    @checksum_choice : Checksum::Algorithm? = nil,
                    @batch : Bool = false,
                    @recording : Bool = false,
                    @generator_messages : Bool = false)
+      @compression_workers = compress_workers if compress_workers
+      @compression_workers = workers if workers
+      if @compression_workers < 1
+        raise ArgumentError.new(
+          "compression workers must be 1 or more, got #{@compression_workers}")
+      end
+
       if @inc_recurse_requested && @local_version < 30
         raise ArgumentError.new(
           "incremental recursion needs protocol 30 or higher, asked for #{@local_version}")
@@ -298,7 +320,7 @@ module OpenRsyncCrystalCore
     # takes the session's resolved level, so `--compress-level` reaches the one
     # codec whose level is set on the context rather than at each file.
     def zstd_encoder : ZstdEncoder
-      @zstd_encoder ||= ZstdEncoder.new(@wire, @compression_level)
+      @zstd_encoder ||= ZstdEncoder.new(@wire, @compression_level, @compression_workers)
     end
 
     # The zstd decompressor, created on first use and owned by the session.
@@ -537,8 +559,14 @@ module OpenRsyncCrystalCore
     # all. The level goes through the
     # same `CompressionLevel.resolve` a negotiated one does, which is what lets
     # a zlib level of zero leave a plain transfer standing on both ends.
-    def settle_compression(method : Compression, level : Int32? = nil) : Compression
+    def settle_compression(method : Compression, level : Int32? = nil,
+                           workers : Int32? = nil) : Compression
+      if workers
+        raise ArgumentError.new(
+          "compression workers must be 1 or more, got #{workers}") if workers < 1
+      end
       @compression_level_request = level
+      @compression_workers = workers if workers
       if method.none?
         @wants_compression = false
         @compression = method

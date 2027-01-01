@@ -467,6 +467,7 @@ module OpenRsyncCrystalCore
       session = Session.new(Wire.new(reader.stream), local_version: reader.protocol,
         inc_recurse_requested: reader.chunked?,
         wants_compression: compressed,
+        compression_workers: options.compression_workers,
         checksum_choice: Checksum::Algorithm.for(reader.protocol),
         batch: true)
       session.negotiate(reader.protocol, reader.seed)

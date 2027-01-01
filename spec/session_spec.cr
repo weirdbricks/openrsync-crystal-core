@@ -413,6 +413,34 @@ class SessionTest < Minitest::Test
 
   # A session over a pipe that is going nowhere, settled the way the server
   # role settles one from its argv.
+  def test_compression_workers_default_to_one_and_can_be_set
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new), local_version: 31)
+    assert_equal 1, session.compression_workers
+
+    session.settle_compression(OpenRsyncCrystalCore::Compression::Zstd, nil, 3)
+    assert_equal 3, session.compression_workers
+
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new), local_version: 31,
+      compression_workers: 2)
+    assert_equal 2, session.compression_workers
+  end
+
+  def test_invalid_compression_workers_are_rejected
+    assert_raises(ArgumentError) do
+      OpenRsyncCrystalCore::Session.new(
+        OpenRsyncCrystalCore::Wire.new(IO::Memory.new), local_version: 31,
+        compression_workers: 0)
+    end
+
+    session = OpenRsyncCrystalCore::Session.new(
+      OpenRsyncCrystalCore::Wire.new(IO::Memory.new), local_version: 31)
+    assert_raises(ArgumentError) do
+      session.settle_compression(OpenRsyncCrystalCore::Compression::Zstd, nil, 0)
+    end
+  end
+
   private def available_compression_names : Array(String)
     ["zstd", "lz4", "zlibx", "zlib"].reject do |name|
       name == "lz4" && !OpenRsyncCrystalCore::Lz4.available?

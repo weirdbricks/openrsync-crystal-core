@@ -1118,4 +1118,30 @@ class TransferOptionsTest < Minitest::Test
     refute follow.unsafe_links
     refute follow.enabled?
   end
+
+  def test_compression_workers_default_to_one
+    options = Options.new
+    assert_equal 1, options.compress_workers
+    assert_equal 1, options.compression_workers
+  end
+
+  def test_compression_workers_above_one_are_accepted
+    options = Options.new(compress_workers: 4, recursive: true)
+    assert_equal 4, options.compress_workers
+    assert_equal 4, options.compression_workers
+    OpenRsyncCrystalCore::ServerArgs.build(options, :sender, sources: ["src"], sink: "/dst", host: nil)
+  end
+
+  def test_invalid_compression_workers_are_rejected
+    assert_raises(OpenRsyncCrystalCore::Error) do
+      Options.new(compress_workers: 0).validate_compression_workers!
+    end
+    assert_raises(OpenRsyncCrystalCore::Error) do
+      Options.new(compress_workers: 0).flist_options
+    end
+    assert_raises(OpenRsyncCrystalCore::Error) do
+      OpenRsyncCrystalCore::ServerArgs.build(Options.new(compress_workers: 0, recursive: true), :sender,
+        sources: ["src"], sink: "/dst", host: nil)
+    end
+  end
 end
