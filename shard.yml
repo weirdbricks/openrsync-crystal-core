@@ -1,5 +1,5 @@
 name: openrsync-crystal-core
-version: 0.8.2
+version: 0.8.3
 
 description: |
   Independent Crystal port of the kristapsdz/openrsync protocol core: rsync
@@ -17,7 +17,7 @@ license: ISC
 dependencies:
   zstd:
     github: weirdbricks/zstd.cr
-    tag: v0.2.3
+    tag: v0.3.0
   beryl:
     github: amberframework/beryl
     # v0.2.14, pinned by commit because an upstream tag can be moved. Only its
