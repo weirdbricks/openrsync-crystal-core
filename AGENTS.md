@@ -169,7 +169,12 @@ What 30 changes, in the order a transfer meets it:
   the optional `LibXxhash` binding `dlopen`s `libxxhash.so.0` only in a build
   compiled with `-Dallow_native_dlopen` (review finding CP-4: peer input must
   not drive loading native code, so the probe is opt-in, and the digests are
-  the same bytes either way). Two seeds, and they are not
+  the same bytes either way). Even the opt-in probe loads it from an absolute
+  path in a trusted system directory only — `/lib`, `/usr/lib` and the
+  multiarch tuple dirs, the versioned soname, and the loaded entry checked
+  against that file with `dladdr` — never through `LD_LIBRARY_PATH` or the
+  process's library search path, and never an unversioned soname (review
+  finding DP-3, `NativeLibrary`). Two seeds, and they are not
   the same: `Session#checksum_seed` is non-nil only for the protocol-implied
   pre-30 MD4, and at 30 with `CF_CHKSUM_SEED_FIX` a file's digest is seedless,
   while block checksums always keep the seed and hash it *first* at 30 and last
@@ -3611,7 +3616,11 @@ entry points, so change the list in both places together.
   wants the native library compiles with `-Dallow_native_dlopen`, which
   restores the run-time probe of `liblz4.so.1` rsync's own build-time check
   applies, so such a host without the library still builds and offers
-  `zlibx`/`zlib`.
+  `zlibx`/`zlib`. The probe loads it from an absolute path in a trusted
+  system directory only (`NativeLibrary`, review finding DP-3): the versioned
+  soname under `/lib`, `/usr/lib` and the multiarch tuple dirs, never through
+  `LD_LIBRARY_PATH` or the process's library search path, and the loaded
+  entry is checked against that file with `dladdr` before it is used.
   A `--compress-choice` is different: it travels
   on the peer's command line (`--new-compress`, `--old-compress`,
   `--compress-choice=lz4|zstd`) and both sides then skip the compression lists,

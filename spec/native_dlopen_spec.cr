@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "file_utils"
 
 # Review finding CP-4: peer input must not drive a `dlopen` of native code.
 #
@@ -122,5 +123,115 @@ class NativeDlopenDefaultTest < Minitest::Test
       assert_includes error.message.to_s, "liblz4"
     end
     {% end %}
+  {% end %}
+end
+
+# Review finding DP-3: the opt-in native probes load their libraries from
+# absolute trusted system paths only, so a library planted in a directory on
+# the process's library search path (`LD_LIBRARY_PATH`, `ld.so.cache`, the
+# default dirs) is never loaded, and the attested, digest-pinned binaries do
+# not execute whatever the host provides at runtime. The candidate list is
+# unit-tested on every build — it is what `dlopen` is handed, environment or
+# no environment.
+class NativeLibraryPathTest < Minitest::Test
+  def test_the_candidate_paths_are_absolute_and_versioned
+    OpenRsyncCrystalCore::NativeLibrary.candidate_paths("libxxhash.so.0").each do |path|
+      assert path.starts_with?('/'), "candidate #{path.inspect} is not absolute"
+      assert_equal "libxxhash.so.0", File.basename(path)
+      trusted = OpenRsyncCrystalCore::NativeLibrary::TRUSTED_LIBRARY_DIRS.any? do |dir|
+        path.starts_with?("#{dir}/")
+      end
+      assert trusted, "candidate #{path.inspect} is outside the trusted dirs"
+    end
+  end
+
+  # The unversioned soname widens the planting surface, so it is not a
+  # candidate at all: asking for one is refused rather than quietly narrowed.
+  def test_an_unversioned_soname_is_refused_rather_than_offered
+    assert_raises(ArgumentError) do
+      OpenRsyncCrystalCore::NativeLibrary.candidate_paths("libxxhash.so")
+    end
+  end
+
+  def test_the_sonames_the_probes_ask_for_carry_a_version
+    assert_match(/\.[0-9]+\z/, OpenRsyncCrystalCore::LibXxhash::SONAME)
+    {% unless flag?(:with_flint) %}
+      assert_match(/\.[0-9]+\z/, OpenRsyncCrystalCore::Lz4::SONAME)
+    {% end %}
+  end
+end
+
+# The opt-in probe, exercised as a child process: `LD_LIBRARY_PATH` is read at
+# process start, so the planting test cannot run inside the spec process.
+# The probe is built here with `-Dallow_native_dlopen` — the same flag CI's
+# opt-in job compiles the suite with — and reports the absolute path it
+# resolved, or ABSENT.
+class NativeDlopenOptInTest < Minitest::Test
+  {% if flag?(:allow_native_dlopen) %}
+    @@probe : String?
+
+    private def probe_binary : String
+      @@probe ||= begin
+        root = File.join(Dir.tempdir, "openrsync-dp3-probe-#{Random::Secure.hex(6)}")
+        Dir.mkdir_p(root)
+        binary = File.join(root, "probe")
+        source = File.expand_path("support/native_dlopen_probe.cr", __DIR__)
+        output = IO::Memory.new
+        status = Process.run("crystal",
+          ["build", "--no-debug", "-Dallow_native_dlopen", source, "-o", binary],
+          output: output, error: output, chdir: File.expand_path("..", __DIR__))
+        raise "could not build #{source}:\n#{output}" unless status.success?
+
+        at_exit { FileUtils.rm_rf(root) }
+        binary
+      end
+    end
+
+    private def run_probe(search_path : String?) : String
+      env = ENV.to_h
+      env.delete("LD_LIBRARY_PATH")
+      env["LD_LIBRARY_PATH"] = search_path unless search_path.nil?
+      output = IO::Memory.new
+      status = Process.run(probe_binary, output: output, error: output, env: env)
+      raise "the probe exited #{status.exit_code}:\n#{output}" unless status.success?
+
+      output.to_s.strip
+    end
+
+    # The loader works through the absolute system paths on this host, and
+    # what it resolves is one of them; a host without the library says ABSENT
+    # and the planting test still runs.
+    def test_the_probe_resolves_the_library_from_an_absolute_trusted_path
+      resolved = run_probe(nil)
+      skip "libxxhash is not installed on this host" if resolved == "ABSENT"
+
+      assert resolved.starts_with?('/'), "resolved #{resolved.inspect} is not absolute"
+      trusted = OpenRsyncCrystalCore::NativeLibrary::TRUSTED_LIBRARY_DIRS.any? do |dir|
+        resolved.starts_with?("#{dir}/")
+      end
+      assert trusted, "resolved #{resolved.inspect} is outside the trusted dirs"
+    end
+
+    # A library planted in a writable directory on `LD_LIBRARY_PATH` is not
+    # loaded. With the library present on this host the plant is a copy of
+    # it, so a loader that searched the path would resolve the plant and
+    # report a path under the temp directory; with the library absent, a
+    # plant that would load anywhere is not picked up either.
+    def test_a_library_planted_on_ld_library_path_is_not_loaded
+      baseline = run_probe(nil)
+      plant = File.join(Dir.tempdir, "openrsync-dp3-plant-#{Random::Secure.hex(6)}")
+      Dir.mkdir_p(plant)
+      at_exit { FileUtils.rm_rf(plant) }
+
+      planted = File.join(plant, "libxxhash.so.0")
+      if baseline == "ABSENT"
+        File.write(planted, "not a library")
+        assert_equal "ABSENT", run_probe(plant)
+      else
+        File.write(planted, File.read(baseline))
+        assert_equal baseline, run_probe(plant),
+          "the plant on LD_LIBRARY_PATH was loaded instead of the system library"
+      end
+    end
   {% end %}
 end

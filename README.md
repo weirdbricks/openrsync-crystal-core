@@ -111,7 +111,12 @@ cannot make this side load native code: `lz4` is left out of the offered
 methods unless the build asks for native acceleration. A build compiled with
 `-Dallow_native_dlopen` restores the run-time probes of `liblz4.so.1` and
 `libxxhash.so.0`, left out when absent the way rsync's build-time checks
-behave. A build compiled with `-Dwith_flint` (after adding
+behave. Even that opt-in probe loads them from an absolute path in a trusted
+system directory only — the versioned soname under `/lib`, `/usr/lib` and the
+multiarch tuple dirs (`x86_64-linux-gnu`, `aarch64-linux-gnu`, …), the loaded
+entry checked against that file with `dladdr` — never through `LD_LIBRARY_PATH`
+or the process's library search path, and never an unversioned soname (review
+finding DP-3, `NativeLibrary`). A build compiled with `-Dwith_flint` (after adding
 [flint](https://github.com/paddor/flint.cr) to the program's dependencies, or
 in this repository where it is a development dependency) instead uses Flint's
 pure-Crystal LZ4 blocks and needs no `liblz4`. No OpenSSL: MD5 comes from

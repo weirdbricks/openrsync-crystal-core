@@ -9,10 +9,9 @@ module OpenRsyncCrystalCore
   # compiles with `-Dallow_native_dlopen`, which restores the run-time probe of
   # the library the way `Lz4` in `compress.cr` takes liblz4; a host without the
   # library still builds and still speaks every digest, at the pure-Crystal
-  # speed. The lookup takes the sonames rsync's own builds link against, which
-  # also covers a host that installed only the runtime package and has no
-  # development symlink; the unversioned `libxxhash.so` candidate is not
-  # among them, since a runtime package does not need it.
+  # speed. The probe loads the versioned soname from absolute trusted system
+  # paths only (`NativeLibrary`, review finding DP-3): never through the
+  # process's `LD_LIBRARY_PATH` search, and never an unversioned `libxxhash.so`.
   #
   # The streaming entries are the ones that matter: one stream carries a
   # whole file, hashed in whatever pieces the transfer reads it in. Their
@@ -22,9 +21,11 @@ module OpenRsyncCrystalCore
   module LibXxhash
     extend self
 
-    # The shared library rsync's builds carry the digests with: the soname its
-    # own binaries link against, which is also what a runtime package installs.
-    LIBRARIES = ["libxxhash.so.0"]
+    # The shared library rsync's builds carry the digests with: the versioned
+    # soname its own binaries link against, which is also what a runtime
+    # package installs. DP-3 keeps it the only candidate, and loaded from an
+    # absolute trusted system path (`NativeLibrary`).
+    SONAME = "libxxhash.so.0"
 
     # `XXH128_hash_t`, the 128-bit digest both XXH3-128 forms return: low
     # half first, as the library lays it out.
@@ -58,6 +59,7 @@ module OpenRsyncCrystalCore
     @@xxh3_128_update : Update?
     @@xxh3_128_digest : Digest128?
     @@loaded : Bool = false
+    @@resolved_path : String? = nil
 
     # Whether the streaming digests are here, loading the library the first
     # time it is asked for. The stream constructors take the native path only
@@ -65,6 +67,14 @@ module OpenRsyncCrystalCore
     def available? : Bool
       load
       !@@xxh64_create.nil? && !@@xxh3_create.nil?
+    end
+
+    # The absolute trusted path the library was resolved from, once it has
+    # been asked for, or nil when it is not here (or this build never looks).
+    # The specs read it to say which candidate loaded.
+    def resolved_path : String?
+      load
+      @@resolved_path
     end
 
     # A streaming XXH64 from the library, reset to `seed`, or the pure-Crystal
@@ -315,16 +325,21 @@ module OpenRsyncCrystalCore
       {% if flag?(:lib_xxhash_absent) || !flag?(:allow_native_dlopen) %}
         return
       {% end %}
-      handle = Pointer(Void).null
-      LIBRARIES.each do |library|
-        handle = LibC.dlopen(library, LibC::RTLD_NOW)
-        break unless handle.null?
-      end
-      return if handle.null?
+      opened = NativeLibrary.open(SONAME)
+      return if opened.nil?
 
+      handle, path = opened
       null = Pointer(Void).null
+      # DP-3's version check: the entry must really live in the versioned
+      # soname file the trusted path named. A candidate that loads but carries
+      # the entries from somewhere else — or one whose first entry is missing,
+      # which cannot be checked — is refused, and every caller takes the
+      # pure-Crystal path.
       if address = LibC.dlsym(handle, "XXH64_createState")
+        return unless NativeLibrary.carrier_file(address) == File.basename(path)
         @@xxh64_create = CreateState.new(address, null)
+      else
+        return
       end
       if address = LibC.dlsym(handle, "XXH64_freeState")
         @@xxh64_free = FreeState.new(address, null)
@@ -362,6 +377,7 @@ module OpenRsyncCrystalCore
       if address = LibC.dlsym(handle, "XXH3_128bits_digest")
         @@xxh3_128_digest = Digest128.new(address, null)
       end
+      @@resolved_path = path
     end
   end
 end

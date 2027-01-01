@@ -97,10 +97,12 @@ module OpenRsyncCrystalCore
   # A build that wants it compiles with `-Dallow_native_dlopen`, which
   # restores the run-time probe of liblz4 the way rsync's own build-time check
   # does, so a host without the shared library still builds and still offers
-  # the other methods. A build compiled with `-Dwith_flint` uses Flint
-  # instead, a pure-Crystal LZ4 block codec with no shared library underneath;
-  # that path is optional because a host that does not ask for it must not
-  # need the shard installed.
+  # the other methods. DP-3 narrows how that probe loads it: the versioned
+  # soname from absolute trusted system paths only (`NativeLibrary`), never a
+  # bare soname through the process's library search path. A build compiled
+  # with `-Dwith_flint` uses Flint instead, a pure-Crystal LZ4 block codec
+  # with no shared library underneath; that path is optional because a host
+  # that does not ask for it must not need the shard installed.
   module Lz4
     extend self
 
@@ -168,8 +170,11 @@ module OpenRsyncCrystalCore
         (@@codec ||= Codec.new).decompress(source, target)
       end
     {% else %}
-      # The shared library rsync's builds carry the method with.
-      LIBRARY = "liblz4.so.1"
+      # The shared library rsync's builds carry the method with: the
+      # versioned soname only (DP-3), loaded from absolute trusted system
+      # paths (`NativeLibrary`) and never through the process's library search
+      # path, which a planted `liblz4.so.1` would ride on.
+      SONAME = "liblz4.so.1"
 
       # `LZ4_compress_default` and `LZ4_decompress_safe` are both
       # `int f(const char *src, char *dst, int srcSize, int dstCapacity)`: the
@@ -183,12 +188,21 @@ module OpenRsyncCrystalCore
       @@decompress : Decompress?
       @@bound : Bound?
       @@loaded : Bool = false
+      @@resolved_path : String? = nil
 
       # Whether the library is here, loading it the first time it is asked for.
       # The negotiation only offers the method when it is.
       def available? : Bool
         load
         !@@compress.nil?
+      end
+
+      # The absolute trusted path the library was resolved from, once it has
+      # been asked for, or nil when it is not here (or this build never looks).
+      # The specs read it to say which candidate loaded.
+      def resolved_path : String?
+        load
+        @@resolved_path
       end
 
       # The largest compressed output `size` bytes of source can take.
@@ -249,12 +263,21 @@ module OpenRsyncCrystalCore
         {% if flag?(:lib_lz4_absent) || !flag?(:allow_native_dlopen) %}
           return
         {% end %}
-        handle = LibC.dlopen(LIBRARY, LibC::RTLD_NOW)
-        return if handle.null?
+        opened = NativeLibrary.open(SONAME)
+        return if opened.nil?
 
+        handle, path = opened
         null = Pointer(Void).null
+        # DP-3's version check, as in `LibXxhash`: the entry must really live
+        # in the versioned soname file the trusted path named. A candidate that
+        # loads but carries the entries from somewhere else — or one whose
+        # first entry is missing, which cannot be checked — is refused, and
+        # every caller reports the library as not there.
         if address = LibC.dlsym(handle, "LZ4_compress_default")
+          return unless NativeLibrary.carrier_file(address) == File.basename(path)
           @@compress = Compress.new(address, null)
+        else
+          return
         end
         if address = LibC.dlsym(handle, "LZ4_decompress_safe")
           @@decompress = Decompress.new(address, null)
@@ -262,6 +285,7 @@ module OpenRsyncCrystalCore
         if address = LibC.dlsym(handle, "LZ4_compressBound")
           @@bound = Bound.new(address, null)
         end
+        @@resolved_path = path
       end
     {% end %}
   end
