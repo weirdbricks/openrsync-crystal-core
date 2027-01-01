@@ -4096,6 +4096,23 @@ entry points, so change the list in both places together.
   is refused again where the ack would be served, before any block is read.
   A prologue with no blocks and a nonzero remainder is refused on both wire
   paths, since its append prefix would be negative.
+  The count and length bounds alone still leave the geometry the peer's to
+  choose, and the widest shape they allow -- `MAX_BLOCK_COUNT` blocks of the
+  protocol's longest -- describes 2^41 bytes at protocol 30 and more below it,
+  whatever the file is, so on a push a hostile receiver could make the sender
+  read a list and hold an array of blocks no transfer of the file asked for
+  needs (finding CP-3). The sender therefore names the file's size to
+  `BlkSetReader` (`BlkSet.check_size_consistency`), which refuses at the
+  prologue -- before a single block row is read -- a geometry whose described
+  total (`BlkSet.prefix_length`, which accounts for the last partial block and
+  the remainder) stands more than `BlkSet::SIZE_FACTOR` (16) times the file's
+  size plus `BlkSet::SIZE_SLACK` (64 KiB) past it. The bound is generous
+  because the list describes the peer's own copy of the file, which is its
+  size plus or minus whatever changed between runs; a copy that grew or
+  shrank by a factor is read, and only a geometry wildly past the file is
+  refused. A reader that is not named a file size (a library caller, or a role
+  that does not hold one) keeps the bounds alone. `spec/block_list_size_spec.cr`
+  pins the refusal and the shapes that still read.
 
 - **Two digests, never interchangeable.** The digest that travels in the file
   list under `--checksum` is the seedless whole-file MD4, and every entry

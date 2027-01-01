@@ -1857,10 +1857,13 @@ module OpenRsyncCrystalCore
       # The request is a block prologue followed by one checksum per block;
       # the echo must be byte-identical, so it is rebuilt from what was read. An
       # append's prologue stands alone, and one naming an index this side has
-      # already sent is the peer asking for the whole file instead.
+      # already sent is the peer asking for the whole file instead. The file's
+      # own size is named so a prologue describing a list wildly past it is
+      # refused before its rows are read (BlkSet.check_size_consistency).
       appending = append_request?(index)
       blocks = BlkSetReader.new(@session.wire, node.path,
-        @session.checksum_length, appending, @session.protocol).read
+        @session.checksum_length, appending, @session.protocol,
+        node.entry.size).read
 
       # Opened before the answer begins, so a source this side cannot read is
       # still a skip rather than half an answer on the wire.
