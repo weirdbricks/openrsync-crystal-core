@@ -4337,16 +4337,15 @@ entry points, so change the list in both places together.
   name is read and before the entry object exists; a refused entry costs one
   name of at most `MAX_PATH` bytes. The refusal names the figure exceeded and
   says `--max-alloc=SIZE` raises it.
-- **The ceiling is the larger of `--max-alloc` and half the physical memory**
-  (`FileList.list_ceiling`). Physical memory is read once with
-  `sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE)` (glibc's 85 and 30). An
-  explicit `--max-alloc=SIZE` above half the memory raises the ceiling to
-  SIZE. `--max-alloc=0` means all of the physical memory. If the memory cannot
-  be read, `--max-alloc` stands, and 0 gives `LARGEST_CEILING` (4 GiB). The
-  bound stays: a hostile peer cannot take more than that. Before issue 176 the
-  limits were 1,048,576 entries and 64 MiB of names for one list, and 4,194,304
-  and 256 MiB for chunks; stock has no such count, it bounds each allocation by
-  `--max-alloc`.
+- **The ceiling is `--max-alloc` itself** (`FileList.list_ceiling`): a peer's
+  file list is never charged more memory than one allocation the connection
+  already allows, whatever the host's physical memory is — a 32 GiB host does
+  not give a peer a 16 GiB list. `--max-alloc=0` asks for no limit, and a peer
+  must not be able to fill memory just because the limit was turned off, so 0
+  gives `LARGEST_CEILING` (4 GiB). The bound stays: a hostile peer cannot take
+  more than that. Before issue 176 the limits were 1,048,576 entries and 64 MiB
+  of names for one list, and 4,194,304 and 256 MiB for chunks; stock has no
+  such count, it bounds each allocation by `--max-alloc`.
 - **Memory of a file list, measured (issue 176).** Peak `VmHWM` of the process,
   with about 8 MB idle subtracted for the server figures. Port, 12-byte names:
   sender of one list 510 bytes an entry (120,005 entries: 66 MiB; 1,020,035:
@@ -4359,17 +4358,19 @@ entry points, so change the list in both places together.
   197-byte names: about 250. The port costs about ten times what stock does
   per entry, so its honest limit is lower than stock's. The charge (804 for
   12-byte names, 1,359 for 197-byte names) is above the port figures.
-  Consequences on this machine (30.7 GiB physical, so a ceiling of about
-  15.3 GiB): the default allows roughly 20 million 12-byte names by the charge,
-  and 5 million pass with the defaults (verified, below). Measured with a
+  Consequences with the ceiling at the default `--max-alloc` of 1 GiB: roughly
+  1.3 million 12-byte names pass by the charge, and a larger list needs
+  `--max-alloc=SIZE`. Measured with a
   test build whose reader held 4,096 frames: a receive of 1,335,506 names of
   11 bytes was refused with a 1 GiB ceiling, peak 839 MiB; the 16-frame build
   gave the same figures on the lists that finished.
-  Verified end to end: `port-cli -rLn` pulling 5,010,168 names (one 30,000-file
-  directory and 167 symlinks to it) from a stock server, default options,
-  exit 0. An over-ceiling refusal cannot be run end to end on this machine
-  within the 8 GB limit (a list of about 20 million names would be needed); the
-  refusal is covered by `spec/receiver_fix_spec.cr` with an injected ceiling.
+  Verified end to end (before the ceiling was tied to `--max-alloc`; the same
+  pull now needs `--max-alloc=8g`): `port-cli -rLn` pulling 5,010,168 names
+  (one 30,000-file directory and 167 symlinks to it) from a stock server,
+  default options, exit 0. The refusal over the ceiling is covered by
+  `spec/receiver_fix_spec.cr`, which injects a small ceiling and sets a small
+  `--max-alloc` on the wire to prove the ceiling is that figure and not half
+  the machine's memory.
 
 - **`--log-file` is one line per item, and the line was measured.** A
   receiving side writes `<YYYY/MM/DD HH:MM:SS> [<pid>] <format>` into the file,

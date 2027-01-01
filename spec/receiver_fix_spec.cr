@@ -109,25 +109,43 @@ class ReceiverFixTest < Minitest::Test
     assert_refused_for_memory(error)
   end
 
-  # The ceiling is the larger of `--max-alloc` and half the physical memory, so
-  # a user who raises `--max-alloc` above that gets exactly the value they
-  # asked for. The memory is injected: the real one is this machine's.
-  def test_the_ceiling_is_the_larger_of_max_alloc_and_half_the_memory
-    gib = 1024_i64 * 1024 * 1024
-    assert_equal 4_i64 * gib, OpenRsyncCrystalCore::FileList.list_ceiling(gib, 8_i64 * gib)
-    assert_equal 16_i64 * gib, OpenRsyncCrystalCore::FileList.list_ceiling(16_i64 * gib, 8_i64 * gib)
-    assert_equal gib, OpenRsyncCrystalCore::FileList.list_ceiling(gib, 1 * gib)
+  # The ceiling is the connection's own `--max-alloc` and nothing else: a
+  # peer's list is never charged more memory than one allocation the
+  # connection already allows, whatever the machine holds. A small
+  # `--max-alloc` on the wire refuses a list of ten 1-byte names long before
+  # half the physical memory would.
+  def test_the_wire_ceiling_is_max_alloc_and_not_the_machine_memory
+    io = IO::Memory.new
+    writer = OpenRsyncCrystalCore::Wire.new(io)
+    10.times { |index| write_plain(writer, (97 + index).chr.to_s) }
+    writer.write_byte(0_u8)
+    io.rewind
+
+    wire = OpenRsyncCrystalCore::Wire.new(io)
+    wire.max_alloc = 5_000_i64
+
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::FileList.read(wire, options_numeric)
+    end
+    assert_refused_for_memory(error)
+    assert error.message.to_s.includes?("5000-byte ceiling"), error.message
   end
 
-  # `--max-alloc=0` means all of the physical memory. When memory cannot be
-  # read, `--max-alloc` stands, and 0 falls back to the largest list the port
-  # holds.
-  def test_max_alloc_zero_is_the_physical_memory_and_unknown_memory_keeps_max_alloc
+  # The ceiling is `--max-alloc` itself, so a user who raises it gets exactly
+  # the value they asked for and nothing more.
+  def test_the_ceiling_is_max_alloc_itself
     gib = 1024_i64 * 1024 * 1024
-    assert_equal 8_i64 * gib, OpenRsyncCrystalCore::FileList.list_ceiling(0_i64, 8_i64 * gib)
-    assert_equal gib, OpenRsyncCrystalCore::FileList.list_ceiling(gib, nil)
+    assert_equal gib, OpenRsyncCrystalCore::FileList.list_ceiling(gib)
+    assert_equal 16_i64 * gib, OpenRsyncCrystalCore::FileList.list_ceiling(16_i64 * gib)
+    assert_equal 1_i64, OpenRsyncCrystalCore::FileList.list_ceiling(1_i64)
+  end
+
+  # `--max-alloc=0` asks for no limit, and a peer must not be able to fill
+  # memory just because the limit was turned off, so 0 falls back to the
+  # largest list the port holds.
+  def test_max_alloc_zero_falls_back_to_the_largest_ceiling
     assert_equal OpenRsyncCrystalCore::FileList::LARGEST_CEILING,
-      OpenRsyncCrystalCore::FileList.list_ceiling(0_i64, nil)
+      OpenRsyncCrystalCore::FileList.list_ceiling(0_i64)
   end
 
   # An honest list is held to what its entries cost and no more: three entries

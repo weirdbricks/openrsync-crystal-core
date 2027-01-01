@@ -404,29 +404,10 @@ module OpenRsyncCrystalCore
     # byte, and 3 keeps the charge above it.
     NAME_FACTOR = 3_i64
 
-    # The ceiling when `--max-alloc=0` asks for no limit and this machine's
-    # memory cannot be read: a peer must not be able to fill memory just
-    # because the limit was turned off, so this is the fallback (4 GiB, about
-    # five million entries of 12-byte names).
+    # The ceiling when `--max-alloc=0` asks for no limit: a peer must not be
+    # able to fill memory just because the limit was turned off, so this is the
+    # fallback (4 GiB, about five million entries of 12-byte names).
     LARGEST_CEILING = 4_i64 * 1024 * 1024 * 1024
-
-    # This machine's physical memory in bytes, or nil when `sysconf` cannot say.
-    # Read once, when the port loads. `_SC_PHYS_PAGES` is 85 in Linux's C
-    # libraries (glibc and musl) and has other numbers elsewhere, which the
-    # standard library does not carry, so another system keeps `--max-alloc`.
-    def self.physical_memory : Int64?
-      {% if flag?(:linux) %}
-        pages = LibC.sysconf(85)
-        size = LibC.sysconf(LibC::SC_PAGESIZE)
-        return if pages <= 0 || size <= 0
-
-        pages.to_i64 * size.to_i64
-      {% else %}
-        nil
-      {% end %}
-    end
-
-    PHYSICAL_MEMORY = physical_memory
 
     # The memory a list's entries are charged, in bytes, for a name of
     # *name_bytes* bytes.
@@ -434,19 +415,15 @@ module OpenRsyncCrystalCore
       ENTRY_BYTES + NAME_FACTOR * name_bytes.to_i64
     end
 
-    # The ceiling for one list (or for every chunk of one transfer), given the
-    # connection's `--max-alloc` and the machine's *physical* memory. The
-    # larger of `--max-alloc` and half the physical memory, so a default
-    # `--max-alloc` leaves room for honest lists on a machine with memory to
-    # spare; `--max-alloc=0` means all of the physical memory. When memory
-    # cannot be read, `--max-alloc` stands, and 0 gives LARGEST_CEILING.
-    def self.list_ceiling(max_alloc : Int64, physical : Int64? = PHYSICAL_MEMORY) : Int64
-      unless physical
-        return max_alloc > 0 ? max_alloc : LARGEST_CEILING
-      end
-      return physical if max_alloc.zero?
-
-      Math.max(max_alloc, physical // 2)
+    # The ceiling for one list (or for every chunk of one transfer), which is
+    # the connection's own `--max-alloc` and nothing else: a peer's list may
+    # never be charged more memory than one allocation the connection already
+    # allows, whatever the machine holds, so the ceiling does not grow with
+    # the host's physical memory. `--max-alloc=0` asks for no limit, and a
+    # peer must not be able to fill memory just because the limit was turned
+    # off, so 0 gives LARGEST_CEILING.
+    def self.list_ceiling(max_alloc : Int64) : Int64
+      max_alloc > 0 ? max_alloc : LARGEST_CEILING
     end
 
     # The memory the entries of one list may take, charged as they arrive. A
