@@ -17,7 +17,8 @@ license: ISC
 dependencies:
   zstd:
     github: weirdbricks/zstd.cr
-    tag: v0.3.0
+    # v0.3.0, pinned by commit because an upstream tag can be moved.
+    commit: 8d30221c968fb78f9371818c468733cc99fb58de
   beryl:
     github: amberframework/beryl
     # v0.2.14, pinned by commit because an upstream tag can be moved. Only its

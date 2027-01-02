@@ -100,8 +100,8 @@ class BlockListSizeTest < Minitest::Test
 
   # The finding's shape: a 1-byte source, and a receiver answering the only
   # request with the widest geometry the bounds allow. The sender must
-  # refuse the prologue itself -- before it reads a row -- naming the
-  # geometry it refused against the file's size.
+  # refuse the prologue itself -- before it reads a row -- because the rows'
+  # count is past what a block list read may carry.
   def test_a_max_geometry_offer_for_a_one_byte_file_is_refused
     with_tree do |root|
       File.write(File.join(root, "a"), "x")
@@ -110,7 +110,7 @@ class BlockListSizeTest < Minitest::Test
       error = push_with(root, prologue(blksz, len, csum, rem), rows(8, csum))
       assert_instance_of OpenRsyncCrystalCore::ProtocolError, error
       message = error.try(&.message) || ""
-      assert_match(/describes/, message)
+      assert_match(/blocks/, message)
       assert_match(/1-byte/, message)
     end
   end
@@ -152,20 +152,31 @@ class BlockListSizeTest < Minitest::Test
     error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
       read_offer(prologue(blksz, len, csum, rem), Bytes.empty, 1_i64)
     end
-    assert_match(/describes/, error.message)
+    assert_match(/blocks/, error.message)
     assert_match(/1-byte/, error.message)
   end
 
   # The refusal does not depend on the protocol: at 30 the block-length bound
   # is tighter, but the widest geometry's length still sits inside it, and the
-  # size check is what refuses it there too.
+  # row count is what refuses it there too.
   def test_the_widest_geometry_is_refused_at_protocol_30_too
     blksz, len, csum, rem = MAX_GEOMETRY
 
-    assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /describes/) do
+    assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /blocks/) do
       read_offer(prologue(blksz, len, csum, rem), Bytes.empty, 1_i64,
         protocol: 30)
     end
+  end
+
+  # A destination block list can describe far more bytes than the source file
+  # being pushed over it -- replacing a rotated file with a much smaller one
+  # (finding R2-3). The list's rows, not its described total, are bounded, so
+  # this 2 MiB destination's list is read for an 8 KiB source.
+  def test_a_destination_larger_than_the_source_is_read
+    offer = prologue(1441, 1456, 2, 0)
+
+    set = read_offer(offer, rows(1441, 2), 8192_i64)
+    assert_equal 1441_i64 * 1456, set.size
   end
 
   # A receiver whose copy grew between runs describes more than the file it
@@ -179,30 +190,26 @@ class BlockListSizeTest < Minitest::Test
     assert_equal 4000_i64, set.size
   end
 
-  # The bound sits at sixteen times the file's size plus the slack, and the
-  # total it compares accounts for the last partial block: one byte inside
-  # the bound is read, one byte past it is refused.
-  def test_the_bound_sits_at_the_factor_and_the_slack
-    blksz, len, csum, rem = MAX_GEOMETRY
-    described = OpenRsyncCrystalCore::BlkSet.prefix_length(blksz, len, rem)
-    slack = OpenRsyncCrystalCore::BlkSet::SIZE_SLACK
-    factor = OpenRsyncCrystalCore::BlkSet::SIZE_FACTOR
-    boundary = (described - slack + (factor - 1)) // factor
-
-    offer = prologue(blksz, len, csum, rem)
+  # A block list's row count is bounded absolutely: one at the cap is read,
+  # one past it is refused at the prologue.
+  def test_the_row_cap_sits_at_the_maximum_list_rows
+    cap = OpenRsyncCrystalCore::BlkSet::MAX_BLOCK_LIST_ROWS
+    offer = prologue(cap, 700, 2, 0)
     OpenRsyncCrystalCore::BlkSetReader.new(
       OpenRsyncCrystalCore::Wire.new(IO::Memory.new(offer)), "file", 16,
-      false, 27, boundary).read_meta
+      false, 27, 1_i64).read_meta
 
-    assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /describes/) do
+    past = prologue(cap + 1, 700, 2, 0)
+    assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /blocks/) do
       OpenRsyncCrystalCore::BlkSetReader.new(
-        OpenRsyncCrystalCore::Wire.new(IO::Memory.new(offer)), "file", 16,
-        false, 27, boundary - 1).read_meta
+        OpenRsyncCrystalCore::Wire.new(IO::Memory.new(past)), "file", 16,
+        false, 27, 1_i64).read_meta
     end
   end
 
-  # The remainder counts: the geometry above with a short last block describes
-  # one byte less, and the same file size still reads it.
+  # An append's prologue total accounts for the last partial block, and the
+  # bound sits at the factor and slack: one byte inside is read, one past is
+  # refused.
   def test_the_total_accounts_for_the_last_partial_block
     blksz, len, csum, _rem = MAX_GEOMETRY
     rem = len - 1
@@ -216,11 +223,11 @@ class BlockListSizeTest < Minitest::Test
 
     OpenRsyncCrystalCore::BlkSetReader.new(
       OpenRsyncCrystalCore::Wire.new(IO::Memory.new(offer)), "file", 16,
-      false, 27, boundary).read_meta
+      true, 27, boundary).read_meta
     assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /describes/) do
       OpenRsyncCrystalCore::BlkSetReader.new(
         OpenRsyncCrystalCore::Wire.new(IO::Memory.new(offer)), "file", 16,
-        false, 27, boundary - 1).read_meta
+        true, 27, boundary - 1).read_meta
     end
   end
 
@@ -250,7 +257,7 @@ class BlockListSizeTest < Minitest::Test
 
   # The check is the sender's: a reader that is not named a file size reads
   # what the wire bounds alone allow, as before, and one that is refuses a
-  # list those bounds would have passed.
+  # list past the row cap those bounds alone would have passed.
   def test_a_reader_without_a_file_size_keeps_the_bounds_only
     offer = prologue(3000, 700, 2, 0)
 
@@ -258,8 +265,14 @@ class BlockListSizeTest < Minitest::Test
     assert_equal 3000, set.blksz
     assert_equal 2_100_000_i64, set.size
 
-    assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /describes/) do
-      read_offer(offer, Bytes.empty, 1_i64)
+    # With a file size named, a destination list that is not wildly past the
+    # rows' absolute cap still reads (a larger destination is an honest push).
+    set = read_offer(offer, rows(3000, 2), 1_i64)
+    assert_equal 2_100_000_i64, set.size
+
+    past = prologue(OpenRsyncCrystalCore::BlkSet::MAX_BLOCK_LIST_ROWS + 1, 700, 2, 0)
+    assert_raises_message(OpenRsyncCrystalCore::ProtocolError, /blocks/) do
+      read_offer(past, Bytes.empty, 1_i64)
     end
   end
 

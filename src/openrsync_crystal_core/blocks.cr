@@ -116,15 +116,25 @@ module OpenRsyncCrystalCore
     # a claim of four billion blocks turns into an instant crash.
     MAX_BLOCK_COUNT = 1 << 24
 
-    # How far a peer's block list may describe past the size of the file it
-    # was requested for, as a multiple of that size and as an addition to it
-    # (#check_size_consistency). The list describes the copy the peer already
-    # holds, which is the file's own size plus or minus whatever changed
-    # between runs, so the bound is generous; the widest geometry the bounds
-    # above allow describes 2^41 bytes at protocol 30's block length -- and
-    # more below it, where a block may be 512 MiB -- which is no file of the
-    # transfer's, and reading its rows would cost this side a wire read and a
-    # list entry per block the file never had.
+    # Most rows one block list read from a peer may carry (finding R2-4).
+    #
+    # Reading a list costs one wire read and one held #Blk (plus its checksum
+    # buffer) per row, whatever total the geometry describes. The list a
+    # receiver sends describes the destination copy, which can be far larger
+    # than the source file a push replaces (finding R2-3), so this bound
+    # cannot be derived from the requested file's size. It is instead an
+    # absolute cap, about a hundred megabytes of held blocks, and it stays
+    # meaningful even if the minimum block length is relaxed.
+    MAX_BLOCK_LIST_ROWS = 1 << 20
+
+    # How far an append prologue may describe past the size of the file it was
+    # requested for, as a multiple of that size and as an addition to it
+    # (#check_size_consistency). An append prologue carries no block rows: it
+    # only names the destination prefix, which a sender extends from, so the
+    # total it describes is the destination's own length and cannot honestly
+    # run past the source. A block-list prologue is bounded by its row cost
+    # (#MAX_BLOCK_LIST_ROWS) instead, since the destination it describes can
+    # legitimately be much larger than the source.
     SIZE_FACTOR = 16
 
     # The addition to #SIZE_FACTOR, so a small file's list is not held to the
@@ -350,64 +360,48 @@ module OpenRsyncCrystalCore
                               "#{MAX_BLOCK_COUNT} one file's list may carry")
     end
 
-    # Refuses a prologue whose geometry describes a total wildly past the
-    # size of the file it was requested for (finding CP-3), and one whose
-    # rows cost more than that file can justify (finding R2-4). The list a
-    # peer sends describes the copy it already holds, which in a transfer of
-    # one file is that file's size plus or minus whatever changed between
-    # runs; the geometry alone, though, is the peer's to choose, and the
-    # widest shape the wire bounds allow -- #MAX_BLOCK_COUNT blocks of the
-    # protocol's longest -- describes 2^41 bytes at protocol 30 and more below
-    # it, whatever the file is. So the sender asks this of the prologue it
-    # reads for a request, before a single block row is read: the total the
-    # geometry describes (#prefix_length, which accounts for the last partial
-    # block and the remainder) may stand up to #SIZE_FACTOR times the file's
-    # size plus #SIZE_SLACK past it, and no further.
+    # Refuses a prologue whose geometry a transfer could not need, before its
+    # cost can be paid. An append prologue carries no block rows, so its
+    # described prefix is checked against the size of the file it was
+    # requested for (finding CP-3). A block-list prologue's rows are what
+    # reading costs, so its count and minimum block length are bounded
+    # (finding R2-4); its described total is not compared with the source,
+    # because an honest push replaces a destination of any size (finding R2-3).
+    # `prefix` is the file name a caller has and this class does not.
     def self.check_size_consistency(blksz : Int32, len : Int32, rem : Int32,
                                     expected : Int64,
-                                    prefix : String = "") : Nil
-      described = prefix_length(blksz, len, rem)
-      limit = size_limit(expected)
-      if described > limit
+                                    prefix : String = "",
+                                    append : Bool = false) : Nil
+      if append
+        described = prefix_length(blksz, len, rem)
+        return if described <= size_limit(expected)
+
         raise ProtocolError.new("#{prefix}block list describes #{described} bytes, " \
                                 "which is more than the #{expected}-byte file it was " \
                                 "requested for allows")
       end
-      check_row_cost(blksz, len, limit, expected, prefix)
+      check_row_cost(blksz, len, expected, prefix)
     end
 
     # Bounds what reading a list costs rather than what it describes: every
     # row is a wire read and one entry the sender holds until the file is
-    # answered, so the total's bound alone does not bound the cost (finding
-    # R2-4). 2^24 blocks of one byte describe 16 MiB -- inside the total's
-    # bound for any file of a megabyte or more -- and cost a wire read and a
-    # held entry each. Two refusals close that shape at the prologue: a block
-    # shorter than #BlockBuilder::BLOCK_SIZE_MIN, which no builder's geometry
-    # settles below unless it was told a block size that small, and a count
-    # past the most rows the file's size can justify -- the total's bound cut
-    # at the builder's minimum block, plus a row of slack for the last
-    # partial block. The count bound holds whatever length the geometry
-    # claims, so the rows stay bounded even if the length floor is ever
+    # answered (finding R2-4). A block shorter than
+    # #BlockBuilder::BLOCK_SIZE_MIN is refused -- no builder's geometry settles
+    # below it unless it was told a block size that small -- and so is a count
+    # past #MAX_BLOCK_LIST_ROWS. The count bound holds whatever length the
+    # geometry claims, so the rows stay bounded even if the length floor is
     # relaxed.
-    private def self.check_row_cost(blksz : Int32, len : Int32, limit : Int64,
+    private def self.check_row_cost(blksz : Int32, len : Int32,
                                     expected : Int64, prefix : String) : Nil
       return if blksz.zero?
       if len < BlockBuilder::BLOCK_SIZE_MIN
         raise ProtocolError.new("#{prefix}block length #{len} is shorter than the " \
                                 "#{BlockBuilder::BLOCK_SIZE_MIN} bytes a block may hold")
       end
-      # Saturating rather than overflowing for a file near the top of the
-      # range, where the wire's own count bound is already the tighter one.
-      max_rows =
-        if limit >= Int64::MAX - BlockBuilder::BLOCK_SIZE_MIN
-          Int64::MAX
-        else
-          limit // BlockBuilder::BLOCK_SIZE_MIN + 2
-        end
-      return if blksz.to_i64 <= max_rows
+      return if blksz <= MAX_BLOCK_LIST_ROWS
 
       raise ProtocolError.new("#{prefix}#{blksz} blocks is more than the " \
-                              "#{max_rows} one #{expected}-byte file's list may carry")
+                              "#{MAX_BLOCK_LIST_ROWS} a #{expected}-byte file's list may carry")
     end
 
     # The most bytes a prologue for a file of `expected` bytes may describe:
@@ -495,13 +489,13 @@ module OpenRsyncCrystalCore
   # the list is the block count rather than "no data right now". No `iobuf`
   # also means no re-packing and no allocation hint taken from the peer: the
   # block array grows as blocks arrive, and the prologue's geometry is bounded
-  # (see BlkSet::MAX_BLOCK_LEN and BlkSet::MAX_BLOCK_COUNT) so a peer can
-  # neither make this side reserve nor walk a list no transfer could need. A
-  # caller that names the file the list was requested for (BlkSetReader's
-  # `expected_size`) further refuses, at the prologue and before any block row
-  # is read, a geometry describing a total wildly past that file's size
-  # (BlkSet.check_size_consistency), which is the bound that ties the list's
-  # cost to the file rather than to the peer's choice alone.
+  # (see BlkSet::MAX_BLOCK_LEN, BlkSet::MAX_BLOCK_COUNT and
+  # BlkSet::MAX_BLOCK_LIST_ROWS) so a peer can neither make this side reserve
+  # nor walk a list no transfer could need. A caller that names the file the
+  # list was requested for (BlkSetReader's `expected_size`) also bounds the
+  # prologue (BlkSet.check_size_consistency): an append prefix against the
+  # file's size, and a block list's rows and block length against the minimum
+  # block a builder produces.
   class BlkSetReader
     # Where the reader is in the list: the C's `enum send_dl_state` restricted
     # to the states `blk_recv()` uses.
@@ -555,7 +549,7 @@ module OpenRsyncCrystalCore
     @append : Bool
 
     # The size of the file this list was requested for, which the sender names
-    # so a prologue describing a total wildly past that file is refused before
+    # so a prologue whose geometry a transfer could not need is refused before
     # a single block row is read (BlkSet.check_size_consistency). Nil keeps the
     # bounds alone: a caller that does not name a file size reads what the wire
     # bounds allow, as before.
@@ -690,7 +684,8 @@ module OpenRsyncCrystalCore
       # caller that named the file's size refuses a list wildly past it here,
       # before a single block row is read (finding CP-3).
       if expected = @expected_size
-        BlkSet.check_size_consistency(@blksz, @len, @rem, expected, "#{@path}: ")
+        BlkSet.check_size_consistency(@blksz, @len, @rem, expected, "#{@path}: ",
+          append: @append)
       end
     rescue IO::EOFError
       raise ProtocolError.new("#{@path}: hangup awaiting block prologue")
