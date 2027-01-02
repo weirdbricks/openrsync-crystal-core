@@ -851,8 +851,13 @@ module OpenRsyncCrystalCore
         # single byte moves, and its spelling is kept for the peer's command
         # line.
         if name == "max-alloc"
+          resolved = SizeArg.parse_max_alloc(value)
+          if resolved == 0
+            raise Error.new("refusing --max-alloc=0: this server always holds an " \
+                            "allocation ceiling, and a ceiling of zero would drop it")
+          end
           @max_alloc_arg = value
-          @max_alloc = SizeArg.parse_max_alloc(value)
+          @max_alloc = resolved
           return
         end
 

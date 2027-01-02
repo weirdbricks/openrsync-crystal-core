@@ -62,13 +62,14 @@ class MaxAllocTest < Minitest::Test
     end
   end
 
-  # Zero is rsync's "the largest limit this build supports", which for a ceiling
-  # is the same thing as none, and it is what the value is kept as.
-  def test_zero_means_no_limit
-    assert_equal 0_i64, parse_value("0")
-    refute_includes build(OpenRsyncCrystalCore::Options.new(
-      max_alloc: 0_i64, max_alloc_arg: "0"), :sender), "--max-alloc",
-      "a ceiling of zero names no limit and is not worth a word"
+  # `0` is rsync's "no limit", but this port's server must never be asked for
+  # it: it would drop every per-read cap and lift the file list's ceiling to
+  # 4 GiB. The command line is refused before a single byte moves.
+  def test_zero_is_refused
+    error = assert_raises(OpenRsyncCrystalCore::Error) do
+      parse_value("0")
+    end
+    assert_includes error.message, "refusing --max-alloc=0"
   end
 
   # The option travels on the peer's command line in the spelling it was given,
