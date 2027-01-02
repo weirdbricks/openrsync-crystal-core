@@ -32,6 +32,14 @@ module OpenRsyncCrystalCore
     # root of the file rounded up to a multiple of eight, never below
     # #BLOCK_SIZE_MIN.
     #
+    # The floor applies to a configured size too: this port's sender refuses a
+    # list carrying a block shorter than #BLOCK_SIZE_MIN at its prologue
+    # (BlkSet.check_row_cost), so a size below it would be built into a list
+    # this core then refuses to read back. Raising it to the floor keeps a
+    # builder's geometry and a sender's bound the same rule -- stock rsync
+    # honours any size, and a copy it makes at a tiny block size simply
+    # travels at the floor here.
+    #
     # The bound also depends on the protocol: rsync refuses a block longer than
     # its own `MAX_BLOCK_SIZE`, which is 128 KiB from protocol 30 and a much
     # larger 512 MiB below it. So the ceiling is the peer's, not this side's,
@@ -45,7 +53,7 @@ module OpenRsyncCrystalCore
           raise ProtocolError.new("block length #{block_size} is longer than the " \
                                   "#{ceiling} bytes a block may hold")
         end
-        return block_size
+        return Math.max(block_size, BLOCK_SIZE_MIN)
       end
       return BLOCK_SIZE_MIN if size < BLOCK_SIZE_MIN.to_i64 * BLOCK_SIZE_MIN
 

@@ -593,13 +593,13 @@ class BlocksTest < Minitest::Test
     data = Bytes.new(100, &.to_u8)
     xxh64 = OpenRsyncCrystalCore::Checksum::Algorithm::XXH64
     set = OpenRsyncCrystalCore::BlockBuilder.build(data, 7_i32,
-      block_size: 10, csum: 16, algorithm: xxh64)
+      block_size: 700, csum: 16, algorithm: xxh64)
     assert_equal 8, set.csum
     assert_equal 8, set.blks.first.chksum_long.size
 
     xxh128 = OpenRsyncCrystalCore::Checksum::Algorithm::XXH128
     full = OpenRsyncCrystalCore::BlockBuilder.build(data, 7_i32,
-      block_size: 10, csum: 16, algorithm: xxh128)
+      block_size: 700, csum: 16, algorithm: xxh128)
     assert_equal 16, full.csum
   end
 
@@ -691,16 +691,36 @@ class BlocksTest < Minitest::Test
     assert_equal 1000, builder.block_length(1_000_000_i64)
   end
 
+  # A configured block size below the sender's floor is raised to it (finding
+  # R3-4): the builder no longer produces a list its own sender would refuse,
+  # which is what the fuzz harness's --block-size=512 runs used to hit. The
+  # geometry a sender reads for a named file is then at the floor and within
+  # the row cap.
+  def test_a_configured_block_size_below_the_floor_is_raised_to_it
+    builder = OpenRsyncCrystalCore::BlockBuilder
+    floor = OpenRsyncCrystalCore::BlockBuilder::BLOCK_SIZE_MIN
+
+    assert_equal 700, builder.block_length(1_000_000_i64, 512)
+    assert_equal floor, builder.block_length(1_000_000_i64, floor - 1)
+    assert_equal floor, builder.block_length(1_000_000_i64, floor)
+    assert_equal 1024, builder.block_length(1_000_000_i64, 1024)
+
+    data = Bytes.new(10_000) { |i| (i & 0xff).to_u8 }
+    set = builder.build(data, 0_i32, block_size: 512, csum: 2)
+    assert_equal 700, set.len
+    OpenRsyncCrystalCore::BlkSet.check_row_cost(set.blksz, set.len, 10_000_i64)
+  end
+
   def test_a_built_set_covers_the_file_in_whole_blocks
-    data = Bytes.new(10, &.to_u8)
-    set = OpenRsyncCrystalCore::BlockBuilder.build(data, seed: 0, block_size: 4, csum: 2)
+    data = Bytes.new(2000) { |i| (i & 0xff).to_u8 }
+    set = OpenRsyncCrystalCore::BlockBuilder.build(data, seed: 0, block_size: 700, csum: 2)
 
     assert_equal 3, set.blksz
-    assert_equal 4, set.len
-    assert_equal 2, set.rem
+    assert_equal 700, set.len
+    assert_equal 600, set.rem
     assert_equal 2, set.csum
-    assert_equal [0_i64, 4_i64, 8_i64], set.blks.map(&.offs)
-    assert_equal [4, 4, 2], set.blks.map(&.len)
+    assert_equal [0_i64, 700_i64, 1400_i64], set.blks.map(&.offs)
+    assert_equal [700, 700, 600], set.blks.map(&.len)
     assert_equal [0, 1, 2], set.blks.map(&.idx)
     set.blks.each { |blk| assert_equal 2, blk.chksum_long.size }
     set.blks.each { |blk| assert_equal OpenRsyncCrystalCore::Checksum.fast(data[blk.offs.to_i, blk.len]), blk.chksum_short }
@@ -708,7 +728,7 @@ class BlocksTest < Minitest::Test
 
   def test_a_built_set_matches_the_whole_file_when_it_fits_one_block
     data = "hullo".to_slice
-    set = OpenRsyncCrystalCore::BlockBuilder.build(data, seed: 0, block_size: 100)
+    set = OpenRsyncCrystalCore::BlockBuilder.build(data, seed: 0, block_size: 700)
 
     assert_equal 1, set.blksz
     assert_equal 5, set.rem
@@ -728,8 +748,8 @@ class BlocksTest < Minitest::Test
 
     begin
       from_image = OpenRsyncCrystalCore::BlockBuilder.build(data, SEED,
-        block_size: 4, csum: 2)
-      from_file = BlkSet.build_file(path, SEED, block_size: 4, csum: 2)
+        block_size: 700, csum: 2)
+      from_file = BlkSet.build_file(path, SEED, block_size: 700, csum: 2)
 
       assert_equal from_image.blksz, from_file.blksz
       assert_equal from_image.len, from_file.len
