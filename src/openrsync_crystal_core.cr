@@ -63,5 +63,5 @@ require "./openrsync_crystal_core/md4"
 # child, an SSM session, or a local `rsync --server` in tests; the only
 # process handling here is Transport, which builds none of the command lines.
 module OpenRsyncCrystalCore
-  VERSION = "0.8.4"
+  VERSION = "0.8.5"
 end
