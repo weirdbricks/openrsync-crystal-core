@@ -1986,6 +1986,13 @@ module OpenRsyncCrystalCore
     # explicit `--compress-choice=none` travels by name and asks for no `-z`,
     # which is how stock rsync spells no compression beside `-z` or a level.
     private def append_compression(args : Array(String), options : Options, receiver : Bool) : Nil
+      {% if flag?(:no_zlib) %}
+        if choice = options.compress_choice
+          if choice.zlib? || choice.zlibx?
+            raise ProtocolError.new("#{NO_ZLIB_MESSAGE}, so it cannot write the #{choice} compression method")
+          end
+        end
+      {% end %}
       case options.compress_choice
       when Compression::Zlibx then args << "--new-compress"
       when Compression::Zlib

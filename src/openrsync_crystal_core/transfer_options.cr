@@ -237,6 +237,11 @@ module OpenRsyncCrystalCore
                         "recording already holds the list the transfer used")
       end
       return unless recording?
+      {% if flag?(:no_zlib) %}
+        if compression?
+          raise Error.new("--write-batch records the legacy zlib stream, and #{NO_ZLIB_MESSAGE}")
+        end
+      {% end %}
       choice = compress_choice
       return if choice.nil? || choice.none? || choice.zlib?
 

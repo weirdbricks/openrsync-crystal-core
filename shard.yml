@@ -25,14 +25,13 @@ dependencies:
     # MD5 is required: the standard library's Digest::MD5 wraps OpenSSL, which
     # this keeps out of every program that uses the core.
     commit: eb0a5eb6a8451dc29e582e73df839934a12eb53c
-
-development_dependencies:
-  # The optional native LZ4 backend, used only when the build asks for it with
-  # `-Dwith_flint`. Kept a development dependency so consumers that do not ask
-  # for it are not made to install it; the default build still probes liblz4.
+  # The pure-Crystal LZ4 block codec, the only backend for the `lz4` method.
+  # Pinned by commit because an upstream tag can be moved.
   flint:
     github: paddor/flint.cr
     commit: d887b2a49ca15e64ddc189d07e0fd95cb7a2ff5b
+
+development_dependencies:
   ameba:
     github: crystal-ameba/ameba
     version: "1.7.1"

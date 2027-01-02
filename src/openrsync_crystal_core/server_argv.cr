@@ -204,13 +204,21 @@ module OpenRsyncCrystalCore
     # The compression methods `--compress-choice` may name, in the spelling
     # rsync's own table uses. `auto` is deliberately absent: it means "let the
     # name lists pick", and this side announces no such list to pick from.
-    COMPRESSION_METHODS = {
-      "zlib"  => Compression::Zlib,
-      "zlibx" => Compression::Zlibx,
-      "lz4"   => Compression::Lz4,
-      "zstd"  => Compression::Zstd,
-      "none"  => Compression::None,
-    }
+    {% if flag?(:no_zlib) %}
+      COMPRESSION_METHODS = {
+        "lz4"  => Compression::Lz4,
+        "zstd" => Compression::Zstd,
+        "none" => Compression::None,
+      }
+    {% else %}
+      COMPRESSION_METHODS = {
+        "zlib"  => Compression::Zlib,
+        "zlibx" => Compression::Zlibx,
+        "lz4"   => Compression::Lz4,
+        "zstd"  => Compression::Zstd,
+        "none"  => Compression::None,
+      }
+    {% end %}
 
     # rsync options this port cannot act on, with the reason. A refusal that
     # names the option and says why is a diagnosis; a flag dropped without a
@@ -1133,6 +1141,9 @@ module OpenRsyncCrystalCore
       private def compression_choice(word : String, separator : String,
                                      method : Compression) : Nil
         raise Error.new("--#{word[2..]} takes no value: #{word.inspect}") unless separator.empty?
+        {% if flag?(:no_zlib) %}
+          raise ProtocolError.new("#{NO_ZLIB_MESSAGE}, so it cannot write the #{method} compression method")
+        {% end %}
 
         @compress_choice = method
       end
@@ -1185,22 +1196,17 @@ module OpenRsyncCrystalCore
       private def compression_method(value : String) : Compression?
         name = value.downcase
         return if name == "auto"
+        {% if flag?(:no_zlib) %}
+          if name == "zlib" || name == "zlibx"
+            raise ProtocolError.new("--compress-choice=#{value.inspect}: #{NO_ZLIB_MESSAGE}")
+          end
+        {% end %}
 
         method = COMPRESSION_METHODS[name]?
         unless method
           raise Error.new("refusing --compress-choice=#{value.inspect}: " \
                           "#{value.inspect} is not a compression method this port " \
                           "writes (#{COMPRESSION_METHODS.keys.join(", ")})")
-        end
-
-        # lz4 is a method whose library is loaded at run time, so a host
-        # without one has no way to write the stream the name asks for. That
-        # is rsync's own build-time condition, moved to where it can be
-        # checked. (zstd needs no such check: its codec is the pure-Crystal
-        # `zstd` shard, always available.)
-        if method.lz4? && !Lz4.available?
-          raise Error.new("refusing --compress-choice=#{value.inspect}: the lz4 " \
-                          "method needs liblz4, which could not be loaded")
         end
 
         method
@@ -1249,10 +1255,18 @@ module OpenRsyncCrystalCore
       # parser settles on when no name was given.
       private def compression : Compression
         choice = @compress_choice
-        choice ||= Compression::Zlibx if @letters['z'] > 1
+        {% unless flag?(:no_zlib) %}
+          choice ||= Compression::Zlibx if @letters['z'] > 1
+        {% end %}
         return choice if choice
 
-        return Compression::Zlib if @letters['z'] > 0 || !@compress_level.nil?
+        {% if flag?(:no_zlib) %}
+          if @letters['z'] > 0 || !@compress_level.nil?
+            raise ProtocolError.new("#{NO_ZLIB_MESSAGE}, so it cannot default to the legacy zlib stream")
+          end
+        {% else %}
+          return Compression::Zlib if @letters['z'] > 0 || !@compress_level.nil?
+        {% end %}
 
         Compression::None
       end

@@ -524,14 +524,10 @@ end
 
 # The same stream over the lz4 method: the framing is the zlibx one and each
 # frame is an independent LZ4 block, so a spec only has to prove the payload
-# makes the round trip. The method is skipped when the shared library is not
-# installed, which is also when the negotiation leaves it out.
+# makes the round trip. The codec is the pure-Crystal Flint shard, so the
+# method is always available.
 class Lz4CompressTest < Minitest::Test
   alias Item = String | Int32 | Symbol
-
-  def setup
-    skip "lz4 codec is not available" unless OpenRsyncCrystalCore::Lz4.available?
-  end
 
   private def encode(&) : IO::Memory
     io = IO::Memory.new

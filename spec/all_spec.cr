@@ -164,3 +164,5 @@ require "./issue_270_spec"
 require "./issue_272_spec"
 require "./issue_277_spec"
 require "./issue_281_spec"
+
+require "./no_zlib_spec"

@@ -299,6 +299,11 @@ module OpenRsyncCrystalCore
 
       requested = wants_compression
       if choice = @compression_choice
+        {% if flag?(:no_zlib) %}
+          if choice.zlib? || choice.zlibx?
+            raise ProtocolError.new("#{NO_ZLIB_MESSAGE}, so it cannot write the #{choice} compression method")
+          end
+        {% end %}
         # An explicit `--compress-choice=none` turns compression off, even
         # beside `-z` or a level, which is what stock rsync's parser settles on.
         requested = !choice.none?
@@ -534,6 +539,11 @@ module OpenRsyncCrystalCore
     # whether the tokens that follow are plain or compressed, and it decides
     # that from the same number the peer was told.
     def compression=(method : Compression) : Compression
+      {% if flag?(:no_zlib) %}
+        if method.zlib? || method.zlibx?
+          raise ProtocolError.new("#{NO_ZLIB_MESSAGE}, so it cannot write the #{method} compression method")
+        end
+      {% end %}
       if method.none?
         @compression = method
         @wants_compression = false
@@ -877,8 +887,16 @@ module OpenRsyncCrystalCore
     private def settle_legacy_compression(session : Session) : Nil
       return unless session.wants_compression?
 
-      method = session.compression_choice || Compression::Zlib
-      session.settle_compression(method, session.compression_level_request)
+      {% if flag?(:no_zlib) %}
+        method = session.compression_choice
+        if method.nil?
+          raise ProtocolError.new("#{NO_ZLIB_MESSAGE}, so it cannot fall back to the legacy zlib stream")
+        end
+        session.settle_compression(method, session.compression_level_request)
+      {% else %}
+        method = session.compression_choice || Compression::Zlib
+        session.settle_compression(method, session.compression_level_request)
+      {% end %}
     end
 
     # The secluded-arguments stream: one word per NUL, ended by an empty word,
@@ -984,10 +1002,13 @@ module OpenRsyncCrystalCore
     CHECKSUM_MENU = "xxh128 xxh3 xxh64 md5 md4"
 
     # The compression names this side offers, most preferred first, in the
-    # order rsync lists its own. zstd and lz4 are left out of the offered list
-    # when their codec cannot be written, which is the same condition rsync's
-    # build applies.
-    COMPRESSION_MENU = "zstd lz4 zlibx zlib"
+    # order rsync lists its own. zstd and lz4 come from pure-Crystal shards;
+    # zlibx and zlib are left out of a build compiled with `-Dno_zlib`.
+    {% if flag?(:no_zlib) %}
+      COMPRESSION_MENU = "zstd lz4"
+    {% else %}
+      COMPRESSION_MENU = "zstd lz4 zlibx zlib"
+    {% end %}
 
     # The checksum and compression names, ported from `negotiate_the_strings()`:
     # each side writes its own list first and then reads the peer's, so neither
@@ -1100,17 +1121,10 @@ module OpenRsyncCrystalCore
       nil
     end
 
-    # The menu as this build can honour it: lz4 is left out when its codec
-    # is unavailable, which is rsync's own build-time condition moved to
-    # where it can be checked. zstd is always offered: its codec is the
-    # pure-Crystal `zstd` shard.
+    # The menu this side offers: every method is always writable, since zstd
+    # and lz4 are pure-Crystal shards.
     private def offered_menu : String
-      COMPRESSION_MENU.split(/\s+/).reject do |name|
-        case name
-        when "lz4" then !Lz4.available?
-        else            false
-        end
-      end.join(' ')
+      COMPRESSION_MENU
     end
 
     # The peer's list of names, as text. A list longer than the format carries

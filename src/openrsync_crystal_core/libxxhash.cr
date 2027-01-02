@@ -7,7 +7,7 @@ module OpenRsyncCrystalCore
   # default build runs, because loading a shared library on peer input is not
   # something the threat model carries. A build that wants the native speed
   # compiles with `-Dallow_native_dlopen`, which restores the run-time probe of
-  # the library the way `Lz4` in `compress.cr` takes liblz4; a host without the
+  # the library the way rsync's own build-time check does; a host without the
   # library still builds and still speaks every digest, at the pure-Crystal
   # speed. The probe loads the versioned soname from absolute trusted system
   # paths only (`NativeLibrary`, review finding DP-3): never through the

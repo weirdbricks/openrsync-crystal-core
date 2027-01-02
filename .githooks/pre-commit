@@ -33,9 +33,9 @@ for entry in "${ENTRIES[@]}"; do
     fail=1
   fi
 done
-if ! out=$(crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings -Dwith_flint src/openrsync_crystal_core.cr -o /dev/null 2>&1); then
+if ! out=$(crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings -Dno_zlib src/openrsync_crystal_core.cr -o /dev/null 2>&1); then
   echo "$out" | tail -40
-  echo "pre-commit: the compiler reported warnings or errors for the native LZ4 build" >&2
+  echo "pre-commit: the compiler reported warnings or errors for the no-zlib build" >&2
   fail=1
 fi
 if ! out=$(crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings -Dallow_native_dlopen src/openrsync_crystal_core.cr -o /dev/null 2>&1); then

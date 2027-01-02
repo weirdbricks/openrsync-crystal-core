@@ -138,9 +138,6 @@ class ServerNegotiateTest < Minitest::Test
   # there and read plain bytes as compressed tokens).
   def test_each_named_compression_choice_lands_in_both_directions
     %w[zlib zlibx zstd lz4].each do |choice|
-      skip "lz4 codec absent" if choice == "lz4" &&
-                                 !OpenRsyncCrystalCore::Lz4.available?
-
       [31, 27].each do |protocol|
         with_trees do |source, dest|
           make_stale(dest)

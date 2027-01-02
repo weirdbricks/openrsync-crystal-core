@@ -442,9 +442,7 @@ class SessionTest < Minitest::Test
   end
 
   private def available_compression_names : Array(String)
-    ["zstd", "lz4", "zlibx", "zlib"].reject do |name|
-      name == "lz4" && !OpenRsyncCrystalCore::Lz4.available?
-    end
+    ["zstd", "lz4", "zlibx", "zlib"]
   end
 
   private def available_compression_menu : String

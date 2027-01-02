@@ -103,24 +103,26 @@ Reports are pulled, not pushed: hand an `IO` to `Receiver#itemize_io` /
 
 ## Requirements / commands
 
-Crystal ≥ 1.20.0 and zlib. `zstd` is provided by the pure-Crystal
-[zstd.cr](https://github.com/weirdbricks/zstd.cr) shard (no `libzstd` needed)
-and is always offered. The xxhash digests are pure-Crystal (`XXHash`), and a
-default build never `dlopen`s a native codec library, so a peer's name list
-cannot make this side load native code: `lz4` is left out of the offered
-methods unless the build asks for native acceleration. A build compiled with
-`-Dallow_native_dlopen` restores the run-time probes of `liblz4.so.1` and
-`libxxhash.so.0`, left out when absent the way rsync's build-time checks
-behave. Even that opt-in probe loads them from an absolute path in a trusted
-system directory only — the versioned soname under `/lib`, `/usr/lib` and the
-multiarch tuple dirs (`x86_64-linux-gnu`, `aarch64-linux-gnu`, …), the loaded
-entry checked against that file with `dladdr` — never through `LD_LIBRARY_PATH`
-or the process's library search path, and never an unversioned soname (review
-finding DP-3, `NativeLibrary`). A build compiled with `-Dwith_flint` (after adding
-[flint](https://github.com/paddor/flint.cr) to the program's dependencies, or
-in this repository where it is a development dependency) instead uses Flint's
-pure-Crystal LZ4 blocks and needs no `liblz4`. No OpenSSL: MD5 comes from
-[beryl](https://github.com/amberframework/beryl). Tests spawn stock `rsync` (3.x) — must be on `PATH`.
+Crystal ≥ 1.20.0 and, for the default build, zlib. A binary compiled with
+`-Dno_zlib` drops the zlib binding entirely: it links no `libz.so.1`, offers
+only `zstd` and `lz4`, refuses the deflate methods, and refuses compressed
+batch recordings. `zstd` is provided by the pure-Crystal
+[zstd.cr](https://github.com/weirdbricks/zstd.cr) shard and `lz4` by the
+pure-Crystal [flint.cr](https://github.com/paddor/flint.cr) shard (neither
+`libzstd` nor `liblz4` is needed), and both are always offered. The xxhash
+digests are pure-Crystal (`XXHash`) by default, and a default build never
+`dlopen`s a native library, so a peer's name list cannot make this side load
+native code. A build compiled with `-Dallow_native_dlopen` restores the
+run-time probe of `libxxhash.so.0`, left out when absent the way rsync's
+build-time check behaves. Even that opt-in probe loads it from an absolute path
+in a trusted system directory only — the versioned soname under `/lib`,
+`/usr/lib` and the multiarch tuple dirs (`x86_64-linux-gnu`,
+`aarch64-linux-gnu`, …), the loaded entry checked against that file with
+`dladdr` — never through `LD_LIBRARY_PATH` or the process's library search
+path, and never an unversioned soname (review finding DP-3, `NativeLibrary`).
+No OpenSSL: MD5 comes from [beryl](https://github.com/amberframework/beryl).
+Build with `-Dno_zlib` when no `libz.so.1` may be linked.
+Tests spawn stock `rsync` (3.x) — must be on `PATH`.
 
 ```sh
 shards install
@@ -137,7 +139,7 @@ fails until a new file is required. See "Spec shards" in `AGENTS.md`.
 ## Attribution
 
 ISC, inherited from openrsync; see `LICENSE` and `NOTICE`. Every ported
-file keeps its upstream copyright header. The optional native LZ4 build uses
+file keeps its upstream copyright header. The LZ4 codec uses
 [Flint](https://github.com/paddor/flint.cr), MIT.
 
 [openrsync]: https://github.com/kristapsdz/openrsync

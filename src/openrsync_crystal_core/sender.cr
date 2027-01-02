@@ -2246,11 +2246,19 @@ module OpenRsyncCrystalCore
         when .lz4?
           Lz4TokenWriter.new(@session.wire)
         when .zlib?
-          TokenWriter.new(@session.wire, @session.compression_level,
-            protocol: @session.protocol, legacy: true)
+          {% if flag?(:no_zlib) %}
+            raise ProtocolError.new("#{NO_ZLIB_MESSAGE}, so it cannot write the zlib compression method")
+          {% else %}
+            TokenWriter.new(@session.wire, @session.compression_level,
+              protocol: @session.protocol, legacy: true)
+          {% end %}
         when .zlibx?
-          TokenWriter.new(@session.wire, @session.compression_level,
-            protocol: @session.protocol)
+          {% if flag?(:no_zlib) %}
+            raise ProtocolError.new("#{NO_ZLIB_MESSAGE}, so it cannot write the zlibx compression method")
+          {% else %}
+            TokenWriter.new(@session.wire, @session.compression_level,
+              protocol: @session.protocol)
+          {% end %}
         end
     end
 

@@ -1655,7 +1655,7 @@ class InteropTest < Minitest::Test
     methods = [OpenRsyncCrystalCore::Compression::Zlibx,
                OpenRsyncCrystalCore::Compression::Zlib]
     methods << OpenRsyncCrystalCore::Compression::Zstd
-    methods << OpenRsyncCrystalCore::Compression::Lz4 if OpenRsyncCrystalCore::Lz4.available?
+    methods << OpenRsyncCrystalCore::Compression::Lz4
     methods.each do |method|
       with_trees do |source, dest|
         seed_changed_copy(dest)
@@ -1768,11 +1768,9 @@ class InteropTest < Minitest::Test
     end
   end
 
-  # lz4 is only in this build when the shared library is, which is the same
-  # condition the negotiation uses to offer it.
+  # lz4 runs through the pure-Crystal Flint shard, so both directions work
+  # without any shared LZ4 library installed.
   def test_an_lz4_choice_push_reaches_stock_rsync
-    skip "lz4 codec is not available" unless OpenRsyncCrystalCore::Lz4.available?
-
     with_trees do |source, dest|
       push_tree(options(compress: true, compress_choice: OpenRsyncCrystalCore::Compression::Lz4),
         source, dest, protocol: 31)
@@ -1782,8 +1780,6 @@ class InteropTest < Minitest::Test
   end
 
   def test_an_lz4_choice_pull_reaches_stock_rsync
-    skip "lz4 codec is not available" unless OpenRsyncCrystalCore::Lz4.available?
-
     with_trees do |source, dest|
       pull_tree(options(compress: true, compress_choice: OpenRsyncCrystalCore::Compression::Lz4),
         source, dest, protocol: 31)

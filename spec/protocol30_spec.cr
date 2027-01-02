@@ -145,9 +145,7 @@ class Protocol30SessionTest < Minitest::Test
   end
 
   private def expected_compression(peer_menu : String) : OpenRsyncCrystalCore::Compression
-    names = ["zstd", "lz4", "zlibx", "zlib"].reject do |name|
-      name == "lz4" && !OpenRsyncCrystalCore::Lz4.available?
-    end
+    names = ["zstd", "lz4", "zlibx", "zlib"]
     name = names.find { |candidate| peer_menu.split.includes?(candidate) }
     case name
     when "zstd"  then OpenRsyncCrystalCore::Compression::Zstd

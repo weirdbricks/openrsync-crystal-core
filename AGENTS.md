@@ -3367,8 +3367,8 @@ share goes in `spec/support/`.
 
 `.github/workflows/ci.yml` runs on every push to `main` and on pull requests,
 against a stock rsync built from a pinned release. Its `quick` job runs the
-format, ameba, the warnings build, the native LZ4 build and specs, the check
-that no codec library is mandatory, and the shard check. Its `specs` matrix runs
+format, ameba, the warnings build, the check that no codec library is
+mandatory, the `-Dno_zlib` build and its spec, and the shard check. Its `specs` matrix runs
 the suite in 5 shards, and `specs-ok` is the one check to require: it fails
 unless `quick` and every shard succeeded. When the reference version moves,
 change the version and checksum there. When the shard count changes, change
@@ -3515,8 +3515,8 @@ in both modes, with every remaining difference explained.
 `crystal tool format --check src spec tools` that reports no drift, ameba over the
 whole repo, and a warning-free `crystal build --no-codegen` of
 `src/openrsync_crystal_core.cr`, `spec/all_spec.cr` and the programs in
-`tools/`, plus the native LZ4 build compiled with `-Dwith_flint` and the
-native dlopen opt-in build compiled with `-Dallow_native_dlopen`. No exclusions, no
+`tools/`, plus the no-zlib build compiled with `-Dno_zlib` and the native
+dlopen opt-in build compiled with `-Dallow_native_dlopen`. No exclusions, no
 inline `# ameba:disable`, deprecations included. The hook is bash; Crystal is
 used for everything else. CI's `quick` job runs the same checks over the same
 entry points, so change the list in both places together.
@@ -3607,25 +3607,18 @@ entry points, so change the list in both places together.
 - **Compression is zstd, lz4, zlibx or the legacy zlib, and rides on the name
   lists.** `-z` offers `zstd lz4 zlibx zlib` over the protocol-30 strings that
   the `v` capability opens, and the pick is the first of those the peer also
-  offered (src/openrsync_crystal_core/compress.cr). `zstd` is always offered:
-  its codec is the pure-Crystal `zstd` shard, with no shared library to load.
-  `lz4` is offered only by the pure-Crystal Flint build (`-Dwith_flint`, a
-  development dependency here): the default build never `dlopen`s a native
-  codec, so a peer's name list cannot make this side load `liblz4.so.1` and
-  decompress its bytes in native code (review finding CP-4). A build that
-  wants the native library compiles with `-Dallow_native_dlopen`, which
-  restores the run-time probe of `liblz4.so.1` rsync's own build-time check
-  applies, so such a host without the library still builds and offers
-  `zlibx`/`zlib`. The probe loads it from an absolute path in a trusted
-  system directory only (`NativeLibrary`, review finding DP-3): the versioned
-  soname under `/lib`, `/usr/lib` and the multiarch tuple dirs, never through
-  `LD_LIBRARY_PATH` or the process's library search path, and the loaded
-  entry is checked against that file with `dladdr` before it is used.
+  offered (src/openrsync_crystal_core/compress.cr). `zstd` and `lz4` are
+  always offered: their codecs are the pure-Crystal `zstd` and Flint shards,
+  with no shared library to load, so a peer's name list cannot make this side
+  `dlopen` a native codec (review finding CP-4). A build compiled with
+  `-Dno_zlib` compiles out `require "compress/zlib"`/`lib_z`, the `LibZ`
+  declaration and the deflate codec classes, leaves `zlibx` and `zlib` off the
+  menu, refuses either name with a `ProtocolError`, and refuses compressed
+  batch recordings; its binary links no `libz.so.1` (see `spec/no_zlib_spec.cr`).
   A `--compress-choice` is different: it travels
   on the peer's command line (`--new-compress`, `--old-compress`,
   `--compress-choice=lz4|zstd`) and both sides then skip the compression lists,
-  which is rsync's own rule; the server role refuses a named method whose
-  library is absent (lz4 only; zstd's codec is always present). `--compress-level` follows rsync's
+  which is rsync's own rule. `--compress-level` follows rsync's
   `init_compression_level()` to the letter, including a zlib level of zero
   turning compression off on both ends (which is why the level is resolved when
   the method is settled on, not when the option is parsed); `--skip-compress`
@@ -3638,8 +3631,7 @@ entry points, so change the list in both places together.
   streaming encoder/decoder for zstd, where nothing is trimmed and one frame
   spans the whole transfer (so the session owns the encoder and decoder, not
   the per-file writer and reader); and for lz4, whose frames are independent
-  blocks, the pure-Crystal Flint backend, or a `dlopen` of `liblz4.so.1` in a
-  build compiled with `-Dallow_native_dlopen`. The legacy `zlib`
+  blocks, the pure-Crystal Flint backend. The legacy `zlib`
   stream is the one method whose matched data also enters the compressor's
   dictionary: rsync does that with its bundled zlib's `Z_INSERT_ONLY`, and this
   port does what rsync does against a system zlib, flushing the insert and
@@ -5171,8 +5163,7 @@ entry points, so change the list in both places together.
 - **The server refuses what it cannot act on instead of dropping it.**
   `ServerArgv` names every rsync option the roles cannot carry out — iconv,
   `--protect-args`, a client-supplied rule file, and a compression
-  method this port does not write (an unknown name, `auto`, or `lz4` where its
-  library is absent) — and refuses the command line with the reason,
+  method this port does not write (an unknown name or `auto`) — and refuses the command line with the reason,
   because a dropped flag runs a different transfer than the one that was asked
   for. `--stream-source` stays on that list and is *not* a gap: measured, stock
   rsync 3.5.0 has no such option (it is absent from its `options.c`, its manual

@@ -874,20 +874,12 @@ class ServerArgvTest < Minitest::Test
     end
   end
 
-  # zstd and lz4 are the methods whose libraries are loaded at run time, so
-  # each name is only writable where its library is: the same condition
-  # rsync's own build applies, moved to where it can be checked.
-  def test_the_lz4_choice_follows_the_library_it_needs
-    if OpenRsyncCrystalCore::Lz4.available?
-      invocation = parse_words("--server -r --compress-choice=lz4 . dest/")
+  # lz4's codec is the pure-Crystal Flint shard, so the choice is always
+  # writable and never refused for a missing library.
+  def test_the_lz4_choice_is_always_writable
+    invocation = parse_words("--server -r --compress-choice=lz4 . dest/")
 
-      assert_equal OpenRsyncCrystalCore::Compression::Lz4, invocation.compression
-    else
-      error = assert_raises(OpenRsyncCrystalCore::Error) do
-        parse_words("--server -r --compress-choice=lz4 . dest/")
-      end
-      assert_includes error.message.to_s, "liblz4"
-    end
+    assert_equal OpenRsyncCrystalCore::Compression::Lz4, invocation.compression
   end
 
   # zstd's codec is the pure-Crystal `zstd` shard, so the choice is always

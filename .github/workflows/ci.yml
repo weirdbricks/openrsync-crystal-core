@@ -51,12 +51,14 @@ jobs:
           for entry in src/openrsync_crystal_core.cr spec/all_spec.cr spec/support/rsync_server.cr tools/*.cr; do
             crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings "$entry" -o /dev/null
           done
+          crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings -Dno_zlib src/openrsync_crystal_core.cr -o /dev/null
 
       # The standard library's Digest classes wrap OpenSSL. The core uses its own
       # digests and beryl's MD5 instead, and one stray require would bring
-      # libcrypto back into every program that uses it. zstd is pure Crystal
-      # and a default build never dlopens a native codec (review finding CP-4),
-      # so neither libzstd nor liblz4 may be a NEEDED entry.
+      # libcrypto back into every program that uses it. zstd and lz4 are pure
+      # Crystal and a default build never dlopens a native codec (review finding
+      # CP-4), so neither libzstd nor liblz4 may be a NEEDED entry. The
+      # `-Dno_zlib` build must also need no libz.so.1.
       - name: No OpenSSL or mandatory codec libraries in the core
         run: |
           sudo apt-get update
@@ -65,21 +67,23 @@ jobs:
           needed=$(readelf -d "$RUNNER_TEMP/rsync_server" | grep NEEDED)
           echo "$needed"
           if grep -E 'libcrypto|libssl|libzstd|liblz4' <<<"$needed"; then exit 1; fi
+          crystal build -Dno_zlib spec/support/rsync_server.cr -o "$RUNNER_TEMP/rsync_server_no_zlib"
+          needed=$(readelf -d "$RUNNER_TEMP/rsync_server_no_zlib" | grep NEEDED)
+          echo "$needed"
+          if grep -E 'libcrypto|libssl|libzstd|liblz4|libz\.so' <<<"$needed"; then exit 1; fi
 
-      # The optional native LZ4 backend is only compiled when the build asks for
-      # it, so it gets a build of its own here and its specs run on it.
-      - name: Native LZ4
-        run: |
-          crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings -Dwith_flint src/openrsync_crystal_core.cr -o /dev/null
-          crystal run -Dwith_flint spec/compress_spec.cr
+      # The compile-time no-zlib build: the deflate methods are absent from the
+      # menu and refused by name, and the pure-Crystal codecs still work.
+      - name: No zlib specs
+        run: crystal run -Dno_zlib spec/no_zlib_spec.cr
 
       # Native codecs are opt-in (review finding CP-4): the default build never
-      # dlopens them. This build asks for them on a host with both libraries,
-      # so the kept native path stays covered.
+      # dlopens them. This build asks for them on a host with the library, so
+      # the kept native path stays covered.
       - name: Native dlopen opt-in
         run: |
           sudo apt-get update
-          sudo apt-get install -y liblz4-dev libxxhash-dev
+          sudo apt-get install -y libxxhash-dev
           crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings -Dallow_native_dlopen src/openrsync_crystal_core.cr -o /dev/null
           crystal run -Dallow_native_dlopen spec/libxxhash_spec.cr spec/compress_spec.cr spec/native_dlopen_spec.cr
 

@@ -166,6 +166,11 @@ module OpenRsyncCrystalCore
         return if options.dry_run.full?
 
         Batch.validate_name!(name)
+        {% if flag?(:no_zlib) %}
+          if session.compress? || options.compression?
+            raise Error.new("--write-batch records the legacy zlib stream, and #{NO_ZLIB_MESSAGE}")
+          end
+        {% end %}
         # A batch file records the stream and not the methods it was computed
         # with, so the recording has to be the ones a replay can predict: the
         # protocol's own digest and the legacy `zlib` stream. A session built
@@ -464,6 +469,11 @@ module OpenRsyncCrystalCore
       # has no field to record one in: a replay names it outright so that no
       # list is exchanged and nothing can settle on anything else.
       compressed = reader.flag?(StreamFlag::Compress)
+      {% if flag?(:no_zlib) %}
+        if compressed
+          raise Error.new("this batch recording holds the legacy zlib stream, and #{NO_ZLIB_MESSAGE}")
+        end
+      {% end %}
       session = Session.new(Wire.new(reader.stream), local_version: reader.protocol,
         inc_recurse_requested: reader.chunked?,
         wants_compression: compressed,

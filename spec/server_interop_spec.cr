@@ -650,19 +650,9 @@ class ServerInteropTest < Minitest::Test
     end
   end
 
-  # zstd and lz4 are the methods whose codecs are loaded at run time, so each
-  # is only writable where its codec is; without it the name is refused with
-  # the library it needs, which is rsync's own build-time condition.
-  def test_the_lz4_choice_reaches_the_sink_where_the_library_is
-    unless OpenRsyncCrystalCore::Lz4.available?
-      error = assert_raises(OpenRsyncCrystalCore::Error) do
-        OpenRsyncCrystalCore::ServerArgv.parse(
-          %w[--server -r --compress-choice=lz4 . dest/])
-      end
-      assert_includes error.message.to_s, "liblz4"
-      return
-    end
-
+  # lz4's codec is the pure-Crystal Flint shard, so the choice is always
+  # writable and reaches the sink in both directions.
+  def test_the_lz4_choice_reaches_the_sink
     [30, 31].each do |protocol|
       with_trees do |source, dest, program|
         run_rsync(push_argv(source, dest, program,
