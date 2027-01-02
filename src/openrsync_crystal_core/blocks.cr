@@ -351,11 +351,12 @@ module OpenRsyncCrystalCore
     end
 
     # Refuses a prologue whose geometry describes a total wildly past the
-    # size of the file it was requested for (finding CP-3). The list a peer
-    # sends describes the copy it already holds, which in a transfer of one
-    # file is that file's size plus or minus whatever changed between runs;
-    # the geometry alone, though, is the peer's to choose, and the widest
-    # shape the wire bounds allow -- #MAX_BLOCK_COUNT blocks of the
+    # size of the file it was requested for (finding CP-3), and one whose
+    # rows cost more than that file can justify (finding R2-4). The list a
+    # peer sends describes the copy it already holds, which in a transfer of
+    # one file is that file's size plus or minus whatever changed between
+    # runs; the geometry alone, though, is the peer's to choose, and the
+    # widest shape the wire bounds allow -- #MAX_BLOCK_COUNT blocks of the
     # protocol's longest -- describes 2^41 bytes at protocol 30 and more below
     # it, whatever the file is. So the sender asks this of the prologue it
     # reads for a request, before a single block row is read: the total the
@@ -366,11 +367,47 @@ module OpenRsyncCrystalCore
                                     expected : Int64,
                                     prefix : String = "") : Nil
       described = prefix_length(blksz, len, rem)
-      return if described <= size_limit(expected)
+      limit = size_limit(expected)
+      if described > limit
+        raise ProtocolError.new("#{prefix}block list describes #{described} bytes, " \
+                                "which is more than the #{expected}-byte file it was " \
+                                "requested for allows")
+      end
+      check_row_cost(blksz, len, limit, expected, prefix)
+    end
 
-      raise ProtocolError.new("#{prefix}block list describes #{described} bytes, " \
-                              "which is more than the #{expected}-byte file it was " \
-                              "requested for allows")
+    # Bounds what reading a list costs rather than what it describes: every
+    # row is a wire read and one entry the sender holds until the file is
+    # answered, so the total's bound alone does not bound the cost (finding
+    # R2-4). 2^24 blocks of one byte describe 16 MiB -- inside the total's
+    # bound for any file of a megabyte or more -- and cost a wire read and a
+    # held entry each. Two refusals close that shape at the prologue: a block
+    # shorter than #BlockBuilder::BLOCK_SIZE_MIN, which no builder's geometry
+    # settles below unless it was told a block size that small, and a count
+    # past the most rows the file's size can justify -- the total's bound cut
+    # at the builder's minimum block, plus a row of slack for the last
+    # partial block. The count bound holds whatever length the geometry
+    # claims, so the rows stay bounded even if the length floor is ever
+    # relaxed.
+    private def self.check_row_cost(blksz : Int32, len : Int32, limit : Int64,
+                                    expected : Int64, prefix : String) : Nil
+      return if blksz.zero?
+      if len < BlockBuilder::BLOCK_SIZE_MIN
+        raise ProtocolError.new("#{prefix}block length #{len} is shorter than the " \
+                                "#{BlockBuilder::BLOCK_SIZE_MIN} bytes a block may hold")
+      end
+      # Saturating rather than overflowing for a file near the top of the
+      # range, where the wire's own count bound is already the tighter one.
+      max_rows =
+        if limit >= Int64::MAX - BlockBuilder::BLOCK_SIZE_MIN
+          Int64::MAX
+        else
+          limit // BlockBuilder::BLOCK_SIZE_MIN + 2
+        end
+      return if blksz.to_i64 <= max_rows
+
+      raise ProtocolError.new("#{prefix}#{blksz} blocks is more than the " \
+                              "#{max_rows} one #{expected}-byte file's list may carry")
     end
 
     # The most bytes a prologue for a file of `expected` bytes may describe:

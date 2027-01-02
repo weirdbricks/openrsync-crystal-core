@@ -262,4 +262,59 @@ class BlockListSizeTest < Minitest::Test
       read_offer(offer, Bytes.empty, 1_i64)
     end
   end
+
+  # The total's bound counts the bytes a geometry describes, but reading a
+  # list costs one wire read and one held entry per row, not per byte
+  # (finding R2-4): 2^24 blocks of one byte describe 16 MiB -- inside the
+  # total's bound for any file of a megabyte or more -- while their rows are
+  # a wire read and an object each for a file of any size. No builder settles
+  # below #BLOCK_SIZE_MIN unless it was told a block size that small, so a
+  # block shorter than the builder's own minimum is refused at the prologue,
+  # before a single row is read.
+  def test_one_byte_blocks_are_refused_at_the_prologue
+    offer = prologue(1 << 24, 1, 2, 0)
+    two_mib = 2_i64 * 1024 * 1024
+
+    # The described total alone passes for this file: the refusal has to come
+    # from the rows' cost, not from the total again.
+    described = OpenRsyncCrystalCore::BlkSet.prefix_length(1 << 24, 1, 0)
+    assert described <= two_mib * OpenRsyncCrystalCore::BlkSet::SIZE_FACTOR +
+                        OpenRsyncCrystalCore::BlkSet::SIZE_SLACK
+
+    error = assert_raises(OpenRsyncCrystalCore::ProtocolError) do
+      OpenRsyncCrystalCore::BlkSetReader.new(
+        OpenRsyncCrystalCore::Wire.new(IO::Memory.new(offer)), "file", 16,
+        false, 27, two_mib).read_meta
+    end
+    assert_match(/shorter than/, error.message)
+  end
+
+  # The same shape end to end: a push of a 2 MiB file whose one request is
+  # answered with the row-flood prologue and no rows behind it. The sender
+  # must refuse the prologue itself -- the run must not reach the rows, whose
+  # absence would otherwise answer the question with a hangup instead.
+  def test_the_row_flood_is_refused_before_any_row_is_read
+    with_tree do |root|
+      File.write(File.join(root, "a"), "x" * (2 * 1024 * 1024))
+
+      error = push_with(root, prologue(1 << 24, 1, 2, 0), Bytes.empty)
+      assert_instance_of OpenRsyncCrystalCore::ProtocolError, error
+      assert_match(/shorter than/, error.try(&.message) || "")
+    end
+  end
+
+  # The controls the rows' bound must not touch: a list cut at a large block
+  # -- the geometry --block-size=65536 produces for an 8 MiB copy -- and one
+  # at the builder's own minimum over a count within what the file's size can
+  # justify, both read.
+  def test_a_large_block_and_a_minimum_block_list_are_read
+    eight_mib = 8_i64 * 1024 * 1024
+    big = read_offer(prologue(128, 65_536, 2, 0), rows(128, 2), eight_mib)
+    assert_equal 8_i64 * 1024 * 1024, big.size
+    assert_equal 65_536, big.len
+
+    one_mib = 1_i64 * 1024 * 1024
+    small = read_offer(prologue(1500, 700, 2, 0), rows(1500, 2), one_mib)
+    assert_equal 1_050_000_i64, small.size
+  end
 end
